@@ -2233,6 +2233,7 @@ mod tests {
             assert!(x.contains(&format!("/h/{d}")), "{d} not excluded: {args:?}");
         }
         assert_eq!(args.last().unwrap(), "/h");
+        assert_eq!(args[..8], ["-j", "-o", "b", "-P", "-d", "1", "-n", "12"]);
         // Not macOS, or not the home root: no exclusions.
         assert!(!dust_args(home, 12, home, false).contains(&"-X".to_string()));
         assert!(!dust_args(Path::new("/w"), 8, home, true).contains(&"-X".to_string()));
