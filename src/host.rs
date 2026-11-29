@@ -268,20 +268,40 @@ async fn live_devices() -> Option<HashSet<String>> {
     )
 }
 
-async fn dust_scan(root: &Path, label: &str, lines: usize) -> Vec<DiskEntry> {
+/// Home folders macOS guards with TCC: walking one makes the host (re)ask the user for access.
+const TCC_PROTECTED: [&str; 7] = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Library",
+];
+
+/// The `dust` argv for one root. On macOS, scanning `home` itself excludes the TCC-protected
+/// folders so the scan never triggers an access prompt.
+fn dust_args(root: &Path, lines: usize, home: &Path, macos: bool) -> Vec<String> {
+    let mut args: Vec<String> = ["-j", "-o", "b", "-P", "-d", "1", "-n"]
+        .map(String::from)
+        .into();
+    args.push(lines.to_string());
+    if macos && root == home {
+        for d in TCC_PROTECTED {
+            args.push("-X".into());
+            args.push(home.join(d).display().to_string());
+        }
+    }
+    args.push(root.display().to_string());
+    args
+}
+
+async fn dust_scan(root: &Path, home: &Path, label: &str, lines: usize) -> Vec<DiskEntry> {
     if !root.is_dir() {
         return Vec::new();
     }
     let run = tokio::process::Command::new("dust")
-        .arg("-j")
-        .arg("-o")
-        .arg("b")
-        .arg("-P")
-        .arg("-d")
-        .arg("1")
-        .arg("-n")
-        .arg(lines.to_string())
-        .arg(root)
+        .args(dust_args(root, lines, home, cfg!(target_os = "macos")))
         .kill_on_drop(true)
         .output();
     let Ok(Ok(out)) = tokio::time::timeout(DUST_TIMEOUT, run).await else {
@@ -304,6 +324,7 @@ async fn dust_breakdown() -> Vec<DiskEntry> {
         return Vec::new();
     };
     let home = base.home_dir().to_path_buf();
+    let home_root = home.clone();
     let worktrees =
         crate::scan::herdr_worktrees().unwrap_or_else(|| home.join(".herdr").join("worktrees"));
     let cache = base.cache_dir().to_path_buf();
@@ -313,7 +334,7 @@ async fn dust_breakdown() -> Vec<DiskEntry> {
         (worktrees, "worktrees", 8),
         (cache, "cache", 8),
     ] {
-        out.extend(dust_scan(&root, label, lines).await);
+        out.extend(dust_scan(&root, &home_root, label, lines).await);
     }
     crate::stats::fit_disk_entries(out, 6 * 1024)
 }
@@ -2198,6 +2219,25 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn dust_args_skip_tcc_dirs_under_the_scanned_home() {
+        let home = Path::new("/h");
+        let args = dust_args(home, 12, home, true);
+        let x: Vec<_> = args
+            .windows(2)
+            .filter(|w| w[0] == "-X")
+            .map(|w| w[1].clone())
+            .collect();
+        for d in TCC_PROTECTED {
+            assert!(x.contains(&format!("/h/{d}")), "{d} not excluded: {args:?}");
+        }
+        assert_eq!(args.last().unwrap(), "/h");
+        assert_eq!(args[..8], ["-j", "-o", "b", "-P", "-d", "1", "-n", "12"]);
+        // Not macOS, or not the home root: no exclusions.
+        assert!(!dust_args(home, 12, home, false).contains(&"-X".to_string()));
+        assert!(!dust_args(Path::new("/w"), 8, home, true).contains(&"-X".to_string()));
+    }
 
     #[test]
     fn doorbell_is_prefixed() {
