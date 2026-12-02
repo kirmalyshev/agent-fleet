@@ -1090,7 +1090,7 @@
         },
         "ProcessOrphaned": {
           "additionalProperties": false,
-          "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, or a lock's recorded owner dead. `why`/`cwd`/`since` absent clears it —\nthe process is gone or somebody's parent chain claimed it.",
+          "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, a lock's recorded owner dead, or a reparented leftover of a retired or\ndeleted worktree. `why`/`cwd`/`since` absent clears it — the process is gone or somebody's\nparent chain claimed it.",
           "properties": {
             "cwd": {
               "description": "Where it runs, when the platform reports one.",
@@ -1116,7 +1116,7 @@
               ]
             },
             "why": {
-              "description": "The proof: `\"group leader dead\"`, `\"device gone\"`, or `\"<resource> lock owner dead\"`.",
+              "description": "The proof: `\"group leader dead\"`, `\"device gone\"`, `\"<resource> lock owner dead\"`,\n`\"worktree retired\"` or `\"worktree gone\"`.",
               "type": [
                 "string",
                 "null"

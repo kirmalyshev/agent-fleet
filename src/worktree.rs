@@ -8,10 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::scan::Procs;
@@ -118,30 +116,15 @@ fn lock_note(reason: &str, repo: &Path, path: &str, alive: impl Fn(u32) -> bool)
     }
 }
 
-/// A process clean stops before it retires a worktree.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Leftover {
-    pub pid: u32,
-    /// Tells the process from a later one that reused its pid.
-    pub started: Option<DateTime<Utc>>,
-    pub command: String,
-}
-
-fn inside(cwd: &str, dir: &str) -> bool {
-    cwd == dir || cwd.starts_with(&format!("{dir}/"))
-}
-
-/// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
-/// `/private/var`); as given when it cannot be resolved.
-fn real(dir: &str) -> String {
-    std::fs::canonicalize(dir).map_or_else(|_| dir.to_string(), |p| p.to_string_lossy().into())
-}
-
 /// The processes whose cwd is in `path`: the leftovers clean stops, and the names of those it
 /// must not: a multiplexer and its panes, anything an agent program runs (`kill::AGENTS`, at any
 /// depth), and the caller and its ancestors (`mine`).
-fn leftovers(procs: &Procs, path: &str, mine: &HashSet<u32>) -> (Vec<Leftover>, Vec<String>) {
-    let path = &real(path);
+fn leftovers(
+    procs: &Procs,
+    path: &str,
+    mine: &HashSet<u32>,
+) -> (Vec<crate::scan::Leftover>, Vec<String>) {
+    let path = &crate::scan::real(path);
     let agents: HashSet<u32> = procs
         .0
         .iter()
@@ -150,7 +133,11 @@ fn leftovers(procs: &Procs, path: &str, mine: &HashSet<u32>) -> (Vec<Leftover>, 
         .collect();
     let (mut stop, mut guarded) = (Vec::new(), BTreeSet::new());
     for (&pid, p) in &procs.0 {
-        if !p.cwd.as_deref().is_some_and(|c| inside(c, path)) {
+        if !p
+            .cwd
+            .as_deref()
+            .is_some_and(|c| crate::scan::inside(c, path))
+        {
             continue;
         }
         if crate::scan::is_terminal(procs, p)
@@ -159,7 +146,7 @@ fn leftovers(procs: &Procs, path: &str, mine: &HashSet<u32>) -> (Vec<Leftover>, 
         {
             guarded.insert(p.name.clone());
         } else {
-            stop.push(Leftover {
+            stop.push(crate::scan::Leftover {
                 pid,
                 started: p.started,
                 command: p.args.clone().unwrap_or_else(|| p.name.clone()),
@@ -168,112 +155,6 @@ fn leftovers(procs: &Procs, path: &str, mine: &HashSet<u32>) -> (Vec<Leftover>, 
     }
     stop.sort_by_key(|l| l.pid);
     (stop, guarded.into_iter().collect())
-}
-
-/// `pid` and its ancestors in `procs`.
-fn lineage(procs: &Procs, pid: u32) -> HashSet<u32> {
-    let mut out = HashSet::from([pid]);
-    let mut at = pid;
-    while let Some(p) = procs.0.get(&at).map(|p| p.ppid) {
-        if p == 0 || !out.insert(p) {
-            break;
-        }
-        at = p;
-    }
-    out
-}
-
-/// `lsof -Fpn` output → pid → path of each `n` line (one per pid with `-d cwd`).
-fn parse_lsof_cwds(s: &str) -> BTreeMap<u32, String> {
-    let (mut out, mut pid) = (BTreeMap::new(), None);
-    for l in s.lines() {
-        if let Some(p) = l.strip_prefix('p') {
-            pid = p.parse().ok();
-        } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid) {
-            out.insert(p, n.to_string());
-        }
-    }
-    out
-}
-
-/// `procs` with every cwd it can have: /proc gives them on Linux; elsewhere (macOS `ps` has
-/// none) `lsof`'s answer fills them in. `None` when no cwd can be read: then no worktree is
-/// known to be empty.
-fn with_cwds(mut procs: Procs, lsof: impl FnOnce() -> Option<String>) -> Option<Procs> {
-    if procs.0.values().any(|p| p.cwd.is_some()) {
-        return Some(procs);
-    }
-    let cwds = parse_lsof_cwds(&lsof()?);
-    if cwds.is_empty() {
-        return None;
-    }
-    for (pid, cwd) in cwds {
-        if let Some(p) = procs.0.get_mut(&pid) {
-            p.cwd = Some(cwd);
-        }
-    }
-    Some(procs)
-}
-
-/// Every process on this machine with its cwd, or `None` when cwds cannot be read.
-fn table() -> Option<Procs> {
-    with_cwds(Procs::read(), || {
-        let out = std::process::Command::new(crate::scan::lsof_path())
-            .args(["-w", "-a", "-d", "cwd", "-Fpn"])
-            .output()
-            .ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    })
-}
-
-/// Seconds between TERM and KILL, as `agent-fleet kill`'s default.
-const GRACE: Duration = Duration::from_secs(5);
-
-/// TERM, then KILL after `grace`, each of `them` still in `dir`: the table is re-read before each
-/// signal, and a pid whose start time or cwd changed (reused) is never hit. `Err` when one
-/// survives: the worktree then stays.
-async fn stop(them: &[Leftover], dir: &str, grace: Duration) -> Result<String, String> {
-    let dir = &real(dir);
-    let still = |procs: &Procs, l: &Leftover| {
-        procs.0.get(&l.pid).is_some_and(|p| {
-            p.started == l.started && p.cwd.as_deref().is_some_and(|c| inside(c, dir))
-        })
-    };
-    let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
-    let read = || table().ok_or_else(|| "processes unknown: no cwd readable".to_string());
-    let now = read()?;
-    let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
-    for l in &them {
-        // SAFETY: kill only sends a signal.
-        signal(l.pid, libc::SIGTERM);
-    }
-    let deadline = std::time::Instant::now() + grace;
-    let mut left = them.clone();
-    while !left.is_empty() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let now = read()?;
-        left.retain(|l| still(&now, l));
-    }
-    for l in &left {
-        signal(l.pid, libc::SIGKILL);
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let now = read()?;
-    if let Some(l) = left.iter().find(|l| still(&now, l)) {
-        return Err(format!("pid {} survived KILL", l.pid));
-    }
-    let said: Vec<String> = them
-        .iter()
-        .map(|l| {
-            let how = if left.iter().any(|k| k.pid == l.pid) {
-                "KILL"
-            } else {
-                "TERM"
-            };
-            format!("{} {how}", l.pid)
-        })
-        .collect();
-    Ok(format!("stopped {}", said.join(", ")))
 }
 
 /// The repositories to look at: the machine's `[repos]`, the main checkouts of the worktrees
@@ -352,7 +233,7 @@ struct Row {
     reason: Option<&'static str>,
     retire: bool,
     /// The processes clean stops before it retires this worktree.
-    stops: Vec<Leftover>,
+    stops: Vec<crate::scan::Leftover>,
     /// Its `dev` slot, ports and running services (`dev::line`).
     dev: Option<String>,
 }
@@ -391,7 +272,9 @@ fn scan(
         bail!("{} is not a git checkout", dir.display());
     };
     let workers = crate::doctor::workers(s);
-    let mine = procs.map_or_else(HashSet::new, |p| lineage(p, std::process::id()));
+    let mine = procs.map_or_else(HashSet::new, |p| {
+        crate::scan::lineage(p, std::process::id())
+    });
     let locks = locks(&list);
     let why = |b: &str, tip: &str| {
         let remote = format!("refs/remotes/origin/{b}");
@@ -491,7 +374,7 @@ pub async fn run(
     let here = std::env::current_dir().unwrap_or_default();
     let host = fleet.host();
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    let procs = table();
+    let procs = crate::scan::table();
     // Process groups and start times, which every platform reports: what `dev` records.
     let groups = Procs::read();
     let mut out = String::new();
@@ -581,7 +464,7 @@ pub async fn run(
                 }
             }
             if !r.stops.is_empty() {
-                match stop(&r.stops, &r.path, GRACE).await {
+                match crate::scan::stop(&r.stops, &r.path, crate::scan::GRACE).await {
                     Ok(line) => out += &format!("  {line}\n"),
                     Err(e) => {
                         out += &format!("  could not stop all in {}: {e}; kept\n", r.path);
@@ -746,7 +629,7 @@ mod tests {
             (41, proc(40, "agent-fleet", "/w/done")),
             (50, proc(1, "vite", "/w/donee")), // a sibling directory
         ]));
-        let mine = lineage(&procs, 41);
+        let mine = crate::scan::lineage(&procs, 41);
         assert_eq!(mine, HashSet::from([41, 40, 1]));
         let (stop, guarded) = leftovers(&procs, "/w/done", &mine);
         let pids: Vec<u32> = stop.iter().map(|l| l.pid).collect();
@@ -758,24 +641,6 @@ mod tests {
             blocked(false, false, None, &none, 0, &guarded[1..2]).unwrap(),
             "cargo runs in it (an agent's or yours)"
         );
-    }
-
-    #[test]
-    fn cwds_come_from_lsof_where_the_table_has_none_and_unknown_is_none() {
-        let mut bare = proc(1, "bun", "/x");
-        bare.cwd = None;
-        let table = || Procs(std::collections::HashMap::from([(7, bare.clone())]));
-        let lsof = "p7\nfcwd\nn/w/done\np8\nfcwd\nn/w/other\n";
-        assert_eq!(parse_lsof_cwds(lsof).len(), 2);
-        let got = with_cwds(table(), || Some(lsof.into())).unwrap();
-        assert_eq!(got.0[&7].cwd.as_deref(), Some("/w/done"));
-        assert!(with_cwds(table(), || None).is_none(), "no lsof");
-        assert!(
-            with_cwds(table(), || Some(String::new())).is_none(),
-            "lsof saw nothing"
-        );
-        let linux = Procs(std::collections::HashMap::from([(7, proc(1, "bun", "/w"))]));
-        assert!(with_cwds(linux, || panic!("not asked")).is_some());
     }
 
     #[tokio::test]
@@ -793,16 +658,23 @@ mod tests {
             .output()
             .unwrap();
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let procs = table().expect("cwds readable");
+        let procs = crate::scan::table().expect("cwds readable");
         let (them, _) = leftovers(&procs, &path, &HashSet::new());
         assert!(them.iter().any(|l| l.pid == pid), "{them:?}");
         let mut reused = them.clone();
         for l in &mut reused {
             l.started = l.started.map(|t| t - chrono::Duration::seconds(5));
         }
-        assert_eq!(stop(&reused, &path, GRACE).await.unwrap(), "stopped ");
+        assert_eq!(
+            crate::scan::stop(&reused, &path, crate::scan::GRACE)
+                .await
+                .unwrap(),
+            "stopped "
+        );
         assert!(crate::scan::alive(pid), "another start time: not hit");
-        let line = stop(&them, &path, GRACE).await.unwrap();
+        let line = crate::scan::stop(&them, &path, crate::scan::GRACE)
+            .await
+            .unwrap();
         assert!(line.contains(&format!("{pid} TERM")), "{line}");
     }
 

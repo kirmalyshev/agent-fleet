@@ -418,9 +418,7 @@ pub async fn run_hook(
         }
     };
     let fd = held.0.as_raw_fd();
-    cmd.current_dir(checkout)
-        .env(LOCK_FD_ENV, fd.to_string())
-        .kill_on_drop(true);
+    cmd.current_dir(checkout).env(LOCK_FD_ENV, fd.to_string());
     // SAFETY: only fcntl runs between fork and exec, which is async-signal-safe.
     unsafe {
         cmd.pre_exec(move || {
@@ -429,10 +427,9 @@ pub async fn run_hook(
             Ok(())
         });
     }
-    let out = tokio::time::timeout(Duration::from_secs(5 * 60), cmd.output())
+    let out = crate::kill::limited(cmd, Duration::from_secs(5 * 60))
         .await
-        .with_context(|| format!("{what} timed out (5m) and was killed"))?
-        .with_context(|| format!("{what} did not start"))?;
+        .with_context(|| format!("{what} did not finish"))?;
     if !out.status.success() {
         let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
         let (err, o) = (said(&out.stderr), said(&out.stdout));
@@ -579,6 +576,34 @@ pub fn assess(plan: &Plan<'_>, wt: &str, decide: Option<Decide>) -> Ready {
     }
 }
 
+/// What a retire did besides its outcome: the retiring agent's own leftovers it stopped and
+/// the disk the tree freed. A kept or refused tree, or one already gone, reports neither.
+#[derive(Debug, Default)]
+pub struct Clean {
+    /// `stop`'s line, e.g. "stopped 12 TERM, 34 KILL"; empty when nothing was stopped.
+    pub stopped: String,
+    /// Bytes the tree held before removal, when `du` answered.
+    pub freed: Option<u64>,
+}
+
+impl Clean {
+    /// The one-line account, e.g. "stopped 12 TERM; freed 3.6 GB"; empty when it did neither.
+    pub fn text(&self) -> String {
+        let mut out = self.stopped.clone();
+        if let Some(b) = self.freed {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &format!("freed {}", crate::scan::bytes(b));
+        }
+        out
+    }
+    /// Nothing stopped and nothing measured.
+    pub fn empty(&self) -> bool {
+        self.stopped.is_empty() && self.freed.is_none()
+    }
+}
+
 /// After `assess` said Go (and the caller did what it does first, e.g. close the pane): reads
 /// the tree again — the agent may have written since — stashes if told to, and runs the hook,
 /// with `--decide=delete` when changes were accepted (the dirt, nothing else: the hook's own
@@ -588,21 +613,31 @@ pub async fn finish(
     wt: &str,
     decide: Option<Decide>,
     b: &Held,
-) -> Result<Outcome> {
+) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
-        return Ok(Outcome::Gone);
+        return Ok((Outcome::Gone, Clean::default()));
     }
     let found = match read(plan, tree) {
         Ok(f) => f,
-        Err(e) => return Ok(Outcome::Refused(format!("{e:#}; nothing removed"))),
+        Err(e) => {
+            return Ok((
+                Outcome::Refused(format!("{e:#}; nothing removed")),
+                Clean::default(),
+            ));
+        }
     };
     let mut extra: Vec<&str> = vec![];
     let mut stashed = None;
     if !found.is_empty() {
         match decide {
-            None => return Ok(Outcome::Refused(report(tree, &found, plan.decide_cmd))),
-            Some(Decide::Keep) => return Ok(Outcome::Kept),
+            None => {
+                return Ok((
+                    Outcome::Refused(report(tree, &found, plan.decide_cmd)),
+                    Clean::default(),
+                ));
+            }
+            Some(Decide::Keep) => return Ok((Outcome::Kept, Clean::default())),
             Some(Decide::Stash) => {
                 let b = branch_of(tree);
                 let name = if b.is_empty() {
@@ -616,9 +651,12 @@ pub async fn finish(
                 match save_patch(tree, plan.patches, &name, &found) {
                     Ok(f) => stashed = Some(f),
                     Err(e) => {
-                        return Ok(Outcome::Refused(format!(
-                            "could not stash {wt}: {e:#}; nothing removed"
-                        )));
+                        return Ok((
+                            Outcome::Refused(format!(
+                                "could not stash {wt}: {e:#}; nothing removed"
+                            )),
+                            Clean::default(),
+                        ));
                     }
                 }
             }
@@ -626,17 +664,39 @@ pub async fn finish(
         }
         extra.push("--decide=delete");
     }
+    let mut clean = Clean::default();
     // A pane that just closed leaves its own hooks (a statusline script) running a second or
     // so; the repository's hook refuses a tree with processes in it. What stays past this wait
-    // is the hook's to judge.
+    // and is nobody else's — no pane, no agent program, not this caller — is the retiring
+    // agent's own leftover (a timed-out tool call's child, a dev server) and is stopped now,
+    // TERM then KILL after a grace. What is somebody else's stays: with no `retire` hook to
+    // judge it, a refusal.
     let left = crate::scan::wait_free(tree, LINGER).await;
-    if plan.script.is_none() && !left.is_empty() {
-        return Ok(Outcome::Refused(format!(
-            "{wt} still has processes in it ({left:?}), and no `retire` hook judges them; nothing removed"
-        )));
+    if !left.is_empty() {
+        if let Some(procs) = crate::scan::table()
+            && let (own, _) = crate::scan::occupants(
+                &procs,
+                wt,
+                &crate::scan::lineage(&procs, std::process::id()),
+            )
+            && !own.is_empty()
+            && let Ok(line) = crate::scan::stop(&own, wt, crate::scan::GRACE).await
+        {
+            clean.stopped = line;
+        }
+        let left = crate::scan::wait_free(tree, LINGER).await;
+        if plan.script.is_none() && !left.is_empty() {
+            return Ok((
+                Outcome::Refused(format!(
+                    "{wt} still has processes in it ({left:?}), and no `retire` hook judges them; nothing removed"
+                )),
+                clean,
+            ));
+        }
     }
+    clean.freed = crate::scan::dir_bytes(tree);
     run_hook(plan.checkout, wt, plan.script, &extra, b).await?;
-    Ok(stashed.map_or(Outcome::Retired, Outcome::Stashed))
+    Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
 }
 
 /// How long a retire waits for a closed pane's processes to leave the tree.
@@ -649,16 +709,16 @@ pub async fn guarded(
     wt: &str,
     decide: Option<Decide>,
     wait: Duration,
-) -> Result<Outcome> {
+) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
-        return Ok(Outcome::Gone);
+        return Ok((Outcome::Gone, Clean::default()));
     }
     let (_a, b) = locks(plan.checkout, tree, wait).await?;
     match assess(plan, wt, decide) {
-        Ready::Gone => Ok(Outcome::Gone),
-        Ready::Kept => Ok(Outcome::Kept),
-        Ready::Refused(why) => Ok(Outcome::Refused(why)),
+        Ready::Gone => Ok((Outcome::Gone, Clean::default())),
+        Ready::Kept => Ok((Outcome::Kept, Clean::default())),
+        Ready::Refused(why) => Ok((Outcome::Refused(why), Clean::default())),
         Ready::Go => finish(plan, wt, decide, &b).await,
     }
 }
@@ -766,10 +826,10 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     // host retire; the host's retire of the close that does follow waits on these locks and finds
     // the tree gone.
     let (_a, b) = locks(&checkout, Path::new(&wt), WAIT).await?;
-    let outcome = match assess(&plan, &wt, h.decide) {
-        Ready::Gone => Outcome::Gone,
-        Ready::Kept => Outcome::Kept,
-        Ready::Refused(why) => Outcome::Refused(why),
+    let (outcome, clean) = match assess(&plan, &wt, h.decide) {
+        Ready::Gone => (Outcome::Gone, Clean::default()),
+        Ready::Kept => (Outcome::Kept, Clean::default()),
+        Ready::Refused(why) => (Outcome::Refused(why), Clean::default()),
         Ready::Go => {
             let pane = sp.result.as_ref().and_then(|r| r.pane.clone());
             let up = h.state.agents.contains_key(&sp.request.agent);
@@ -787,12 +847,16 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             finish(&plan, &wt, h.decide, &b).await?
         }
     };
+    let tail = match clean.text() {
+        t if t.is_empty() => String::new(),
+        t => format!(" ({t})"),
+    };
     Ok(match outcome {
-        Outcome::Retired => done(true, format!("retired {wt}")),
+        Outcome::Retired => done(true, format!("retired {wt}{tail}")),
         Outcome::Stashed(f) => done(
             true,
             format!(
-                "stashed {wt}'s uncommitted changes in {} (on this host)\nretired {wt}",
+                "stashed {wt}'s uncommitted changes in {} (on this host)\nretired {wt}{tail}",
                 f.display()
             ),
         ),
@@ -1171,7 +1235,7 @@ mod tests {
     async fn a_clean_tree_is_retired_by_the_hook_with_no_decision_and_the_lock_fd() {
         let f = fx();
         assert_eq!(
-            guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap(),
+            guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap().0,
             Outcome::Retired
         );
         assert_eq!(f.read("hook-args").trim(), f.wt());
@@ -1195,7 +1259,7 @@ mod tests {
             .success();
         assert!(ok);
         assert_eq!(
-            guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap(),
+            guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap().0,
             Outcome::Retired
         );
     }
@@ -1204,7 +1268,7 @@ mod tests {
     async fn real_changes_stop_the_retire_before_the_hook_and_say_what_they_are() {
         let f = fx();
         f.dirty();
-        let Outcome::Refused(why) = guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap() else {
+        let Outcome::Refused(why) = guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap().0 else {
             panic!("not refused")
         };
         for want in [
@@ -1230,11 +1294,52 @@ mod tests {
         std::fs::write(f.wt.join("target/bin"), "built\n").unwrap();
         let plan = no_hook(&f);
         assert_eq!(
-            guarded(&plan, f.wt(), None, WAIT).await.unwrap(),
+            guarded(&plan, f.wt(), None, WAIT).await.unwrap().0,
             Outcome::Retired
         );
         assert!(!f.wt.exists());
         assert_eq!(f.read("hook-args"), "", "the configured hook ran");
+    }
+
+    #[tokio::test]
+    async fn a_retire_reports_the_disk_the_tree_freed() {
+        let f = fx();
+        let (outcome, clean) = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        assert!(clean.freed.is_some_and(|b| b > 0), "{clean:?}");
+        assert_eq!(
+            clean.text(),
+            format!("freed {}", crate::scan::bytes(clean.freed.unwrap()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retire_stops_the_agents_own_leftover_process_and_reports_it() {
+        let f = fx();
+        // The leftover a timed-out tool call used to leave: a process rooted in the tree,
+        // reparented to init — nobody's agent, nobody's pane, not the caller's tree.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "cd {} && sleep 60 >/dev/null 2>&1 & echo $!",
+                f.wt.display()
+            ))
+            .output()
+            .unwrap();
+        let stray: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let (outcome, clean) = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        assert!(!f.wt.exists());
+        assert!(clean.stopped.contains(&stray.to_string()), "{clean:?}");
+        // The signalled leftover is a zombie for a breath before init reaps it.
+        for _ in 0..50 {
+            // SAFETY: kill(0) sends no signal, it only probes.
+            if unsafe { libc::kill(stray, 0) } == -1 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the leftover outlived the retire");
     }
 
     #[tokio::test]
@@ -1243,14 +1348,15 @@ mod tests {
         f.dirty();
         let plan = no_hook(&f);
         assert!(matches!(
-            guarded(&plan, f.wt(), None, WAIT).await.unwrap(),
+            guarded(&plan, f.wt(), None, WAIT).await.unwrap().0,
             Outcome::Refused(_)
         ));
         assert!(f.wt.join("new.txt").exists());
         assert_eq!(
             guarded(&plan, f.wt(), Some(Decide::Delete), WAIT)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             Outcome::Retired
         );
         assert!(!f.wt.exists());
@@ -1290,7 +1396,7 @@ mod tests {
         with_submodule(&f);
         // git alone refuses any tree with an initialized submodule
         assert_eq!(
-            guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap(),
+            guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap().0,
             Outcome::Retired
         );
         assert!(!f.wt.exists());
@@ -1326,6 +1432,7 @@ mod tests {
         let Outcome::Refused(why) = guarded(&no_hook(&f), f.wt(), Some(Decide::Delete), WAIT)
             .await
             .unwrap()
+            .0
         else {
             panic!("not refused")
         };
@@ -1340,7 +1447,8 @@ mod tests {
         assert_eq!(
             guarded(&f.plan(), f.wt(), Some(Decide::Keep), WAIT)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             Outcome::Kept
         );
         assert_eq!(f.read("hook-args"), "");
@@ -1354,7 +1462,8 @@ mod tests {
         assert_eq!(
             guarded(&f.plan(), f.wt(), Some(Decide::Delete), WAIT)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             Outcome::Retired
         );
         assert_eq!(
@@ -1371,7 +1480,8 @@ mod tests {
         assert!(matches!(
             guarded(&f.plan(), f.wt(), Some(Decide::Stash), WAIT)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             Outcome::Stashed(_)
         ));
         assert_eq!(
@@ -1409,6 +1519,7 @@ mod tests {
         let Outcome::Refused(why) = guarded(&f.plan(), f.wt(), Some(Decide::Stash), WAIT)
             .await
             .unwrap()
+            .0
         else {
             panic!("not refused")
         };
@@ -1425,6 +1536,7 @@ mod tests {
         let Outcome::Refused(why) = guarded(&f.plan(), f.wt(), Some(Decide::Delete), WAIT)
             .await
             .unwrap()
+            .0
         else {
             panic!("not refused")
         };
@@ -1444,7 +1556,7 @@ mod tests {
         })
         .await
         .expect("a retire hung");
-        let mut got = vec![both.0.unwrap(), both.1.unwrap()];
+        let mut got = vec![both.0.unwrap().0, both.1.unwrap().0];
         got.sort_by_key(|o| format!("{o:?}"));
         assert_eq!(got, vec![Outcome::Gone, Outcome::Retired]);
         assert_eq!(f.read("hook-args").lines().count(), 1, "the hook ran twice");
@@ -1456,7 +1568,7 @@ mod tests {
         // process sharing it, so a background child the hook leaves behind holds nothing.
         let f = fx_hook("sleep 5 &");
         assert_eq!(
-            guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap(),
+            guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap().0,
             Outcome::Retired
         );
         let common = f.co.join(".git");
@@ -1476,7 +1588,8 @@ mod tests {
         assert!(matches!(
             guarded(&f.plan(), f.wt(), Some(Decide::Stash), WAIT)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             Outcome::Stashed(_)
         ));
         let p = std::fs::read_dir(&f.patches)
@@ -1496,7 +1609,7 @@ mod tests {
         let f = fx();
         sh(&f.co, &["worktree", "remove", f.wt()]);
         assert_eq!(
-            guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap(),
+            guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap().0,
             Outcome::Gone
         );
         assert_eq!(f.read("hook-args"), "");

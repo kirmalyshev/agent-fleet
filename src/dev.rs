@@ -638,14 +638,10 @@ async fn healthy(check: &str, dir: &Path, env: &BTreeMap<String, String>) -> boo
             .await
             .is_ok_and(|r| r.status().is_success());
     }
-    let mut c = tokio::process::Command::from(sh(check, dir, env));
-    c.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    let c = tokio::process::Command::from(sh(check, dir, env));
     matches!(
-        tokio::time::timeout(CHECK_TIMEOUT, c.status()).await,
-        Ok(Ok(s)) if s.success()
+        crate::kill::limited(c, CHECK_TIMEOUT).await,
+        Ok(o) if o.status.success()
     )
 }
 

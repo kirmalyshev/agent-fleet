@@ -320,11 +320,9 @@ async fn dust_scan(root: &Path, home: &Path, label: &str, lines: usize) -> Vec<D
     if !root.is_dir() {
         return Vec::new();
     }
-    let run = tokio::process::Command::new("dust")
-        .args(dust_args(root, lines, home, cfg!(target_os = "macos")))
-        .kill_on_drop(true)
-        .output();
-    let Ok(Ok(out)) = tokio::time::timeout(DUST_TIMEOUT, run).await else {
+    let mut run = tokio::process::Command::new("dust");
+    run.args(dust_args(root, lines, home, cfg!(target_os = "macos")));
+    let Ok(out) = crate::kill::limited(run, DUST_TIMEOUT).await else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -384,6 +382,7 @@ async fn command_output_partial(
         }
     }
 
+    command.process_group(0);
     let mut child = command.spawn().ok()?;
     let stdout_pipe = child.stdout.take()?;
     let stderr_pipe = child.stderr.take()?;
@@ -395,11 +394,16 @@ async fn command_output_partial(
         let _ = child.kill().await;
     }
     // A killed shell can leave a child behind holding the pipes open. Give the readers a short
-    // grace to drain what is already there, but never let that descendant outwait the probe.
+    // grace to drain what is already there, but never let that descendant outwait the probe:
+    // the child's own process group catches what the shell left running.
     let collect = futures_util::future::join(&mut stdout, &mut stderr);
     let _ = tokio::time::timeout(Duration::from_millis(200), collect).await;
     stdout.abort();
     stderr.abort();
+    if let Some(pgid) = child.id() {
+        // SAFETY: kill only sends a signal; the negative pid is the child's own group.
+        unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
+    }
     Some(ProbeOutput {
         stdout: std::mem::take(&mut *stdout_bytes.lock().unwrap()),
         stderr: std::mem::take(&mut *stderr_bytes.lock().unwrap()),
@@ -1192,17 +1196,9 @@ impl Host {
         {
             q.devin_status = Some(Instant::now());
             tokio::spawn(async {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    tokio::process::Command::new("devin")
-                        .args(["auth", "status"])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .kill_on_drop(true)
-                        .output(),
-                )
-                .await;
+                let mut c = tokio::process::Command::new("devin");
+                c.args(["auth", "status"]);
+                let _ = crate::kill::limited(c, Duration::from_secs(30)).await;
             });
         }
         let host = &self.cfg.host;
@@ -1460,6 +1456,68 @@ impl Host {
                     .entry(pid)
                     .or_insert_with(|| format!("{name} lock owner dead"));
             }
+        }
+        // A worktree its agent retired, or that is gone from disk, can no longer stop what it
+        // left: a reparented (or leader-dead) process rooted there, idle or ORPHAN_MIN old, is
+        // an orphan the coordinator can kill. A worktree no spawn produced (the human's own),
+        // a main checkout and a live agent's tree never prove one; on macOS `ps` carries no
+        // cwd, so nothing is proved there either.
+        let assigned: HashSet<String> = state
+            .assigned_worktrees(&self.cfg.host)
+            .into_iter()
+            .filter_map(|(_, t)| t)
+            .collect();
+        let mut owners: HashMap<&str, Vec<&str>> = HashMap::new();
+        for s in state.spawns.values() {
+            if s.request.host == self.cfg.host
+                && let Some(w) = s
+                    .result
+                    .as_ref()
+                    .filter(|r| r.ok)
+                    .and_then(|r| r.worktree.as_deref())
+            {
+                owners.entry(w).or_default().push(s.request.agent.as_str());
+            }
+        }
+        let retired: Vec<String> = all
+            .iter()
+            .filter(|(_, linked)| *linked)
+            .map(|(path, _)| path.clone())
+            .filter(|path| {
+                !assigned.contains(path)
+                    && owners
+                        .get(path.as_str())
+                        .is_some_and(|os| os.iter().all(|a| !state.agents.contains_key(*a)))
+            })
+            .collect();
+        let on_disk: HashSet<&str> = all.iter().map(|(p, _)| p.as_str()).collect();
+        let gone: Vec<String> = known
+            .values()
+            .filter(mine)
+            .map(|k| &k.state)
+            .filter(|w| w.path != w.repo && !on_disk.contains(w.path.as_str()))
+            .map(|w| w.path.clone())
+            .collect();
+        let in_deleted: HashSet<u32> = groups
+            .values()
+            .filter(|g| g.orphaned)
+            .flat_map(|g| g.pids.iter().copied())
+            .collect();
+        let mut exclude = agent_pids.clone();
+        exclude.extend(&own);
+        for (pid, why) in scan::worktree_orphans(
+            &procs,
+            &before,
+            &scan::Graves {
+                retired: &retired,
+                gone: &gone,
+                in_deleted: &in_deleted,
+            },
+            &exclude,
+            chrono::Utc::now(),
+            scan::ORPHAN_MIN,
+        ) {
+            proved.entry(pid).or_insert_with(|| why.to_string());
         }
         scan::descendants(&procs, &mut proved);
         // A zombie has exited: nothing to prove orphaned or to kill.

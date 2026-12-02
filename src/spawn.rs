@@ -1384,15 +1384,11 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     if !script.is_file() {
         bail!("ready script {ready:?} is not in {}", checkout.display());
     }
-    let out = tokio::time::timeout(
-        Duration::from_secs(15 * 60),
-        tokio::process::Command::new(&script)
-            .arg(worktree)
-            .current_dir(worktree)
-            .output(),
-    )
-    .await
-    .context("ready script timed out (15m)")??;
+    let mut cmd = tokio::process::Command::new(&script);
+    cmd.arg(worktree).current_dir(worktree);
+    let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
+        .await
+        .with_context(|| "ready script did not finish".to_string())?;
     if !out.status.success() {
         bail!(
             "ready script {ready} failed: {}",
@@ -1423,8 +1419,13 @@ pub(crate) async fn run_retire(
         decide_cmd: &cmd,
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
-        crate::retire::Outcome::Refused(why) => bail!("{why}"),
-        _ => Ok(()),
+        (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
+        (_, clean) => {
+            if !clean.empty() {
+                eprintln!("agent-fleet host: retire of {worktree}: {}", clean.text());
+            }
+            Ok(())
+        }
     }
 }
 /// Retire `worktree` of `repo` with the HOST checkout's `retire` script. Ok and silent when the

@@ -490,7 +490,7 @@ how many worktrees may hold any of a set of resources at once.
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
-| `orphan` | processes running in a deleted worktree, with their pids |
+| `orphan` | processes running in a deleted or retired worktree, with their pids |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
 | `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |
 | `queued` | a process waiting 10 min for a resource, with who holds it |
@@ -724,8 +724,8 @@ refuses, killing nothing, when any pid is:
   look at the process agrees (below).
 
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
-a deleted worktree or a `forgotten` linked worktree (never a repository's main checkout) (on
-Linux, still in that directory). It kills an orphan (parent pid 1, `systemd` or `launchd`) whose
+a deleted or retired worktree or a `forgotten` linked worktree (never a repository's main
+checkout) (on Linux, still in that directory). It kills an orphan (parent pid 1, `systemd` or `launchd`) whose
 working directory is inside the caller's worktree, unless that path is also inside a worktree
 recorded for another agent. The caller's worktree is the one from its most recent `spawn.result`
 answered ok on this host, never one it requested for itself and never its pane's live cwd. An
@@ -838,7 +838,13 @@ lock's recorded holder still alive under init while its `owner` file names a dea
 an orphan whatever program it runs — the tool list does not apply — and so is every member of
 the lock's recorded `pgid` group whose ancestry reaches init or a proved pid: an owner that
 exits normally releases the lock first, so a member of its group under a still-held lock is
-an orphan by definition, with no age or device check. The device list is only read when a
+an orphan by definition, with no age or device check. And a process reparented to init or a
+service manager (`systemd`, `launchd`), or whose process-group leader is dead, rooted in a
+worktree that is dead to the fleet — a linked worktree no live agent is assigned (its agent
+retired or went down) or a recorded worktree that is gone from disk — is an orphan once it
+used no CPU between the scan's two samples or it is two minutes old; a repository's main
+checkout, a live agent's own worktree and the fleet's own processes prove nothing this way,
+nor does a process still rooted in another live worktree. The device list is only read when a
 reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet
 kill` accepts them.
 
@@ -897,7 +903,15 @@ inside a new worktree before the agent starts, an optional `retire` script (same
 with a closed agent's worktree as `$1` (absent: `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
 processes still in the tree and unpushed submodule work, and forces only past changes
-`--decide` accepted or clean, pushed submodules; the host's retire of a closed pane runs nothing), `[merge]` for `agent-fleet merge` (see Merging),
+`--decide` accepted or clean, pushed submodules; the host's retire of a closed pane runs nothing). Before
+the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
+retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says so in its result
+(`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`); a process that is
+an agent program, under the multiplexer, in another agent's tree or the caller's own is never
+stopped, and with no `retire` hook to judge it a tree still held by one is refused as before.
+A hook or command that outlives its time limit (the `ready` and `retire` scripts, the sweep,
+a tool call the host checks) is killed with its whole process group — its grandchildren go
+with it, where a lone `kill` of the child used to orphan them. `[merge]` for `agent-fleet merge` (see Merging),
 `[vars]` for extra tokens, `[profiles]` —
 a `kind` (the `agent.start`/`agent.quota` program), `args`, `unset_env`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, and an optional profile-level

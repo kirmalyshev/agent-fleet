@@ -665,19 +665,12 @@ const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// `cmd args`' stdout when it answered: exit 0, or exit 1 with nothing on stderr (`lsof` lists
 /// nothing, or a pid exited meanwhile). An error, a signal or a timeout is no answer.
 async fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let call = tokio::process::Command::new(cmd)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = match tokio::time::timeout(TOOL_TIMEOUT, call).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => {
-            eprintln!("agent-fleet host: watch: {cmd}: {e}");
-            return None;
-        }
-        Err(_) => {
-            eprintln!("agent-fleet host: watch: {cmd} {args:?} timed out");
+    let mut call = tokio::process::Command::new(cmd);
+    call.args(args);
+    let out = match crate::kill::limited(call, TOOL_TIMEOUT).await {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("agent-fleet host: watch: {cmd} {args:?}: {e:#}");
             return None;
         }
     };
