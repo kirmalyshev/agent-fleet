@@ -90,6 +90,29 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub merge: crate::merge::Config,
+    /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
+    #[serde(default)]
+    pub checks: Checks,
+}
+
+/// `[checks]` in fleet.toml. Every preset is off unless the project turns it on.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checks {
+    /// The iOS preset: the host measures the Xcode, simulator, Maestro, Playwright and headless
+    /// Chrome caches (`host::IOS_CACHE_ROOTS`), and their tools are device tools
+    /// (`scan::device_tool`): working while they run, strays once their session is dead.
+    #[serde(default)]
+    pub ios: bool,
+}
+
+/// The `ios` preset is on for a host when any checkout it serves turns it on, in the fleet.toml
+/// the host reads for that checkout (`load_in`). A checkout whose fleet.toml cannot be read
+/// turns nothing on.
+pub fn ios_on(checkouts: &BTreeMap<String, PathBuf>, machine: Option<&Path>) -> bool {
+    checkouts
+        .values()
+        .any(|c| load_in(c, machine).is_ok_and(|(f, _)| f.checks.ios))
 }
 
 fn default_session() -> String {
@@ -2907,6 +2930,33 @@ mod tests {
             checkout_for("o/other", &registered, here, Some("o/caller")),
             None
         );
+    }
+
+    #[test]
+    fn the_ios_preset_is_on_when_any_served_checkout_turns_it_on() {
+        let write = |d: &Path, extra: &str| {
+            std::fs::create_dir_all(d.join(".agent-fleet")).unwrap();
+            std::fs::write(
+                d.join(".agent-fleet/fleet.toml"),
+                format!(
+                    "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n{extra}"
+                ),
+            )
+            .unwrap();
+        };
+        let (off, on) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(off.path(), "");
+        write(on.path(), "[checks]\nios = true\n");
+        assert!(!cfg(CFG).unwrap().checks.ios, "off by default");
+        let one = BTreeMap::from([("o/off".to_string(), off.path().to_path_buf())]);
+        assert!(!ios_on(&one, None));
+        let both = BTreeMap::from([
+            ("o/off".to_string(), off.path().to_path_buf()),
+            ("o/on".to_string(), on.path().to_path_buf()),
+        ]);
+        assert!(ios_on(&both, None));
+        assert!(!ios_on(&BTreeMap::new(), None), "no checkout, no preset");
+        assert!(cfg(&format!("{CFG}[checks]\nbogus = true\n")).is_err());
     }
 
     #[test]

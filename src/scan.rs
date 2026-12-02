@@ -662,7 +662,9 @@ pub const STRAY_MIN: chrono::Duration = chrono::Duration::hours(2);
 /// caught in the gap.
 pub const STRAY_LEADER_MIN: chrono::Duration = chrono::Duration::minutes(2);
 
-/// `true` when the process is a device or test tool a dead session can leave behind:
+/// The `ios` check preset's device tools (`[checks] ios = true`; callers apply this only with
+/// the preset on): `true` when the process is a device or test tool a dead session can leave
+/// behind:
 /// `xcodebuild`, `maestro`, `simctl`, `idb`, `xctest`, the WDA runner, `log stream`, or a
 /// `java` running maestro — the CLI's real name, since it runs as `java -classpath
 /// …/.maestro/lib/… maestro.cli.AppKt`.

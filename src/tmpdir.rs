@@ -95,8 +95,8 @@ mod tests {
     fn the_dir_is_session_then_name_under_the_base_and_never_leaves_it() {
         let b = Path::new("/c/agent-fleet/tmp");
         assert_eq!(
-            dir_in(b, "agent:h/eait/o-139"),
-            Some(b.join("eait").join("o-139"))
+            dir_in(b, "agent:h/proj/o-139"),
+            Some(b.join("proj").join("o-139"))
         );
         for bad in [
             "o-139",

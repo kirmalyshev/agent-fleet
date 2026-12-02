@@ -108,6 +108,13 @@ impl Config {
         all.extend(self.checkouts.clone());
         Ok(all)
     }
+
+    /// The `ios` check preset is on: a repo this host serves turns it on (`spawn::ios_on`).
+    /// Re-read at each call, like the checkouts.
+    pub fn ios(&self) -> bool {
+        self.checkouts_now()
+            .is_ok_and(|c| crate::spawn::ios_on(&c, self.config_dir.as_deref()))
+    }
 }
 
 #[derive(Clone)]
@@ -289,33 +296,39 @@ async fn live_devices() -> Option<HashSet<String>> {
     )
 }
 
-/// The build and download caches agents fill, relative to home (#248). With herdr's worktrees
-/// these are everything the breakdown measures: no other path in home is ever opened, so no
-/// TCC folder or network volume can make macOS ask the user for access.
-const CACHE_ROOTS: [&str; 10] = [
+/// The build and download caches every toolchain fills, relative to home (#248). With herdr's
+/// worktrees and `IOS_CACHE_ROOTS` these are everything the breakdown measures: no other path
+/// in home is ever opened, so no TCC folder or network volume can make macOS ask the user for
+/// access.
+const CACHE_ROOTS: [&str; 5] = [
     ".cache",
     ".npm",
     ".bun/install/cache",
     ".cargo/registry",
+    "Library/Caches/agent-fleet",
+];
+
+/// The caches the `ios` check preset adds (`[checks] ios = true`, #255): Xcode's builds and
+/// simulators, Maestro, Playwright's browsers and agents' headless Chrome profiles.
+const IOS_CACHE_ROOTS: [&str; 5] = [
     ".maestro",
     "Library/Caches/ms-playwright",
-    "Library/Caches/agent-fleet",
     "Library/Developer/Xcode/DerivedData",
     "Library/Developer/CoreSimulator/Devices",
-    // Agents' headless Chrome profiles.
     "Library/Application Support/Google/Chrome-headless",
 ];
 
 /// What one breakdown measures: each `<repo>/<name>` worktree under `worktrees` (or a worktree
 /// made straight in it, which has its own `.git`), each served checkout's `.claude/worktrees`
 /// (Claude Code's subagent worktrees), and the
-/// `CACHE_ROOTS` present under `home`. A symlink is never a root (dust follows one handed to
-/// it), and nothing on a mount home is not on is (#240).
+/// `CACHE_ROOTS` present under `home`, with `IOS_CACHE_ROOTS` when `ios`. A symlink is never a
+/// root (dust follows one handed to it), and nothing on a mount home is not on is (#240).
 fn disk_roots(
     home: &Path,
     worktrees: &Path,
     checkouts: &[PathBuf],
     mounts: &HashSet<PathBuf>,
+    ios: bool,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let real_dir = |p: &Path| {
         std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) && !foreign(p, home, mounts)
@@ -350,8 +363,10 @@ fn disk_roots(
             .filter(|p| real_dir(p)),
     );
     trees.sort();
+    let ios_roots: &[&str] = if ios { &IOS_CACHE_ROOTS } else { &[] };
     let mut caches: Vec<PathBuf> = CACHE_ROOTS
         .iter()
+        .chain(ios_roots)
         .map(|c| home.join(c))
         .filter(|p| real_dir(p))
         .collect();
@@ -521,6 +536,7 @@ fn scan_order(
 async fn dust_breakdown(
     volume: PathBuf,
     checkouts: Vec<PathBuf>,
+    ios: bool,
     sizes: &mut Sizes,
 ) -> Vec<DiskEntry> {
     if !on_path("dust") {
@@ -532,7 +548,7 @@ async fn dust_breakdown(
     let home = base.home_dir();
     let worktrees =
         crate::scan::herdr_worktrees().unwrap_or_else(|| home.join(".herdr").join("worktrees"));
-    let (trees, caches) = disk_roots(home, &worktrees, &checkouts, &mount_points());
+    let (trees, caches) = disk_roots(home, &worktrees, &checkouts, &mount_points(), ios);
     let roots: Vec<(PathBuf, &str)> = trees
         .into_iter()
         .map(|p| (p, "worktrees"))
@@ -1402,10 +1418,11 @@ impl Host {
                     .checkouts_now()
                     .map(|c| c.into_values().collect())
                     .unwrap_or_default();
+                let ios = self.cfg.ios();
                 let sizes = sizes.clone();
                 tokio::spawn(async move {
                     let mut known = std::mem::take(&mut *sizes.lock().unwrap());
-                    let entries = dust_breakdown(volume, checkouts, &mut known).await;
+                    let entries = dust_breakdown(volume, checkouts, ios, &mut known).await;
                     *sizes.lock().unwrap() = known;
                     if !entries.is_empty() {
                         *cache.lock().unwrap() = Some((Utc::now(), entries));
@@ -1765,15 +1782,18 @@ impl Host {
         // holder alive under init after its owner died, and every member of the dead
         // owner's group. A dead leader needs no device list, so a toolchain that cannot
         // answer narrows the proofs, never blocks them.
+        // Device tools are the `ios` preset's: with it off, nothing is one.
         let mut proved: HashMap<u32, String> = HashMap::new();
-        let live = if procs.0.values().any(scan::may_be_stray) {
-            live_devices().await
-        } else {
-            None
-        };
-        for &pid in procs.0.keys() {
-            if let Some(why) = scan::stray(&procs, pid, live.as_ref(), chrono::Utc::now()) {
-                proved.insert(pid, why.to_string());
+        if self.cfg.ios() {
+            let live = if procs.0.values().any(scan::may_be_stray) {
+                live_devices().await
+            } else {
+                None
+            };
+            for &pid in procs.0.keys() {
+                if let Some(why) = scan::stray(&procs, pid, live.as_ref(), chrono::Utc::now()) {
+                    proved.insert(pid, why.to_string());
+                }
             }
         }
         for (name, dir) in &self.cfg.locks {
@@ -2742,7 +2762,10 @@ mod tests {
         .unwrap();
         let checkouts = ["app", "bare", "linked", "gone"].map(|c| home.join("code").join(c));
 
-        let (trees, caches) = disk_roots(home, &wt, &checkouts, &mounts);
+        // The `ios` preset off (the default): only the generic caches are measured.
+        let (_, caches) = disk_roots(home, &wt, &checkouts, &mounts, false);
+        assert_eq!(caches, vec![home.join(".cache")]);
+        let (trees, caches) = disk_roots(home, &wt, &checkouts, &mounts, true);
         assert_eq!(
             trees,
             vec![
@@ -2760,8 +2783,20 @@ mod tests {
                 home.join("Library/Developer/Xcode/DerivedData")
             ]
         );
-        // The declared list itself names no TCC folder.
-        for c in CACHE_ROOTS {
+        // The generic list names no iOS cache; the preset adds exactly today's five.
+        assert_eq!(
+            CACHE_ROOTS,
+            [
+                ".cache",
+                ".npm",
+                ".bun/install/cache",
+                ".cargo/registry",
+                "Library/Caches/agent-fleet"
+            ]
+        );
+        assert_eq!(IOS_CACHE_ROOTS.len(), 5);
+        // The declared lists themselves name no TCC folder.
+        for c in CACHE_ROOTS.iter().chain(&IOS_CACHE_ROOTS) {
             assert!(
                 [
                     "Desktop",
@@ -2785,14 +2820,14 @@ mod tests {
         }
         // A worktrees dir on a mount home is not on is not scanned at all.
         let off: HashSet<PathBuf> = [wt.clone()].into();
-        assert!(disk_roots(home, &wt, &[], &off).0.is_empty());
+        assert!(disk_roots(home, &wt, &[], &off, true).0.is_empty());
         // A mount that holds home itself (the root fs, a data volume) is not foreign.
         let up: HashSet<PathBuf> = [home.parent().unwrap().to_path_buf()].into();
-        assert_eq!(disk_roots(home, &wt, &[], &up).0.len(), 3);
+        assert_eq!(disk_roots(home, &wt, &[], &up, true).0.len(), 3);
         // No home at all: nothing.
         let gone = home.join("gone");
         assert_eq!(
-            disk_roots(&gone, &gone.join("wt"), &[], &HashSet::new()),
+            disk_roots(&gone, &gone.join("wt"), &[], &HashSet::new(), true),
             (vec![], vec![])
         );
         // dust never crosses into a mount nested deeper in a root, and takes no path filter.
@@ -2824,7 +2859,8 @@ mod tests {
         let mut sizes = Sizes::new();
         for run in 1..=3 {
             let t = Instant::now();
-            let entries = dust_breakdown(std::env::temp_dir(), checkouts.clone(), &mut sizes).await;
+            let entries =
+                dust_breakdown(std::env::temp_dir(), checkouts.clone(), true, &mut sizes).await;
             let took = t.elapsed();
             if run == 3 {
                 for e in &entries {

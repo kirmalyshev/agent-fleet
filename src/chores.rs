@@ -119,7 +119,7 @@ pub struct Entry {
     /// `owner/repo#N`.
     pub target: String,
     pub scope: Option<String>,
-    /// The word as written when it was a short name (`dv-eait-12`): the agent and its branch
+    /// The word as written when it was a short name (`dv-proj-12`): the agent and its branch
     /// are named by it, so two repositories' issue 12 never share a name.
     pub name: Option<String>,
 }
