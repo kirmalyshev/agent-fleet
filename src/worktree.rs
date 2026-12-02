@@ -710,7 +710,23 @@ mod tests {
             panic!("the child never wrote its pid");
         };
         let (leftover, group_child, own_session) = (mark(&im), mark(&g1), mark(&g2));
-        let procs = crate::scan::table().expect("cwds readable");
+        // The mark lands at spawn — perl still has to reach POSIX::setsid before its group
+        // is its own. Wait for the table to show it, or the sweep reads it as a group-mate.
+        let procs = {
+            let mut found = None;
+            for _ in 0..100 {
+                let t = crate::scan::table().expect("cwds readable");
+                if t.0
+                    .get(&own_session)
+                    .is_some_and(|p| p.pgid == Some(own_session))
+                {
+                    found = Some(t);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            found.expect("the own-session child never made its own group")
+        };
         let started = procs.0.get(&leftover).and_then(|p| p.started);
         let them = vec![crate::scan::Leftover {
             pid: leftover,
