@@ -221,7 +221,8 @@ const QUOTA_EVERY: Duration = Duration::from_secs(60);
 /// The expensive disk-use breakdown (`dust`, never du) is refreshed at most this often.
 const DUST_EVERY: Duration = Duration::from_secs(30 * 60);
 
-/// One `dust` scan may run this long before it is abandoned: the breakdown's budget (#248).
+/// One whole breakdown's budget (#248): roots it has not reached when this runs out keep the
+/// size they last measured, and are tried first next time.
 const DUST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `devin auth status` refreshes devin's cached quota; run at most this often.
@@ -291,7 +292,7 @@ async fn live_devices() -> Option<HashSet<String>> {
 /// The build and download caches agents fill, relative to home (#248). With herdr's worktrees
 /// these are everything the breakdown measures: no other path in home is ever opened, so no
 /// TCC folder or network volume can make macOS ask the user for access.
-const CACHE_ROOTS: [&str; 9] = [
+const CACHE_ROOTS: [&str; 10] = [
     ".cache",
     ".npm",
     ".bun/install/cache",
@@ -301,15 +302,19 @@ const CACHE_ROOTS: [&str; 9] = [
     "Library/Caches/agent-fleet",
     "Library/Developer/Xcode/DerivedData",
     "Library/Developer/CoreSimulator/Devices",
+    // Agents' headless Chrome profiles.
+    "Library/Application Support/Google/Chrome-headless",
 ];
 
 /// What one breakdown measures: each `<repo>/<name>` worktree under `worktrees` (or a worktree
-/// made straight in it, which has its own `.git`), and the
+/// made straight in it, which has its own `.git`), each served checkout's `.claude/worktrees`
+/// (Claude Code's subagent worktrees), and the
 /// `CACHE_ROOTS` present under `home`. A symlink is never a root (dust follows one handed to
 /// it), and nothing on a mount home is not on is (#240).
 fn disk_roots(
     home: &Path,
     worktrees: &Path,
+    checkouts: &[PathBuf],
     mounts: &HashSet<PathBuf>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let real_dir = |p: &Path| {
@@ -338,12 +343,19 @@ fn disk_roots(
     } else {
         Vec::new()
     };
+    trees.extend(
+        checkouts
+            .iter()
+            .map(|c| c.join(".claude").join("worktrees"))
+            .filter(|p| real_dir(p)),
+    );
     trees.sort();
-    let caches = CACHE_ROOTS
+    let mut caches: Vec<PathBuf> = CACHE_ROOTS
         .iter()
         .map(|c| home.join(c))
         .filter(|p| real_dir(p))
         .collect();
+    caches.sort();
     (trees, caches)
 }
 
@@ -433,14 +445,19 @@ fn dust_args(roots: &[PathBuf], lines: usize) -> Vec<std::ffi::OsString> {
     args
 }
 
-/// Each root's own size (`dust -d 0`), niced, labelled `label`.
-async fn dust_scan(roots: &[PathBuf], label: &str, lines: usize) -> Vec<DiskEntry> {
+/// Each root's own size (`dust -d 0`), niced, labelled `label`; nothing past `limit`.
+async fn dust_scan(
+    roots: &[PathBuf],
+    label: &str,
+    lines: usize,
+    limit: Duration,
+) -> Vec<DiskEntry> {
     if roots.is_empty() {
         return Vec::new();
     }
     let mut run = tokio::process::Command::new("nice");
     run.args(["-n", "10", "dust"]).args(dust_args(roots, lines));
-    let Ok(out) = crate::kill::limited(run, DUST_TIMEOUT).await else {
+    let Ok(out) = crate::kill::limited(run, limit).await else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -472,10 +489,40 @@ fn with_swap_and_other(mut measured: Vec<DiskEntry>, swap: u64, used: u64) -> Ve
     measured
 }
 
-/// The cached answer to "what uses the disk" on `volume`: each herdr worktree, the declared
-/// caches, swap, and `other`. Empty when `dust` is absent or measured nothing; free space itself
-/// is statvfs and does not depend on this.
-async fn dust_breakdown(volume: PathBuf) -> Vec<DiskEntry> {
+/// What the breakdown knows of one root, kept between breakdowns so a root this one's budget
+/// did not reach still reports the size it last measured.
+#[derive(Default)]
+struct RootSize {
+    entry: Option<DiskEntry>,
+    /// When `entry` was measured.
+    at: Option<Instant>,
+    /// It ran out of time with the whole budget to itself: too big to measure in one.
+    gave_up: bool,
+}
+
+type Sizes = HashMap<PathBuf, RootSize>;
+
+/// The order one breakdown measures `roots` in: never measured first, then least recently
+/// measured, and a root that gave up last — it can never starve the rest. A root cut off by
+/// leftover time stays at the front, so next time it gets the whole budget.
+fn scan_order(
+    mut roots: Vec<(PathBuf, &'static str)>,
+    sizes: &Sizes,
+) -> Vec<(PathBuf, &'static str)> {
+    roots.sort_by_key(|(p, _)| sizes.get(p).map_or((false, None), |k| (k.gave_up, k.at)));
+    roots
+}
+
+/// The cached answer to "what uses the disk" on `volume`: each herdr worktree, the subagent
+/// worktrees in `checkouts`, the declared caches, swap, and `other`. Roots are measured one at a
+/// time — parallel walks only fight over the same kernel metadata work — until `DUST_TIMEOUT`.
+/// Empty when `dust` is absent or nothing was ever measured; free space itself is statvfs and
+/// does not depend on this.
+async fn dust_breakdown(
+    volume: PathBuf,
+    checkouts: Vec<PathBuf>,
+    sizes: &mut Sizes,
+) -> Vec<DiskEntry> {
     if !on_path("dust") {
         return Vec::new();
     }
@@ -485,12 +532,36 @@ async fn dust_breakdown(volume: PathBuf) -> Vec<DiskEntry> {
     let home = base.home_dir();
     let worktrees =
         crate::scan::herdr_worktrees().unwrap_or_else(|| home.join(".herdr").join("worktrees"));
-    let (trees, caches) = disk_roots(home, &worktrees, &mount_points());
-    let (mut out, caches) = tokio::join!(
-        dust_scan(&trees, "worktrees", 40),
-        dust_scan(&caches, "cache", 12)
-    );
-    out.extend(caches);
+    let (trees, caches) = disk_roots(home, &worktrees, &checkouts, &mount_points());
+    let roots: Vec<(PathBuf, &str)> = trees
+        .into_iter()
+        .map(|p| (p, "worktrees"))
+        .chain(caches.into_iter().map(|p| (p, "cache")))
+        .collect();
+    sizes.retain(|p, _| roots.iter().any(|(r, _)| r == p));
+    let deadline = Instant::now() + DUST_TIMEOUT;
+    for (i, (root, label)) in scan_order(roots, sizes).into_iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let got = dust_scan(std::slice::from_ref(&root), label, 1, left)
+            .await
+            .pop();
+        let known = sizes.entry(root).or_default();
+        match got {
+            Some(e) => {
+                *known = RootSize {
+                    entry: Some(e),
+                    at: Some(Instant::now()),
+                    gave_up: false,
+                }
+            }
+            // The first root had the whole budget.
+            None => known.gave_up |= i == 0,
+        }
+    }
+    let out: Vec<DiskEntry> = sizes.values().filter_map(|k| k.entry.clone()).collect();
     if out.is_empty() {
         return Vec::new();
     }
@@ -1309,6 +1380,7 @@ impl Host {
         let mut disk: Option<(u64, u64, DateTime<Utc>)> = None;
         let breakdown = Arc::new(Mutex::new(None::<(DateTime<Utc>, Vec<DiskEntry>)>));
         let breakdown_running = Arc::new(AtomicBool::new(false));
+        let sizes = Arc::new(Mutex::new(Sizes::new()));
         let mut breakdown_sampled: Option<Instant> = None;
         loop {
             tick.tick().await;
@@ -1325,8 +1397,16 @@ impl Host {
                 let cache = breakdown.clone();
                 let running = breakdown_running.clone();
                 let volume = worktree_volume.clone();
+                let checkouts = self
+                    .cfg
+                    .checkouts_now()
+                    .map(|c| c.into_values().collect())
+                    .unwrap_or_default();
+                let sizes = sizes.clone();
                 tokio::spawn(async move {
-                    let entries = dust_breakdown(volume).await;
+                    let mut known = std::mem::take(&mut *sizes.lock().unwrap());
+                    let entries = dust_breakdown(volume, checkouts, &mut known).await;
+                    *sizes.lock().unwrap() = known;
                     if !entries.is_empty() {
                         *cache.lock().unwrap() = Some((Utc::now(), entries));
                     }
@@ -2632,6 +2712,11 @@ mod tests {
             ".herdr/worktrees/repo/w1",
             ".herdr/worktrees/repo/w2",
             ".herdr/worktrees/flat/src",
+            "Library/Application Support/Google/Chrome-headless",
+            "Library/Application Support/AddressBook",
+            "code/app/.claude/worktrees/sub",
+            "code/bare",
+            "code/linked/.claude",
         ] {
             mk(d);
         }
@@ -2647,16 +2732,31 @@ mod tests {
         }
         // ~/.npm sits on a mount home is not on: never scanned, like ~/OrbStack.
         let mounts: HashSet<PathBuf> = [home.join("OrbStack"), home.join(".npm")].into();
+        // The checkouts the host serves: Claude Code's subagent worktrees inside each are
+        // measured; a checkout without them, or with them behind a symlink, adds nothing.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            home.join("code/app/.claude/worktrees"),
+            home.join("code/linked/.claude/worktrees"),
+        )
+        .unwrap();
+        let checkouts = ["app", "bare", "linked", "gone"].map(|c| home.join("code").join(c));
 
-        let (trees, caches) = disk_roots(home, &wt, &mounts);
+        let (trees, caches) = disk_roots(home, &wt, &checkouts, &mounts);
         assert_eq!(
             trees,
-            vec![wt.join("flat"), wt.join("repo/w1"), wt.join("repo/w2")]
+            vec![
+                wt.join("flat"),
+                wt.join("repo/w1"),
+                wt.join("repo/w2"),
+                home.join("code/app/.claude/worktrees"),
+            ]
         );
         assert_eq!(
             caches,
             vec![
                 home.join(".cache"),
+                home.join("Library/Application Support/Google/Chrome-headless"),
                 home.join("Library/Developer/Xcode/DerivedData")
             ]
         );
@@ -2678,20 +2778,21 @@ mod tests {
             assert!(
                 !c.starts_with("Library/")
                     || c.starts_with("Library/Caches/")
-                    || c.starts_with("Library/Developer/"),
+                    || c.starts_with("Library/Developer/")
+                    || c.starts_with("Library/Application Support/Google/"),
                 "{c}"
             );
         }
         // A worktrees dir on a mount home is not on is not scanned at all.
         let off: HashSet<PathBuf> = [wt.clone()].into();
-        assert!(disk_roots(home, &wt, &off).0.is_empty());
+        assert!(disk_roots(home, &wt, &[], &off).0.is_empty());
         // A mount that holds home itself (the root fs, a data volume) is not foreign.
         let up: HashSet<PathBuf> = [home.parent().unwrap().to_path_buf()].into();
-        assert_eq!(disk_roots(home, &wt, &up).0.len(), 3);
+        assert_eq!(disk_roots(home, &wt, &[], &up).0.len(), 3);
         // No home at all: nothing.
         let gone = home.join("gone");
         assert_eq!(
-            disk_roots(&gone, &gone.join("wt"), &HashSet::new()),
+            disk_roots(&gone, &gone.join("wt"), &[], &HashSet::new()),
             (vec![], vec![])
         );
         // dust never crosses into a mount nested deeper in a root, and takes no path filter.
@@ -2711,18 +2812,54 @@ mod tests {
     }
 
     /// This machine's real breakdown and its time (#248: under 10 s on the Mac). Ignored: it
-    /// reads the live worktrees and caches. `cargo test real_breakdown -- --ignored --nocapture`.
+    /// reads the live worktrees and caches. `CHECKOUTS=a:b cargo test real_breakdown -- --ignored
+    /// --nocapture`.
     #[tokio::test]
     #[ignore]
     async fn real_breakdown_meets_its_budget() {
-        let t = Instant::now();
-        let entries = dust_breakdown(std::env::temp_dir()).await;
-        let took = t.elapsed();
-        for e in &entries {
-            println!("{:>9} {:>6.1} GB  {}", e.root, e.bytes as f64 / 1e9, e.path);
+        let checkouts: Vec<PathBuf> = std::env::var_os("CHECKOUTS")
+            .map(|v| std::env::split_paths(&v).collect())
+            .unwrap_or_default();
+        // Three breakdowns sharing one memory, as three of the host's 30-minute runs would.
+        let mut sizes = Sizes::new();
+        for run in 1..=3 {
+            let t = Instant::now();
+            let entries = dust_breakdown(std::env::temp_dir(), checkouts.clone(), &mut sizes).await;
+            let took = t.elapsed();
+            if run == 3 {
+                for e in &entries {
+                    println!("{:>9} {:>6.1} GB  {}", e.root, e.bytes as f64 / 1e9, e.path);
+                }
+            }
+            println!("run {run}: {} entries in {took:.1?}", entries.len());
+            assert!(took < DUST_TIMEOUT + Duration::from_secs(1), "{took:?}");
         }
-        println!("{} entries in {took:.1?}", entries.len());
-        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn a_breakdown_measures_the_never_measured_first_and_a_hopeless_root_last() {
+        let [a, b, c, d] = ["/a", "/b", "/c", "/d"].map(PathBuf::from);
+        let t = Instant::now();
+        let at = |s| RootSize {
+            at: Some(t + Duration::from_secs(s)),
+            ..RootSize::default()
+        };
+        // /a measured last, /b before it; /c timed out on leftover time and was never measured;
+        // /d timed out with the whole budget to itself, so it goes behind everything.
+        let gave_up = RootSize {
+            gave_up: true,
+            ..RootSize::default()
+        };
+        let sizes: Sizes = [
+            (a.clone(), at(2)),
+            (b.clone(), at(1)),
+            (c.clone(), RootSize::default()),
+            (d.clone(), gave_up),
+        ]
+        .into();
+        let roots = [&d, &a, &b, &c].map(|p| (p.clone(), "cache")).to_vec();
+        let order: Vec<PathBuf> = scan_order(roots, &sizes).into_iter().map(|r| r.0).collect();
+        assert_eq!(order, vec![c, b, a, d]);
     }
 
     #[test]
