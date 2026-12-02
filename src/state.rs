@@ -162,27 +162,46 @@ impl Host {
     }
 
     /// Why this host is under too much pressure for a new spawn. Empty means the measurements
-    /// present in its last heartbeat are under both limits; missing measurements do not condemn it.
-    pub fn pressure(&self, max_load_per_core: f64, min_disk_free: u64) -> Vec<String> {
+    /// present in its last heartbeat are under every limit; missing measurements do not
+    /// condemn it.
+    pub fn pressure(&self, limits: &Limits) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(m) = &self.machine
             && m.cores > 0
-            && m.load5 > max_load_per_core * m.cores as f64
+            && m.load5 > limits.max_load_per_core * m.cores as f64
         {
             out.push(format!(
                 "5-minute load {:.1} on {} cores ({:.1}/core, limit {:.1}/core)",
                 m.load5,
                 m.cores,
                 m.load5 / m.cores as f64,
-                max_load_per_core
+                limits.max_load_per_core
             ));
         }
-        if self.disk_total > 0 && self.disk_free < min_disk_free {
+        if self.disk_total > 0 && self.disk_free < limits.min_disk_free {
             out.push(format!(
                 "disk free {:.1} GB below {:.1} GB",
                 self.disk_free as f64 / 1e9,
-                min_disk_free as f64 / 1e9
+                limits.min_disk_free as f64 / 1e9
             ));
+        }
+        if let Some(m) = &self.machine {
+            if m.memory_total > 0
+                && m.memory_total.saturating_sub(m.memory_used) < limits.min_memory_free
+            {
+                out.push(format!(
+                    "memory available {:.1} GB below {:.1} GB",
+                    m.memory_total.saturating_sub(m.memory_used) as f64 / 1e9,
+                    limits.min_memory_free as f64 / 1e9
+                ));
+            }
+            if m.swap_used > limits.max_swap_used {
+                out.push(format!(
+                    "swap used {:.1} GB over {:.1} GB",
+                    m.swap_used as f64 / 1e9,
+                    limits.max_swap_used as f64 / 1e9
+                ));
+            }
         }
         out
     }
@@ -199,6 +218,33 @@ impl Host {
             .take(n)
             .map(|e| format!("{} {:.1} GB", e.path, e.bytes as f64 / 1e9))
             .collect()
+    }
+}
+
+/// The machine-pressure limits a spawn holds a host to: fleet.toml's copy via
+/// `FleetConfig::limits`, the defaults everywhere a board or `doctor` only reports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Max 5-minute load average per online core.
+    pub max_load_per_core: f64,
+    /// Min bytes free on the worktree volume.
+    pub min_disk_free: u64,
+    /// Min bytes the machine must have available.
+    pub min_memory_free: u64,
+    /// Max bytes of swap in use: past it the host is swapping, not serving.
+    pub max_swap_used: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_load_per_core: crate::spawn::DEFAULT_MAX_LOAD_PER_CORE,
+            min_disk_free: crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB),
+            min_memory_free: crate::spawn::disk_floor_bytes(
+                crate::spawn::DEFAULT_MIN_MEMORY_FREE_GB,
+            ),
+            max_swap_used: u64::MAX,
+        }
     }
 }
 
@@ -4420,8 +4466,10 @@ mod tests {
                 load5: 2.0,
                 load15: 3.0,
                 cores: 8,
-                memory_used: 4,
-                memory_total: 8,
+                memory_used: 4_000_000_000,
+                memory_total: 8_000_000_000,
+                swap_used: 0,
+                swap_total: 0,
             }),
             disk: Some(DiskReport {
                 sampled_at: Utc::now(),

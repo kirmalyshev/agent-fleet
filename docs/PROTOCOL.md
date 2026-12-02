@@ -73,7 +73,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`) | | host |
 | | `agent.down` | agent, reason? | | host |
 | | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` that carries it | | agent, host, human |
-| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total), disk? (the statvfs sample time and cached `dust` breakdown), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
+| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
@@ -443,7 +443,7 @@ window over the agent's life; concurrent agents share it. A figure with no data 
   in `uptime_s`), and the last vitals: memory, CPU, rings and failed rings, herdr errors,
   events spooled or not written at all. Machine load, memory, disk free space and the cached
   breakdown are in `host.health` itself; `agent-fleet ps` prints a HOSTS section with them and
-  their pressure reasons, the board and TUI mark a host over either default limit red, and
+  their pressure reasons, the board and TUI mark a host over a default limit red, and
   `agent-fleet doctor` reports a live host currently over one.
 - **Hub.** Uptime, memory, CPU, log size, followers, the time each recent `POST /events`
   spent in the hub (lock wait included), and posts by outcome (accepted, duplicate, 400, 409…).
@@ -954,7 +954,10 @@ checkout's project-level skills that name a terminal multiplexer the same way, f
 names the binary), picks the rule — `--profile`, `--host` and `--level` override it. The target
 host must also be under its machine-pressure limits before the request is written: the 5-minute
 load per online core of its last `host.health` at or below fleet.toml `max_load_per_core` (default
-2.0), and statvfs free bytes on the worktree volume at or above `min_disk_free_gb` (default 5). A
+2.0), statvfs free bytes on the worktree volume at or above `min_disk_free_gb` (default 5),
+memory available at or above `min_memory_free_gb` (default 2), and — only when fleet.toml sets
+`max_swap_used_gb` — swap in use at or below it (off by default: cold swap says nothing about
+thrashing). A
 host whose heartbeat omits machine numbers is not condemned for load; its disk numbers are part of
 every heartbeat. A rule with one host (or an explicit `--host`) refuses with the exact pressure;
 a rule's ordered host list skips an over-limit host for another listed host under the limits, and

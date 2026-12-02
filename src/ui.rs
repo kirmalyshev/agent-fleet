@@ -176,10 +176,7 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
                 )
             },
         );
-        let pressure = h.pressure(
-            crate::spawn::DEFAULT_MAX_LOAD_PER_CORE,
-            crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB),
-        );
+        let pressure = h.pressure(&crate::state::Limits::default());
         let _ = writeln!(
             out,
             "{name:<18} {load:>15} {mem:>15} {:>17} {:>8}  {}",
@@ -478,10 +475,7 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
                 gb(m.memory_total)
             )
         });
-        let pressure = x.pressure(
-            crate::spawn::DEFAULT_MAX_LOAD_PER_CORE,
-            crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB),
-        );
+        let pressure = x.pressure(&crate::state::Limits::default());
         let pressure = if pressure.is_empty() {
             String::new()
         } else {
@@ -749,6 +743,8 @@ mod tests {
                     cores: 8,
                     memory_used: 12_000_000_000,
                     memory_total: 32_000_000_000,
+                    swap_used: 0,
+                    swap_total: 0,
                 }),
                 disk: None,
                 repos: Vec::new(),

@@ -37,6 +37,15 @@ pub struct FleetConfig {
     /// Refuse a host whose last statvfs sample leaves less than this many GB free. Default 5.
     #[serde(default = "default_min_disk_free_gb")]
     pub min_disk_free_gb: f64,
+    /// Refuse a host whose last heartbeat leaves less than this many GB of memory available.
+    /// Default 2.
+    #[serde(default = "default_min_memory_free_gb")]
+    pub min_memory_free_gb: f64,
+    /// Refuse a host using more than this many GB of swap: a swapping host refuses spawns.
+    /// Off by default — cold swap use says nothing about thrashing; set it on a host that
+    /// actually swaps under load.
+    #[serde(default)]
+    pub max_swap_used_gb: Option<f64>,
     /// The brief template next to fleet.toml; `@@KEY@@` placeholders.
     pub brief: String,
     /// A script run inside a NEW worktree with its path as $1, before the agent starts.
@@ -93,6 +102,7 @@ fn default_base() -> String {
 
 pub const DEFAULT_MAX_LOAD_PER_CORE: f64 = 2.0;
 pub const DEFAULT_MIN_DISK_FREE_GB: f64 = 5.0;
+pub const DEFAULT_MIN_MEMORY_FREE_GB: f64 = 2.0;
 
 fn default_max_load_per_core() -> f64 {
     DEFAULT_MAX_LOAD_PER_CORE
@@ -100,6 +110,10 @@ fn default_max_load_per_core() -> f64 {
 
 fn default_min_disk_free_gb() -> f64 {
     DEFAULT_MIN_DISK_FREE_GB
+}
+
+fn default_min_memory_free_gb() -> f64 {
+    DEFAULT_MIN_MEMORY_FREE_GB
 }
 
 /// `gb` as bytes, using the same decimal GB the host views print.
@@ -243,6 +257,20 @@ impl FleetConfig {
             bail!(
                 "fleet.toml: min_disk_free_gb cannot be negative{}",
                 line_of(src, "min_disk_free_gb")
+            );
+        }
+        if !self.min_memory_free_gb.is_finite() || self.min_memory_free_gb < 0.0 {
+            bail!(
+                "fleet.toml: min_memory_free_gb cannot be negative{}",
+                line_of(src, "min_memory_free_gb")
+            );
+        }
+        if let Some(v) = self.max_swap_used_gb
+            && (!v.is_finite() || v < 0.0)
+        {
+            bail!(
+                "fleet.toml: max_swap_used_gb cannot be negative{}",
+                line_of(src, "max_swap_used_gb")
             );
         }
         self.chores
@@ -652,13 +680,26 @@ pub(crate) fn quota_block_reason(
     None
 }
 
+impl FleetConfig {
+    /// The machine-pressure limits a spawn holds the target host to.
+    pub fn limits(&self) -> crate::state::Limits {
+        crate::state::Limits {
+            max_load_per_core: self.max_load_per_core,
+            min_disk_free: disk_floor_bytes(self.min_disk_free_gb),
+            min_memory_free: disk_floor_bytes(self.min_memory_free_gb),
+            max_swap_used: self
+                .max_swap_used_gb
+                .map(disk_floor_bytes)
+                .unwrap_or(u64::MAX),
+        }
+    }
+}
+
 fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
-    state.hosts.get(host).map_or_else(Vec::new, |h| {
-        h.pressure(
-            cfg.max_load_per_core,
-            disk_floor_bytes(cfg.min_disk_free_gb),
-        )
-    })
+    state
+        .hosts
+        .get(host)
+        .map_or_else(Vec::new, |h| h.pressure(&cfg.limits()))
 }
 
 /// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
@@ -719,10 +760,7 @@ fn choose_host(
         if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
             continue;
         }
-        let pressure = h.pressure(
-            cfg.max_load_per_core,
-            disk_floor_bytes(cfg.min_disk_free_gb),
-        );
+        let pressure = h.pressure(&cfg.limits());
         if !pressure.is_empty() {
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
             continue;
@@ -2849,8 +2887,10 @@ profile = "devin"
                 load5,
                 load15: load5,
                 cores: 8,
-                memory_used: 1,
-                memory_total: 2,
+                memory_used: 1_000_000_000,
+                memory_total: 32_000_000_000,
+                swap_used: 0,
+                swap_total: 0,
             }),
             disk: None,
             repos: vec!["o/r".into()],
@@ -2972,8 +3012,10 @@ profile = "devin"
                 load5,
                 load15: load5,
                 cores,
-                memory_used: 1,
-                memory_total: 2,
+                memory_used: 1_000_000_000,
+                memory_total: 32_000_000_000,
+                swap_used: 0,
+                swap_total: 0,
             }),
             disk: Some(DiskReport {
                 sampled_at: Utc::now(),
@@ -3064,6 +3106,59 @@ min_disk_free_gb = 0.5
         .unwrap();
         let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
         assert_eq!(d.host, "backup");
+
+        // A host low on memory is refused.
+        let mut low_mem = host(0.0, 8, 50_000_000_000);
+        low_mem.machine.as_mut().unwrap().memory_used = 31_000_000_000;
+        s.hosts.insert("backup".into(), low_mem);
+        let e = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("host backup is over its spawn limits")
+                && e.contains("memory available 1.0 GB below 2.0 GB"),
+            "{e}"
+        );
+
+        // Swap use is off by default: only a fleet.toml that sets a limit refuses a
+        // swapping host.
+        let mut swapping = host(0.0, 8, 50_000_000_000);
+        let m = swapping.machine.as_mut().unwrap();
+        m.swap_used = 5_000_000_000;
+        m.swap_total = 8_000_000_000;
+        s.hosts.insert("backup".into(), swapping);
+        let d = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap();
+        assert_eq!(d.host, "backup", "cold swap alone condemns nothing");
+        let swap_gate = cfg(&format!("max_swap_used_gb = 1\n{strict_src}")).unwrap();
+        let e = decide(
+            &swap_gate,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("host backup is over its spawn limits")
+                && e.contains("swap used 5.0 GB over 1.0 GB"),
+            "{e}"
+        );
+        s.hosts
+            .insert("backup".into(), host(1.0, 8, 50_000_000_000));
 
         // An alternate must serve the repository when its new-format heartbeat says what it serves.
         s.hosts

@@ -802,6 +802,19 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "swap_total": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "swap_used": {
+              "default": 0,
+              "description": "Swap in use and provisioned, bytes; zero when the platform cannot read them.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             }
           },
           "required": [
@@ -2956,6 +2969,19 @@
               "type": "integer"
             },
             "memory_used": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "swap_total": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "swap_used": {
+              "default": 0,
+              "description": "Swap in use and provisioned, bytes; zero when the platform cannot read them.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"

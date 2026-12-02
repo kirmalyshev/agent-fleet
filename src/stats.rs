@@ -217,7 +217,7 @@ pub fn machine_usage() -> MachineStats {
     }
     // SAFETY: sysconf only reads configuration.
     let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32;
-    let (memory_used, memory_total) = memory_usage();
+    let (memory_used, memory_total, swap_used, swap_total) = memory_usage();
     MachineStats {
         load1: loads[0],
         load5: loads[1],
@@ -225,23 +225,29 @@ pub fn machine_usage() -> MachineStats {
         cores,
         memory_used,
         memory_total,
+        swap_used,
+        swap_total,
     }
 }
 
+/// (Memory used, memory total, swap used, swap total) in bytes; a counter the platform
+/// cannot read is zero.
 #[cfg(target_os = "linux")]
-fn memory_usage() -> (u64, u64) {
+fn memory_usage() -> (u64, u64, u64, u64) {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|s| parse_meminfo(&s))
-        .unwrap_or((0, 0))
+        .unwrap_or((0, 0, 0, 0))
 }
 
-/// `/proc/meminfo` as (used, total) bytes. `MemAvailable` is the free measure that matters;
-/// without it fall back to the older free+buffers+cached approximation.
+/// `/proc/meminfo` as (memory used, memory total, swap used, swap total) bytes.
+/// `MemAvailable` is the free measure that matters; without it fall back to the older
+/// free+buffers+cached approximation.
 #[cfg(any(target_os = "linux", test))]
-fn parse_meminfo(s: &str) -> Option<(u64, u64)> {
+fn parse_meminfo(s: &str) -> Option<(u64, u64, u64, u64)> {
     let (mut total, mut available) = (None, None);
     let (mut free, mut buffers, mut cached) = (0, 0, 0);
+    let (mut swap_total, mut swap_free) = (None, None);
     for line in s.lines() {
         let mut parts = line.split_whitespace();
         let Some(key) = parts.next().map(|k| k.trim_end_matches(':')) else {
@@ -257,16 +263,20 @@ fn parse_meminfo(s: &str) -> Option<(u64, u64)> {
             "MemFree" => free = bytes,
             "Buffers" => buffers = bytes,
             "Cached" => cached = bytes,
+            "SwapTotal" => swap_total = Some(bytes),
+            "SwapFree" => swap_free = Some(bytes),
             _ => {}
         }
     }
     let total = total?;
     let avail = available.unwrap_or(free + buffers + cached);
-    Some((total.saturating_sub(avail), total))
+    let swap_total = swap_total.unwrap_or(0);
+    let swap_used = swap_total.saturating_sub(swap_free.unwrap_or(0));
+    Some((total.saturating_sub(avail), total, swap_used, swap_total))
 }
 
 #[cfg(target_os = "macos")]
-fn memory_usage() -> (u64, u64) {
+fn memory_usage() -> (u64, u64, u64, u64) {
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let used = std::process::Command::new("vm_stat")
         .output()
@@ -274,7 +284,14 @@ fn memory_usage() -> (u64, u64) {
         .filter(|o| o.status.success())
         .and_then(|o| parse_vm_stat(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or(0);
-    (used, total)
+    let (swap_used, swap_total) = std::process::Command::new("sysctl")
+        .args(["-n", "vm.swapusage"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_swapusage(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or((0, 0));
+    (used, total, swap_used, swap_total)
 }
 
 #[cfg(target_os = "macos")]
@@ -319,9 +336,30 @@ fn parse_vm_stat(s: &str) -> Option<u64> {
     )
 }
 
+/// `sysctl -n vm.swapusage` as (used, total) bytes: `total = 2048.00M  used = 512.25M  free =
+/// 1535.75M  (encrypted)`. A line without the two numbers proves nothing.
+#[cfg(any(target_os = "macos", test))]
+fn parse_swapusage(s: &str) -> Option<(u64, u64)> {
+    let get = |name: &str| -> Option<u64> {
+        let v = s.split(&format!("{name} = ")).nth(1)?;
+        let token = v.split_whitespace().next()?;
+        let (n, unit) = token.split_at(token.len().checked_sub(1)?);
+        let n: f64 = n.parse().ok()?;
+        let mult: f64 = match unit {
+            "K" => 1e3,
+            "M" => 1e6,
+            "G" => 1e9,
+            "T" => 1e12,
+            _ => return None,
+        };
+        Some((n * mult) as u64)
+    };
+    Some((get("used")?, get("total")?))
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn memory_usage() -> (u64, u64) {
-    (0, 0)
+fn memory_usage() -> (u64, u64, u64, u64) {
+    (0, 0, 0, 0)
 }
 
 /// The direct children in one `dust -j -o b -d 1` report, as byte entries labelled with the
@@ -528,11 +566,15 @@ MemFree:         1024 kB
 MemAvailable:    4096 kB
 Buffers:          512 kB
 Cached:          1024 kB
+SwapTotal:       2048 kB
+SwapFree:         512 kB
 ";
         assert_eq!(
             parse_meminfo(meminfo),
-            Some((12 * 1024 * 1024, 16 * 1024 * 1024))
+            Some((12 * 1024 * 1024, 16 * 1024 * 1024, 1536 * 1024, 2048 * 1024))
         );
+        let swap = "total = 2048.00M  used = 512.25M  free = 1535.75M  (encrypted)";
+        assert_eq!(parse_swapusage(swap), Some((512_250_000, 2_048_000_000)));
         let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free: 10.
 Pages active: 20.

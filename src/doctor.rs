@@ -500,10 +500,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         if now - h.ts > HOST_LIVE {
             continue;
         }
-        let pressure = h.pressure(
-            crate::spawn::DEFAULT_MAX_LOAD_PER_CORE,
-            crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB),
-        );
+        let pressure = h.pressure(&crate::state::Limits::default());
         if !pressure.is_empty() {
             let mut detail = pressure.join("; ");
             let top = h.disk_breakdown(3);
@@ -2580,8 +2577,10 @@ mod tests {
                     load5: 30.0,
                     load15: 30.0,
                     cores: 8,
-                    memory_used: 1,
-                    memory_total: 2,
+                    memory_used: 1_000_000_000,
+                    memory_total: 32_000_000_000,
+                    swap_used: 0,
+                    swap_total: 0,
                 }),
                 disk: Some(crate::event::DiskReport {
                     sampled_at: now,

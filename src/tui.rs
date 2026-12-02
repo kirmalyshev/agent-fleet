@@ -1605,10 +1605,7 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
         .hosts
         .iter()
         .map(|(name, h)| {
-            let pressure = h.pressure(
-                crate::spawn::DEFAULT_MAX_LOAD_PER_CORE,
-                crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB),
-            );
+            let pressure = h.pressure(&crate::state::Limits::default());
             let bad = !pressure.is_empty();
             let load_bad = h.machine.as_ref().is_some_and(|m| {
                 m.cores > 0 && m.load5 > crate::spawn::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
@@ -1665,10 +1662,7 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
                     gb(m.memory_total)
                 )));
             }
-            let pressure = h.pressure(
-                crate::spawn::DEFAULT_MAX_LOAD_PER_CORE,
-                crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB),
-            );
+            let pressure = h.pressure(&crate::state::Limits::default());
             if !pressure.is_empty() {
                 l.push(Line::styled(
                     format!("over spawn limits: {}", pressure.join("; ")),
