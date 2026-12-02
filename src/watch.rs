@@ -163,22 +163,14 @@ impl Watch {
                     }
                     // A reader judged hung beside a live writer (another member of its
                     // group that is not hung itself: too young, or waiting) is not hung: the
-                    // writer is the one to judge.
-                    let hung = |t: &Tick, r: &(usize, usize, bool)| {
-                        t.out[r.0..r.1]
-                            .iter()
-                            .any(|c| matches!(c.verdict, Verdict::Hung(_)))
-                    };
-                    for i in 0..ranges.len() {
-                        let group = now.0[&members[i]].pgid;
-                        let live_writer = (0..ranges.len()).any(|j| {
-                            j != i && now.0[&members[j]].pgid == group && !hung(&t, &ranges[j])
-                        });
-                        let reader = FILTERS.contains(&now.0[&members[i]].name.as_str());
-                        if group.is_some() && reader && live_writer && hung(&t, &ranges[i]) {
-                            t.revive(ranges[i].0, ranges[i].1);
-                        }
-                    }
+                    // writer is the one to judge. The same rule applies at every level of
+                    // the walk; this is the pipeline directly under the tool shell.
+                    let member_ranges = members
+                        .iter()
+                        .zip(&ranges)
+                        .map(|(&pid, r)| (pid, r.0, r.1))
+                        .collect::<Vec<_>>();
+                    t.revive_pipeline_readers(&member_ranges);
                     let busy = ranges.iter().any(|r| r.2);
                     let start = ranges.first().map_or(t.out.len(), |r| r.0);
                     if busy {
@@ -316,6 +308,27 @@ impl<'a> Tick<'a> {
     fn skip(&mut self, pid: u32) {
         for p in self.now.tree(pid) {
             self.visited.insert((p, self.now.0[&p].started));
+        }
+    }
+
+    fn hung_range(&self, a: usize, z: usize) -> bool {
+        self.out[a..z]
+            .iter()
+            .any(|c| matches!(c.verdict, Verdict::Hung(_)))
+    }
+
+    /// Pipeline members are siblings in one process group. A filter whose sibling subtree is
+    /// not hung has a live writer somewhere in that subtree, so the writer is the one to judge.
+    fn revive_pipeline_readers(&mut self, members: &[(u32, usize, usize)]) {
+        for (i, &(pid, a, z)) in members.iter().enumerate() {
+            let group = self.now.0[&pid].pgid;
+            let live_writer = members.iter().enumerate().any(|(j, &(other, b, y))| {
+                j != i && self.now.0[&other].pgid == group && !self.hung_range(b, y)
+            });
+            let reader = FILTERS.contains(&self.now.0[&pid].name.as_str());
+            if group.is_some() && reader && live_writer && self.hung_range(a, z) {
+                self.revive(a, z);
+            }
         }
     }
 
@@ -504,9 +517,13 @@ impl<'a> Tick<'a> {
             return !mcp;
         }
         let mut busy = false;
+        let mut ranges = Vec::new();
         for c in self.kids(pid).to_vec() {
+            let begin = self.out.len();
             busy |= self.visit(c, agent);
+            ranges.push((c, begin, self.out.len()));
         }
+        self.revive_pipeline_readers(&ranges);
         let works = self.works(pid).is_some();
         self.worked |= works;
         busy |= works;
@@ -1474,6 +1491,68 @@ mod tests {
         // Both stuck: the pipeline is one hang, reader included.
         let v = run(20, false);
         assert!(matches!(verdict(&v, 51), Some(Verdict::Hung(_))), "{v:#?}");
+    }
+
+    #[test]
+    fn a_nested_pipeline_reader_beside_a_live_writer_is_not_hung() {
+        // `sh script.sh` runs `[sh → busy child] | tee | grep`: the pipeline is one level
+        // below the tool shell, but its reader is still beside a live writer.
+        let pipe = |cpu| {
+            let mut t = tree(&[
+                (30, SHELL, "sh", "sh script.sh", 0, 20),
+                (31, 30, "sh", "sh script.sh", 0, 20),
+                (
+                    32,
+                    31,
+                    "xcodebuild",
+                    "xcodebuild test-without-building",
+                    cpu,
+                    20,
+                ),
+                (33, 30, "tee", "tee x.log", 0, 20),
+                (34, 30, "grep", "grep --line-buffered ERROR", 0, 20),
+            ]);
+            for pid in [31, 33, 34] {
+                t.0.get_mut(&pid).unwrap().pgid = Some(31);
+            }
+            t
+        };
+        let mut w = Watch::default();
+        w.step(pipe(0), at(0), &seen());
+        w.step(pipe(60_000), at(2), &seen());
+        let v = w.step(pipe(120_000), at(4), &seen());
+        assert!(!matches!(verdict(&v, 33), Some(Verdict::Hung(_))), "{v:#?}");
+    }
+
+    #[test]
+    fn a_nested_pipeline_reader_beside_a_wedged_writer_is_hung() {
+        // The exemption is liveness, not the nesting itself: a wedged writer is one hang
+        // with its readers.
+        let pipe = || {
+            let mut t = tree(&[
+                (30, SHELL, "sh", "sh script.sh", 0, 20),
+                (31, 30, "sh", "sh script.sh", 0, 20),
+                (
+                    32,
+                    31,
+                    "xcodebuild",
+                    "xcodebuild test-without-building",
+                    0,
+                    20,
+                ),
+                (33, 30, "tee", "tee x.log", 0, 20),
+                (34, 30, "grep", "grep --line-buffered ERROR", 0, 20),
+            ]);
+            for pid in [31, 33, 34] {
+                t.0.get_mut(&pid).unwrap().pgid = Some(31);
+            }
+            t
+        };
+        let mut w = Watch::default();
+        w.step(pipe(), at(0), &seen());
+        w.step(pipe(), at(2), &seen());
+        let v = w.step(pipe(), at(4), &seen());
+        assert!(matches!(verdict(&v, 33), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
     #[test]
