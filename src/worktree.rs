@@ -117,20 +117,15 @@ fn lock_note(reason: &str, repo: &Path, path: &str, alive: impl Fn(u32) -> bool)
 }
 
 /// The processes whose cwd is in `path`: the leftovers clean stops, and the names of those it
-/// must not: a multiplexer and its panes, anything an agent program runs (`kill::AGENTS`, at any
-/// depth), and the caller and its ancestors (`mine`).
+/// must not: the fleet (`scan::fleet_pids` — the multiplexer, `agent-fleet` and agent
+/// programs — and everything under them), and the caller and its ancestors (`mine`).
 fn leftovers(
     procs: &Procs,
     path: &str,
     mine: &HashSet<u32>,
 ) -> (Vec<crate::scan::Leftover>, Vec<String>) {
     let path = &crate::scan::real(path);
-    let agents: HashSet<u32> = procs
-        .0
-        .iter()
-        .filter(|(_, p)| crate::kill::AGENTS.contains(&p.name.as_str()))
-        .map(|(&pid, _)| pid)
-        .collect();
+    let fleet = crate::scan::fleet_pids(procs);
     let (mut stop, mut guarded) = (Vec::new(), BTreeSet::new());
     for (&pid, p) in &procs.0 {
         if !p
@@ -140,10 +135,7 @@ fn leftovers(
         {
             continue;
         }
-        if crate::scan::is_terminal(procs, p)
-            || procs.under_any(pid, &agents)
-            || mine.contains(&pid)
-        {
+        if fleet.contains(&pid) || procs.under_any(pid, &fleet) || mine.contains(&pid) {
             guarded.insert(p.name.clone());
         } else {
             stop.push(crate::scan::Leftover {

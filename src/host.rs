@@ -390,17 +390,24 @@ async fn command_output_partial(
     let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = tokio::spawn(read_pipe(stdout_pipe, stdout_bytes.clone()));
     let mut stderr = tokio::spawn(read_pipe(stderr_pipe, stderr_bytes.clone()));
-    if tokio::time::timeout(wait, child.wait()).await.is_err() {
+    let killed = tokio::time::timeout(wait, child.wait()).await.is_err();
+    if killed {
         let _ = child.kill().await;
     }
     // A killed shell can leave a child behind holding the pipes open. Give the readers a short
     // grace to drain what is already there, but never let that descendant outwait the probe:
-    // the child's own process group catches what the shell left running.
+    // the child's own process group catches what the shell left running. A group that died
+    // cleanly (child out, every pipe at EOF) is not signalled — its pgid may already be
+    // another family's.
     let collect = futures_util::future::join(&mut stdout, &mut stderr);
-    let _ = tokio::time::timeout(Duration::from_millis(200), collect).await;
+    let drained = tokio::time::timeout(Duration::from_millis(200), collect)
+        .await
+        .is_ok();
     stdout.abort();
     stderr.abort();
-    if let Some(pgid) = child.id() {
+    if (killed || !drained)
+        && let Some(pgid) = child.id()
+    {
         // SAFETY: kill only sends a signal; the negative pid is the child's own group.
         unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
     }
@@ -408,6 +415,56 @@ async fn command_output_partial(
         stdout: std::mem::take(&mut *stdout_bytes.lock().unwrap()),
         stderr: std::mem::take(&mut *stderr_bytes.lock().unwrap()),
     })
+}
+
+/// The worktrees dead to the fleet, split from the live ones: `retired` — linked (`all`'s
+/// flag) worktrees on disk that no up agent is assigned and that the fleet made (a spawn's
+/// recorded worktree whose agents are all down, or a path under `herdr_root` — the record
+/// expires, the directory does not) — and `gone` — `recorded` worktrees no longer on disk.
+/// `live` is every other worktree the scan knows (a live agent's, a main checkout, one nobody
+/// spawned outside the fleet's directory). An `assigned` path can sit inside its worktree (a
+/// hand-started agent's first cwd is the pane's, not the root), so `inside` in either
+/// direction claims the tree.
+fn dead_worktrees(
+    all: &[(String, bool)],
+    assigned: &[String],
+    owners: &HashMap<String, Vec<String>>,
+    up: &HashSet<String>,
+    herdr_root: Option<&str>,
+    recorded: &[String],
+    on_disk: &HashSet<String>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let is_assigned = |path: &str| {
+        assigned
+            .iter()
+            .any(|a| crate::scan::inside(path, a) || crate::scan::inside(a, path))
+    };
+    let owners_dead = |path: &str| {
+        owners
+            .get(path)
+            .is_none_or(|os| os.iter().all(|a| !up.contains(a)))
+    };
+    let fleet_made = |path: &str| {
+        herdr_root.is_some_and(|h| crate::scan::inside(path, h)) || owners.contains_key(path)
+    };
+    let retired: Vec<String> = all
+        .iter()
+        .filter(|(_, linked)| *linked)
+        .map(|(path, _)| path.clone())
+        .filter(|path| !is_assigned(path) && fleet_made(path) && owners_dead(path))
+        .collect();
+    let gone: Vec<String> = recorded
+        .iter()
+        .filter(|w| !on_disk.contains(*w) && !is_assigned(w))
+        .cloned()
+        .collect();
+    let graves: HashSet<&str> = retired.iter().chain(&gone).map(String::as_str).collect();
+    let live: Vec<String> = all
+        .iter()
+        .map(|(p, _)| p.clone())
+        .filter(|p| !graves.contains(p.as_str()))
+        .collect();
+    (retired, gone, live)
 }
 
 /// One `agy -p "/usage"` probe. stdin is /dev/null because a logged-out CLI otherwise waits for
@@ -1462,12 +1519,12 @@ impl Host {
         // an orphan the coordinator can kill. A worktree no spawn produced (the human's own),
         // a main checkout and a live agent's tree never prove one; on macOS `ps` carries no
         // cwd, so nothing is proved there either.
-        let assigned: HashSet<String> = state
+        let assigned: Vec<String> = state
             .assigned_worktrees(&self.cfg.host)
             .into_iter()
             .filter_map(|(_, t)| t)
             .collect();
-        let mut owners: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut owners: HashMap<String, Vec<String>> = HashMap::new();
         for s in state.spawns.values() {
             if s.request.host == self.cfg.host
                 && let Some(w) = s
@@ -1476,28 +1533,30 @@ impl Host {
                     .filter(|r| r.ok)
                     .and_then(|r| r.worktree.as_deref())
             {
-                owners.entry(w).or_default().push(s.request.agent.as_str());
+                owners
+                    .entry(w.to_string())
+                    .or_default()
+                    .push(s.request.agent.clone());
             }
         }
-        let retired: Vec<String> = all
-            .iter()
-            .filter(|(_, linked)| *linked)
-            .map(|(path, _)| path.clone())
-            .filter(|path| {
-                !assigned.contains(path)
-                    && owners
-                        .get(path.as_str())
-                        .is_some_and(|os| os.iter().all(|a| !state.agents.contains_key(*a)))
-            })
-            .collect();
-        let on_disk: HashSet<&str> = all.iter().map(|(p, _)| p.as_str()).collect();
-        let gone: Vec<String> = known
+        let up: HashSet<String> = state.agents.keys().cloned().collect();
+        let recorded: Vec<String> = known
             .values()
             .filter(mine)
             .map(|k| &k.state)
-            .filter(|w| w.path != w.repo && !on_disk.contains(w.path.as_str()))
+            .filter(|w| w.path != w.repo)
             .map(|w| w.path.clone())
             .collect();
+        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+        let (retired, gone, live) = dead_worktrees(
+            &all,
+            &assigned,
+            &owners,
+            &up,
+            herdr.as_deref().map(|p| p.to_string_lossy()).as_deref(),
+            &recorded,
+            &on_disk,
+        );
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -1511,6 +1570,7 @@ impl Host {
             &scan::Graves {
                 retired: &retired,
                 gone: &gone,
+                live: &live,
                 in_deleted: &in_deleted,
             },
             &exclude,
@@ -3595,5 +3655,47 @@ mod tests {
             [],
             "no table proves nothing"
         );
+    }
+
+    #[test]
+    fn dead_worktrees_split_the_fleets_graves_from_live_ground() {
+        let all = vec![
+            ("/r/main".to_string(), false),       // a main checkout: live always
+            ("/hd/w/a".to_string(), true),        // herdr dir, unassigned: retired
+            ("/hd/w/b".to_string(), true),        // herdr dir, assigned: live
+            ("/else/c".to_string(), true),        // spawn record, owner down: retired
+            ("/else/d".to_string(), true),        // spawn record, owner up: live
+            ("/else/h".to_string(), true),        // human's, no record: live
+            ("/hd/w/nested/x".to_string(), true), // live nested under a retired root
+        ];
+        // first cwd inside the tree claims it; an assigned cwd also claims an off-disk record
+        let assigned = vec!["/hd/w/b/sub".to_string(), "/hd/w/assigned/x".to_string()];
+        let owners = HashMap::from([
+            ("/else/c".to_string(), vec!["gone-agent".to_string()]),
+            ("/else/d".to_string(), vec!["up-agent".to_string()]),
+            ("/hd/w/nested/x".to_string(), vec!["up-agent".to_string()]),
+        ]);
+        let up = HashSet::from(["up-agent".to_string()]);
+        let recorded = vec![
+            "/hd/w/old".to_string(),      // gone from disk: gone
+            "/hd/w/b".to_string(),        // on disk: not gone
+            "/hd/w/assigned".to_string(), // off disk but assigned: not gone
+        ];
+        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+        let (retired, gone, live) = dead_worktrees(
+            &all,
+            &assigned,
+            &owners,
+            &up,
+            Some("/hd/w"),
+            &recorded,
+            &on_disk,
+        );
+        assert_eq!(retired, vec!["/hd/w/a", "/else/c"]);
+        assert_eq!(gone, vec!["/hd/w/old"]);
+        assert!(live.contains(&"/hd/w/nested/x".to_string()));
+        assert!(live.contains(&"/else/h".to_string()));
+        assert!(live.contains(&"/r/main".to_string()));
+        assert!(!live.iter().any(|p| retired.contains(p) || gone.contains(p)));
     }
 }

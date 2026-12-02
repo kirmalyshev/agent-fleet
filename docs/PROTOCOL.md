@@ -840,8 +840,9 @@ the lock's recorded `pgid` group whose ancestry reaches init or a proved pid: an
 exits normally releases the lock first, so a member of its group under a still-held lock is
 an orphan by definition, with no age or device check. And a process reparented to init or a
 service manager (`systemd`, `launchd`), or whose process-group leader is dead, rooted in a
-worktree that is dead to the fleet — a linked worktree no live agent is assigned (its agent
-retired or went down) or a recorded worktree that is gone from disk — is an orphan once it
+worktree that is dead to the fleet — a linked worktree the fleet made (under its worktree
+directory or named in a spawn's record) that no live agent is assigned, its recorded agents
+all down, or a recorded worktree that is gone from disk — is an orphan once it
 used no CPU between the scan's two samples or it is two minutes old; a repository's main
 checkout, a live agent's own worktree and the fleet's own processes prove nothing this way,
 nor does a process still rooted in another live worktree. The device list is only read when a
@@ -1047,9 +1048,9 @@ agent). `retire` runs (5 min) when an agent's
 last pane is closed (`pane.closed`, `pane.exited`, `workspace.closed`; not an agent that left its
 pane, not a herdr listing gap), and on a failed spawn's new worktree before it is removed; only for
 a worktree a spawn made, and not while another agent holds it (a handoff, a reviewer). The script must itself refuse an
-occupied or dirty tree; the host does not look, except that it waits up to 5 s for processes
-rooted in the tree to leave before the script runs: a closed pane's own hooks (a statusline
-script) outlive it by a second or so. A refusal becomes a
+occupied or dirty tree; the host does not look while it runs, except that it waits up to 5 s
+for processes rooted in the tree to leave before the script runs: a closed pane's own hooks
+(a statusline script) outlive it by a second or so. A refusal becomes a
 `blocker.raised` naming the agent, and nothing is forced. Any failure undoes what the spawn
 took and answers `ok=false`; a request older than 15 min when first seen is answered `expired`.
 

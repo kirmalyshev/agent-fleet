@@ -583,6 +583,7 @@ struct Run {
 }
 
 fn alive(pgid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists.
     pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0
 }
 
@@ -605,12 +606,14 @@ fn stop(pgid: i32) {
     if !alive(pgid) {
         return;
     }
+    // SAFETY: kill only sends a signal; the negative pid is the group `ours` just verified.
     unsafe { libc::kill(-pgid, libc::SIGTERM) };
     let t = Instant::now();
     while alive(pgid) && t.elapsed() < STOP_GRACE {
         std::thread::sleep(Duration::from_millis(100));
     }
     if alive(pgid) {
+        // SAFETY: same group, rechecked alive a poll ago.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
 }

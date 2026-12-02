@@ -1031,12 +1031,13 @@ pub async fn stop(
             p.started == l.started && p.cwd.as_deref().is_some_and(|c| inside(c, dir))
         })
     };
+    // SAFETY: kill only sends a signal; every pid signalled just passed `still` — same
+    // process (pid + start time), still rooted in `dir` — so a recycled pid is never hit.
     let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
     let read = || table().ok_or_else(|| "processes unknown: no cwd readable".to_string());
     let now = read()?;
     let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
     for l in &them {
-        // SAFETY: kill only sends a signal.
         signal(l.pid, libc::SIGTERM);
     }
     let deadline = std::time::Instant::now() + grace;
@@ -1057,11 +1058,12 @@ pub async fn stop(
     let said: Vec<String> = them
         .iter()
         .map(|l| {
-            let how = if left.iter().any(|k| k.pid == l.pid) {
-                "KILL"
-            } else {
-                "TERM"
-            };
+            if left.iter().any(|k| k.pid == l.pid) {
+                return format!("{} KILL", l.pid);
+            }
+            // Same pid, same start, but no longer in `dir`: it left, no signal took it.
+            let moved = now.0.get(&l.pid).is_some_and(|p| p.started == l.started);
+            let how = if moved { "left" } else { "TERM" };
             format!("{} {how}", l.pid)
         })
         .collect();
@@ -1071,7 +1073,7 @@ pub async fn stop(
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included) and every
 /// agent program (`kill::AGENTS`). Anything under one of them is somebody else's too.
-fn fleet_pids(procs: &Procs) -> HashSet<u32> {
+pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
     procs
         .0
         .iter()
@@ -1134,12 +1136,16 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
 /// mid-`exec`, its leader gone for a breath, is not caught in the gap.
 pub const ORPHAN_MIN: chrono::Duration = STRAY_LEADER_MIN;
 
-/// Where a leftover may prove an orphan: `retired` — linked worktrees on disk no up agent is
-/// assigned — and `gone` — recorded worktrees no longer on disk. `in_deleted` carries the
-/// pids `by_worktree` already grouped under a gone root.
+/// Where a leftover may prove an orphan, and where it may not. `retired` — linked worktrees
+/// on disk no up agent is assigned — and `gone` — recorded worktrees no longer on disk — are
+/// graves; `live` is every other known worktree (a live agent's, a main checkout, one no
+/// spawn produced): a process rooted inside any of them is never proved, even when that
+/// worktree nests under a grave's path. `in_deleted` carries the pids `by_worktree` already
+/// grouped under a gone root.
 pub struct Graves<'a> {
     pub retired: &'a [String],
     pub gone: &'a [String],
+    pub live: &'a [String],
     pub in_deleted: &'a HashSet<u32>,
 }
 
@@ -1171,6 +1177,9 @@ pub fn worktree_orphans(
         let Some(cwd) = p.cwd.as_deref() else {
             continue;
         };
+        if graves.live.iter().any(|l| inside(cwd, l)) {
+            continue;
+        }
         let why = if graves.in_deleted.contains(&pid) || graves.gone.iter().any(|g| inside(cwd, g))
         {
             "worktree gone"
@@ -1976,6 +1985,8 @@ mod tests {
             (25, at(1, 25, "/wt/ret/x")),
             // a live agent's worktree is nobody's graveyard
             (26, at(1, 26, "/w/live/x")),
+            // reparented under a live tree nested inside a grave path: not proved
+            (29, at(1, 29, "/wt/ret/live/x")),
             // its group leader died: reparented without ppid 1, proved under a gone root
             (27, at(6, 99, "/wt/gone/y")),
             // `by_worktree` already grouped it under the deleted root: cwd needn't match
@@ -1996,10 +2007,12 @@ mod tests {
         let gone = vec!["/wt/gone".to_string()];
         let in_deleted: HashSet<u32> = [28].into_iter().collect();
         let exclude: HashSet<u32> = [25].into_iter().collect();
+        let live = vec!["/w/live".to_string(), "/wt/ret/live".to_string()];
         let graves = Graves {
             retired: &retired,
             gone: &gone,
             in_deleted: &in_deleted,
+            live: &live,
         };
         let found = worktree_orphans(&t, &before, &graves, &exclude, now, ORPHAN_MIN);
         assert_eq!(

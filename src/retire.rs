@@ -686,9 +686,13 @@ pub async fn finish(
         }
         let left = crate::scan::wait_free(tree, LINGER).await;
         if plan.script.is_none() && !left.is_empty() {
+            let stopped = match clean.text() {
+                t if t.is_empty() => String::new(),
+                t => format!("; {t} first"),
+            };
             return Ok((
                 Outcome::Refused(format!(
-                    "{wt} still has processes in it ({left:?}), and no `retire` hook judges them; nothing removed"
+                    "{wt} still has processes in it ({left:?}), and no `retire` hook judges them{stopped}; nothing removed"
                 )),
                 clean,
             ));
