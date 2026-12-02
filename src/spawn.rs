@@ -2910,6 +2910,33 @@ mod tests {
     }
 
     #[test]
+    fn the_ios_preset_is_on_when_any_served_checkout_turns_it_on() {
+        let write = |d: &Path, extra: &str| {
+            std::fs::create_dir_all(d.join(".agent-fleet")).unwrap();
+            std::fs::write(
+                d.join(".agent-fleet/fleet.toml"),
+                format!(
+                    "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n{extra}"
+                ),
+            )
+            .unwrap();
+        };
+        let (off, on) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(off.path(), "");
+        write(on.path(), "[checks]\nios = true\n");
+        assert!(!cfg(CFG).unwrap().checks.ios, "off by default");
+        let one = BTreeMap::from([("o/off".to_string(), off.path().to_path_buf())]);
+        assert!(!ios_on(&one, None));
+        let both = BTreeMap::from([
+            ("o/off".to_string(), off.path().to_path_buf()),
+            ("o/on".to_string(), on.path().to_path_buf()),
+        ]);
+        assert!(ios_on(&both, None));
+        assert!(!ios_on(&BTreeMap::new(), None), "no checkout, no preset");
+        assert!(cfg(&format!("{CFG}[checks]\nbogus = true\n")).is_err());
+    }
+
+    #[test]
     fn slug_from_remote_urls() {
         for url in [
             "git@github.com:acme/thing.git",

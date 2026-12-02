@@ -1856,12 +1856,26 @@ mod tests {
             ])
         };
         let mut s = seen();
+        s.ios = true;
         w.step(t(), at(0), &s);
         for m in [2, 4] {
             s.output_at = Some([(40, at(m) - Duration::seconds(5))].into());
             let v = w.step(t(), at(m), &s);
             assert_eq!(verdict(&v, 30), Some(&Verdict::Working), "xcodebuild");
             assert_eq!(verdict(&v, 40), Some(&Verdict::Working), "output grew");
+        }
+    }
+
+    #[test]
+    fn without_the_ios_preset_no_process_is_a_device_tool() {
+        let mut w = Watch::default();
+        let t = || tree(&[(30, SHELL, "xcodebuild", "xcodebuild test", 0, 20)]);
+        let s = seen();
+        assert!(!s.ios, "off by default");
+        w.step(t(), at(0), &s);
+        for m in [2, 4] {
+            let v = w.step(t(), at(m), &s);
+            assert_ne!(verdict(&v, 30), Some(&Verdict::Working), "xcodebuild");
         }
     }
 

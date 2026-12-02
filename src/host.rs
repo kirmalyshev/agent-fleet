@@ -2742,7 +2742,10 @@ mod tests {
         .unwrap();
         let checkouts = ["app", "bare", "linked", "gone"].map(|c| home.join("code").join(c));
 
-        let (trees, caches) = disk_roots(home, &wt, &checkouts, &mounts);
+        // The `ios` preset off (the default): only the generic caches are measured.
+        let (trees, caches) = disk_roots(home, &wt, &checkouts, &mounts, false);
+        assert_eq!(caches, vec![home.join(".cache")]);
+        let (trees, caches) = disk_roots(home, &wt, &checkouts, &mounts, true);
         assert_eq!(
             trees,
             vec![
@@ -2760,8 +2763,20 @@ mod tests {
                 home.join("Library/Developer/Xcode/DerivedData")
             ]
         );
-        // The declared list itself names no TCC folder.
-        for c in CACHE_ROOTS {
+        // The generic list names no iOS cache; the preset adds exactly today's five.
+        assert_eq!(
+            CACHE_ROOTS,
+            [
+                ".cache",
+                ".npm",
+                ".bun/install/cache",
+                ".cargo/registry",
+                "Library/Caches/agent-fleet"
+            ]
+        );
+        assert_eq!(IOS_CACHE_ROOTS.len(), 5);
+        // The declared lists themselves name no TCC folder.
+        for c in CACHE_ROOTS.iter().chain(&IOS_CACHE_ROOTS) {
             assert!(
                 [
                     "Desktop",
@@ -2785,14 +2800,14 @@ mod tests {
         }
         // A worktrees dir on a mount home is not on is not scanned at all.
         let off: HashSet<PathBuf> = [wt.clone()].into();
-        assert!(disk_roots(home, &wt, &[], &off).0.is_empty());
+        assert!(disk_roots(home, &wt, &[], &off, true).0.is_empty());
         // A mount that holds home itself (the root fs, a data volume) is not foreign.
         let up: HashSet<PathBuf> = [home.parent().unwrap().to_path_buf()].into();
-        assert_eq!(disk_roots(home, &wt, &[], &up).0.len(), 3);
+        assert_eq!(disk_roots(home, &wt, &[], &up, true).0.len(), 3);
         // No home at all: nothing.
         let gone = home.join("gone");
         assert_eq!(
-            disk_roots(&gone, &gone.join("wt"), &[], &HashSet::new()),
+            disk_roots(&gone, &gone.join("wt"), &[], &HashSet::new(), true),
             (vec![], vec![])
         );
         // dust never crosses into a mount nested deeper in a root, and takes no path filter.
