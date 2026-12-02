@@ -682,10 +682,11 @@ mod tests {
         );
         // The leftover must be reparented — anything still parented to the test is under an
         // agent's own tree and correctly guarded — so a launching shell spawns it and dies.
+        // `POSIX::setsid` rather than setsid(8): the binary does not exist on macOS.
         std::fs::write(
             &inner,
             format!(
-                "#!/bin/sh\necho $$ > {}\nsleep 60 & echo $! > {}\nsetsid sh -c 'exec sleep 60' & echo $! > {}\nexec sleep 60\n",
+                "#!/bin/sh\necho $$ > {}\nsleep 60 & echo $! > {}\nperl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\",\"60\"' & echo $! > {}\nexec sleep 60\n",
                 im.display(),
                 g1.display(),
                 g2.display()

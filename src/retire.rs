@@ -1532,11 +1532,13 @@ mod tests {
     async fn a_retire_stops_the_agents_own_leftover_process_and_reports_it() {
         let f = fx();
         // The leftover a timed-out tool call used to leave: a process rooted in the tree,
-        // reparented to init — nobody's agent, nobody's pane, not the caller's tree.
+        // reparented to init — nobody's agent, nobody's pane, not the caller's tree. The
+        // subshell's own stdio must close too: bash does not exec `a && b &`'s last command,
+        // so an unwrapped job would hold this stdout open for the whole sleep.
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "cd {} && sleep 60 >/dev/null 2>&1 & echo $!",
+                "(cd {} && exec sleep 60) </dev/null >/dev/null 2>&1 & echo $!",
                 f.wt.display()
             ))
             .output()
