@@ -304,7 +304,7 @@ const TCC_PROTECTED: [&str; 7] = [
 /// folders and symlinks (dust follows a link handed to it as a root). The names are listed
 /// here — reading a name in `home` needs no grant — so a protected folder's path never
 /// reaches dust at all.
-fn home_children(home: &Path) -> Vec<PathBuf> {
+fn home_children(home: &Path, mounts: &HashSet<PathBuf>) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(home) else {
         return Vec::new();
     };
@@ -315,6 +315,7 @@ fn home_children(home: &Path) -> Vec<PathBuf> {
                 && !TCC_PROTECTED
                     .iter()
                     .any(|d| e.file_name() == std::ffi::OsStr::new(d))
+                && !foreign(&e.path(), home, mounts)
         })
         .map(|e| e.path())
         .collect();
@@ -322,12 +323,92 @@ fn home_children(home: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// `p` sits on a mount that `home` is not on: a network volume such as ~/OrbStack's NFS, or
+/// any other disk. Decided from the mount table alone — a `stat` of the mount would itself be
+/// the access macOS asks the user about (#240).
+fn foreign(p: &Path, home: &Path, mounts: &HashSet<PathBuf>) -> bool {
+    mounts
+        .iter()
+        .any(|m| p.starts_with(m) && !home.starts_with(m))
+}
+
+/// Every mount point on this machine. Read from the table the kernel keeps
+/// (`getmntinfo(MNT_NOWAIT)` asks no filesystem anything); empty if it cannot be read.
+fn mount_points() -> HashSet<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf: *mut libc::statfs = std::ptr::null_mut();
+        // SAFETY: on success `buf` points at `n` statfs records in libc's own buffer, valid
+        // until the next getmntinfo call; they are copied out before this returns.
+        let n = unsafe { libc::getmntinfo(&mut buf, libc::MNT_NOWAIT) };
+        if n <= 0 || buf.is_null() {
+            return HashSet::new();
+        }
+        let all = unsafe { std::slice::from_raw_parts(buf, n as usize) };
+        all.iter()
+            .map(|m| {
+                // SAFETY: f_mntonname is a NUL-terminated C string the kernel filled.
+                let c = unsafe { std::ffi::CStr::from_ptr(m.f_mntonname.as_ptr()) };
+                PathBuf::from(std::ffi::OsStr::from_bytes(c.to_bytes()))
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_to_string("/proc/self/mounts")
+            .map(|s| parse_mounts(&s))
+            .unwrap_or_default()
+    }
+}
+
+/// The mount points in a `/proc/self/mounts` table; `\040`-style octal escapes decoded.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn parse_mounts(table: &str) -> HashSet<PathBuf> {
+    table
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .filter(|p| *p != "/")
+        .map(|p| {
+            let b = p.as_bytes();
+            let mut out = Vec::with_capacity(b.len());
+            let mut i = 0;
+            while i < b.len() {
+                let oct = b
+                    .get(i + 1..i + 4)
+                    .filter(|o| o.iter().all(|c| (b'0'..=b'7').contains(c)));
+                match oct {
+                    Some(o) if b[i] == b'\\' => {
+                        out.push(
+                            o.iter()
+                                .fold(0u8, |a, c| a.wrapping_mul(8).wrapping_add(c - b'0')),
+                        );
+                        i += 4;
+                    }
+                    _ => {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+            }
+            PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+        })
+        .collect()
+}
+
 /// The roots one scan descends into and the depth below them. On macOS the `home` scan
 /// passes the children `home_children` chose (depth 0 reports each root itself); anything
-/// else scans the root's own children.
-fn dust_plan(root: &Path, home: &Path, macos: bool) -> (Vec<PathBuf>, usize) {
-    if macos && root == home {
-        (home_children(home), 0)
+/// else scans the root's own children. A root on a mount home is not on is never scanned.
+fn dust_plan(
+    root: &Path,
+    home: &Path,
+    macos: bool,
+    mounts: &HashSet<PathBuf>,
+) -> (Vec<PathBuf>, usize) {
+    if foreign(root, home, mounts) {
+        (Vec::new(), 1)
+    } else if macos && root == home {
+        (home_children(home, mounts), 0)
     } else if root.is_dir() {
         (vec![root.to_path_buf()], 1)
     } else {
@@ -339,7 +420,8 @@ fn dust_plan(root: &Path, home: &Path, macos: bool) -> (Vec<PathBuf>, usize) {
 /// `lines` entries. No path ever appears in a filter — on macOS only pre-cleared roots do.
 /// Roots go as `OsString`s: a non-UTF-8 name survives to dust unmangled.
 fn dust_args(roots: &[PathBuf], depth: usize, lines: usize) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = ["-j", "-o", "b", "-P", "-d"]
+    // `-x`: a mount nested deeper inside a root is never descended (#240).
+    let mut args: Vec<std::ffi::OsString> = ["-j", "-x", "-o", "b", "-P", "-d"]
         .map(std::ffi::OsString::from)
         .into();
     args.push(depth.to_string().into());
@@ -350,7 +432,7 @@ fn dust_args(roots: &[PathBuf], depth: usize, lines: usize) -> Vec<std::ffi::OsS
 }
 
 async fn dust_scan(root: &Path, home: &Path, label: &str, lines: usize) -> Vec<DiskEntry> {
-    let (roots, depth) = dust_plan(root, home, cfg!(target_os = "macos"));
+    let (roots, depth) = dust_plan(root, home, cfg!(target_os = "macos"), &mount_points());
     if roots.is_empty() {
         return Vec::new();
     }
@@ -2516,7 +2598,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(home.join("Music"), home.join("tunes")).unwrap();
 
-        let (roots, depth) = dust_plan(home, home, true);
+        let (roots, depth) = dust_plan(home, home, true, &HashSet::new());
         assert_eq!(
             depth, 0,
             "chosen children are scanned as roots, not re-descended"
@@ -2544,16 +2626,71 @@ mod tests {
         assert!(!roots.contains(&home.join("tunes")));
 
         // Not macOS, or not the home root: the root itself, one level down.
-        assert_eq!(dust_plan(home, home, false), (vec![home.to_path_buf()], 1));
+        assert_eq!(
+            dust_plan(home, home, false, &HashSet::new()),
+            (vec![home.to_path_buf()], 1)
+        );
         let w = home.join("code");
-        assert_eq!(dust_plan(&w, home, true), (vec![w], 1));
-        assert!(dust_plan(&home.join("gone"), home, false).0.is_empty());
+        assert_eq!(dust_plan(&w, home, true, &HashSet::new()), (vec![w], 1));
+        assert!(
+            dust_plan(&home.join("gone"), home, false, &HashSet::new())
+                .0
+                .is_empty()
+        );
 
         // A home holding only protected folders leaves nothing to scan.
         let bare = tempfile::tempdir().unwrap();
         std::fs::create_dir(bare.path().join("Music")).unwrap();
         std::fs::create_dir(bare.path().join("Library")).unwrap();
-        assert!(dust_plan(bare.path(), bare.path(), true).0.is_empty());
+        assert!(
+            dust_plan(bare.path(), bare.path(), true, &HashSet::new())
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn dust_never_reaches_a_mount_home_is_not_on() {
+        // #240: ~/OrbStack is an NFS mount; handing it to dust made macOS ask for network
+        // volume access every 30 min. The mount is known from the mount table alone.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        for d in ["OrbStack", "code"] {
+            std::fs::create_dir(home.join(d)).unwrap();
+        }
+        let ext = PathBuf::from("/Volumes/net");
+        let mounts: HashSet<PathBuf> = [home.join("OrbStack"), ext.clone()].into();
+
+        let (roots, _) = dust_plan(home, home, true, &mounts);
+        assert!(roots.contains(&home.join("code")), "{roots:?}");
+        assert!(!roots.contains(&home.join("OrbStack")), "{roots:?}");
+        // A root on another mount is never scanned at all; one on home's own is.
+        assert!(
+            dust_plan(&ext.join("cache"), home, false, &mounts)
+                .0
+                .is_empty()
+        );
+        let w = home.join("code");
+        assert_eq!(dust_plan(&w, home, true, &mounts), (vec![w], 1));
+        // A mount that holds home itself (the root fs, a data volume) is not foreign.
+        let up: HashSet<PathBuf> = [home.parent().unwrap().to_path_buf()].into();
+        assert!(
+            dust_plan(home, home, true, &up)
+                .0
+                .contains(&home.join("code"))
+        );
+        // And dust never crosses into a mount nested deeper in a root.
+        assert!(dust_args(&roots, 0, 12).contains(&"-x".into()));
+
+        assert_eq!(
+            parse_mounts(
+                "auto_home /System/Volumes/Data/home autofs rw 0 0\nOrbStack:/OrbStack /home/k/Orb\\040Stack nfs rw 0 0\n/dev/sda1 / ext4 rw 0 0\n"
+            ),
+            HashSet::from([
+                PathBuf::from("/System/Volumes/Data/home"),
+                PathBuf::from("/home/k/Orb Stack")
+            ])
+        );
     }
 
     #[test]
