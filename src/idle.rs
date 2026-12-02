@@ -151,6 +151,17 @@ pub fn due(
         }
         let name = short(id);
         let held = held(s, id);
+        // An IDLE nobody can act on is not sent: a lead whose report is working waits on it
+        // (#239), and a pane the fleet neither spawned nor gave a role is a person's own session
+        // (#229; UNMANAGED above names it once). A declared wait still rings HELD.
+        let leads_working = s.reports(id).into_iter().any(|r| {
+            s.agents
+                .get(r.as_str())
+                .is_some_and(|b| b.state == AgentState::Working)
+        });
+        if held.is_none() && (leads_working || (sp.is_none() && level.is_none())) {
+            continue;
+        }
         // A domain-lead idles on purpose: asked once since it came up, and never "retire?".
         if is_lead && held.is_none() && s.lead_idled.contains(id) {
             continue;
@@ -647,6 +658,103 @@ mod tests {
         // its report is down (the role stays): the lead may go
         s.agents.remove("agent:h/s/b");
         assert!(is_retire(&acts(&s, 30, retiring())));
+    }
+
+    #[test]
+    fn a_lead_whose_report_works_is_not_rung_idle_but_still_rung_held() {
+        // #239: o-creator2 idles on purpose while dv-3876b works for it.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        let mut b = s.agents["agent:h/s/a"].clone();
+        b.state = AgentState::Working;
+        s.agents.insert("agent:h/s/b".into(), b);
+        let mut role = s.roles["agent:h/s/a"].clone();
+        role.lead = Some("agent:h/s/a".into());
+        s.roles.insert("agent:h/s/b".into(), role);
+        assert!(acts(&s, 90, Config::default()).is_empty());
+        // a declared wait is still news: HELD, not IDLE
+        s.tasks.insert(
+            "t1".into(),
+            crate::state::Task {
+                project: "p".into(),
+                title: "T".into(),
+                url: None,
+                state: crate::event::TaskState::Working,
+                since: t0(),
+                owner: Some("agent:h/s/a".into()),
+                lead: None,
+                blocked_by: Default::default(),
+                handoffs: vec![],
+            },
+        );
+        s.blockers.insert(
+            "b1".into(),
+            crate::state::Blocker {
+                task: Some("t1".into()),
+                what: "book review".into(),
+                owner: None,
+                unblocks_when: None,
+                pid: None,
+                started: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        let got = acts(&s, 90, Config::default());
+        let [(_, Act::Ring { kind, .. })] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(*kind, "HELD");
+        s.blockers.clear();
+        // its report stops working: the lead is idle like anyone
+        s.agents.get_mut("agent:h/s/b").unwrap().state = AgentState::Idle;
+        let got = acts(&s, 90, Config::default());
+        let [(_, Act::Ring { kind, .. })] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(*kind, "IDLE");
+    }
+
+    #[test]
+    fn a_pane_with_no_spawn_record_and_no_role_is_called_unmanaged_once_and_never_idle() {
+        // #229: a person's own Claude session in herdr is not a fleet agent.
+        let mut s = state();
+        s.first_cwd.insert("agent:h/s/a".into(), "/home/me".into());
+        s.roles.clear();
+        s.roles.insert(
+            "agent:h/s/lead".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        let got = acts(&s, 90, Config::default());
+        let [(_, Act::Ring { kind, .. })] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(*kind, "UNMANAGED");
+        s.idle_rung
+            .insert(format!("agent:h/s/a{UNMANAGED_KEY}"), t0());
+        assert!(acts(&s, 90, Config::default()).is_empty());
+        // hand-started but given a role: it joined the fleet, and is rung IDLE
+        s.roles.insert(
+            "agent:h/s/a".into(),
+            crate::state::Role {
+                level: crate::event::Level::Implementer,
+                lead: Some("agent:h/s/lead".into()),
+                domain: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        let got = acts(&s, 90, Config::default());
+        let [(_, Act::Ring { kind, .. })] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert_eq!(*kind, "IDLE");
     }
 
     #[test]
