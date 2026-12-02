@@ -332,13 +332,16 @@ enum Cmd {
     /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
     /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: from another host it asks the agent's host (through the hub) to run it there.
-    /// `--worktree <path>` instead retires a tree the fleet never spawned (a pane started by hand has no record), on this host.
+    /// `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's
+    /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
+    /// has no agent for must be closed by hand first.
     Retire {
         /// The agent: a name or full id with a spawn record.
         #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
         agent: Option<String>,
-        /// A worktree to retire by path instead — the agent the fleet never spawned (a pane
-        /// started by hand) leaves no record an agent name could follow.
+        /// A worktree to retire by path instead — an agent name needs a record to follow.
+        /// The tree still has to prove the fleet made it: a spawn's record, or the marker a
+        /// spawn left in its git admin dir.
         #[arg(long)]
         worktree: Option<String>,
         /// What to do with real uncommitted changes: delete, keep, or stash.

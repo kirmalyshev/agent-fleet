@@ -974,10 +974,10 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
     {
         bail!("{} is no worktree of {}", h.wt, repo.display());
     }
+    let wt = crate::scan::real(h.wt);
     // Nobody up may claim it: not an agent's assigned worktree (its first cwd may sit inside
     // the tree), and no agent's usage puts it inside either — a live agent's tree is refused,
     // whoever made it.
-    let wt = crate::scan::real(h.wt);
     if let Some((who, _)) = h
         .state
         .assigned_worktrees(h.host)
@@ -1025,6 +1025,19 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
             "a spawn in flight ({}) already claims {wt}; nothing removed",
             s.request.agent
         );
+    }
+    // Only a tree the fleet made is retired by path — a spawn's record names it, or the
+    // marker a spawn left in its git admin dir is there (the proof `dead_worktrees` trusts).
+    // On a worktree nobody spawned — the user's own — a retire would still stop his
+    // reparented dev servers: refuse before any check that could clear the way.
+    let spawned = h.state.spawns.values().any(|s| {
+        s.result
+            .as_ref()
+            .and_then(|r| r.worktree.as_deref())
+            .is_some_and(|w| crate::scan::real(w) == wt)
+    });
+    if !spawned && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy())) {
+        bail!("{wt} is no worktree the fleet made: no spawn record or marker names it");
     }
     // A worktree of a plain repo (no fleet.toml anywhere) retires with the defaults:
     // `git worktree remove`, base origin/main, patches in the instance's data dir. A fleet.toml
@@ -1397,6 +1410,11 @@ mod tests {
             std::fs::write(self.wt.join("a.txt"), "edited, nowhere else\n").unwrap();
             std::fs::write(self.wt.join("new.txt"), "untracked\n").unwrap();
         }
+        /// The marker a spawn would have left — the tree's "the fleet made me" proof.
+        fn mark(&self, agent: &str) {
+            let gd = crate::scan::worktree_gitdir(self.wt()).unwrap();
+            std::fs::write(gd.join(crate::scan::SPAWN_MARK), agent).unwrap();
+        }
     }
 
     #[test]
@@ -1542,6 +1560,7 @@ mod tests {
     #[tokio::test]
     async fn a_retire_by_worktree_path_removes_a_tree_no_spawn_record_knows() {
         let f = fx();
+        f.mark("agent:h/s/t-1");
         let s = crate::state::State::default();
         let done = run_path(&PathArgs {
             state: &s,
@@ -1558,8 +1577,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retire_by_worktree_path_refuses_a_tree_the_fleet_never_made() {
+        let f = fx();
+        let mut s = crate::state::State::default();
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(!done.ok, "{}", done.text);
+        assert!(
+            done.text.contains("no worktree the fleet made"),
+            "{}",
+            done.text
+        );
+        assert!(f.wt.exists(), "a refused retire removes nothing");
+        // A spawn's record proves the same without the marker — a failed spawn's here, whose
+        // tree the claim check above rightly holds nothing for.
+        let (agent, error) = ("agent:h/s/t-1".to_string(), Some("boom".to_string()));
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn {
+                request: crate::event::SpawnRequested {
+                    name: "t-1".into(),
+                    agent: agent.clone(),
+                    host: "h".into(),
+                    session: "s".into(),
+                    repo: "o/r".into(),
+                    issue: None,
+                    branch: "feat".into(),
+                    profile: "p".into(),
+                    brief: String::new(),
+                    level: None,
+                    lead: None,
+                    worktree: None,
+                    in_place: false,
+                    replaces: None,
+                    why: String::new(),
+                },
+                by: "x".into(),
+                project: "p".into(),
+                result: Some(crate::event::SpawnResult {
+                    agent,
+                    ok: false,
+                    pane: None,
+                    worktree: Some(f.wt().to_string()),
+                    error,
+                }),
+                since: chrono::Utc::now(),
+                answered: None,
+            },
+        );
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(done.ok, "{}", done.text);
+        assert!(!f.wt.exists());
+    }
+
+    #[tokio::test]
     async fn a_retire_by_worktree_path_refuses_a_main_checkout_and_a_dirty_tree() {
         let f = fx();
+        f.mark("agent:h/s/t-1");
         let s = crate::state::State::default();
         let done = run_path(&PathArgs {
             state: &s,

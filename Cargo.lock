@@ -20,6 +20,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "signal-hook-registry",
  "tempfile",
  "tokio",
  "tokio-stream",

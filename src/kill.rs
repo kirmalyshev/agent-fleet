@@ -41,7 +41,8 @@ pub fn table() -> Result<Table> {
 /// process group (`process_group(0)`), and whatever stdio `.output()` would set. The detached
 /// group cuts the child off from signals sent to ours — a Ctrl-C would leave it running,
 /// still holding whatever it inherited (a retire hook's lock fd) — so while the child lives a
-/// watcher forwards a fatal signal to its group and dies with the signal's own code.
+/// forwarder answers a fatal signal by killing the group and re-raising, and is gone the
+/// moment the child is (a signal landing after that finds the default disposition, as before).
 pub async fn limited(
     mut cmd: tokio::process::Command,
     limit: std::time::Duration,
@@ -52,7 +53,7 @@ pub async fn limited(
     cmd.process_group(0).kill_on_drop(true);
     let child = cmd.spawn().context("spawn")?;
     let pid = child.id();
-    let _forward = pid.map(|p| AbortOnDrop(group_dies_with_us(p)));
+    let _forward = pid.map(ForwardOnSignal::new);
     match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(out) => Ok(out.context("wait")?),
         Err(_) => {
@@ -69,39 +70,41 @@ pub async fn limited(
     }
 }
 
-/// Aborts the signal watcher when `limited` ends — or when its future is dropped, so a
-/// cancelled wait cannot leave a listener that would killpg a long-reused group id later.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// On SIGINT, SIGTERM or SIGHUP, kills `pgid`'s whole group and dies by the signal itself —
+/// what the default disposition does, plus the detached group no signal would have reached.
+/// `signal-hook-registry` registrations, not `tokio::signal` streams: a tokio `Signal` leaves
+/// its handler installed after it drops, and the host would stay deaf to SIGTERM after the
+/// first `limited` call. Dropped with the child wait — including when `limited`'s own future
+/// is dropped mid-wait — and `unregister` hands the previous disposition back.
+struct ForwardOnSignal(Vec<signal_hook_registry::SigId>);
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+impl ForwardOnSignal {
+    fn new(pgid: u32) -> Self {
+        let mut ids = Vec::new();
+        for &sig in &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let action = move || unsafe {
+                libc::kill(-(pgid as i32), libc::SIGKILL);
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            };
+            // SAFETY: the action is async-signal-safe — it signals the child's own process
+            // group, puts the default disposition back and re-raises so the process still
+            // dies by the signal, not by a swallow.
+            match unsafe { signal_hook_registry::register(sig, action) } {
+                Ok(id) => ids.push(id),
+                Err(_) => break,
+            }
+        }
+        Self(ids)
     }
 }
 
-/// A task that, on SIGINT, SIGTERM or SIGHUP, kills `pgid`'s whole group and exits with the
-/// signal's conventional code — what the default disposition would have done, plus the
-/// detached group no signal would have reached. Aborted by the caller when the child is done;
-/// a signal landing after that finds no listener and kills us alone, as before.
-fn group_dies_with_us(pgid: u32) -> tokio::task::JoinHandle<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    tokio::spawn(async move {
-        let (Ok(mut int), Ok(mut trm), Ok(mut hup)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return;
-        };
-        let sig = tokio::select! {
-            _ = int.recv() => 2,
-            _ = trm.recv() => 15,
-            _ = hup.recv() => 1,
-        };
-        // SAFETY: kill only sends a signal; the negative pid is the child's own group.
-        unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
-        std::process::exit(128 + sig);
-    })
+impl Drop for ForwardOnSignal {
+    fn drop(&mut self) {
+        for id in self.0.drain(..) {
+            signal_hook_registry::unregister(id);
+        }
+    }
 }
 
 pub fn parse_ps(s: &str) -> Table {
@@ -1604,6 +1607,31 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         panic!("the backgrounded grandchild outlived its process group");
+    }
+
+    #[tokio::test]
+    async fn a_limited_call_leaves_the_signal_dispositions_it_found() {
+        // The forwarder unregisters: a host that ran `limited` still dies by SIGTERM.
+        let disposition = |sig: i32| unsafe {
+            let mut old = std::mem::zeroed::<libc::sigaction>();
+            libc::sigaction(sig, std::ptr::null(), &mut old);
+            old.sa_sigaction
+        };
+        let sigs = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+        let before: Vec<_> = sigs.iter().map(|&s| disposition(s)).collect();
+        limited(
+            tokio::process::Command::new("true"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        for (sig, was) in sigs.iter().zip(&before) {
+            assert_eq!(
+                disposition(*sig),
+                *was,
+                "signal {sig} kept a swallowing disposition"
+            );
+        }
     }
 
     #[tokio::test]

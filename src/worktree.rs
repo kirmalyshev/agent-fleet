@@ -670,6 +670,66 @@ mod tests {
         assert!(line.contains(&format!("{pid} TERM")), "{line}");
     }
 
+    #[tokio::test]
+    async fn a_sweep_takes_a_leftovers_group_but_never_a_child_in_its_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let (im, g1, g2, inner) = (
+            dir.path().join("im"),
+            dir.path().join("g1"),
+            dir.path().join("g2"),
+            dir.path().join("inner.sh"),
+        );
+        // The leftover must be reparented — anything still parented to the test is under an
+        // agent's own tree and correctly guarded — so a launching shell spawns it and dies.
+        std::fs::write(
+            &inner,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nsleep 60 & echo $! > {}\nsetsid sh -c 'exec sleep 60' & echo $! > {}\nexec sleep 60\n",
+                im.display(),
+                g1.display(),
+                g2.display()
+            ),
+        )
+        .unwrap();
+        std::process::Command::new("sh")
+            .args(["-c", &format!("sh {} &", inner.display())])
+            .current_dir(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let mark = |f: &std::path::Path| {
+            for _ in 0..100 {
+                if let Ok(s) = std::fs::read_to_string(f) {
+                    return s.trim().parse::<u32>().unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("the child never wrote its pid");
+        };
+        let (leftover, group_child, own_session) = (mark(&im), mark(&g1), mark(&g2));
+        let procs = crate::scan::table().expect("cwds readable");
+        let started = procs.0.get(&leftover).and_then(|p| p.started);
+        let them = vec![crate::scan::Leftover {
+            pid: leftover,
+            started,
+            command: "sleep".into(),
+        }];
+        let line = crate::scan::stop(&them, &path, crate::scan::GRACE)
+            .await
+            .unwrap();
+        assert!(line.contains(&group_child.to_string()), "{line}");
+        assert!(!line.contains(&own_session.to_string()), "{line}");
+        assert!(
+            crate::scan::alive(own_session),
+            "a descendant that made its own session is a tree of its own"
+        );
+        // cleanup: kill the surviving session's whole group (its leader is the pid itself).
+        // SAFETY: killpg only sends a signal, to the session the child made for itself.
+        unsafe { libc::killpg(own_session as i32, libc::SIGKILL) };
+    }
+
     fn state_with(path: &str, cwd: &str) -> State {
         let now = Utc::now();
         let mut s = State::default();

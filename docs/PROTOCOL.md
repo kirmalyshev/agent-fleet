@@ -600,8 +600,10 @@ uncommitted work and rings the lead. A tell from its lead after that `DONE` (new
 lead is still rung `IDLE` and can retire it by hand). A domain-lead is never auto-retired, nor is an agent while any agent that reports to it is up (#201; a lead's own old task ending does not finish it). A domain-lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record (started by hand)
 gets one `UNMANAGED` ring and is listed by `doctor` as `unmanaged`; it is never auto-retired —
 `agent-fleet retire --worktree <path>` removes its tree by hand, under the same locks, refusals
-and leftover stops a recorded retire runs (a main checkout, a live agent's tree and one a
-spawn in flight claims still refuse).
+and leftover stops a recorded retire runs — a main checkout, a live agent's tree and one a
+spawn in flight claims still refuse, and so does any tree the fleet cannot prove it made (no
+spawn record names it and the spawn's marker is not in its git admin dir); a pane the hub has
+no agent for must be closed by hand first.
 An agent whose claude footer reads `N shell(s) still running` is waiting on its own background job: the host
 neither rings it `IDLE`/`HELD` nor retires it while the footer shows, for at most 8 h of idling (a shell that never
 ends does not mute it forever); an unreadable screen changes nothing.
@@ -917,10 +919,13 @@ the tree goes, a retire waits for the closed pane's processes to leave it, then 
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says so in its result
 (`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Only a proved
 leftover is stopped: one reparented to init or a service manager, or under a dead group
-leader, and everything still parented into one; a process that is
-an agent program, under the multiplexer, under a live parent the fleet cannot name (an ssh
-shell, an editor, a tmux session), in another agent's tree or the caller's own is never
-stopped, and with no `retire` hook to judge it a tree still held by one is refused as before.
+leader, plus a descendant still inside one's own process group; a process that is
+an agent program, under the multiplexer, a session multiplexer's server (a `tmux` or `screen`
+daemon keeps the tree as its cwd but is never a leftover, and the panes it holds are never
+swept), under a live parent the fleet cannot name (an ssh shell, an editor), in another
+agent's tree or the caller's own is never stopped, and a descendant that left the leftover's
+group — a setsid'd daemon — is a tree of its own. With no `retire` hook to judge it a tree
+still held by one of these is refused as before.
 A hook or command that outlives its time limit (the `ready` and `retire` scripts, the sweep,
 a tool call the host checks) is killed with its whole process group — its grandchildren go
 with it, where a lone `kill` of the child used to orphan them. The group's own group also

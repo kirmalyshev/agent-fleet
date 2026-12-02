@@ -1079,13 +1079,14 @@ pub struct Leftover {
 /// Seconds between TERM and KILL for leftovers, as `agent-fleet kill`'s default.
 pub const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// TERM, then KILL after `grace`, each of `them` still in `dir`, plus everything the table
-/// shows still parented under one of them — a proved leftover's children are the same leak
+/// TERM, then KILL after `grace`, each of `them` still in `dir`, plus the descendants still
+/// inside one's own process group — a proved leftover's group-mates are the same leak
 /// wherever they run, so they are matched by identity (pid + start) instead of cwd, and the
-/// sweep re-runs while one stands so a post-snapshot fork is not a pardon. The fleet's own
-/// pids and anything under them are never a child of ours to kill, whatever the parentage
-/// says. The table is re-read before each signal, and a pid whose start time changed (reused)
-/// is never hit. `Err` when one survives: the worktree then stays.
+/// sweep re-runs while one stands so a post-snapshot fork is not a pardon. A descendant that
+/// made its own session or group — a mux pane, a setsid'd daemon — is a tree of its own and
+/// is never signalled, as are the fleet's own pids and anything under them. The table is
+/// re-read before each signal, and a pid whose start time changed (reused) is never hit.
+/// `Err` when one survives: the worktree then stays.
 pub async fn stop(
     them: &[Leftover],
     dir: &str,
@@ -1114,14 +1115,20 @@ pub async fn stop(
             .get(&l.pid)
             .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
     };
-    // The children a still-proved leftover has in `procs` that we have not signalled yet:
-    // TERMed and queued for the same deadline. The fleet's own pids and anything under them
-    // are never ours to kill, whatever the parentage says.
+    // The children a still-proved leftover has in `procs` that we have not signalled yet,
+    // but only inside its own process group: a descendant that left the group — a mux pane
+    // in the server's own session, a setsid'd daemon — is a tree of its own (had it still
+    // rooted in `dir` it was proved on its own; outside `dir` it is foreign). The fleet's
+    // own pids and anything under them are never ours to kill, whatever the parentage says.
     let sweep = |procs: &Procs,
                  them: &[&Leftover],
                  extra: &mut Vec<Leftover>,
                  signalled: &mut HashSet<u32>| {
         let guarded = fleet_pids(procs);
+        let groups: HashSet<u32> = them
+            .iter()
+            .filter_map(|l| procs.0.get(&l.pid).and_then(|p| p.pgid))
+            .collect();
         let mut leak: HashMap<u32, String> = them.iter().map(|l| (l.pid, String::new())).collect();
         descendants(procs, &mut leak);
         for pid in leak.keys().copied() {
@@ -1130,6 +1137,7 @@ pub async fn stop(
                 || them.iter().any(|l| l.pid == pid)
                 || p.zombie
                 || p.started.is_none()
+                || p.pgid.is_none_or(|g| !groups.contains(&g))
                 || guarded.contains(&pid)
                 || procs.under_any(pid, &guarded)
             {
@@ -1203,9 +1211,16 @@ pub async fn stop(
     Ok(format!("stopped {}", said.join(", ")))
 }
 
+/// Session multiplexers a user owns wherever they run. One launched inside the tree
+/// daemonizes — reparented, its own session — and keeps the tree as its cwd, which reads
+/// exactly like a leftover root; what `stop` would then signal is every pane the server
+/// holds, wherever those panes run. A mux is never a leftover and nothing under it is ours.
+const MUXES: &[&str] = &["tmux", "screen", "zellij", "abduco", "dtach"];
+
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
-/// process (the host, a running retire or kill — another agent's CLI included) and every
-/// agent program (`kill::AGENTS`). Anything under one of them is somebody else's too.
+/// process (the host, a running retire or kill — another agent's CLI included), every agent
+/// program (`kill::AGENTS`), and a session multiplexer's server (`MUXES`). Anything under
+/// one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
     procs
         .0
@@ -1214,6 +1229,7 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
             p.name == "herdr"
                 || p.name == "agent-fleet"
                 || crate::kill::AGENTS.contains(&p.name.as_str())
+                || MUXES.contains(&p.name.as_str())
         })
         .map(|(&pid, _)| pid)
         .collect()
@@ -2156,13 +2172,18 @@ mod tests {
             (19, at(18, "bash")),
             (20, proc(1, 0, "/w/other", false)),
             (21, at(20, "zsh")),
+            // A tmux server launched in the tree daemonizes and keeps the tree as cwd — the
+            // reparented shape of a leftover — but it is never proved, and the pane it holds
+            // in the tree is never swept either.
+            (22, at(1, "tmux")),
+            (23, at(22, "bash")),
         ]));
         let me: HashSet<u32> = [15].into_iter().collect();
         let (own, foreign) = occupants(&t, "/w/dv-9", &me);
         assert_eq!(own.iter().map(|l| l.pid).collect::<Vec<_>>(), vec![10, 11]);
         assert_eq!(
             foreign,
-            vec!["agent-fleet", "bash", "claude", "node", "zsh"]
+            vec!["agent-fleet", "bash", "claude", "node", "tmux", "zsh"]
         );
     }
 
@@ -2200,6 +2221,12 @@ mod tests {
             (24, {
                 let mut p = at(1, 24, "/wt/ret/x");
                 p.name = "claude".into();
+                p
+            }),
+            // neither is a session mux's server, whatever tree it daemonized in
+            (30, {
+                let mut p = at(1, 30, "/wt/ret/x");
+                p.name = "tmux".into();
                 p
             }),
             // the sweep's own pids are never proved
