@@ -337,12 +337,15 @@ fn dust_plan(root: &Path, home: &Path, macos: bool) -> (Vec<PathBuf>, usize) {
 
 /// The `dust` argv for one scan: a JSON byte report at `depth` below each root, capped at
 /// `lines` entries. No path ever appears in a filter — on macOS only pre-cleared roots do.
-fn dust_args(roots: &[PathBuf], depth: usize, lines: usize) -> Vec<String> {
-    let mut args: Vec<String> = ["-j", "-o", "b", "-P", "-d"].map(String::from).into();
-    args.push(depth.to_string());
+/// Roots go as `OsString`s: a non-UTF-8 name survives to dust unmangled.
+fn dust_args(roots: &[PathBuf], depth: usize, lines: usize) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["-j", "-o", "b", "-P", "-d"]
+        .map(std::ffi::OsString::from)
+        .into();
+    args.push(depth.to_string().into());
     args.push("-n".into());
-    args.push(lines.to_string());
-    args.extend(roots.iter().map(|r| r.display().to_string()));
+    args.push(lines.to_string().into());
+    args.extend(roots.iter().map(|r| r.as_os_str().to_os_string()));
     args
 }
 
@@ -2520,14 +2523,15 @@ mod tests {
         );
         let args = dust_args(&roots, depth, 12);
         assert!(
-            !args.contains(&"-X".to_string()),
+            !args.contains(&std::ffi::OsStr::new("-X").into()),
             "no path filters: {args:?}"
         );
         for a in &args {
             for d in TCC_PROTECTED {
                 assert!(
                     !Path::new(a).starts_with(home.join(d)),
-                    "{a} is or descends into {d}: {args:?}"
+                    "{} is or descends into {d}: {args:?}",
+                    Path::new(a).display()
                 );
             }
         }
