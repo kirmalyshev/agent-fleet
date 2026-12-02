@@ -1466,6 +1466,7 @@ impl Host {
     async fn scan_loop(self: Arc<Self>) {
         // agent → (cpu ms so far, when sampled); CPU % needs two samples.
         let mut prev: HashMap<String, (u64, Instant)> = HashMap::new();
+        let mut hogwatch = crate::hog::Watch::default();
         let mut quotas = Quotas::default();
         let start = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut tick = tokio::time::interval_at(start, SCAN_EVERY);
@@ -1473,7 +1474,7 @@ impl Host {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Err(err) = self.scan_once(&mut prev).await {
+                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch).await {
                         bump(&self.n.herdr_errors);
                         eprintln!("agent-fleet host: scan: {err:#}");
                     }
@@ -1568,7 +1569,11 @@ impl Host {
         }
     }
 
-    async fn scan_once(&self, prev: &mut HashMap<String, (u64, Instant)>) -> Result<()> {
+    async fn scan_once(
+        &self,
+        prev: &mut HashMap<String, (u64, Instant)>,
+        hogwatch: &mut crate::hog::Watch,
+    ) -> Result<()> {
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
         // off the runtime (a /proc walk or lsof blocks); the second needs cwds — `table` fills
@@ -1661,6 +1666,17 @@ impl Host {
             .await;
         }
         prev.retain(|a, _| sampled.contains(a));
+        // Hogs are judged by ownership, never command names: every descendant of a herdr pane
+        // shell is an agent's work; a merge/build gate is the tree of the lock holder. An
+        // `agent-fleet` process itself holds the merge gate lock, so its tree is owned too.
+        let lock_holders: Vec<u32> = self
+            .cfg
+            .locks
+            .iter()
+            .filter_map(|(_, dir)| scan::read_lock(dir).holder)
+            .map(|h| h.pid)
+            .collect();
+        let hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
         let view = self.view()?;
         let state = &view.state;
         let known = &state.worktrees;
@@ -1929,17 +1945,17 @@ impl Host {
         proved.retain(|p, _| procs.0.get(p).is_none_or(|x| !x.zombie));
         let now = chrono::Utc::now();
         let mut seen_strays = HashSet::new();
-        for (pid, why) in proved {
+        for (&pid, why) in &proved {
             let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());
             seen_strays.insert(pid);
             let key = format!("{}:{pid}", self.cfg.host);
             let known = state.orphans.get(&key);
-            if known.is_none_or(|o| o.why != why || o.cwd != cwd) {
+            if known.is_none_or(|o| o.why != why.as_str() || o.cwd != cwd) {
                 self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
                     host: self.cfg.host.clone(),
                     pid,
                     cwd,
-                    why: Some(why),
+                    why: Some(why.clone()),
                     since: Some(known.map_or(now, |o| o.since)),
                 })))
                 .await;
@@ -1953,6 +1969,84 @@ impl Host {
                     cwd: None,
                     why: None,
                     since: None,
+                })))
+                .await;
+            }
+        }
+        // Only now, with the orphan proofs in hand, judge hot groups. Three scans and fifteen
+        // minutes make a report; automatic stopping stays narrower than the report — every
+        // member must carry a proof, then the same identity-checked TERM/KILL path as a
+        // worktree sweep stops exactly those processes.
+        let hot = crate::hog::hot_groups(&procs, &before, gap, &hog_owned);
+        let qualified = hogwatch.scan(&hot, now);
+        let mut active: HashSet<u32> = HashSet::new();
+        for hog in qualified {
+            active.insert(hog.pgid);
+            let report = ProcessHog {
+                host: self.cfg.host.clone(),
+                pgid: hog.pgid,
+                pids: hog.pids.clone(),
+                cpu_pct: Some(hog.cpu_pct),
+                chain: hog.chain.clone(),
+                started: hog.started,
+                since: Some(hog.since),
+                stopped: None,
+                stopped_at: None,
+            };
+            self.publish(self.presence(Known::ProcessHog(report))).await;
+            if !crate::hog::orphan_group(&hog, &proved) {
+                continue;
+            }
+            let targets: Vec<scan::Leftover> = hog
+                .pids
+                .iter()
+                .filter_map(|pid| {
+                    procs.0.get(pid).map(|p| scan::Leftover {
+                        pid: *pid,
+                        started: p.started,
+                        command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+                    })
+                })
+                .collect();
+            if targets.len() != hog.pids.len() {
+                continue;
+            }
+            match scan::stop_identified(&targets, scan::GRACE).await {
+                Ok(how) => {
+                    self.publish(self.presence(Known::ProcessHog(ProcessHog {
+                        host: self.cfg.host.clone(),
+                        pgid: hog.pgid,
+                        pids: hog.pids.clone(),
+                        cpu_pct: Some(hog.cpu_pct),
+                        chain: hog.chain.clone(),
+                        started: hog.started,
+                        since: Some(hog.since),
+                        stopped: Some(how),
+                        stopped_at: Some(Utc::now()),
+                    })))
+                    .await;
+                }
+                Err(err) => eprintln!(
+                    "agent-fleet host: hog group {} not stopped: {err}",
+                    hog.pgid
+                ),
+            }
+        }
+        for h in state.hogs.values() {
+            if h.hog.host == self.cfg.host
+                && h.hog.stopped.is_none()
+                && !active.contains(&h.hog.pgid)
+            {
+                self.publish(self.presence(Known::ProcessHog(ProcessHog {
+                    host: self.cfg.host.clone(),
+                    pgid: h.hog.pgid,
+                    pids: Vec::new(),
+                    cpu_pct: None,
+                    chain: Vec::new(),
+                    started: h.hog.started,
+                    since: None,
+                    stopped: None,
+                    stopped_at: None,
                 })))
                 .await;
             }

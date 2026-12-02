@@ -1081,6 +1081,47 @@ pub struct Leftover {
 /// Seconds between TERM and KILL for leftovers, as `agent-fleet kill`'s default.
 pub const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Descendants of still-proved leftovers that stayed inside one of their process groups. A
+/// descendant that left the group — a mux pane in the server's own session, a setsid'd daemon —
+/// is a tree of its own. The fleet's own pids and anything under them are never signalled,
+/// whatever the parentage says.
+fn sweep_group(
+    procs: &Procs,
+    them: &[&Leftover],
+    extra: &mut Vec<Leftover>,
+    signalled: &mut HashSet<u32>,
+) {
+    let guarded = fleet_pids(procs);
+    let groups: HashSet<u32> = them
+        .iter()
+        .filter_map(|l| procs.0.get(&l.pid).and_then(|p| p.pgid))
+        .collect();
+    let mut leak: HashMap<u32, String> = them.iter().map(|l| (l.pid, String::new())).collect();
+    descendants(procs, &mut leak);
+    for pid in leak.keys().copied() {
+        let Some(p) = procs.0.get(&pid) else { continue };
+        if signalled.contains(&pid)
+            || them.iter().any(|l| l.pid == pid)
+            || p.zombie
+            || p.started.is_none()
+            || p.pgid.is_none_or(|g| !groups.contains(&g))
+            || guarded.contains(&pid)
+            || procs.under_any(pid, &guarded)
+        {
+            continue;
+        }
+        signalled.insert(pid);
+        // SAFETY: kill only sends a signal; this pid is a descendant of a proved leftover in
+        // one of their process groups, and fleet-owned processes are excluded above.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        extra.push(Leftover {
+            pid,
+            started: p.started,
+            command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+        });
+    }
+}
+
 /// TERM, then KILL after `grace`, each of `them` still in `dir`, plus the descendants still
 /// inside one's own process group — a proved leftover's group-mates are the same leak
 /// wherever they run, so they are matched by identity (pid + start) instead of cwd, and the
@@ -1117,43 +1158,6 @@ pub async fn stop(
             .get(&l.pid)
             .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
     };
-    // The children a still-proved leftover has in `procs` that we have not signalled yet,
-    // but only inside its own process group: a descendant that left the group — a mux pane
-    // in the server's own session, a setsid'd daemon — is a tree of its own (had it still
-    // rooted in `dir` it was proved on its own; outside `dir` it is foreign). The fleet's
-    // own pids and anything under them are never ours to kill, whatever the parentage says.
-    let sweep = |procs: &Procs,
-                 them: &[&Leftover],
-                 extra: &mut Vec<Leftover>,
-                 signalled: &mut HashSet<u32>| {
-        let guarded = fleet_pids(procs);
-        let groups: HashSet<u32> = them
-            .iter()
-            .filter_map(|l| procs.0.get(&l.pid).and_then(|p| p.pgid))
-            .collect();
-        let mut leak: HashMap<u32, String> = them.iter().map(|l| (l.pid, String::new())).collect();
-        descendants(procs, &mut leak);
-        for pid in leak.keys().copied() {
-            let Some(p) = procs.0.get(&pid) else { continue };
-            if signalled.contains(&pid)
-                || them.iter().any(|l| l.pid == pid)
-                || p.zombie
-                || p.started.is_none()
-                || p.pgid.is_none_or(|g| !groups.contains(&g))
-                || guarded.contains(&pid)
-                || procs.under_any(pid, &guarded)
-            {
-                continue;
-            }
-            signalled.insert(pid);
-            signal(pid, libc::SIGTERM);
-            extra.push(Leftover {
-                pid,
-                started: p.started,
-                command: p.args.clone().unwrap_or_else(|| p.name.clone()),
-            });
-        }
-    };
     let now = read().await?;
     let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
     let mut extra: Vec<Leftover> = Vec::new();
@@ -1161,7 +1165,7 @@ pub async fn stop(
     for l in &them {
         signal(l.pid, libc::SIGTERM);
     }
-    sweep(&now, &them, &mut extra, &mut signalled);
+    sweep_group(&now, &them, &mut extra, &mut signalled);
     let deadline = std::time::Instant::now() + grace;
     let mut left = them.clone();
     let mut left_x = extra.clone();
@@ -1171,7 +1175,7 @@ pub async fn stop(
         left.retain(|l| still(&now, l));
         // A leftover still standing may have forked since the last read — its young are the
         // same leak; the one-shot snapshot that missed them is not a pardon.
-        sweep(&now, &left, &mut extra, &mut signalled);
+        sweep_group(&now, &left, &mut extra, &mut signalled);
         left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
     }
     for l in &left {
@@ -1203,6 +1207,99 @@ pub async fn stop(
         })
         .chain(extra.iter().map(|l| {
             let how = if left_x.iter().any(|k| k.pid == l.pid) {
+                "KILL"
+            } else {
+                "TERM"
+            };
+            format!("{} {how}", l.pid)
+        }))
+        .collect();
+    Ok(format!("stopped {}", said.join(", ")))
+}
+
+/// Stop processes selected by a proof outside this function, identity-checked by pid and start
+/// time before every signal, plus the descendants still inside one's own process group. No
+/// start time or a zombie means no signal; one fleet-owned target means nothing is signalled.
+pub async fn stop_identified(
+    them: &[Leftover],
+    grace: std::time::Duration,
+) -> Result<String, String> {
+    if them.is_empty() {
+        return Err("no processes named".into());
+    }
+    let read = || async {
+        tokio::task::spawn_blocking(Procs::read)
+            .await
+            .map_err(|e| format!("process table: {e}"))
+    };
+    // Identity is pid + start time; a zombie has already exited and no start time proves nothing.
+    let same = |procs: &Procs, l: &Leftover| {
+        procs
+            .0
+            .get(&l.pid)
+            .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
+    };
+    let now = read().await?;
+    let guarded = fleet_pids(&now);
+    for l in them {
+        if now.0.contains_key(&l.pid)
+            && (guarded.contains(&l.pid) || now.under_any(l.pid, &guarded))
+        {
+            return Err(format!("pid {} is fleet-owned; stopped nothing", l.pid));
+        }
+    }
+    let targets: Vec<Leftover> = them.iter().filter(|l| same(&now, l)).cloned().collect();
+    if targets.is_empty() {
+        return Err("no proved process remains".into());
+    }
+    // SAFETY: kill only sends a signal; every target signalled below has just been matched by
+    // pid and start time, so a pid reused after the proof is never hit.
+    let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
+    for l in &targets {
+        signal(l.pid, libc::SIGTERM);
+    }
+    let mut extra: Vec<Leftover> = Vec::new();
+    let mut signalled: HashSet<u32> = HashSet::new();
+    let target_refs: Vec<&Leftover> = targets.iter().collect();
+    sweep_group(&now, &target_refs, &mut extra, &mut signalled);
+    let deadline = std::time::Instant::now() + grace;
+    let mut left = targets.clone();
+    let mut left_x = extra.clone();
+    while !(left.is_empty() && left_x.is_empty()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = read().await?;
+        left.retain(|l| same(&now, l));
+        // A target still standing may have forked since the last read — its young are the same
+        // leak; the one-shot snapshot that missed them is not a pardon.
+        let left_refs: Vec<&Leftover> = left.iter().collect();
+        sweep_group(&now, &left_refs, &mut extra, &mut signalled);
+        left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
+    }
+    if !left.is_empty() || !left_x.is_empty() {
+        let now = read().await?;
+        for l in left.iter().chain(&left_x) {
+            if same(&now, l) {
+                signal(l.pid, libc::SIGKILL);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let now = read().await?;
+        if let Some(l) = left.iter().chain(&left_x).find(|l| same(&now, l)) {
+            return Err(format!("pid {} survived KILL", l.pid));
+        }
+    }
+    let said: Vec<String> = targets
+        .iter()
+        .map(|l| {
+            let how = if left.iter().any(|x| x.pid == l.pid) {
+                "KILL"
+            } else {
+                "TERM"
+            };
+            format!("{} {how}", l.pid)
+        })
+        .chain(extra.iter().map(|l| {
+            let how = if left_x.iter().any(|x| x.pid == l.pid) {
                 "KILL"
             } else {
                 "TERM"
@@ -2385,6 +2482,75 @@ mod tests {
         assert!(
             !fleet_marked(&w, None),
             "without the repo there is nothing to guess from"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_identified_terms_the_process_it_proved() {
+        // Double-forked, as a real leaked process is: the test itself is inside the fleet's
+        // tree, and a direct child must never pass the fleet-owned guard.
+        let out = std::process::Command::new("sh")
+            .args(["-c", "nohup sleep 30 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let procs = Procs::read();
+        let started = procs.0.get(&pid).and_then(|p| p.started);
+        let got = stop_identified(
+            &[Leftover {
+                pid,
+                started,
+                command: "sleep 30".into(),
+            }],
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(got.contains(&format!("{pid} TERM")), "{got}");
+        assert!(!alive(pid), "sleep was stopped before its thirty seconds");
+    }
+
+    #[tokio::test]
+    async fn stop_identified_sweeps_a_child_inside_the_proved_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_file = dir.path().join("child");
+        let script = format!(
+            "nohup sh -c 'sleep 30 & echo $! > {}; exec sleep 30' >/dev/null 2>&1 & echo $!",
+            child_file.display()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let mut child = 0;
+        for _ in 0..20 {
+            if let Ok(n) = std::fs::read_to_string(&child_file) {
+                child = n.trim().parse().unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_ne!(child, 0, "the group member announced itself");
+        let procs = Procs::read();
+        let started = procs.0.get(&pid).and_then(|p| p.started);
+        stop_identified(
+            &[Leftover {
+                pid,
+                started,
+                command: "sh".into(),
+            }],
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(!alive(pid));
+        assert!(
+            !alive(child),
+            "a fork inside the proved process group is the same leak"
         );
     }
 

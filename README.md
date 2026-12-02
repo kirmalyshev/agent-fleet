@@ -10,8 +10,8 @@ behind. agent-fleet keeps that record for you and acts on it:
 - It shows what every agent is doing: working, idle or blocked, on which task and branch.
 - It gives each task one owner, so two agents do not take the same issue.
 - It delivers messages to agents and records that they arrived.
-- It finds stuck agents, hung or orphaned processes, and forgotten worktrees, and tells you or
-  the agent that coordinates the others.
+- It finds stuck agents, hung, orphaned or runaway processes, and forgotten worktrees, and
+  tells you or the agent that coordinates the others.
 
 It is for a developer who runs a fleet of coding agents on their own GitHub repositories. One
 Rust binary, no runtime. Linux and macOS.
@@ -36,7 +36,7 @@ Start more, then see the fleet:
 agent-fleet ps                         # every agent: working, idle or blocked, and for how long
 agent-fleet tui                        # one screen: agents, worktrees, tasks, findings, questions
 agent-fleet doctor                     # what needs a look: stuck or hung agents, duplicate work,
-                                       # forgotten worktrees, unpushed commits
+                                       # runaway process groups, forgotten worktrees, unpushed commits
 ```
 
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
@@ -49,7 +49,9 @@ prompt (a "doorbell"), for example:
 ```
 
 A hung or orphaned process gets the same kind of message (`HUNG`, `ORPHAN`), with the
-`agent-fleet kill` command that stops it safely. You answer agents, send them work and finish
+`agent-fleet kill` command that stops it safely. A process group that stays over 50% CPU for
+15 minutes while no agent or gate owns it is a `hog` finding with its parent chain; the host
+stops it itself only when every member is a proved orphan. You answer agents, send them work and finish
 tasks from the CLI, the TUI or the browser board (`agent-fleet ui`):
 
 ```sh
@@ -622,7 +624,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), or `read` |
 | `stats` | Scorecard per routing profile (or agent program): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load |
 | `proc` | What the log says of a process on this host: `hung`, `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
-| `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits |
+| `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
 | `state` | The folded state |
 | `ui` | The board in the browser (live, every status), or with --text here |

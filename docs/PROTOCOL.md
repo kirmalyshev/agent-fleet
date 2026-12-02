@@ -108,6 +108,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.done` | repo, pr, sha, commit? — a PR `merge` merged; a record, the state keeps nothing | | agent, host |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since? — no `why` clears the report | | host |
+| | `proc.hog` | host, pgid, pids[]?, cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record | | host |
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal | | agent, host |
@@ -270,7 +271,8 @@ keyed by agent id, `spawns` (the request, who asked, the result) keyed by `spawn
 — kept for 24 h after its answer (or its request, when unanswered), and never while the agent
 is still up — `updates` (who asked, each host's `update.result`) keyed by `update.requested` id,
 kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
-first showed the account out) keyed by `<host>:<kind>`,
+first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
+when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h,
 `tasks` (state + since, owner, lead,
 blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, undelivered
 `msgs` keyed by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and
@@ -499,6 +501,7 @@ how many worktrees may hold any of a set of resources at once.
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
 | `orphan` | processes running in a deleted or retired worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself) |
+| `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan it carries the kill command, and once the host stopped one it stays visible for an hour |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
 | `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |
 | `queued` | a process waiting 10 min for a resource, with who holds it |
@@ -867,6 +870,15 @@ kill` accepts them. The same proof inside a live agent's assigned worktree is re
 (`stray in a live worktree`) but the fleet never proves it killable — the tree's own agent
 can still `kill` the stray itself.
 
+The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
+group between the scan's two samples; a group at or over 50% of one core in three scans whose
+first sample is at least 15 minutes old is reported as `proc.hog`, with its members and the
+root-first parent chain of the member that used the most CPU. A cool scan, an owner appearing,
+or a reused group id resets the count. When every member carries a killable `proc.orphaned`
+proof the host stops the group itself through the identity-checked TERM/KILL sweep and records
+the outcome in the report; a `stray in a live worktree` is visibility, not that proof. A group
+with one unproved member is report-only. The report clears once the group is no longer hot.
+
 ### The watch tick
 
 Every 2 minutes the host classifies every process an agent started: everything under the
@@ -910,7 +922,8 @@ dead lock owner also lists the simulators booted on the host, which may keep its
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings
 (subject `<host>:<pid>`), `agent-fleet kill` accepts its pids as above, and `agent-fleet proc
 <pid>` prints what the log says of a pid on this host: `hung`, `orphan`, `waiting`, `no report`
-or `gone`. Nothing is killed automatically.
+or `gone`. Apart from a hog group whose every member is a proved orphan, nothing is killed
+automatically.
 
 ## Spawning
 

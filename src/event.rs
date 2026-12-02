@@ -280,6 +280,8 @@ pub enum Known {
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
     ProcessOrphaned(ProcessOrphaned),
+    #[serde(rename = "proc.hog")]
+    ProcessHog(ProcessHog),
     #[serde(rename = "proc.hung")]
     ProcessHung(ProcessHung),
     #[serde(rename = "agent.stuck")]
@@ -828,6 +830,38 @@ pub struct ProcessOrphaned {
     pub since: Option<DateTime<Utc>>,
 }
 
+/// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
+/// least 15 minutes while no agent pane or held lock owned it. `cpu_pct` absent clears the hot
+/// report; `stopped` records what the host's kill path did to a group every member of which was
+/// a proved orphan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessHog {
+    pub host: String,
+    /// The process-group id.
+    pub pgid: u32,
+    /// Every live member when the sample was taken.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pids: Vec<u32>,
+    /// Summed CPU in percent of one core; absent with `stopped` absent clears the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<u32>,
+    /// Root-first parent chain of the hottest member, `name(pid)` entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<String>,
+    /// The oldest member start: group identity against pgid reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
+    /// When the first hot sample in this run was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+    /// How the stop ended, as the stop path reports it (for example `stopped 100 TERM, 101 TERM`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<DateTime<Utc>>,
+}
+
 /// Why an agent on the writer's host is stopped, read off its screen. Sent when the cause
 /// appears or changes; `cause` absent clears the record once the agent works again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1072,6 +1106,7 @@ impl Known {
             Self::MergeDone(_) => "merge.done",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
+            Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
             Self::AgentStuck(_) => "agent.stuck",
             Self::AgentSignal(_) => "agent.signal",
@@ -1100,6 +1135,7 @@ impl Known {
             | Self::AgentQuota(_)
             | Self::AgentUnmanaged(_)
             | Self::ProcessOrphaned(_)
+            | Self::ProcessHog(_)
             | Self::ProcessHung(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)

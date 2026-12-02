@@ -5,6 +5,7 @@ mod client;
 mod dev;
 mod doctor;
 mod event;
+mod hog;
 mod host;
 mod hub;
 mod idle;

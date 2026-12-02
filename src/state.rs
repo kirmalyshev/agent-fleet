@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
-    MsgSent, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, RetireRequested, RetireResult,
-    SpawnRequested, SpawnResult, StuckCause, TYPE_VERSION, TaskState, UpdateResult, WorktreeProcs,
-    WorktreeState,
+    MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, RetireRequested,
+    RetireResult, SpawnRequested, SpawnResult, StuckCause, TYPE_VERSION, TaskState, UpdateResult,
+    WorktreeProcs, WorktreeState,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -113,6 +113,9 @@ pub struct State {
     /// Processes each host proved orphaned, keyed `<host>:<pid>`.
     #[serde(default)]
     pub orphans: BTreeMap<String, Orphan>,
+    /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
+    #[serde(default)]
+    pub hogs: BTreeMap<String, Hog>,
     /// Hung processes by `<host>:<pid>` of the topmost one, `since` always set.
     #[serde(default)]
     pub hung: BTreeMap<String, ProcessHung>,
@@ -507,6 +510,16 @@ pub struct Orphan {
     /// First proved.
     pub since: DateTime<Utc>,
 }
+
+/// A hot process-group report and when it was last refreshed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Hog {
+    pub hog: ProcessHog,
+    pub ts: DateTime<Utc>,
+}
+
+/// How long a hog report stays in the state, measured against later events' `ts`.
+pub const HOG_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
 /// An agent program the host's scan saw outside every herdr pane tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1651,6 +1664,33 @@ impl State {
                     }
                 }
             }
+            // A hot group's kill proof comes from the orphan reports; only its own host may
+            // report or clear it.
+            Known::ProcessHog(d)
+                if e.actor.kind != crate::event::ActorKind::Host
+                    || e.actor.id != format!("host:{}", d.host) => {}
+            Known::ProcessHog(d) => {
+                let key = format!("{}:{}", d.host, d.pgid);
+                if d.cpu_pct.is_none() && d.stopped.is_none() {
+                    self.hogs.remove(&key);
+                } else {
+                    let since = self
+                        .hogs
+                        .get(&key)
+                        .filter(|h| h.hog.started == d.started)
+                        .and_then(|h| h.hog.since);
+                    self.hogs.insert(
+                        key,
+                        Hog {
+                            hog: ProcessHog {
+                                since: since.or(d.since).or(Some(ts)),
+                                ..d.clone()
+                            },
+                            ts,
+                        },
+                    );
+                }
+            }
             // Kill proof: only the host it names may report or clear it.
             Known::ProcessHung(d)
                 if e.actor.kind != crate::event::ActorKind::Host
@@ -1781,6 +1821,7 @@ impl State {
         self.escalated
             .retain(|id| msgs.contains_key(id) || unread.contains_key(id));
         self.gone.retain(|_, at| e.ts - *at <= MSG_EXPIRE);
+        self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
         // The reducer has no clock: a spawn is pruned once a later event's `ts` is more than
         // SPAWN_KEPT past its answer (or its request, when it was never answered) — but never
         // while its agent is still up, so cap counting cannot lose sight of it.
@@ -2416,6 +2457,64 @@ mod tests {
         assert_eq!(h.pids, vec![30, 31]);
         s.apply(&hung(None));
         assert!(s.hung.is_empty());
+    }
+
+    #[test]
+    fn a_hog_report_folds_keeps_its_first_since_stops_and_clears() {
+        let mut s = State::default();
+        let hog = |cpu_pct, stopped: Option<&str>| {
+            ev(
+                ActorKind::Host,
+                Known::ProcessHog(ProcessHog {
+                    host: "h".into(),
+                    pgid: 100,
+                    pids: vec![100, 101],
+                    cpu_pct,
+                    chain: vec!["launchd(1)".into(), "python(101)".into()],
+                    started: None,
+                    since: None,
+                    stopped: stopped.map(str::to_string),
+                    stopped_at: stopped.map(|_| Utc::now()),
+                }),
+            )
+            .into_event()
+        };
+        let first = hog(Some(80), None);
+        s.apply(&first);
+        s.apply(&hog(Some(83), None));
+        let h = &s.hogs["h:100"];
+        assert_eq!(h.hog.since, Some(first.ts), "the first hot report dates it");
+        assert_eq!(h.hog.cpu_pct, Some(83));
+        s.apply(&hog(None, Some("TERM 100, 101")));
+        let h = &s.hogs["h:100"];
+        assert_eq!(h.hog.stopped.as_deref(), Some("TERM 100, 101"));
+        assert!(h.hog.cpu_pct.is_none(), "a stopped group is no longer hot");
+        s.apply(&hog(None, None));
+        assert!(s.hogs.is_empty(), "an empty report clears it");
+    }
+
+    #[test]
+    fn a_hog_report_counts_only_from_the_host_it_names() {
+        let body = |host: &str| {
+            Known::ProcessHog(ProcessHog {
+                host: host.into(),
+                pgid: 100,
+                pids: vec![100],
+                cpu_pct: Some(80),
+                chain: Vec::new(),
+                started: None,
+                since: None,
+                stopped: None,
+                stopped_at: None,
+            })
+        };
+        let mut s = State::default();
+        s.apply(&ev(ActorKind::Agent, body("h")).into_event());
+        assert!(s.hogs.is_empty(), "an agent cannot report a process hog");
+        s.apply(&ev(ActorKind::Host, body("other")).into_event());
+        assert!(s.hogs.is_empty(), "host:h cannot report for another host");
+        s.apply(&ev(ActorKind::Host, body("h")).into_event());
+        assert_eq!(s.hogs.len(), 1);
     }
 
     #[test]
