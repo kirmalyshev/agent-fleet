@@ -38,7 +38,10 @@ pub fn table() -> Result<Table> {
 /// `cmd` run to the end, or its whole process group killed after `limit`: the direct child
 /// alone is never the whole story — a script's children outlive it and reparent to init, the
 /// orphan a timed-out tool call used to leave (#230). `cmd` gets `kill_on_drop` and its own
-/// process group (`process_group(0)`), and whatever stdio `.output()` would set.
+/// process group (`process_group(0)`), and whatever stdio `.output()` would set. The detached
+/// group cuts the child off from signals sent to ours — a Ctrl-C would leave it running,
+/// still holding whatever it inherited (a retire hook's lock fd) — so while the child lives a
+/// watcher forwards a fatal signal to its group and dies with the signal's own code.
 pub async fn limited(
     mut cmd: tokio::process::Command,
     limit: std::time::Duration,
@@ -49,6 +52,7 @@ pub async fn limited(
     cmd.process_group(0).kill_on_drop(true);
     let child = cmd.spawn().context("spawn")?;
     let pid = child.id();
+    let _forward = pid.map(|p| AbortOnDrop(group_dies_with_us(p)));
     match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(out) => Ok(out.context("wait")?),
         Err(_) => {
@@ -63,6 +67,41 @@ pub async fn limited(
             )
         }
     }
+}
+
+/// Aborts the signal watcher when `limited` ends — or when its future is dropped, so a
+/// cancelled wait cannot leave a listener that would killpg a long-reused group id later.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A task that, on SIGINT, SIGTERM or SIGHUP, kills `pgid`'s whole group and exits with the
+/// signal's conventional code — what the default disposition would have done, plus the
+/// detached group no signal would have reached. Aborted by the caller when the child is done;
+/// a signal landing after that finds no listener and kills us alone, as before.
+fn group_dies_with_us(pgid: u32) -> tokio::task::JoinHandle<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    tokio::spawn(async move {
+        let (Ok(mut int), Ok(mut trm), Ok(mut hup)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        let sig = tokio::select! {
+            _ = int.recv() => 2,
+            _ = trm.recv() => 15,
+            _ = hup.recv() => 1,
+        };
+        // SAFETY: kill only sends a signal; the negative pid is the child's own group.
+        unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
+        std::process::exit(128 + sig);
+    })
 }
 
 pub fn parse_ps(s: &str) -> Table {

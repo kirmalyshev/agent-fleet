@@ -461,7 +461,11 @@ pub fn killable(
         .filter(|p| p.procs.host == host)
         .flat_map(|p| p.procs.pids.iter().map(|&pid| (pid, p.procs.path.clone())))
         .collect();
-    for o in s.orphans.values().filter(|o| o.host == host) {
+    for o in s
+        .orphans
+        .values()
+        .filter(|o| o.host == host && o.why != crate::scan::LIVE_WHY)
+    {
         out.insert(o.pid, o.cwd.clone().unwrap_or_else(|| "/".into()));
     }
     out
@@ -704,14 +708,17 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
     }
     for (key, o) in &s.orphans {
-        out.push(finding(
-            "orphan",
-            key.clone(),
+        // A stray in a live agent's tree is reported, not killable: nobody's `kill` should
+        // reach into a worktree an agent still runs.
+        let how = if o.why == crate::scan::LIVE_WHY {
+            format!("reparented {}, {}", o.pid, o.why)
+        } else {
             format!(
                 "reparented {}, {} — kill: agent-fleet kill {}",
                 o.pid, o.why, o.pid
-            ),
-        ));
+            )
+        };
+        out.push(finding("orphan", key.clone(), how));
     }
     // Each host's latest update that concerns it: refused or failed, or never answered by a host
     // that is up. A later success clears it.

@@ -667,13 +667,13 @@ pub async fn finish(
     let mut clean = Clean::default();
     // A pane that just closed leaves its own hooks (a statusline script) running a second or
     // so; the repository's hook refuses a tree with processes in it. What stays past this wait
-    // and is nobody else's — no pane, no agent program, not this caller — is the retiring
-    // agent's own leftover (a timed-out tool call's child, a dev server) and is stopped now,
-    // TERM then KILL after a grace. What is somebody else's stays: with no `retire` hook to
-    // judge it, a refusal.
+    // AND is proved the retiring agent's — reparented (its launcher gone) or parented into one
+    // that is — is stopped now, TERM then KILL after a grace. Anything else stays: a cwd in
+    // the tree alone never proves ownership (an ssh shell, an editor), and with no `retire`
+    // hook to judge it, a refusal.
     let left = crate::scan::wait_free(tree, LINGER).await;
     if !left.is_empty() {
-        if let Some(procs) = crate::scan::table()
+        if let Some(procs) = crate::scan::table_wait().await
             && let (own, _) = crate::scan::occupants(
                 &procs,
                 wt,
@@ -698,7 +698,7 @@ pub async fn finish(
             ));
         }
     }
-    clean.freed = crate::scan::dir_bytes(tree);
+    clean.freed = crate::scan::dir_bytes_wait(tree).await;
     run_hook(plan.checkout, wt, plan.script, &extra, b).await?;
     Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
 }
@@ -879,6 +879,146 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             }),
             text: why,
         },
+    })
+}
+
+/// `agent-fleet retire --worktree <path>`: the retire for the agent the fleet never spawned —
+/// a pane started by hand leaves no record `retire <agent>` can follow. Same machinery
+/// (locks, assess, `guarded` with its wait, leftover stops and freed report), minus the pane
+/// step nothing recorded; the safety gates are that the path is a real linked worktree (its
+/// own checkout answers `worktree list`), not a main checkout, and nobody up claims it.
+pub async fn run_path(h: &PathArgs<'_>) -> Done {
+    match try_path(h).await {
+        Ok(d) => d,
+        Err(e) => done(false, format!("{e:#}")),
+    }
+}
+
+/// What `run_path` needs: the caller's view of fleet state, where the machine's registered
+/// checkouts live and the instance's data dir (stash patches land there when fleet.toml does
+/// not name `retire_patches`).
+pub struct PathArgs<'a> {
+    pub state: &'a crate::state::State,
+    pub wt: &'a str,
+    pub host: &'a str,
+    pub decide: Option<Decide>,
+    pub machine: Option<PathBuf>,
+    pub data_dir: &'a Path,
+}
+
+async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
+    let tree = Path::new(h.wt);
+    if !tree.exists() {
+        return Ok(done(true, format!("{} was already retired", h.wt)));
+    }
+    // The tree's own checkout answers for it: `git-common-dir` of a linked worktree is the
+    // main checkout's `.git`; of a plain checkout it is the path's own `.git` — never retired.
+    let common = git(
+        tree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .with_context(|| format!("{} is not a git worktree", h.wt))?;
+    let Some(repo) = Path::new(common.trim()).parent().map(Path::to_path_buf) else {
+        bail!("{} is not a git worktree", h.wt);
+    };
+    if crate::scan::real(&repo.to_string_lossy()) == crate::scan::real(h.wt) {
+        bail!(
+            "{} is a main checkout: a retire only removes a linked worktree",
+            h.wt
+        );
+    }
+    let listed = git(&repo, &["worktree", "list", "--porcelain"])
+        .map(|s| crate::scan::parse_worktrees(&s))
+        .unwrap_or_default();
+    if !listed
+        .iter()
+        .any(|(p, _, _)| crate::scan::real(p) == crate::scan::real(h.wt))
+    {
+        bail!("{} is no worktree of {}", h.wt, repo.display());
+    }
+    // Nobody up may claim it: not an agent's assigned worktree (its first cwd may sit inside
+    // the tree), and no agent's usage puts it inside either — a live agent's tree is refused,
+    // whoever made it.
+    let wt = crate::scan::real(h.wt);
+    if let Some((who, _)) = h
+        .state
+        .assigned_worktrees(h.host)
+        .into_iter()
+        .find(|(_, t)| {
+            t.as_deref()
+                .is_some_and(|a| crate::scan::inside(&wt, a) || crate::scan::inside(a, &wt))
+        })
+    {
+        bail!("{wt} is {who}'s worktree, and {who} is up; nothing removed");
+    }
+    if let Some(who) = h.state.agents.iter().find_map(|(id, a)| {
+        a.usage
+            .as_ref()
+            .and_then(|u| u.cwd.as_deref())
+            .is_some_and(|c| crate::scan::inside(c, &wt))
+            .then_some(id)
+    }) {
+        bail!("{wt} is {who}'s worktree, and {who} is up; nothing removed");
+    }
+    // A spawn in flight (a handoff's new agent not up yet) keeps its claim too.
+    if let Some(s) = h.state.spawns.values().find(|s| {
+        !s.result.as_ref().is_some_and(|r| r.ok)
+            && s.request
+                .worktree
+                .as_deref()
+                .is_some_and(|w| crate::scan::real(w) == wt)
+    }) {
+        bail!(
+            "a spawn in flight ({}) already claims {wt}; nothing removed",
+            s.request.agent
+        );
+    }
+    // A worktree of a plain repo (no fleet.toml anywhere) retires with the defaults:
+    // `git worktree remove`, base origin/main, patches in the instance's data dir. A fleet.toml
+    // that exists but does not parse is still an error, not silently skipped.
+    let cfg = if repo.join(".agent-fleet/fleet.toml").exists()
+        || h.machine
+            .as_deref()
+            .is_some_and(|m| m.join("fleet.toml").exists())
+    {
+        Some(crate::spawn::load_in(&repo, h.machine.as_deref())?.0)
+    } else {
+        None
+    };
+    let base = cfg
+        .as_ref()
+        .map_or_else(|| "origin/main".to_string(), |c| c.base.clone());
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let patches = patches_dir(
+        cfg.as_ref().and_then(|c| c.retire_patches.as_deref()),
+        home.as_deref(),
+        h.data_dir,
+    )?;
+    let cmd = format!("agent-fleet retire --worktree {}", h.wt);
+    let plan = Plan {
+        checkout: &repo,
+        script: cfg.as_ref().and_then(|c| c.retire.as_deref()),
+        base: &base,
+        patches: &patches,
+        decide_cmd: &cmd,
+    };
+    let (outcome, clean) = guarded(&plan, &wt, h.decide, WAIT).await?;
+    let tail = match clean.text() {
+        t if t.is_empty() => String::new(),
+        t => format!(" ({t})"),
+    };
+    Ok(match outcome {
+        Outcome::Retired => done(true, format!("retired {wt}{tail}")),
+        Outcome::Stashed(f) => done(
+            true,
+            format!(
+                "stashed {wt}'s uncommitted changes in {} (on this host)\nretired {wt}{tail}",
+                f.display()
+            ),
+        ),
+        Outcome::Kept => done(true, format!("kept {wt}: decided keep, nothing removed")),
+        Outcome::Gone => done(true, format!("{wt} was already retired")),
+        Outcome::Refused(why) => done(false, why),
     })
 }
 
@@ -1344,6 +1484,53 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("the leftover outlived the retire");
+    }
+
+    #[tokio::test]
+    async fn a_retire_by_worktree_path_removes_a_tree_no_spawn_record_knows() {
+        let f = fx();
+        let s = crate::state::State::default();
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(done.ok, "{}", done.text);
+        assert!(done.text.contains("retired"), "{}", done.text);
+        assert!(!f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retire_by_worktree_path_refuses_a_main_checkout_and_a_dirty_tree() {
+        let f = fx();
+        let s = crate::state::State::default();
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.co.to_str().unwrap(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(!done.ok);
+        assert!(done.text.contains("main checkout"), "{}", done.text);
+        f.dirty();
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(!done.ok);
+        assert!(f.wt.exists(), "a refused retire removes nothing");
     }
 
     #[tokio::test]

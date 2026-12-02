@@ -1893,6 +1893,21 @@ async fn run_spawn(
     made.pane = Some(pane);
     made.workspace = Some(ws);
     made.worktree = Some(wt.clone());
+    // The durable "the fleet made this tree": a marker in git's admin dir outlives the spawn
+    // record's pruning and even an rm -rf of the tree — the sweep's orphan proofs and a
+    // retire-by-path trust it where a record's 24 h would run out. A marker that did not
+    // write only reverts the proof to what the record alone shows.
+    if made.fresh
+        && let Ok(gd) = git(Path::new(&wt), &["rev-parse", "--git-dir"]).await
+    {
+        let gd = PathBuf::from(gd.trim());
+        let gd = if gd.is_absolute() {
+            gd
+        } else {
+            Path::new(&wt).join(gd)
+        };
+        let _ = std::fs::write(gd.join(crate::scan::SPAWN_MARK), &r.agent);
+    }
     if made.fresh
         && let Some(ready) = &cfg.ready
     {

@@ -598,7 +598,10 @@ remembers (`idle_rung`), so a restart rings once. With `auto_retire`, an agent t
 uncommitted work and rings the lead. A tell from its lead after that `DONE` (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
 lead is still rung `IDLE` and can retire it by hand). A domain-lead is never auto-retired, nor is an agent while any agent that reports to it is up (#201; a lead's own old task ending does not finish it). A domain-lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record (started by hand)
-gets one `UNMANAGED` ring and is listed by `doctor` as `unmanaged`; it is never auto-retired.
+gets one `UNMANAGED` ring and is listed by `doctor` as `unmanaged`; it is never auto-retired —
+`agent-fleet retire --worktree <path>` removes its tree by hand, under the same locks, refusals
+and leftover stops a recorded retire runs (a main checkout, a live agent's tree and one a
+spawn in flight claims still refuse).
 An agent whose claude footer reads `N shell(s) still running` is waiting on its own background job: the host
 neither rings it `IDLE`/`HELD` nor retires it while the footer shows, for at most 8 h of idling (a shell that never
 ends does not mute it forever); an unreadable screen changes nothing.
@@ -840,14 +843,17 @@ the lock's recorded `pgid` group whose ancestry reaches init or a proved pid: an
 exits normally releases the lock first, so a member of its group under a still-held lock is
 an orphan by definition, with no age or device check. And a process reparented to init or a
 service manager (`systemd`, `launchd`), or whose process-group leader is dead, rooted in a
-worktree that is dead to the fleet — a linked worktree the fleet made (under its worktree
-directory or named in a spawn's record) that no live agent is assigned, its recorded agents
-all down, or a recorded worktree that is gone from disk — is an orphan once it
+worktree that is dead to the fleet — a linked worktree the fleet provably made (a spawn's
+record names it, or the spawn's marker sits in the tree's git admin dir) whose recorded
+agents are all down and that nothing is assigned to or spawning into, or a recorded worktree
+like it that is gone from disk — is an orphan once it
 used no CPU between the scan's two samples or it is two minutes old; a repository's main
-checkout, a live agent's own worktree and the fleet's own processes prove nothing this way,
+checkout, a live agent's own worktree, a worktree nobody spawned (the user's own, wherever it
+sits) and the fleet's own processes prove nothing this way,
 nor does a process still rooted in another live worktree. The device list is only read when a
 reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet
-kill` accepts them.
+kill` accepts them. The same proof inside a live agent's assigned worktree is reported too
+(`stray in a live worktree`) but is never killable — a live agent's tree is its own business.
 
 ### The watch tick
 
@@ -907,12 +913,18 @@ processes still in the tree and unpushed submodule work, and forces only past ch
 `--decide` accepted or clean, pushed submodules; the host's retire of a closed pane runs nothing). Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says so in its result
-(`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`); a process that is
-an agent program, under the multiplexer, in another agent's tree or the caller's own is never
+(`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Only a proved
+leftover is stopped: one reparented to init or a service manager, or under a dead group
+leader, and everything still parented into one; a process that is
+an agent program, under the multiplexer, under a live parent the fleet cannot name (an ssh
+shell, an editor, a tmux session), in another agent's tree or the caller's own is never
 stopped, and with no `retire` hook to judge it a tree still held by one is refused as before.
 A hook or command that outlives its time limit (the `ready` and `retire` scripts, the sweep,
 a tool call the host checks) is killed with its whole process group — its grandchildren go
-with it, where a lone `kill` of the child used to orphan them. `[merge]` for `agent-fleet merge` (see Merging),
+with it, where a lone `kill` of the child used to orphan them. The group's own group also
+means a signal sent to the caller's group (a Ctrl-C on `agent-fleet retire`) never reaches it;
+while the child lives the caller forwards a fatal signal to the child's group and dies with
+the signal's code, so an interrupted retire leaves no hook still holding the lock fd. `[merge]` for `agent-fleet merge` (see Merging),
 `[vars]` for extra tokens, `[profiles]` —
 a `kind` (the `agent.start`/`agent.quota` program), `args`, `unset_env`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, and an optional profile-level
@@ -1009,7 +1021,10 @@ configuration, and a handoff's worktree is not a config source — and refuses
 --branch` rejects. For a new worktree it fetches
 `origin`, calls `worktree.create` (label `<name> #<issue>`, no focus, trust the repository); a
 create that fails on an existing branch is retried once after reclaiming it, and only when it
-holds no work — no commit the remotes lack, a clean tree. With `worktree` set on the request (a
+holds no work — no commit the remotes lack, a clean tree. A new worktree also gets the spawn's
+marker (`agent-fleet`, naming the agent) in its git admin dir — `…/.git/worktrees/<name>/`,
+where `git status` never looks: the durable proof the fleet made the tree, which outlives the
+spawn record's day and even an `rm -rf` of the tree itself. With `worktree` set on the request (a
 handoff), it opens a `workspace.create` there instead and never removes the worktree. With
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
