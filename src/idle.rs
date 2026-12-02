@@ -151,6 +151,17 @@ pub fn due(
         }
         let name = short(id);
         let held = held(s, id);
+        // An IDLE nobody can act on is not sent: a lead whose report is working waits on it
+        // (#239), and a pane the fleet neither spawned nor gave a role is a person's own session
+        // (#229; UNMANAGED above names it once). A declared wait still rings HELD.
+        let leads_working = s.reports(id).into_iter().any(|r| {
+            s.agents
+                .get(r.as_str())
+                .is_some_and(|b| b.state == AgentState::Working)
+        });
+        if held.is_none() && (leads_working || (sp.is_none() && level.is_none())) {
+            continue;
+        }
         // A domain-lead idles on purpose: asked once since it came up, and never "retire?".
         if is_lead && held.is_none() && s.lead_idled.contains(id) {
             continue;
