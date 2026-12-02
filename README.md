@@ -154,6 +154,10 @@ skills (`.claude/skills`, `.codex/skills`) the same way. A repository with its o
 machine's `coordinator.md` if the config dir has none.
 
 `agent-fleet host --repo owner/repo=<checkout>` flags still work and merge with this list.
+`spawn` and `handoff` route by the target repository's fleet.toml, the file the host reads: its
+connected checkout here, or the current checkout when it is that repository. `--repo` flags are
+the host's alone, so a target not connected on the machine you spawn from routes by the current
+checkout's file, and `spawn` says so.
 Try a route without starting anything: `agent-fleet spawn owner/repo#123 --dry-run`. The
 keys are explained in [docs/fleet.example.toml](docs/fleet.example.toml).
 

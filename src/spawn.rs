@@ -421,8 +421,8 @@ pub fn machine_dir(instance: &str) -> Option<PathBuf> {
         .map(|p| crate::client::instance_dir(p.config_dir(), instance))
 }
 
-/// The fleet.toml of the git checkout holding the current directory.
-pub fn find(instance: &str) -> Result<(FleetConfig, PathBuf)> {
+/// The top of the git checkout holding the current directory.
+fn toplevel() -> Result<PathBuf> {
     let out = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -430,14 +430,61 @@ pub fn find(instance: &str) -> Result<(FleetConfig, PathBuf)> {
     if !out.status.success() {
         bail!("not in a git checkout; run spawn inside the project");
     }
-    let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let found = load(Path::new(&top), instance)?;
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+fn with_session(found: (FleetConfig, PathBuf)) -> Result<(FleetConfig, PathBuf)> {
     if found.0.session.is_empty() {
         bail!(
             "fleet.toml names no `session` and HERDR_SESSION is not set; run inside herdr or set `session`"
         );
     }
     Ok(found)
+}
+
+/// The fleet.toml of the git checkout holding the current directory.
+pub fn find(instance: &str) -> Result<(FleetConfig, PathBuf)> {
+    with_session(load(&toplevel()?, instance)?)
+}
+
+/// The checkout whose fleet.toml routes work on `repo`, as the host resolves it: this machine's
+/// `[repos]` checkout of `repo`, else `top` (the current checkout) when it is one of `repo`.
+/// `None` when this machine has no checkout of `repo`.
+pub fn checkout_for(
+    repo: &str,
+    registered: &BTreeMap<String, PathBuf>,
+    top: &Path,
+    top_slug: Option<&str>,
+) -> Option<PathBuf> {
+    registered
+        .get(repo)
+        .cloned()
+        .or_else(|| (top_slug == Some(repo)).then(|| top.to_path_buf()))
+}
+
+/// The fleet.toml a spawn or handoff on `repo` routes by: the one the host reads, `repo`'s
+/// checkout on this machine (`checkout_for`), else the machine's, so the CLI never picks a
+/// profile from another repo's file (#249). With no checkout of `repo` here, the current
+/// checkout's, and a note that the host routes by its own.
+pub fn find_for(instance: &str, repo: &str) -> Result<(FleetConfig, PathBuf)> {
+    let top = toplevel()?;
+    let machine = machine_dir(instance);
+    let registered = match &machine {
+        Some(m) => crate::setup::registered(m)?,
+        None => BTreeMap::new(),
+    };
+    let found = match checkout_for(repo, &registered, &top, slug_of(&top).as_deref()) {
+        Some(c) => load_in(&c, machine.as_deref())?,
+        None => {
+            let found = load_in(&top, machine.as_deref())?;
+            eprintln!(
+                "agent-fleet: no checkout of {repo} on this machine: routing by {}; the host routes by its own checkout of {repo} (`agent-fleet repo add {repo} <dir>` here makes them one)",
+                found.1.join("fleet.toml").display()
+            );
+            found
+        }
+    };
+    with_session(found)
 }
 
 // ---------- routing ----------
@@ -2825,6 +2872,42 @@ mod tests {
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
+
+    #[test]
+    fn a_spawn_routes_by_the_target_repos_fleet_toml_not_the_callers() {
+        // #249: run in one repo's checkout, a spawn on another picked a profile from the
+        // caller's file, and the host, which reads the target's, refused it.
+        let write = |d: &Path, profile: &str| {
+            std::fs::create_dir(d.join(".agent-fleet")).unwrap();
+            std::fs::write(
+                d.join(".agent-fleet/fleet.toml"),
+                format!(
+                    "brief = \"b.md\"\n[profiles.{profile}]\nkind = \"claude\"\n[[rules]]\nprofile = \"{profile}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        let (caller, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(caller.path(), "callers");
+        write(target.path(), "targets");
+        let registered = BTreeMap::from([("o/target".to_string(), target.path().to_path_buf())]);
+        let here = caller.path();
+
+        // Connected on this machine: the target's checkout, the one the host reads.
+        let co = checkout_for("o/target", &registered, here, Some("o/caller")).unwrap();
+        let (cfg, _) = load_in(&co, None).unwrap();
+        assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["targets"]);
+        // Not connected, but the current checkout is the target's own.
+        assert_eq!(
+            checkout_for("o/caller", &registered, here, Some("o/caller")),
+            Some(here.to_path_buf())
+        );
+        // Neither: this machine has no checkout of the target to read.
+        assert_eq!(
+            checkout_for("o/other", &registered, here, Some("o/caller")),
+            None
+        );
+    }
 
     #[test]
     fn slug_from_remote_urls() {

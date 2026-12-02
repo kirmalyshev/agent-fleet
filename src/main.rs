@@ -1887,7 +1887,7 @@ async fn main() -> Result<()> {
                 },
                 (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
             };
-            let (cfg, cfg_dir) = spawn::find(&ctx.cli.instance)?;
+            let (cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &repo)?;
             // With no fleet state, caps and quotas are consulted as empty — say so.
             let (state, note) = ctx.snapshot_state().await.unwrap_or_else(|e| {
                 (
@@ -1988,6 +1988,7 @@ async fn main() -> Result<()> {
             if *dry_run {
                 println!("spawn {target_ref} \"{}\"", issue.title);
                 println!("rule      {}", d.why);
+                println!("config    {}", cfg_dir.join("fleet.toml").display());
                 println!("profile   {} (kind {})", d.profile, prof.kind);
                 println!("host      {}", d.host);
                 println!("session   {}", cfg.session);
@@ -2068,7 +2069,7 @@ async fn main() -> Result<()> {
             if spawn::replacement_open(&state, &sp.request.agent) {
                 bail!("{} was already handed off", sp.request.name);
             }
-            let (cfg, cfg_dir) = spawn::find(&ctx.cli.instance)?;
+            let (cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &sp.request.repo)?;
             let to = match to {
                 Some(t) => t.clone(),
                 None => cfg
