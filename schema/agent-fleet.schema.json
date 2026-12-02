@@ -1018,6 +1018,88 @@
           ],
           "type": "object"
         },
+        "ProcessHog": {
+          "additionalProperties": false,
+          "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both\nabsent clears the report; `stopped` records what the host's kill path did to a group every\nmember of which was a proved orphan.",
+          "properties": {
+            "chain": {
+              "description": "Root-first parent chain of the hottest member, `name(pid)` entries.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cpu_pct": {
+              "description": "Summed CPU in percent of one core; absent with `stopped` absent clears the report.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "pgid": {
+              "description": "The process-group id.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pids": {
+              "description": "The first members, at most `hog::MAX_PIDS`; shorter than `procs` when truncated.",
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "procs": {
+              "description": "Live members when the sample was taken.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "since": {
+              "description": "When the first hot sample in this run was taken.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "started": {
+              "description": "The oldest member start: group identity against pgid reuse.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stopped": {
+              "description": "How the stop ended, as the stop path reports it (for example `stopped 100 TERM, 101 TERM`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stopped_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "host",
+            "pgid",
+            "procs"
+          ],
+          "type": "object"
+        },
         "ProcessHung": {
           "additionalProperties": false,
           "description": "A process an agent started that the watch tick found hung: at most 1% CPU, no change to a\nstdout/stderr file, and no new or working child for two ticks in a row. `pid` is the\ntopmost hung process, `pids` it and every hung process under it. `evidence` absent clears\nit (see `watch::to_clear`).",
@@ -2426,6 +2508,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/ProcessHog"
+            },
+            "type": {
+              "const": "proc.hog",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ProcessHung"
             },
             "type": {
@@ -2820,6 +2918,23 @@
           ],
           "type": "object"
         },
+        "Hog": {
+          "description": "A hot process-group report and when it was last refreshed.",
+          "properties": {
+            "hog": {
+              "$ref": "#/$defs/ProcessHog"
+            },
+            "ts": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hog",
+            "ts"
+          ],
+          "type": "object"
+        },
         "Hold": {
           "properties": {
             "cwd": {
@@ -3153,6 +3268,88 @@
             "pid",
             "why",
             "since"
+          ],
+          "type": "object"
+        },
+        "ProcessHog": {
+          "additionalProperties": false,
+          "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both\nabsent clears the report; `stopped` records what the host's kill path did to a group every\nmember of which was a proved orphan.",
+          "properties": {
+            "chain": {
+              "description": "Root-first parent chain of the hottest member, `name(pid)` entries.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cpu_pct": {
+              "description": "Summed CPU in percent of one core; absent with `stopped` absent clears the report.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "pgid": {
+              "description": "The process-group id.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pids": {
+              "description": "The first members, at most `hog::MAX_PIDS`; shorter than `procs` when truncated.",
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "procs": {
+              "description": "Live members when the sample was taken.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "since": {
+              "description": "When the first hot sample in this run was taken.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "started": {
+              "description": "The oldest member start: group identity against pgid reuse.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stopped": {
+              "description": "How the stop ended, as the stop path reports it (for example `stopped 100 TERM, 101 TERM`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stopped_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "host",
+            "pgid",
+            "procs"
           ],
           "type": "object"
         },
@@ -4444,6 +4641,14 @@
           },
           "default": {},
           "description": "The last `HELD` text rung per agent and how many times in a row: the host backs off an\nunchanged one. Gone once the agent works, changes state, goes down or is rung `IDLE`.",
+          "type": "object"
+        },
+        "hogs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Hog"
+          },
+          "default": {},
+          "description": "Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.",
           "type": "object"
         },
         "hosts": {

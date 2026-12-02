@@ -51,6 +51,10 @@ pub const UPDATE_HOST_RECENT: Duration = Duration::hours(24);
 pub const UPDATE_UNANSWERED: Duration = Duration::minutes(75);
 /// A `proc.hung` report confirmed this recently is kill proof: three watch ticks.
 pub const HUNG_FRESH: Duration = Duration::minutes(6);
+/// A hot-group report this old is stale: the host scans every five minutes.
+pub const HOG_FRESH: Duration = Duration::minutes(10);
+/// A stopped hot group stays visible this long.
+pub const HOG_STOPPED: Duration = Duration::hours(1);
 /// A host whose `host.health` is older than this is not compared for `build`.
 pub const HOST_LIVE: Duration = Duration::minutes(10);
 /// Hosts that agree on a commit `origin/main` left behind this long are a `build` finding: the
@@ -68,7 +72,7 @@ const SHARED_BY_ALL: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
-    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `breach`,
+    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
     /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`.
     /// `orphan-pr`, `tmp` and `unknown-pane` are added by `main`.
     pub kind: &'static str,
@@ -719,6 +723,44 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             )
         };
         out.push(finding("orphan", key.clone(), how));
+    }
+    for (key, h) in &s.hogs {
+        let d = &h.hog;
+        let active = d.cpu_pct.is_some() && d.stopped.is_none() && now - h.ts <= HOG_FRESH;
+        let stopped = d
+            .stopped_at
+            .is_some_and(|at| d.stopped.is_some() && now - at <= HOG_STOPPED);
+        if !active && !stopped {
+            continue;
+        }
+        let chain = if d.chain.is_empty() {
+            "parent chain unknown".to_string()
+        } else {
+            d.chain.join(" → ")
+        };
+        let since = d.since.map_or_else(|| "?".into(), |since| ago(now, since));
+        let mut detail = format!(
+            "{}% CPU over {} for {since}, group {}: {chain}",
+            d.cpu_pct.unwrap_or(0),
+            procs(d.procs),
+            d.pgid,
+        );
+        if let Some(stopped) = &d.stopped {
+            detail += &format!("; stopped: {stopped}");
+        } else if d.procs as usize == d.pids.len()
+            && d.pids.iter().all(|pid| {
+                s.orphans
+                    .get(&format!("{}:{pid}", d.host))
+                    .is_some_and(|o| o.why != crate::scan::LIVE_WHY)
+            })
+            && !d.pids.is_empty()
+        {
+            let pids: Vec<String> = d.pids.iter().map(u32::to_string).collect();
+            detail += &format!(" — kill: agent-fleet kill {}", pids.join(" "));
+        } else {
+            detail += "; no orphan proof: report only";
+        }
+        out.push(finding("hog", key.clone(), detail));
     }
     // Each host's latest update that concerns it: refused or failed, or never answered by a host
     // that is up. A later success clears it.
@@ -1885,6 +1927,97 @@ mod tests {
         assert!(
             killable(&s, now, "h").is_empty(),
             "a hung report is no orphan proof"
+        );
+    }
+
+    #[test]
+    fn a_hog_is_a_finding_with_its_parent_chain_and_stop_status() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.hogs.insert(
+            "h:100".into(),
+            crate::state::Hog {
+                hog: crate::event::ProcessHog {
+                    host: "h".into(),
+                    pgid: 100,
+                    procs: 2,
+                    pids: vec![100, 101],
+                    cpu_pct: Some(83),
+                    chain: vec![
+                        "launchd(1)".into(),
+                        "bash(100)".into(),
+                        "python(101)".into(),
+                    ],
+                    started: Some(now - Duration::minutes(30)),
+                    since: Some(now - Duration::minutes(16)),
+                    stopped: None,
+                    stopped_at: None,
+                },
+                ts: now,
+            },
+        );
+        for pid in [100, 101] {
+            s.orphans.insert(
+                format!("h:{pid}"),
+                crate::state::Orphan {
+                    host: "h".into(),
+                    pid,
+                    cwd: Some("/w/gone".into()),
+                    why: "worktree gone".into(),
+                    since: now,
+                },
+            );
+        }
+        let f = findings(&s, now);
+        let hog = f.iter().find(|f| f.kind == "hog").expect("hog finding");
+        assert_eq!(hog.subject, "h:100");
+        assert!(
+            hog.detail.contains("83% CPU over 2 processes")
+                && hog.detail.contains("launchd(1) → bash(100) → python(101)")
+                && hog.detail.contains("agent-fleet kill 100 101"),
+            "{}",
+            hog.detail
+        );
+
+        s.hogs.get_mut("h:100").unwrap().hog.procs = 3;
+        let f = findings(&s, now);
+        let hog = f.iter().find(|f| f.kind == "hog").expect("hog finding");
+        assert!(
+            !hog.detail.contains("agent-fleet kill"),
+            "a truncated member list cannot be a kill command: {}",
+            hog.detail
+        );
+        s.hogs.get_mut("h:100").unwrap().hog.procs = 2;
+
+        s.orphans.get_mut("h:101").unwrap().why = crate::scan::LIVE_WHY.into();
+        let f = findings(&s, now);
+        let hog = f.iter().find(|f| f.kind == "hog").expect("hog finding");
+        assert!(
+            !hog.detail.contains("agent-fleet kill")
+                && hog.detail.contains("no orphan proof: report only"),
+            "a stray in a live worktree is no kill proof: {}",
+            hog.detail
+        );
+        s.orphans.get_mut("h:101").unwrap().why = "worktree gone".into();
+
+        s.hogs.get_mut("h:100").unwrap().hog.cpu_pct = None;
+        s.hogs.get_mut("h:100").unwrap().hog.stopped = Some("TERM 100, 101".into());
+        s.hogs.get_mut("h:100").unwrap().hog.stopped_at = Some(now - Duration::minutes(5));
+        let f = findings(&s, now);
+        let hog = f
+            .iter()
+            .find(|f| f.kind == "hog")
+            .expect("stopped hog finding");
+        assert!(
+            hog.detail.contains("stopped: TERM 100, 101"),
+            "{}",
+            hog.detail
+        );
+
+        s.hogs.get_mut("h:100").unwrap().hog.stopped_at = Some(now - Duration::hours(2));
+        assert!(
+            findings(&s, now).iter().all(|f| f.kind != "hog"),
+            "a stopped hog is history, not a current finding"
         );
     }
 
