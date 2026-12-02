@@ -512,7 +512,7 @@
               "type": "string"
             },
             "root": {
-              "description": "Which scan produced it: `home`, `worktrees` or `cache`.",
+              "description": "What it measures: `worktrees` (one worktree), `cache`, `swap`, or `other` (used minus\neverything measured, never walked).",
               "type": "string"
             }
           },
@@ -2782,7 +2782,7 @@
               "type": "string"
             },
             "root": {
-              "description": "Which scan produced it: `home`, `worktrees` or `cache`.",
+              "description": "What it measures: `worktrees` (one worktree), `cache`, `swap`, or `other` (used minus\neverything measured, never walked).",
               "type": "string"
             }
           },

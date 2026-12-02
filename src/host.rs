@@ -221,8 +221,9 @@ const QUOTA_EVERY: Duration = Duration::from_secs(60);
 /// The expensive disk-use breakdown (`dust`, never du) is refreshed at most this often.
 const DUST_EVERY: Duration = Duration::from_secs(30 * 60);
 
-/// One `dust` scan may run this long before it is abandoned and the old breakdown kept.
-const DUST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// One whole breakdown's budget (#248): roots it has not reached when this runs out keep the
+/// size they last measured, and are tried first next time.
+const DUST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `devin auth status` refreshes devin's cached quota; run at most this often.
 const DEVIN_STATUS_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -288,39 +289,74 @@ async fn live_devices() -> Option<HashSet<String>> {
     )
 }
 
-/// Home folders macOS guards with TCC: touching one — even a `stat`, as a `dust -X`
-/// exclusion still performs — makes the host (re)ask the user for access.
-const TCC_PROTECTED: [&str; 7] = [
-    "Desktop",
-    "Documents",
-    "Downloads",
-    "Pictures",
-    "Movies",
-    "Music",
-    "Library",
+/// The build and download caches agents fill, relative to home (#248). With herdr's worktrees
+/// these are everything the breakdown measures: no other path in home is ever opened, so no
+/// TCC folder or network volume can make macOS ask the user for access.
+const CACHE_ROOTS: [&str; 10] = [
+    ".cache",
+    ".npm",
+    ".bun/install/cache",
+    ".cargo/registry",
+    ".maestro",
+    "Library/Caches/ms-playwright",
+    "Library/Caches/agent-fleet",
+    "Library/Developer/Xcode/DerivedData",
+    "Library/Developer/CoreSimulator/Devices",
+    // Agents' headless Chrome profiles.
+    "Library/Application Support/Google/Chrome-headless",
 ];
 
-/// `home`'s children a scan may descend into on macOS: everything but the TCC-protected
-/// folders and symlinks (dust follows a link handed to it as a root). The names are listed
-/// here — reading a name in `home` needs no grant — so a protected folder's path never
-/// reaches dust at all.
-fn home_children(home: &Path, mounts: &HashSet<PathBuf>) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(home) else {
-        return Vec::new();
+/// What one breakdown measures: each `<repo>/<name>` worktree under `worktrees` (or a worktree
+/// made straight in it, which has its own `.git`), each served checkout's `.claude/worktrees`
+/// (Claude Code's subagent worktrees), and the
+/// `CACHE_ROOTS` present under `home`. A symlink is never a root (dust follows one handed to
+/// it), and nothing on a mount home is not on is (#240).
+fn disk_roots(
+    home: &Path,
+    worktrees: &Path,
+    checkouts: &[PathBuf],
+    mounts: &HashSet<PathBuf>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let real_dir = |p: &Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) && !foreign(p, home, mounts)
     };
-    let mut out: Vec<PathBuf> = rd
-        .flatten()
-        .filter(|e| {
-            e.file_type().is_ok_and(|t| !t.is_symlink())
-                && !TCC_PROTECTED
-                    .iter()
-                    .any(|d| e.file_name() == std::ffi::OsStr::new(d))
-                && !foreign(&e.path(), home, mounts)
-        })
-        .map(|e| e.path())
+    let dirs = |p: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| real_dir(p))
+            .collect()
+    };
+    let mut trees: Vec<PathBuf> = if real_dir(worktrees) {
+        dirs(worktrees)
+            .into_iter()
+            .flat_map(|r| {
+                if r.join(".git").exists() {
+                    vec![r]
+                } else {
+                    dirs(&r)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    trees.extend(
+        checkouts
+            .iter()
+            .map(|c| c.join(".claude").join("worktrees"))
+            .filter(|p| real_dir(p)),
+    );
+    trees.sort();
+    let mut caches: Vec<PathBuf> = CACHE_ROOTS
+        .iter()
+        .map(|c| home.join(c))
+        .filter(|p| real_dir(p))
         .collect();
-    out.sort();
-    out
+    caches.sort();
+    (trees, caches)
 }
 
 /// `p` sits on a mount that `home` is not on: a network volume such as ~/OrbStack's NFS, or
@@ -396,49 +432,32 @@ fn parse_mounts(table: &str) -> HashSet<PathBuf> {
         .collect()
 }
 
-/// The roots one scan descends into and the depth below them. On macOS the `home` scan
-/// passes the children `home_children` chose (depth 0 reports each root itself); anything
-/// else scans the root's own children. A root on a mount home is not on is never scanned.
-fn dust_plan(
-    root: &Path,
-    home: &Path,
-    macos: bool,
-    mounts: &HashSet<PathBuf>,
-) -> (Vec<PathBuf>, usize) {
-    if foreign(root, home, mounts) {
-        (Vec::new(), 1)
-    } else if macos && root == home {
-        (home_children(home, mounts), 0)
-    } else if root.is_dir() {
-        (vec![root.to_path_buf()], 1)
-    } else {
-        (Vec::new(), 1)
-    }
-}
-
-/// The `dust` argv for one scan: a JSON byte report at `depth` below each root, capped at
-/// `lines` entries. No path ever appears in a filter — on macOS only pre-cleared roots do.
+/// The `dust` argv for one scan: a JSON byte report of each root's own size, capped at `lines`
+/// entries. No path ever appears in a filter — only `disk_roots`' do.
 /// Roots go as `OsString`s: a non-UTF-8 name survives to dust unmangled.
-fn dust_args(roots: &[PathBuf], depth: usize, lines: usize) -> Vec<std::ffi::OsString> {
+fn dust_args(roots: &[PathBuf], lines: usize) -> Vec<std::ffi::OsString> {
     // `-x`: a mount nested deeper inside a root is never descended (#240).
-    let mut args: Vec<std::ffi::OsString> = ["-j", "-x", "-o", "b", "-P", "-d"]
+    let mut args: Vec<std::ffi::OsString> = ["-j", "-x", "-o", "b", "-P", "-d", "0", "-n"]
         .map(std::ffi::OsString::from)
         .into();
-    args.push(depth.to_string().into());
-    args.push("-n".into());
     args.push(lines.to_string().into());
     args.extend(roots.iter().map(|r| r.as_os_str().to_os_string()));
     args
 }
 
-async fn dust_scan(root: &Path, home: &Path, label: &str, lines: usize) -> Vec<DiskEntry> {
-    let (roots, depth) = dust_plan(root, home, cfg!(target_os = "macos"), &mount_points());
+/// Each root's own size (`dust -d 0`), niced, labelled `label`; nothing past `limit`.
+async fn dust_scan(
+    roots: &[PathBuf],
+    label: &str,
+    lines: usize,
+    limit: Duration,
+) -> Vec<DiskEntry> {
     if roots.is_empty() {
         return Vec::new();
     }
-    let mut run = tokio::process::Command::new("dust");
-    run.args(dust_args(&roots, depth, lines));
-    let Ok(out) = crate::kill::limited(run, DUST_TIMEOUT).await else {
+    let mut run = tokio::process::Command::new("nice");
+    run.args(["-n", "10", "dust"]).args(dust_args(roots, lines));
+    let Ok(out) = crate::kill::limited(run, limit).await else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -446,37 +465,111 @@ async fn dust_scan(root: &Path, home: &Path, label: &str, lines: usize) -> Vec<D
     }
     let s = String::from_utf8_lossy(&out.stdout);
     let mut entries = crate::stats::parse_dust_json(label, &s);
-    if entries.is_empty() && depth == 0 && roots.len() == 1 {
+    if entries.is_empty() && roots.len() == 1 {
         // One root at depth 0: dust drops the "(total)" wrapper; the top node is the root.
         entries = crate::stats::parse_dust_self(label, &s);
     }
     entries
 }
 
-/// The cached answer to "what uses the disk": top directories under home, herdr's worktree
-/// directory and the platform cache directory. Empty when `dust` is absent or cannot scan one;
-/// free space itself is statvfs and does not depend on this.
-async fn dust_breakdown() -> Vec<DiskEntry> {
+/// `measured` plus the swap files' size and `other`: whatever of `used` nothing measured
+/// accounts for. Neither is a walk. Zero lines are left out; clones counted twice can make
+/// `measured` exceed `used`, and then there is no `other`.
+fn with_swap_and_other(mut measured: Vec<DiskEntry>, swap: u64, used: u64) -> Vec<DiskEntry> {
+    let sum: u64 = measured.iter().map(|e| e.bytes).sum::<u64>() + swap;
+    for (name, bytes) in [("swap", swap), ("other", used.saturating_sub(sum))] {
+        if bytes > 0 {
+            measured.push(DiskEntry {
+                root: name.into(),
+                path: name.into(),
+                bytes,
+            });
+        }
+    }
+    measured
+}
+
+/// What the breakdown knows of one root, kept between breakdowns so a root this one's budget
+/// did not reach still reports the size it last measured.
+#[derive(Default)]
+struct RootSize {
+    entry: Option<DiskEntry>,
+    /// When `entry` was measured.
+    at: Option<Instant>,
+    /// It ran out of time with the whole budget to itself: too big to measure in one.
+    gave_up: bool,
+}
+
+type Sizes = HashMap<PathBuf, RootSize>;
+
+/// The order one breakdown measures `roots` in: never measured first, then least recently
+/// measured, and a root that gave up last — it can never starve the rest. A root cut off by
+/// leftover time stays at the front, so next time it gets the whole budget.
+fn scan_order(
+    mut roots: Vec<(PathBuf, &'static str)>,
+    sizes: &Sizes,
+) -> Vec<(PathBuf, &'static str)> {
+    roots.sort_by_key(|(p, _)| sizes.get(p).map_or((false, None), |k| (k.gave_up, k.at)));
+    roots
+}
+
+/// The cached answer to "what uses the disk" on `volume`: each herdr worktree, the subagent
+/// worktrees in `checkouts`, the declared caches, swap, and `other`. Roots are measured one at a
+/// time — parallel walks only fight over the same kernel metadata work — until `DUST_TIMEOUT`.
+/// Empty when `dust` is absent or nothing was ever measured; free space itself is statvfs and
+/// does not depend on this.
+async fn dust_breakdown(
+    volume: PathBuf,
+    checkouts: Vec<PathBuf>,
+    sizes: &mut Sizes,
+) -> Vec<DiskEntry> {
     if !on_path("dust") {
         return Vec::new();
     }
     let Some(base) = directories::BaseDirs::new() else {
         return Vec::new();
     };
-    let home = base.home_dir().to_path_buf();
-    let home_root = home.clone();
+    let home = base.home_dir();
     let worktrees =
         crate::scan::herdr_worktrees().unwrap_or_else(|| home.join(".herdr").join("worktrees"));
-    let cache = base.cache_dir().to_path_buf();
-    let mut out = Vec::new();
-    for (root, label, lines) in [
-        (home, "home", 12),
-        (worktrees, "worktrees", 8),
-        (cache, "cache", 8),
-    ] {
-        out.extend(dust_scan(&root, &home_root, label, lines).await);
+    let (trees, caches) = disk_roots(home, &worktrees, &checkouts, &mount_points());
+    let roots: Vec<(PathBuf, &str)> = trees
+        .into_iter()
+        .map(|p| (p, "worktrees"))
+        .chain(caches.into_iter().map(|p| (p, "cache")))
+        .collect();
+    sizes.retain(|p, _| roots.iter().any(|(r, _)| r == p));
+    let deadline = Instant::now() + DUST_TIMEOUT;
+    for (i, (root, label)) in scan_order(roots, sizes).into_iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let got = dust_scan(std::slice::from_ref(&root), label, 1, left)
+            .await
+            .pop();
+        let known = sizes.entry(root).or_default();
+        match got {
+            Some(e) => {
+                *known = RootSize {
+                    entry: Some(e),
+                    at: Some(Instant::now()),
+                    gave_up: false,
+                }
+            }
+            // The first root had the whole budget.
+            None => known.gave_up |= i == 0,
+        }
     }
-    crate::stats::fit_disk_entries(out, 6 * 1024)
+    let out: Vec<DiskEntry> = sizes.values().filter_map(|k| k.entry.clone()).collect();
+    if out.is_empty() {
+        return Vec::new();
+    }
+    let used = rustix::fs::statvfs(&volume)
+        .map(|s| (s.f_blocks - s.f_bavail) * s.f_frsize)
+        .unwrap_or(0);
+    let swap = crate::stats::machine_usage().swap_total;
+    crate::stats::fit_disk_entries(with_swap_and_other(out, swap, used), 6 * 1024)
 }
 
 struct ProbeOutput {
@@ -1287,6 +1380,7 @@ impl Host {
         let mut disk: Option<(u64, u64, DateTime<Utc>)> = None;
         let breakdown = Arc::new(Mutex::new(None::<(DateTime<Utc>, Vec<DiskEntry>)>));
         let breakdown_running = Arc::new(AtomicBool::new(false));
+        let sizes = Arc::new(Mutex::new(Sizes::new()));
         let mut breakdown_sampled: Option<Instant> = None;
         loop {
             tick.tick().await;
@@ -1302,8 +1396,17 @@ impl Host {
                 breakdown_sampled = Some(Instant::now());
                 let cache = breakdown.clone();
                 let running = breakdown_running.clone();
+                let volume = worktree_volume.clone();
+                let checkouts = self
+                    .cfg
+                    .checkouts_now()
+                    .map(|c| c.into_values().collect())
+                    .unwrap_or_default();
+                let sizes = sizes.clone();
                 tokio::spawn(async move {
-                    let entries = dust_breakdown().await;
+                    let mut known = std::mem::take(&mut *sizes.lock().unwrap());
+                    let entries = dust_breakdown(volume, checkouts, &mut known).await;
+                    *sizes.lock().unwrap() = known;
                     if !entries.is_empty() {
                         *cache.lock().unwrap() = Some((Utc::now(), entries));
                     }
@@ -2586,101 +2689,116 @@ mod tests {
     use tokio::net::UnixListener;
 
     #[test]
-    fn dust_argv_never_names_or_descends_into_a_tcc_path() {
+    fn the_breakdown_opens_only_worktrees_and_declared_caches() {
+        // #248: walking home made macOS ask for TCC folders (#235) and network volumes (#240).
+        // Only herdr's worktrees and the declared caches are ever handed to dust.
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        for d in TCC_PROTECTED {
-            std::fs::create_dir(home.join(d)).unwrap();
+        let mk = |p: &str| std::fs::create_dir_all(home.join(p)).unwrap();
+        for d in [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Pictures",
+            "Movies",
+            "Music",
+            "Library/Mail",
+            "Library/Containers",
+            "OrbStack",
+            "code",
+            ".cache",
+            ".npm",
+            "Library/Developer/Xcode/DerivedData",
+            ".herdr/worktrees/repo/w1",
+            ".herdr/worktrees/repo/w2",
+            ".herdr/worktrees/flat/src",
+            "Library/Application Support/Google/Chrome-headless",
+            "Library/Application Support/AddressBook",
+            "code/app/.claude/worktrees/sub",
+            "code/bare",
+            "code/linked/.claude",
+        ] {
+            mk(d);
         }
-        std::fs::create_dir(home.join(".hidden")).unwrap();
-        std::fs::create_dir(home.join("code")).unwrap();
-        std::fs::write(home.join("loose.txt"), b"x").unwrap();
+        let wt = home.join(".herdr/worktrees");
+        std::fs::write(wt.join("loose.txt"), b"x").unwrap();
+        std::fs::write(wt.join("repo/stray.txt"), b"x").unwrap();
+        // A worktree made straight in the worktrees dir is one root, not one per folder.
+        std::fs::write(wt.join("flat/.git"), b"gitdir: x").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(home.join("Music"), home.join("tunes")).unwrap();
-
-        let (roots, depth) = dust_plan(home, home, true, &HashSet::new());
-        assert_eq!(
-            depth, 0,
-            "chosen children are scanned as roots, not re-descended"
-        );
-        let args = dust_args(&roots, depth, 12);
-        assert!(
-            !args.contains(&std::ffi::OsStr::new("-X").into()),
-            "no path filters: {args:?}"
-        );
-        for a in &args {
-            for d in TCC_PROTECTED {
-                assert!(
-                    !Path::new(a).starts_with(home.join(d)),
-                    "{} is or descends into {d}: {args:?}",
-                    Path::new(a).display()
-                );
-            }
+        {
+            std::os::unix::fs::symlink(home.join("Music"), wt.join("repo/tunes")).unwrap();
+            std::os::unix::fs::symlink(home.join("Documents"), home.join(".maestro")).unwrap();
         }
-        // Kept: plain dirs, dotdirs and files. Dropped: protected names and a symlink
-        // (dust follows a link handed to it as a root).
-        for n in ["code", ".hidden", "loose.txt"] {
-            assert!(roots.contains(&home.join(n)), "{n} dropped: {roots:?}");
-        }
+        // ~/.npm sits on a mount home is not on: never scanned, like ~/OrbStack.
+        let mounts: HashSet<PathBuf> = [home.join("OrbStack"), home.join(".npm")].into();
+        // The checkouts the host serves: Claude Code's subagent worktrees inside each are
+        // measured; a checkout without them, or with them behind a symlink, adds nothing.
         #[cfg(unix)]
-        assert!(!roots.contains(&home.join("tunes")));
+        std::os::unix::fs::symlink(
+            home.join("code/app/.claude/worktrees"),
+            home.join("code/linked/.claude/worktrees"),
+        )
+        .unwrap();
+        let checkouts = ["app", "bare", "linked", "gone"].map(|c| home.join("code").join(c));
 
-        // Not macOS, or not the home root: the root itself, one level down.
+        let (trees, caches) = disk_roots(home, &wt, &checkouts, &mounts);
         assert_eq!(
-            dust_plan(home, home, false, &HashSet::new()),
-            (vec![home.to_path_buf()], 1)
+            trees,
+            vec![
+                wt.join("flat"),
+                wt.join("repo/w1"),
+                wt.join("repo/w2"),
+                home.join("code/app/.claude/worktrees"),
+            ]
         );
-        let w = home.join("code");
-        assert_eq!(dust_plan(&w, home, true, &HashSet::new()), (vec![w], 1));
-        assert!(
-            dust_plan(&home.join("gone"), home, false, &HashSet::new())
-                .0
-                .is_empty()
+        assert_eq!(
+            caches,
+            vec![
+                home.join(".cache"),
+                home.join("Library/Application Support/Google/Chrome-headless"),
+                home.join("Library/Developer/Xcode/DerivedData")
+            ]
         );
-
-        // A home holding only protected folders leaves nothing to scan.
-        let bare = tempfile::tempdir().unwrap();
-        std::fs::create_dir(bare.path().join("Music")).unwrap();
-        std::fs::create_dir(bare.path().join("Library")).unwrap();
-        assert!(
-            dust_plan(bare.path(), bare.path(), true, &HashSet::new())
-                .0
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn dust_never_reaches_a_mount_home_is_not_on() {
-        // #240: ~/OrbStack is an NFS mount; handing it to dust made macOS ask for network
-        // volume access every 30 min. The mount is known from the mount table alone.
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        for d in ["OrbStack", "code"] {
-            std::fs::create_dir(home.join(d)).unwrap();
+        // The declared list itself names no TCC folder.
+        for c in CACHE_ROOTS {
+            assert!(
+                [
+                    "Desktop",
+                    "Documents",
+                    "Downloads",
+                    "Pictures",
+                    "Movies",
+                    "Music"
+                ]
+                .iter()
+                .all(|d| !Path::new(c).starts_with(d)),
+                "{c}"
+            );
+            assert!(
+                !c.starts_with("Library/")
+                    || c.starts_with("Library/Caches/")
+                    || c.starts_with("Library/Developer/")
+                    || c.starts_with("Library/Application Support/Google/"),
+                "{c}"
+            );
         }
-        let ext = PathBuf::from("/Volumes/net");
-        let mounts: HashSet<PathBuf> = [home.join("OrbStack"), ext.clone()].into();
-
-        let (roots, _) = dust_plan(home, home, true, &mounts);
-        assert!(roots.contains(&home.join("code")), "{roots:?}");
-        assert!(!roots.contains(&home.join("OrbStack")), "{roots:?}");
-        // A root on another mount is never scanned at all; one on home's own is.
-        assert!(
-            dust_plan(&ext.join("cache"), home, false, &mounts)
-                .0
-                .is_empty()
-        );
-        let w = home.join("code");
-        assert_eq!(dust_plan(&w, home, true, &mounts), (vec![w], 1));
+        // A worktrees dir on a mount home is not on is not scanned at all.
+        let off: HashSet<PathBuf> = [wt.clone()].into();
+        assert!(disk_roots(home, &wt, &[], &off).0.is_empty());
         // A mount that holds home itself (the root fs, a data volume) is not foreign.
         let up: HashSet<PathBuf> = [home.parent().unwrap().to_path_buf()].into();
-        assert!(
-            dust_plan(home, home, true, &up)
-                .0
-                .contains(&home.join("code"))
+        assert_eq!(disk_roots(home, &wt, &[], &up).0.len(), 3);
+        // No home at all: nothing.
+        let gone = home.join("gone");
+        assert_eq!(
+            disk_roots(&gone, &gone.join("wt"), &[], &HashSet::new()),
+            (vec![], vec![])
         );
-        // And dust never crosses into a mount nested deeper in a root.
-        assert!(dust_args(&roots, 0, 12).contains(&"-x".into()));
+        // dust never crosses into a mount nested deeper in a root, and takes no path filter.
+        let args = dust_args(&trees, 12);
+        assert!(args.contains(&"-x".into()));
+        assert!(!args.contains(&"-X".into()));
 
         assert_eq!(
             parse_mounts(
@@ -2691,6 +2809,78 @@ mod tests {
                 PathBuf::from("/home/k/Orb Stack")
             ])
         );
+    }
+
+    /// This machine's real breakdown and its time (#248: under 10 s on the Mac). Ignored: it
+    /// reads the live worktrees and caches. `CHECKOUTS=a:b cargo test real_breakdown -- --ignored
+    /// --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_breakdown_meets_its_budget() {
+        let checkouts: Vec<PathBuf> = std::env::var_os("CHECKOUTS")
+            .map(|v| std::env::split_paths(&v).collect())
+            .unwrap_or_default();
+        // Three breakdowns sharing one memory, as three of the host's 30-minute runs would.
+        let mut sizes = Sizes::new();
+        for run in 1..=3 {
+            let t = Instant::now();
+            let entries = dust_breakdown(std::env::temp_dir(), checkouts.clone(), &mut sizes).await;
+            let took = t.elapsed();
+            if run == 3 {
+                for e in &entries {
+                    println!("{:>9} {:>6.1} GB  {}", e.root, e.bytes as f64 / 1e9, e.path);
+                }
+            }
+            println!("run {run}: {} entries in {took:.1?}", entries.len());
+            assert!(took < DUST_TIMEOUT + Duration::from_secs(1), "{took:?}");
+        }
+    }
+
+    #[test]
+    fn a_breakdown_measures_the_never_measured_first_and_a_hopeless_root_last() {
+        let [a, b, c, d] = ["/a", "/b", "/c", "/d"].map(PathBuf::from);
+        let t = Instant::now();
+        let at = |s| RootSize {
+            at: Some(t + Duration::from_secs(s)),
+            ..RootSize::default()
+        };
+        // /a measured last, /b before it; /c timed out on leftover time and was never measured;
+        // /d timed out with the whole budget to itself, so it goes behind everything.
+        let gave_up = RootSize {
+            gave_up: true,
+            ..RootSize::default()
+        };
+        let sizes: Sizes = [
+            (a.clone(), at(2)),
+            (b.clone(), at(1)),
+            (c.clone(), RootSize::default()),
+            (d.clone(), gave_up),
+        ]
+        .into();
+        let roots = [&d, &a, &b, &c].map(|p| (p.clone(), "cache")).to_vec();
+        let order: Vec<PathBuf> = scan_order(roots, &sizes).into_iter().map(|r| r.0).collect();
+        assert_eq!(order, vec![c, b, a, d]);
+    }
+
+    #[test]
+    fn swap_and_other_complete_the_breakdown() {
+        let e = |root: &str, path: &str, bytes| DiskEntry {
+            root: root.into(),
+            path: path.into(),
+            bytes,
+        };
+        let measured = vec![e("worktrees", "/w/a", 100), e("cache", "/c", 50)];
+        assert_eq!(
+            with_swap_and_other(measured.clone(), 30, 1000),
+            vec![
+                e("worktrees", "/w/a", 100),
+                e("cache", "/c", 50),
+                e("swap", "swap", 30),
+                e("other", "other", 820),
+            ]
+        );
+        // No swap is no line; what was measured past `used` (APFS clones) leaves no "other".
+        assert_eq!(with_swap_and_other(measured.clone(), 0, 120), measured,);
     }
 
     #[test]

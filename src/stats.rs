@@ -363,7 +363,7 @@ fn memory_usage() -> (u64, u64, u64, u64) {
 }
 
 /// The direct children in one `dust -j -o b -d 1` report, as byte entries labelled with the
-/// scan root (`home`, `worktrees` or `cache`). `dust` prints sizes like `8192B` with `-o b`.
+/// scan root (`worktrees` or `cache`). `dust` prints sizes like `8192B` with `-o b`.
 pub(crate) fn parse_dust_json(root: &str, s: &str) -> Vec<DiskEntry> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else {
         return Vec::new();
