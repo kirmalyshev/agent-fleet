@@ -1985,7 +1985,8 @@ impl Host {
             let report = ProcessHog {
                 host: self.cfg.host.clone(),
                 pgid: hog.pgid,
-                pids: hog.pids.clone(),
+                procs: hog.pids.len() as u32,
+                pids: crate::hog::report_pids(&hog.pids),
                 cpu_pct: Some(hog.cpu_pct),
                 chain: hog.chain.clone(),
                 started: hog.started,
@@ -2016,7 +2017,8 @@ impl Host {
                     self.publish(self.presence(Known::ProcessHog(ProcessHog {
                         host: self.cfg.host.clone(),
                         pgid: hog.pgid,
-                        pids: hog.pids.clone(),
+                        procs: hog.pids.len() as u32,
+                        pids: crate::hog::report_pids(&hog.pids),
                         cpu_pct: Some(hog.cpu_pct),
                         chain: hog.chain.clone(),
                         started: hog.started,
@@ -2040,6 +2042,7 @@ impl Host {
                 self.publish(self.presence(Known::ProcessHog(ProcessHog {
                     host: self.cfg.host.clone(),
                     pgid: h.hog.pgid,
+                    procs: 0,
                     pids: Vec::new(),
                     cpu_pct: None,
                     chain: Vec::new(),

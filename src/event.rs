@@ -831,16 +831,18 @@ pub struct ProcessOrphaned {
 }
 
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
-/// least 15 minutes while no agent pane or held lock owned it. `cpu_pct` absent clears the hot
-/// report; `stopped` records what the host's kill path did to a group every member of which was
-/// a proved orphan.
+/// least 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both
+/// absent clears the report; `stopped` records what the host's kill path did to a group every
+/// member of which was a proved orphan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessHog {
     pub host: String,
     /// The process-group id.
     pub pgid: u32,
-    /// Every live member when the sample was taken.
+    /// Live members when the sample was taken.
+    pub procs: u32,
+    /// The first members, at most `hog::MAX_PIDS`; shorter than `procs` when truncated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pids: Vec<u32>,
     /// Summed CPU in percent of one core; absent with `stopped` absent clears the report.

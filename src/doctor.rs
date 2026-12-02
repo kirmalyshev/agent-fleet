@@ -742,16 +742,18 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         let mut detail = format!(
             "{}% CPU over {} for {since}, group {}: {chain}",
             d.cpu_pct.unwrap_or(0),
-            procs(d.pids.len() as u32),
+            procs(d.procs),
             d.pgid,
         );
         if let Some(stopped) = &d.stopped {
             detail += &format!("; stopped: {stopped}");
-        } else if d.pids.iter().all(|pid| {
-            s.orphans
-                .get(&format!("{}:{pid}", d.host))
-                .is_some_and(|o| o.why != crate::scan::LIVE_WHY)
-        }) && !d.pids.is_empty()
+        } else if d.procs as usize == d.pids.len()
+            && d.pids.iter().all(|pid| {
+                s.orphans
+                    .get(&format!("{}:{pid}", d.host))
+                    .is_some_and(|o| o.why != crate::scan::LIVE_WHY)
+            })
+            && !d.pids.is_empty()
         {
             let pids: Vec<String> = d.pids.iter().map(u32::to_string).collect();
             detail += &format!(" — kill: agent-fleet kill {}", pids.join(" "));
@@ -1938,6 +1940,7 @@ mod tests {
                 hog: crate::event::ProcessHog {
                     host: "h".into(),
                     pgid: 100,
+                    procs: 2,
                     pids: vec![100, 101],
                     cpu_pct: Some(83),
                     chain: vec![
@@ -1975,6 +1978,16 @@ mod tests {
             "{}",
             hog.detail
         );
+
+        s.hogs.get_mut("h:100").unwrap().hog.procs = 3;
+        let f = findings(&s, now);
+        let hog = f.iter().find(|f| f.kind == "hog").expect("hog finding");
+        assert!(
+            !hog.detail.contains("agent-fleet kill"),
+            "a truncated member list cannot be a kill command: {}",
+            hog.detail
+        );
+        s.hogs.get_mut("h:100").unwrap().hog.procs = 2;
 
         s.orphans.get_mut("h:101").unwrap().why = crate::scan::LIVE_WHY.into();
         let f = findings(&s, now);

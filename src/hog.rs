@@ -12,6 +12,10 @@ pub const CPU_PCT: u32 = 50;
 pub const SAMPLES: u32 = 3;
 /// The first hot sample must also be this old: three samples alone are only two scan intervals.
 pub const MIN: Duration = Duration::minutes(15);
+/// Members a `proc.hog` event names; the full local list is what the stop path uses.
+pub const MAX_PIDS: usize = 1024;
+/// Characters of one process name a parent chain carries.
+pub const MAX_NAME: usize = 80;
 
 /// One hot process group in one sample.
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +112,21 @@ pub fn owned_pids(procs: &Procs, pane_trees: &HashSet<u32>, lock_holders: &[u32]
     out
 }
 
+/// The member list a report carries, bounded so one runaway group cannot outgrow the event
+/// size limit. Detection and stopping still use the full local list.
+pub fn report_pids(pids: &[u32]) -> Vec<u32> {
+    pids.iter().take(MAX_PIDS).copied().collect()
+}
+
+fn short_name(name: &str) -> String {
+    if name.chars().count() <= MAX_NAME {
+        return name.to_string();
+    }
+    let mut out: String = name.chars().take(MAX_NAME).collect();
+    out.push_str("...");
+    out
+}
+
 /// Groups whose summed CPU since `before` is at least `CPU_PCT`. A group with any owned member
 /// is the owner's job (a pipeline can put several of its processes in one group) and is out.
 pub fn hot_groups(procs: &Procs, before: &Procs, gap_ms: u64, owned: &HashSet<u32>) -> Vec<Hot> {
@@ -169,7 +188,7 @@ pub fn chain(procs: &Procs, pid: u32) -> Vec<String> {
         let Some(p) = procs.0.get(&pid) else {
             break;
         };
-        out.push(format!("{}({pid})", p.name));
+        out.push(format!("{}({pid})", short_name(&p.name)));
         if p.ppid == 0 || p.ppid == pid {
             break;
         }
@@ -300,6 +319,21 @@ mod tests {
             "three samples count from the reused group's first hot sample"
         );
         assert_eq!(watch.scan(&[reused], at(25)).len(), 1);
+    }
+
+    #[test]
+    fn a_report_bounds_its_pid_list_and_chain_names() {
+        let pids: Vec<u32> = (1..=2_000).collect();
+        let got = report_pids(&pids);
+        assert_eq!(got.len(), MAX_PIDS);
+        assert_eq!(got[0], 1);
+        assert_eq!(got[MAX_PIDS - 1], MAX_PIDS as u32);
+
+        let long = "x".repeat(300);
+        let procs = table(&[proc(1, 0, 1, "launchd", 0), proc(100, 1, 100, &long, 0)]);
+        let chain = chain(&procs, 100);
+        assert_eq!(chain.len(), 2);
+        assert!(chain[1].len() <= MAX_NAME + 10, "{}", chain[1].len());
     }
 
     #[test]

@@ -2468,6 +2468,7 @@ mod tests {
                 Known::ProcessHog(ProcessHog {
                     host: "h".into(),
                     pgid: 100,
+                    procs: 2,
                     pids: vec![100, 101],
                     cpu_pct,
                     chain: vec!["launchd(1)".into(), "python(101)".into()],
@@ -2499,6 +2500,7 @@ mod tests {
             Known::ProcessHog(ProcessHog {
                 host: host.into(),
                 pgid: 100,
+                procs: 1,
                 pids: vec![100],
                 cpu_pct: Some(80),
                 chain: Vec::new(),

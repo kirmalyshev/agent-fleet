@@ -1020,7 +1020,7 @@
         },
         "ProcessHog": {
           "additionalProperties": false,
-          "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` absent clears the hot\nreport; `stopped` records what the host's kill path did to a group every member of which was\na proved orphan.",
+          "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both\nabsent clears the report; `stopped` records what the host's kill path did to a group every\nmember of which was a proved orphan.",
           "properties": {
             "chain": {
               "description": "Root-first parent chain of the hottest member, `name(pid)` entries.",
@@ -1048,13 +1048,19 @@
               "type": "integer"
             },
             "pids": {
-              "description": "Every live member when the sample was taken.",
+              "description": "The first members, at most `hog::MAX_PIDS`; shorter than `procs` when truncated.",
               "items": {
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "type": "array"
+            },
+            "procs": {
+              "description": "Live members when the sample was taken.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             },
             "since": {
               "description": "When the first hot sample in this run was taken.",
@@ -1089,7 +1095,8 @@
           },
           "required": [
             "host",
-            "pgid"
+            "pgid",
+            "procs"
           ],
           "type": "object"
         },
@@ -3266,7 +3273,7 @@
         },
         "ProcessHog": {
           "additionalProperties": false,
-          "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` absent clears the hot\nreport; `stopped` records what the host's kill path did to a group every member of which was\na proved orphan.",
+          "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both\nabsent clears the report; `stopped` records what the host's kill path did to a group every\nmember of which was a proved orphan.",
           "properties": {
             "chain": {
               "description": "Root-first parent chain of the hottest member, `name(pid)` entries.",
@@ -3294,13 +3301,19 @@
               "type": "integer"
             },
             "pids": {
-              "description": "Every live member when the sample was taken.",
+              "description": "The first members, at most `hog::MAX_PIDS`; shorter than `procs` when truncated.",
               "items": {
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "type": "array"
+            },
+            "procs": {
+              "description": "Live members when the sample was taken.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             },
             "since": {
               "description": "When the first hot sample in this run was taken.",
@@ -3335,7 +3348,8 @@
           },
           "required": [
             "host",
-            "pgid"
+            "pgid",
+            "procs"
           ],
           "type": "object"
         },

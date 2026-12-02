@@ -108,7 +108,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.done` | repo, pr, sha, commit? — a PR `merge` merged; a record, the state keeps nothing | | agent, host |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since? — no `why` clears the report | | host |
-| | `proc.hog` | host, pgid, pids[]?, cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
+| | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record | | host |
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal | | agent, host |
@@ -872,8 +872,9 @@ can still `kill` the stray itself.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
 group between the scan's two samples; a group at or over 50% of one core in three scans whose
-first sample is at least 15 minutes old is reported as `proc.hog`, with its members and the
-root-first parent chain of the member that used the most CPU. A cool scan, an owner appearing,
+first sample is at least 15 minutes old is reported as `proc.hog`, with its member count, the
+first at most 1024 member pids, and the root-first parent chain of the member that used the
+most CPU. A cool scan, an owner appearing,
 or a reused group id resets the count. When every member carries a killable `proc.orphaned`
 proof the host stops the group itself through the identity-checked TERM/KILL sweep and records
 the outcome in the report; a `stray in a live worktree` is visibility, not that proof. A group
