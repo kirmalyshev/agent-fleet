@@ -332,9 +332,18 @@ enum Cmd {
     /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
     /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: from another host it asks the agent's host (through the hub) to run it there.
+    /// `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's
+    /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
+    /// has no agent for must be closed by hand first.
     Retire {
         /// The agent: a name or full id with a spawn record.
-        agent: String,
+        #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
+        agent: Option<String>,
+        /// A worktree to retire by path instead — an agent name needs a record to follow.
+        /// The tree still has to prove the fleet made it: a spawn's record, or the marker a
+        /// spawn left in its git admin dir.
+        #[arg(long)]
+        worktree: Option<String>,
         /// What to do with real uncommitted changes: delete, keep, or stash.
         #[arg(long)]
         decide: Option<retire::Decide>,
@@ -2102,7 +2111,31 @@ async fn main() -> Result<()> {
                 .await?;
             spawn::wait_result(&ctx.client()?, &id).await?;
         }
-        Cmd::Retire { agent, decide } => {
+        Cmd::Retire {
+            agent,
+            worktree,
+            decide,
+        } => {
+            if let Some(wt) = worktree {
+                let state = ctx.state().await?;
+                let done = retire::run_path(&retire::PathArgs {
+                    state: &state,
+                    wt,
+                    host: &ctx.host_name(),
+                    decide: *decide,
+                    machine: spawn::machine_dir(&ctx.cli.instance),
+                    data_dir: &ctx.paths.dir,
+                })
+                .await;
+                if done.ok {
+                    println!("{}", done.text);
+                } else {
+                    eprintln!("{}", done.text);
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            let agent = agent.as_ref().expect("clap requires one of them");
             let state = ctx.state().await?;
             let Some(sp) = spawn::find_spawn(&state, agent).cloned() else {
                 bail!("{agent} has no spawn record; it was not spawned by the fleet");

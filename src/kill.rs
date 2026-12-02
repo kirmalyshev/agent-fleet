@@ -35,6 +35,61 @@ pub fn table() -> Result<Table> {
     Ok(parse_ps(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// `cmd` run to the end, or its whole process group killed after `limit`: the direct child
+/// alone is never the whole story — a script's children outlive it and reparent to init, the
+/// orphan a timed-out tool call used to leave (#230). `cmd` gets `kill_on_drop` and its own
+/// process group (`process_group(0)`), and whatever stdio `.output()` would set.
+pub async fn limited(
+    mut cmd: tokio::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output> {
+    cmd.process_group(0);
+    run(cmd, limit, true).await
+}
+
+/// `limited`, but the child shares the caller's process group — the `retire` hook, which
+/// holds the retire lock's fd: in its own group a signal sent to the caller's group (a
+/// Ctrl-C, a group kill) would leave it running and holding the lock. A timeout then kills
+/// the child alone — `kill_on_drop` — since there is no group of its own to killpg.
+pub async fn limited_in_group(
+    cmd: tokio::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output> {
+    run(cmd, limit, false).await
+}
+
+async fn run(
+    mut cmd: tokio::process::Command,
+    limit: std::time::Duration,
+    grouped: bool,
+) -> Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+    let child = cmd.spawn().context("spawn")?;
+    let pid = child.id();
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(out) => Ok(out.context("wait")?),
+        Err(_) => {
+            if grouped && let Some(pid) = pid {
+                // SAFETY: kill only sends a signal; the negative pid is the child's own
+                // process group, never another tree's.
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            }
+            bail!(
+                "timed out after {}s, {} killed",
+                limit.as_secs(),
+                if grouped {
+                    "its process group"
+                } else {
+                    "the child"
+                }
+            )
+        }
+    }
+}
+
 pub fn parse_ps(s: &str) -> Table {
     s.lines()
         .filter_map(|l| {
@@ -1495,5 +1550,69 @@ mod tests {
         let msg = pane_refusal(&w(None), "dv", "wB:p1");
         assert!(msg.contains("agent-fleet tell dv TYPE"), "{msg}");
         assert!(msg.contains("Blocked: herdr pane send-text dv hi"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_limited_call_kills_the_childs_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("grandchild");
+        // A grandchild in the child's own group: what a timed-out Bash tool used to orphan.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("sleep 30 & echo $! > {}; wait", mark.display()));
+        let err = limited(cmd, std::time::Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("process group"), "{err}");
+        // The mark may land a breath after the killpg on a loaded box — fork before kill is
+        // usual, kill before fork is possible. If it never lands the group died so early it
+        // could not even fork: the point is still made.
+        let mut wrote = String::new();
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&mark) {
+                wrote = s;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if wrote.is_empty() {
+            return;
+        }
+        let pid: i32 = wrote.trim().parse().unwrap();
+        // The signalled grandchild is a zombie for a breath before init reaps it.
+        for _ in 0..50 {
+            // SAFETY: kill(0) sends no signal, it only probes.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the backgrounded grandchild outlived its process group");
+    }
+
+    #[tokio::test]
+    async fn a_hook_child_shares_the_callers_process_group() {
+        // The retire hook must not detach: a signal sent to the caller's group reaches it.
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", "ps -o pgid= -p $$"]);
+        let out = limited_in_group(c, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        let theirs: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        // SAFETY: getpgrp cannot fail.
+        assert_eq!(theirs, unsafe { libc::getpgrp() });
+    }
+
+    #[tokio::test]
+    async fn a_limited_call_returns_a_finished_childs_output() {
+        let mut cmd = tokio::process::Command::new("echo");
+        cmd.arg("hello");
+        let out = limited(cmd, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
     }
 }

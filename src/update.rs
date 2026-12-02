@@ -64,27 +64,11 @@ const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 const DRAIN_POLL: Duration = Duration::from_secs(1);
 
 /// Runs `c` to the end, or kills its whole process group after `limit` (cargo and git start
-/// children of their own). No stdin and no git prompt (the environment applies to cargo too):
-/// under a supervisor nobody can answer.
+/// children of their own). No git prompt (the environment applies to cargo too): under a
+/// supervisor nobody can answer.
 async fn limited(mut c: tokio::process::Command, limit: Duration) -> Result<std::process::Output> {
-    let child = c
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()?;
-    let pid = child.id();
-    match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(out) => Ok(out?),
-        Err(_) => {
-            if let Some(pid) = pid {
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            }
-            bail!("timed out after {}s", limit.as_secs())
-        }
-    }
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    crate::kill::limited(c, limit).await
 }
 
 /// What `exe --version` says, when it runs, exits 0 and names itself: proof that a replaced

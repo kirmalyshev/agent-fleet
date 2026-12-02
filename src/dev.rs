@@ -583,6 +583,7 @@ struct Run {
 }
 
 fn alive(pgid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists.
     pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0
 }
 
@@ -605,12 +606,14 @@ fn stop(pgid: i32) {
     if !alive(pgid) {
         return;
     }
+    // SAFETY: kill only sends a signal; the negative pid is the group `ours` just verified.
     unsafe { libc::kill(-pgid, libc::SIGTERM) };
     let t = Instant::now();
     while alive(pgid) && t.elapsed() < STOP_GRACE {
         std::thread::sleep(Duration::from_millis(100));
     }
     if alive(pgid) {
+        // SAFETY: same group, rechecked alive a poll ago.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
 }
@@ -638,14 +641,10 @@ async fn healthy(check: &str, dir: &Path, env: &BTreeMap<String, String>) -> boo
             .await
             .is_ok_and(|r| r.status().is_success());
     }
-    let mut c = tokio::process::Command::from(sh(check, dir, env));
-    c.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    let c = tokio::process::Command::from(sh(check, dir, env));
     matches!(
-        tokio::time::timeout(CHECK_TIMEOUT, c.status()).await,
-        Ok(Ok(s)) if s.success()
+        crate::kill::limited(c, CHECK_TIMEOUT).await,
+        Ok(o) if o.status.success()
     )
 }
 

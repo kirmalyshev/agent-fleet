@@ -494,8 +494,9 @@ pub struct Signal {
     pub since: DateTime<Utc>,
 }
 
-/// A process the host's scan proved an orphan: reparented to init, its device gone or its
-/// lock's recorded owner dead.
+/// A process the host's scan proved an orphan: reparented to init or a dead group leader,
+/// its device gone, its lock's recorded owner dead, its worktree retired or gone, or a stray
+/// in a live agent's worktree (reported only — the fleet never proves that one killable).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Orphan {
     pub host: String,

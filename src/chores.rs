@@ -626,12 +626,8 @@ async fn issue_closed(e: &Entry) -> Option<bool> {
     let (repo, n) = e.target.split_once('#')?;
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     let mut c = tokio::process::Command::new(gh);
-    c.args(["issue", "view", n, "-R", repo, "--json", "state"])
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Wait::from_secs(20), c.output())
-        .await
-        .ok()?
-        .ok()?;
+    c.args(["issue", "view", n, "-R", repo, "--json", "state"]);
+    let out = crate::kill::limited(c, Wait::from_secs(20)).await.ok()?;
     out.status.success().then(|| closed_in(&out.stdout))?
 }
 
@@ -725,19 +721,17 @@ async fn queue(
         };
         let mut c = tokio::process::Command::new(exe);
         c.args(spawn_args(e, cfg));
-        c.current_dir(checkout).kill_on_drop(true);
-        let done = tokio::time::timeout(Wait::from_secs(60), c.output()).await;
-        match done {
-            Ok(Ok(o)) if o.status.success() => {
+        c.current_dir(checkout);
+        match crate::kill::limited(c, Wait::from_secs(60)).await {
+            Ok(o) if o.status.success() => {
                 // The line stays: it leaves when the agent is live (`plan.drop`).
                 eprintln!("agent-fleet host: queue: spawn requested {}", e.target);
             }
             other => {
                 seen.failed.insert(e.target.clone(), now);
                 let why = match other {
-                    Ok(Ok(o)) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                    Ok(Err(e)) => e.to_string(),
-                    Err(_) => "no answer in 60 s".into(),
+                    Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                    Err(e) => format!("{e:#}"),
                 };
                 eprintln!(
                     "agent-fleet host: queue: spawn {} FAILED, retry in 10m: {why}",
@@ -769,11 +763,9 @@ fn rewrite(file: &Path, handled: &[String]) {
 
 async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
     let mut c = tokio::process::Command::new(&cfg.run[0]);
-    c.args(&cfg.run[1..])
-        .current_dir(&checkout)
-        .kill_on_drop(true);
-    match tokio::time::timeout(Wait::from_secs(15 * 60), c.output()).await {
-        Ok(Ok(o)) => {
+    c.args(&cfg.run[1..]).current_dir(&checkout);
+    match crate::kill::limited(c, Wait::from_secs(15 * 60)).await {
+        Ok(o) => {
             let out = String::from_utf8_lossy(&o.stdout);
             for l in out
                 .lines()
@@ -790,8 +782,7 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                 );
             }
         }
-        Ok(Err(e)) => eprintln!("agent-fleet host: sweep {:?}: {e}", cfg.run),
-        Err(_) => eprintln!("agent-fleet host: sweep {:?}: no end after 15 min", cfg.run),
+        Err(e) => eprintln!("agent-fleet host: sweep {:?}: {e:#}", cfg.run),
     }
 }
 

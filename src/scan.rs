@@ -435,6 +435,55 @@ pub fn herdr_worktrees() -> Option<PathBuf> {
     Some(herdr_dir(&config, &home))
 }
 
+/// The file a spawn leaves in the worktree's git admin dir — `…/.git/worktrees/<name>/agent-fleet`.
+/// It is the durable proof the fleet made the tree: it survives the spawn record's 24 h
+/// pruning and a manual `rm -rf` of the tree itself, `git status` never sees it, and no
+/// worktree anyone else made can have one.
+pub const SPAWN_MARK: &str = "agent-fleet";
+
+/// The git admin dir of the worktree at `path` (`<wt>/.git` is a `gitdir:` pointer file in a
+/// linked worktree); `None` when the tree is gone or not a worktree.
+pub fn worktree_gitdir(path: &str) -> Option<PathBuf> {
+    let dot = std::fs::read_to_string(Path::new(path).join(".git")).ok()?;
+    let gitdir = PathBuf::from(dot.trim().strip_prefix("gitdir:")?.trim());
+    Some(if gitdir.is_absolute() {
+        gitdir
+    } else {
+        Path::new(path).join(gitdir)
+    })
+}
+
+/// Whether a spawn left its marker on this worktree: read the on-disk `.git` pointer when the
+/// tree exists; for a deleted tree guess the admin dir from its main checkout `repo` and
+/// basename — the marker outlives `rm -rf` of the tree, `git worktree remove` takes it away.
+/// The guessed admin dir must prove it is that tree's — its `gitdir` file still names the
+/// tree's `.git` — or a stray marker file would mark any tree with a colliding basename.
+pub fn fleet_marked(path: &str, repo: Option<&str>) -> bool {
+    if let Some(gd) = worktree_gitdir(path)
+        && gd.join(SPAWN_MARK).is_file()
+    {
+        return true;
+    }
+    let Some(repo) = repo else { return false };
+    let gd = Path::new(repo)
+        .join(".git/worktrees")
+        .join(Path::new(path).file_name().unwrap_or_default());
+    let back = gd.join("gitdir");
+    gd.join(SPAWN_MARK).is_file()
+        && std::fs::read_to_string(back)
+            .is_ok_and(|s| s.trim() == Path::new(path).join(".git").to_string_lossy())
+}
+
+/// The agent name a spawn's marker carries on this worktree's admin dir, if the tree is on
+/// disk and marked. A fresh spawn writes it before `spawn.result` exists — the marker names
+/// an in-flight spawn's agent where the record cannot name the tree yet.
+pub fn marked_agent(path: &str) -> Option<String> {
+    std::fs::read_to_string(worktree_gitdir(path)?.join(SPAWN_MARK))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn herdr_dir(config: &str, home: &Path) -> PathBuf {
     let dir = config
         .parse::<toml::Table>()
@@ -448,10 +497,10 @@ fn herdr_dir(config: &str, home: &Path) -> PathBuf {
 }
 
 /// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
-pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Vec<WorktreeState> {
-    let Some(list) = git(repo, &["worktree", "list", "--porcelain"]).await else {
-        return Vec::new();
-    };
+/// `None` when the repo did not answer — the caller must not count its trees as gone on a
+/// transient git failure.
+pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<Vec<WorktreeState>> {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
     let mut out = Vec::new();
     for (path, head, branch) in parse_worktrees(&list) {
         let Some(last) = git(&path, &["log", "-1", "--format=%cI"]).await else {
@@ -519,7 +568,7 @@ pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Vec<Work
             in_main,
         });
     }
-    out
+    Some(out)
 }
 
 /// A lock as the host reads it: who holds it and who queues for it, oldest first.
@@ -936,6 +985,490 @@ pub fn cwd_of(pid: u32) -> Option<String> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|l| l.strip_prefix('n').map(str::to_string))
+}
+
+/// `cwd` inside `dir` (`dir` itself or under it).
+pub fn inside(cwd: &str, dir: &str) -> bool {
+    cwd == dir || cwd.starts_with(&format!("{dir}/"))
+}
+
+/// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
+/// `/private/var`); as given when it cannot be resolved.
+pub fn real(dir: &str) -> String {
+    std::fs::canonicalize(dir).map_or_else(|_| dir.to_string(), |p| p.to_string_lossy().into())
+}
+
+/// `pid` and its ancestors in `procs`.
+pub fn lineage(procs: &Procs, pid: u32) -> HashSet<u32> {
+    let mut out = HashSet::from([pid]);
+    let mut at = pid;
+    while let Some(p) = procs.0.get(&at).map(|p| p.ppid) {
+        if p == 0 || !out.insert(p) {
+            break;
+        }
+        at = p;
+    }
+    out
+}
+
+/// `lsof -Fpn` output → pid → path of each `n` line (one per pid with `-d cwd`).
+fn parse_lsof_cwds(s: &str) -> BTreeMap<u32, String> {
+    let (mut out, mut pid) = (BTreeMap::new(), None);
+    for l in s.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.parse().ok();
+        } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid) {
+            out.insert(p, n.to_string());
+        }
+    }
+    out
+}
+
+/// `procs` with every cwd it can have: /proc gives them on Linux; elsewhere (macOS `ps` has
+/// none) `lsof`'s answer fills them in. `None` when no cwd can be read: then no worktree is
+/// known to be empty.
+pub fn with_cwds(mut procs: Procs, lsof: impl FnOnce() -> Option<String>) -> Option<Procs> {
+    if procs.0.values().any(|p| p.cwd.is_some()) {
+        return Some(procs);
+    }
+    let cwds = parse_lsof_cwds(&lsof()?);
+    if cwds.is_empty() {
+        return None;
+    }
+    for (pid, cwd) in cwds {
+        if let Some(p) = procs.0.get_mut(&pid) {
+            p.cwd = Some(cwd);
+        }
+    }
+    Some(procs)
+}
+
+/// Every process on this machine with its cwd, or `None` when cwds cannot be read.
+pub fn table() -> Option<Procs> {
+    with_cwds(Procs::read(), || {
+        let out = std::process::Command::new(lsof_path())
+            .args(["-w", "-a", "-d", "cwd", "-Fpn"])
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+}
+
+/// `table` off the async runtime, with a bound: a `lsof` walk or a /proc scan blocks a thread
+/// of the blocking pool for up to `BLOCK_MAX`, never the runtime itself. `None` when it cannot
+/// answer or ran out of time.
+pub async fn table_wait() -> Option<Procs> {
+    tokio::time::timeout(BLOCK_MAX, tokio::task::spawn_blocking(table))
+        .await
+        .ok()?
+        .ok()?
+}
+
+/// Longest a blocking machine read (`lsof`, `du`) may take before the caller moves on without it.
+const BLOCK_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A process still rooted in a worktree that a retire or a clean stops.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leftover {
+    pub pid: u32,
+    /// Tells the process from a later one that reused its pid.
+    pub started: Option<DateTime<Utc>>,
+    pub command: String,
+}
+
+/// Seconds between TERM and KILL for leftovers, as `agent-fleet kill`'s default.
+pub const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// TERM, then KILL after `grace`, each of `them` still in `dir`, plus the descendants still
+/// inside one's own process group — a proved leftover's group-mates are the same leak
+/// wherever they run, so they are matched by identity (pid + start) instead of cwd, and the
+/// sweep re-runs while one stands so a post-snapshot fork is not a pardon. A descendant that
+/// made its own session or group — a mux pane, a setsid'd daemon — is a tree of its own and
+/// is never signalled, as are the fleet's own pids and anything under them. The table is
+/// re-read before each signal, and a pid whose start time changed (reused) is never hit.
+/// `Err` when one survives: the worktree then stays.
+pub async fn stop(
+    them: &[Leftover],
+    dir: &str,
+    grace: std::time::Duration,
+) -> Result<String, String> {
+    let dir = &real(dir);
+    let still = |procs: &Procs, l: &Leftover| {
+        procs.0.get(&l.pid).is_some_and(|p| {
+            p.started == l.started && p.cwd.as_deref().is_some_and(|c| inside(c, dir))
+        })
+    };
+    // SAFETY: kill only sends a signal; every pid signalled just passed `still` — same
+    // process (pid + start time), still rooted in `dir` — so a recycled pid is never hit.
+    let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
+    let read = || async {
+        table_wait()
+            .await
+            .ok_or_else(|| "processes unknown: no cwd readable".to_string())
+    };
+    // Identity for the children swept up below: cwd outside `dir` was never their proof, so
+    // they are matched by pid + start alone. A zombie is already dead (an init late to reap
+    // is not "survived KILL"), and no start time means identity cannot be proved — no signal.
+    let same = |procs: &Procs, l: &Leftover| {
+        procs
+            .0
+            .get(&l.pid)
+            .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
+    };
+    // The children a still-proved leftover has in `procs` that we have not signalled yet,
+    // but only inside its own process group: a descendant that left the group — a mux pane
+    // in the server's own session, a setsid'd daemon — is a tree of its own (had it still
+    // rooted in `dir` it was proved on its own; outside `dir` it is foreign). The fleet's
+    // own pids and anything under them are never ours to kill, whatever the parentage says.
+    let sweep = |procs: &Procs,
+                 them: &[&Leftover],
+                 extra: &mut Vec<Leftover>,
+                 signalled: &mut HashSet<u32>| {
+        let guarded = fleet_pids(procs);
+        let groups: HashSet<u32> = them
+            .iter()
+            .filter_map(|l| procs.0.get(&l.pid).and_then(|p| p.pgid))
+            .collect();
+        let mut leak: HashMap<u32, String> = them.iter().map(|l| (l.pid, String::new())).collect();
+        descendants(procs, &mut leak);
+        for pid in leak.keys().copied() {
+            let Some(p) = procs.0.get(&pid) else { continue };
+            if signalled.contains(&pid)
+                || them.iter().any(|l| l.pid == pid)
+                || p.zombie
+                || p.started.is_none()
+                || p.pgid.is_none_or(|g| !groups.contains(&g))
+                || guarded.contains(&pid)
+                || procs.under_any(pid, &guarded)
+            {
+                continue;
+            }
+            signalled.insert(pid);
+            signal(pid, libc::SIGTERM);
+            extra.push(Leftover {
+                pid,
+                started: p.started,
+                command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+            });
+        }
+    };
+    let now = read().await?;
+    let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
+    let mut extra: Vec<Leftover> = Vec::new();
+    let mut signalled: HashSet<u32> = HashSet::new();
+    for l in &them {
+        signal(l.pid, libc::SIGTERM);
+    }
+    sweep(&now, &them, &mut extra, &mut signalled);
+    let deadline = std::time::Instant::now() + grace;
+    let mut left = them.clone();
+    let mut left_x = extra.clone();
+    while !(left.is_empty() && left_x.is_empty()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = read().await?;
+        left.retain(|l| still(&now, l));
+        // A leftover still standing may have forked since the last read — its young are the
+        // same leak; the one-shot snapshot that missed them is not a pardon.
+        sweep(&now, &left, &mut extra, &mut signalled);
+        left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
+    }
+    for l in &left {
+        signal(l.pid, libc::SIGKILL);
+    }
+    for l in &left_x {
+        signal(l.pid, libc::SIGKILL);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let now = read().await?;
+    let survived = left
+        .iter()
+        .find(|l| still(&now, l))
+        .map(|l| l.pid)
+        .or_else(|| left_x.iter().find(|l| same(&now, l)).map(|l| l.pid));
+    if let Some(pid) = survived {
+        return Err(format!("pid {pid} survived KILL"));
+    }
+    let said: Vec<String> = them
+        .iter()
+        .map(|l| {
+            if left.iter().any(|k| k.pid == l.pid) {
+                return format!("{} KILL", l.pid);
+            }
+            // Same pid, same start, but no longer in `dir`: it left, no signal took it.
+            let moved = now.0.get(&l.pid).is_some_and(|p| p.started == l.started);
+            let how = if moved { "left" } else { "TERM" };
+            format!("{} {how}", l.pid)
+        })
+        .chain(extra.iter().map(|l| {
+            let how = if left_x.iter().any(|k| k.pid == l.pid) {
+                "KILL"
+            } else {
+                "TERM"
+            };
+            format!("{} {how}", l.pid)
+        }))
+        .collect();
+    Ok(format!("stopped {}", said.join(", ")))
+}
+
+/// Session multiplexers a user owns wherever they run. One launched inside the tree
+/// daemonizes — reparented, its own session — and keeps the tree as its cwd, which reads
+/// exactly like a leftover root; what `stop` would then signal is every pane the server
+/// holds, wherever those panes run. A mux is never a leftover and nothing under it is ours.
+const MUXES: &[&str] = &["tmux", "screen", "zellij", "abduco", "dtach"];
+
+/// A multiplexer by any of the names it takes: `comm` can carry a suffix (`tmux: server`)
+/// or a case (a daemonized `SCREEN`), and argv0's basename is a fallback for both.
+fn mux_named(p: &Proc) -> bool {
+    fn base(s: &str) -> &str {
+        let s = s.rsplit('/').next().unwrap_or(s).trim_start_matches('-');
+        s.split(':').next().unwrap_or(s)
+    }
+    let argv0 = p.args.as_deref().and_then(|a| a.split_whitespace().next());
+    std::iter::once(p.name.as_str())
+        .chain(argv0)
+        .any(|n| MUXES.iter().any(|m| base(n).eq_ignore_ascii_case(m)))
+}
+
+/// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
+/// process (the host, a running retire or kill — another agent's CLI included), every agent
+/// program (`kill::AGENTS`), and a session multiplexer's server (`MUXES`). Anything under
+/// one of them is somebody else's too.
+pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
+    procs
+        .0
+        .iter()
+        .filter(|(_, p)| {
+            p.name == "herdr"
+                || p.name == "agent-fleet"
+                || crate::kill::AGENTS.contains(&p.name.as_str())
+                || mux_named(p)
+        })
+        .map(|(&pid, _)| pid)
+        .collect()
+}
+
+/// The processes still rooted in `dir`, split by who can still claim them. `own` must be
+/// PROVED the retiring agent's: a `reparented` process (its launcher is gone — ppid 1, a
+/// service manager, a dead group leader) or a descendant of one; anything with a live parent
+/// chain the fleet cannot name is `foreign` (an ssh shell, an editor, a tmux session running
+/// in the tree) and a retire refuses on it rather than stop it. A live pane's descendant and
+/// the caller's own tree are `foreign` whatever their cwd; a zombie counts as neither.
+pub fn occupants(procs: &Procs, dir: &str, me: &HashSet<u32>) -> (Vec<Leftover>, Vec<String>) {
+    let dir = &real(dir);
+    let guarded = fleet_pids(procs);
+    let in_dir = |pid: u32| {
+        procs
+            .0
+            .get(&pid)
+            .is_some_and(|p| !p.zombie && p.cwd.as_deref().is_some_and(|c| inside(c, dir)))
+    };
+    // Two passes: the reparented roots, then their in-dir descendants (a leftover's children
+    // are not reparented themselves but are part of the same leaked tree).
+    let roots: HashSet<u32> = procs
+        .0
+        .keys()
+        .filter(|&&pid| {
+            in_dir(pid)
+                && !me.contains(&pid)
+                && !guarded.contains(&pid)
+                && !procs.under_any(pid, &guarded)
+                && reparented(procs, pid)
+        })
+        .copied()
+        .collect();
+    let (mut own, mut foreign) = (Vec::new(), BTreeSet::new());
+    for (&pid, p) in &procs.0 {
+        if !in_dir(pid) {
+            continue;
+        }
+        if me.contains(&pid)
+            || guarded.contains(&pid)
+            || procs.under_any(pid, &guarded)
+            || !(roots.contains(&pid) || procs.under_any(pid, &roots))
+        {
+            foreign.insert(p.name.clone());
+        } else {
+            own.push(Leftover {
+                pid,
+                started: p.started,
+                command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+            });
+        }
+    }
+    own.sort_by_key(|l| l.pid);
+    (own, foreign.into_iter().collect())
+}
+
+/// Whether `pid`'s own process is unattributed: reparented to init or a user's service
+/// manager, or a member of a process group whose leader is dead — the proofs `stray` and the
+/// worktree orphans share.
+pub fn reparented(procs: &Procs, pid: u32) -> bool {
+    let Some(p) = procs.0.get(&pid) else {
+        return false;
+    };
+    let parent = procs.0.get(&p.ppid);
+    if p.ppid == 1 || parent.is_some_and(|x| matches!(x.name.as_str(), "systemd" | "launchd")) {
+        return true;
+    }
+    // A dead group leader alone proves nothing — a pipeline's leader exits while the shell
+    // that still parents its members lives on. It counts only with the parent gone too.
+    p.pgid
+        .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
+        && parent.is_none_or(|x| x.zombie)
+}
+
+/// The floor for the worktree proofs, as `STRAY_LEADER_MIN`'s: long enough that a process
+/// mid-`exec`, its leader gone for a breath, is not caught in the gap.
+pub const ORPHAN_MIN: chrono::Duration = STRAY_LEADER_MIN;
+
+/// Where a leftover may prove an orphan, and where it may not. `retired` — linked worktrees
+/// on disk no up agent is assigned — and `gone` — recorded worktrees no longer on disk — are
+/// graves; `live` is every other known worktree (a live agent's, a main checkout, one no
+/// spawn produced): a process rooted inside any of them is never proved, even when that
+/// worktree nests under a grave's path. `in_deleted` carries the pids `by_worktree` already
+/// grouped under a gone root.
+pub struct Graves<'a> {
+    pub retired: &'a [String],
+    pub gone: &'a [String],
+    pub live: &'a [String],
+    pub in_deleted: &'a HashSet<u32>,
+}
+
+/// Orphans a retired or missing worktree left behind, beyond what `stray` and `lock_orphan`
+/// prove: a process `reparented` (or whose group leader is dead) whose cwd lies inside a
+/// `graves` worktree and that is idle (no CPU between `before` and `procs`) or at least `min`
+/// old. `exclude` and anything under the fleet's own names are never proved; neither is a
+/// process in a main checkout or a live agent's worktree, and neither is a zombie. `why` is
+/// the proof, as `proc.orphaned` reports it.
+pub fn worktree_orphans(
+    procs: &Procs,
+    before: &Procs,
+    graves: &Graves<'_>,
+    exclude: &HashSet<u32>,
+    now: DateTime<Utc>,
+    min: chrono::Duration,
+) -> HashMap<u32, &'static str> {
+    let guarded = fleet_pids(procs);
+    let mut out = HashMap::new();
+    for (&pid, p) in &procs.0 {
+        if p.zombie
+            || exclude.contains(&pid)
+            || guarded.contains(&pid)
+            || procs.under_any(pid, &guarded)
+            || !reparented(procs, pid)
+        {
+            continue;
+        }
+        let Some(cwd) = p.cwd.as_deref() else {
+            continue;
+        };
+        if graves.live.iter().any(|l| inside(cwd, l)) {
+            continue;
+        }
+        let why = if graves.in_deleted.contains(&pid) || graves.gone.iter().any(|g| inside(cwd, g))
+        {
+            "worktree gone"
+        } else if graves.retired.iter().any(|r| inside(cwd, r)) {
+            "worktree retired"
+        } else {
+            continue;
+        };
+        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let old = p.started.is_some_and(|s| now - s >= min);
+        if idle || old {
+            out.insert(pid, why);
+        }
+    }
+    out
+}
+
+/// The `why` of a reparented process found inside a worktree an agent still runs: the fleet
+/// reports it (#230's leak made visible where the tree lives) but never proves it killable —
+/// a live agent's tree is its own business (its agent can still `kill` the stray itself).
+/// `doctor` shows it without a kill hint.
+pub const LIVE_WHY: &str = "stray in a live worktree";
+
+/// Strays in `trees` — the worktrees up agents are assigned — with the same proofs
+/// `worktree_orphans` applies (`reparented`, idle or `min` old, nobody else's): reported, not
+/// killed. A `proc.orphaned` with `LIVE_WHY` is what `doctor::killable` skips on purpose.
+pub fn live_strays(
+    procs: &Procs,
+    before: &Procs,
+    trees: &[String],
+    exclude: &HashSet<u32>,
+    now: DateTime<Utc>,
+    min: chrono::Duration,
+) -> HashMap<u32, &'static str> {
+    let guarded = fleet_pids(procs);
+    let mut out = HashMap::new();
+    for (&pid, p) in &procs.0 {
+        if p.zombie
+            || exclude.contains(&pid)
+            || guarded.contains(&pid)
+            || procs.under_any(pid, &guarded)
+            || !reparented(procs, pid)
+            || !p
+                .cwd
+                .as_deref()
+                .is_some_and(|c| trees.iter().any(|t| inside(c, t)))
+        {
+            continue;
+        }
+        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let old = p.started.is_some_and(|s| now - s >= min);
+        if idle || old {
+            out.insert(pid, LIVE_WHY);
+        }
+    }
+    out
+}
+
+/// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
+/// `du` on a big tree blocks and can take a while: `dir_bytes_wait` runs it off the runtime
+/// under `BLOCK_MAX` — a retire reports the bytes only when `du` answered in time.
+pub async fn dir_bytes_wait(dir: &Path) -> Option<u64> {
+    let d = dir.to_path_buf();
+    tokio::time::timeout(
+        BLOCK_MAX,
+        tokio::task::spawn_blocking(move || dir_bytes(&d)),
+    )
+    .await
+    .ok()?
+    .ok()?
+}
+
+/// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
+pub fn dir_bytes(dir: &Path) -> Option<u64> {
+    let out = std::process::Command::new("du")
+        .arg("-sk")
+        .arg(dir)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .and_then(|k| k.parse::<u64>().ok())
+                .map(|k| k * 1024)
+        })
+        .flatten()
+}
+
+/// A byte count in the unit that names it best: `3.6 GB`, `412 MB`, `8 KB`, `120 B`.
+pub fn bytes(b: u64) -> String {
+    let (n, unit) = if b >= 1_000_000_000 {
+        (b as f64 / 1e9, "GB")
+    } else if b >= 1_000_000 {
+        (b as f64 / 1e6, "MB")
+    } else if b >= 1_000 {
+        (b as f64 / 1e3, "KB")
+    } else {
+        return format!("{b} B");
+    };
+    format!("{n:.1} {unit}")
 }
 
 #[cfg(test)]
@@ -1468,7 +2001,7 @@ mod tests {
             && cd ../r && echo v > c.txt && git add c.txt && git commit -q -m 'feature (#1)' && git push -q origin main",
         );
         let r = dir.path().join("r");
-        let wts = worktrees("h", r.to_str().unwrap(), None).await;
+        let wts = worktrees("h", r.to_str().unwrap(), None).await.unwrap();
         let by = |b: &str| wts.iter().find(|w| w.branch.as_deref() == Some(b)).unwrap();
         assert!(
             by("sq").in_main && by("sq").files.is_empty(),
@@ -1506,7 +2039,7 @@ mod tests {
         let repo = repo.canonicalize().unwrap();
         let r = repo.to_str().unwrap();
         assert_eq!(repo_of(&format!("{}/../w", r)).await.as_deref(), Some(r));
-        let mut wts = worktrees("h", r, repo.parent()).await;
+        let mut wts = worktrees("h", r, repo.parent()).await.unwrap();
         wts.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(wts.len(), 2, "{wts:#?}");
         let w = wts
@@ -1521,7 +2054,7 @@ mod tests {
         assert!(w.herdr, "a linked worktree under the herdr directory");
         let main = wts.iter().find(|w| w.path == r).unwrap();
         assert!(!main.herdr, "a main checkout is never herdr's");
-        let none = worktrees("h", r, None).await;
+        let none = worktrees("h", r, None).await.unwrap();
         assert!(none.iter().all(|w| !w.herdr), "no herdr directory known");
         assert!(w.files.contains(&"b.txt".to_string()), "{:?}", w.files);
         assert!(
@@ -1624,5 +2157,249 @@ mod tests {
             "macOS keeps it in sbin"
         );
         assert_eq!(pick_lsof(|_| false), "lsof", "else whatever PATH finds");
+    }
+
+    #[test]
+    fn occupants_splits_an_agents_leftovers_from_foreign_occupants() {
+        let at = |ppid: u32, name: &str| {
+            let mut p = proc(ppid, 0, "/w/dv-9/srv", false);
+            p.name = name.into();
+            p
+        };
+        let t = Procs(HashMap::from([
+            (10, at(1, "node")),        // a reparented dev server: the agent's own
+            (11, at(10, "npm")),        // under the agent's own: own too
+            (12, at(1, "claude")),      // an agent program is never a leftover
+            (13, at(12, "bash")),       // and nothing under one is either
+            (14, at(1, "agent-fleet")), // the fleet's own: foreign
+            (15, at(1, "node")),        // the caller's own pid: foreign
+            (16, {
+                let mut p = at(1, "vi");
+                p.zombie = true;
+                p
+            }), // already dead: neither
+            (17, proc(1, 0, "/w/other/x", false)), // outside the worktree: ignored
+            // A live non-fleet parent (an sshd, a tmux server) is rooted elsewhere: what it
+            // holds in the tree is never proved the agent's own and stays a refusal.
+            (18, proc(1, 0, "/", false)),
+            (19, at(18, "bash")),
+            (20, proc(1, 0, "/w/other", false)),
+            (21, at(20, "zsh")),
+            // A tmux server launched in the tree daemonizes and keeps the tree as cwd — the
+            // reparented shape of a leftover — but it is never proved, and the pane it holds
+            // in the tree is never swept either. Its comm is "tmux: server", not "tmux".
+            (22, at(1, "tmux: server")),
+            (23, at(22, "bash")),
+            // A screen daemon reports itself as SCREEN.
+            (24, at(1, "SCREEN")),
+            (25, at(24, "sh")),
+        ]));
+        let me: HashSet<u32> = [15].into_iter().collect();
+        let (own, foreign) = occupants(&t, "/w/dv-9", &me);
+        assert_eq!(own.iter().map(|l| l.pid).collect::<Vec<_>>(), vec![10, 11]);
+        assert_eq!(
+            foreign,
+            vec![
+                "SCREEN",
+                "agent-fleet",
+                "bash",
+                "claude",
+                "node",
+                "sh",
+                "tmux: server",
+                "zsh"
+            ]
+        );
+    }
+
+    #[test]
+    fn worktree_orphans_proves_only_a_reparented_process_in_a_dead_worktree() {
+        let now = Utc::now();
+        let at = |ppid: u32, pgid: u32, cwd: &str| {
+            let mut p = proc(ppid, 0, cwd, false);
+            p.name = "node".into();
+            p.pgid = Some(pgid);
+            p.started = Some(now - chrono::Duration::hours(1));
+            p
+        };
+        let t = Procs(HashMap::from([
+            // a parent still around, its own group leader
+            (5, proc(1, 0, "/w/live", false)),
+            // reparented to init, cwd in a retired worktree, old: proved
+            (20, at(1, 20, "/wt/ret/x")),
+            // reparented, cwd deleted under a gone worktree, idle: proved
+            (21, {
+                let mut p = at(1, 21, "/wt/gone/x");
+                p.deleted = true;
+                p
+            }),
+            // parent alive and its own group leader: not reparented, same cwd as 20
+            (22, at(5, 5, "/wt/ret/x")),
+            // reparented in a retired worktree, but new and busy: not proved
+            (23, {
+                let mut p = at(1, 23, "/wt/ret/x");
+                p.started = Some(now);
+                p.cpu_ms = 9;
+                p
+            }),
+            // an agent program rooted there is never proved
+            (24, {
+                let mut p = at(1, 24, "/wt/ret/x");
+                p.name = "claude".into();
+                p
+            }),
+            // neither is a session mux's server, whatever tree it daemonized in
+            (30, {
+                let mut p = at(1, 30, "/wt/ret/x");
+                p.name = "tmux".into();
+                p
+            }),
+            // the sweep's own pids are never proved
+            (25, at(1, 25, "/wt/ret/x")),
+            // a live agent's worktree is nobody's graveyard
+            (26, at(1, 26, "/w/live/x")),
+            // reparented under a live tree nested inside a grave path: not proved
+            (29, at(1, 29, "/wt/ret/live/x")),
+            // its group leader died and its parent is gone from the table: reparented
+            // without ppid 1, proved under a gone root
+            (27, at(66, 99, "/wt/gone/y")),
+            // `by_worktree` already grouped it under the deleted root: cwd needn't match
+            (28, at(1, 28, "/far/away")),
+            (6, {
+                let mut p = proc(1, 0, "/w/live", false);
+                p.name = "bash".into();
+                p.pgid = Some(6);
+                p
+            }),
+        ]));
+        let mut before = Procs::default();
+        for (&pid, p) in &t.0 {
+            before.0.insert(pid, p.clone());
+        }
+        before.0.get_mut(&23).unwrap().cpu_ms = 0; // 23 burned 9 ms between samples
+        let retired = vec!["/wt/ret".to_string()];
+        let gone = vec!["/wt/gone".to_string()];
+        let in_deleted: HashSet<u32> = [28].into_iter().collect();
+        let exclude: HashSet<u32> = [25].into_iter().collect();
+        let live = vec!["/w/live".to_string(), "/wt/ret/live".to_string()];
+        let graves = Graves {
+            retired: &retired,
+            gone: &gone,
+            in_deleted: &in_deleted,
+            live: &live,
+        };
+        let found = worktree_orphans(&t, &before, &graves, &exclude, now, ORPHAN_MIN);
+        assert_eq!(
+            found,
+            HashMap::from([
+                (20, "worktree retired"),
+                (21, "worktree gone"),
+                (27, "worktree gone"),
+                (28, "worktree gone"),
+            ])
+        );
+    }
+
+    #[test]
+    fn live_strays_flags_a_reparented_stray_in_a_live_worktree_but_kills_nothing() {
+        let now = Utc::now();
+        let at = |ppid: u32, pgid: u32, cwd: &str| {
+            let mut p = proc(ppid, 0, cwd, false);
+            p.name = "node".into();
+            p.pgid = Some(pgid);
+            p.started = Some(now - chrono::Duration::hours(1));
+            p
+        };
+        let t = Procs(HashMap::from([
+            // a live parent, its own group leader
+            (5, {
+                let mut p = proc(0, 0, "/w/live", false);
+                p.pgid = Some(5);
+                p
+            }),
+            // reparented into the live tree, old: the flag
+            (30, at(1, 30, "/w/live/x")),
+            // reparented into it but young and busy: not proved
+            (31, {
+                let mut p = at(1, 31, "/w/live/x");
+                p.started = Some(now);
+                p.cpu_ms = 9;
+                p
+            }),
+            // a live parent in the tree: the stray's own shell still owns it
+            (32, at(5, 5, "/w/live/x")),
+            // reparented in a dead worktree: `worktree_orphans`'s ground, not this one's
+            (33, at(1, 33, "/wt/dead/x")),
+            // a fleet process is never flagged
+            (34, {
+                let mut p = at(1, 34, "/w/live/x");
+                p.name = "agent-fleet".into();
+                p
+            }),
+            // the caller's own pids are never flagged
+            (35, at(1, 35, "/w/live/x")),
+        ]));
+        let mut before = Procs::default();
+        for (&pid, p) in &t.0 {
+            before.0.insert(pid, p.clone());
+        }
+        before.0.get_mut(&31).unwrap().cpu_ms = 0;
+        let trees = vec!["/w/live".to_string()];
+        let exclude: HashSet<u32> = [35].into_iter().collect();
+        let found = live_strays(&t, &before, &trees, &exclude, now, ORPHAN_MIN);
+        assert_eq!(found, HashMap::from([(30, LIVE_WHY)]));
+    }
+
+    #[test]
+    fn fleet_marked_reads_the_pointer_then_the_gone_trees_admin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let gd = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&gd).unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+        let (w, r) = (
+            wt.to_str().unwrap().to_string(),
+            repo.to_str().unwrap().to_string(),
+        );
+        assert!(!fleet_marked(&w, Some(&r)), "no marker yet");
+        std::fs::write(gd.join(SPAWN_MARK), "agent-x").unwrap();
+        assert!(fleet_marked(&w, Some(&r)), "the pointer finds the marker");
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(
+            !fleet_marked(&w, Some(&r)),
+            "a marker alone proves nothing: the admin dir must name the tree back"
+        );
+        std::fs::write(
+            gd.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        assert!(
+            fleet_marked(&w, Some(&r)),
+            "rm -rf of the tree leaves the marker in the admin dir"
+        );
+        assert!(
+            !fleet_marked(&w, None),
+            "without the repo there is nothing to guess from"
+        );
+    }
+
+    #[test]
+    fn bytes_names_each_unit() {
+        assert_eq!(bytes(120), "120 B");
+        assert_eq!(bytes(8_400), "8.4 KB");
+        assert_eq!(bytes(412_000_000), "412.0 MB");
+        assert_eq!(bytes(3_650_000_000), "3.6 GB");
+    }
+
+    #[test]
+    fn dir_bytes_counts_what_du_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), [0u8; 4096]).unwrap();
+        let n = dir_bytes(dir.path()).unwrap();
+        assert!(n >= 4096, "{n}");
+        assert!(dir_bytes(&dir.path().join("none")).is_none());
     }
 }
