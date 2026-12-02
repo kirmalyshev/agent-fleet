@@ -790,7 +790,11 @@ async fn gate_output(
     match tokio::time::timeout(GATE_MAX, child.wait_with_output()).await {
         Ok(out) => out.context("the merge gate"),
         Err(_) => {
-            if let Some(g) = pgid {
+            // kill(-g, 0) probes first: a leader that died cleanly — with its whole group —
+            // does not lend its pgid a SIGKILL a reuser could catch.
+            if let Some(g) = pgid
+                && unsafe { libc::kill(-(g as i32), 0) } == 0
+            {
                 // SAFETY: killpg only sends a signal.
                 unsafe { libc::killpg(g as libc::pid_t, libc::SIGKILL) };
             }

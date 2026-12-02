@@ -819,7 +819,7 @@ pub struct ProcessOrphaned {
     pub cwd: Option<String>,
     /// The proof: `"group leader dead"`, `"device gone"`, `"<resource> lock owner dead"`,
     /// `"worktree retired"`, `"worktree gone"`, or `"stray in a live worktree"` (reported, but
-    /// never killable — the tree's agent still runs).
+    /// the fleet never proves it killable — the tree's own agent can still `kill` it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// When the proof first held.

@@ -1116,7 +1116,7 @@
               ]
             },
             "why": {
-              "description": "The proof: `\"group leader dead\"`, `\"device gone\"`, `\"<resource> lock owner dead\"`,\n`\"worktree retired\"`, `\"worktree gone\"`, or `\"stray in a live worktree\"` (reported, but\nnever killable — the tree's agent still runs).",
+              "description": "The proof: `\"group leader dead\"`, `\"device gone\"`, `\"<resource> lock owner dead\"`,\n`\"worktree retired\"`, `\"worktree gone\"`, or `\"stray in a live worktree\"` (reported, but\nthe fleet never proves it killable — the tree's own agent can still `kill` it).",
               "type": [
                 "string",
                 "null"
@@ -3123,7 +3123,7 @@
           "type": "object"
         },
         "Orphan": {
-          "description": "A process the host's scan proved an orphan: reparented to init, its device gone or its\nlock's recorded owner dead.",
+          "description": "A process the host's scan proved an orphan: reparented to init or a dead group leader,\nits device gone, its lock's recorded owner dead, its worktree retired or gone, or a stray\nin a live agent's worktree (reported only — the fleet never proves that one killable).",
           "properties": {
             "cwd": {
               "type": [

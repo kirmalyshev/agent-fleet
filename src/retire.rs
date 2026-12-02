@@ -82,8 +82,16 @@ pub enum Outcome {
     Refused(String),
 }
 
+/// Pinned so repo config cannot run code while a retire reads: no fsmonitor command, no
+/// pager, no external diff. The worktree is the retiring agent's — its config is not trusted.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -99,12 +107,18 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 fn git_bytes(dir: &Path, args: &[&str], index: Option<&Path>) -> Option<Vec<u8>> {
     let mut c = Command::new("git");
-    c.arg("-C")
-        .arg(dir)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+    c.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ])
+    .arg("-C")
+    .arg(dir)
+    .args(args)
+    .env_remove("GIT_DIR")
+    .env_remove("GIT_WORK_TREE")
+    .env_remove("GIT_INDEX_FILE");
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
@@ -115,7 +129,15 @@ fn git_bytes(dir: &Path, args: &[&str], index: Option<&Path>) -> Option<Vec<u8>>
 /// `git status` pinned so config cannot hide work: untracked files shown, submodules not ignored.
 fn status(wt: &Path) -> Option<String> {
     let out = Command::new("git")
-        .args(["-c", "status.showUntrackedFiles=normal", "-C"])
+        .args([
+            "-c",
+            "status.showUntrackedFiles=normal",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
         .arg(wt)
         .args(["status", "--porcelain", "--ignore-submodules=none"])
         .env_remove("GIT_DIR")
@@ -355,8 +377,15 @@ pub async fn locks(checkout: &Path, wt: &Path, wait: Duration) -> Result<(Held, 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Two worktrees of one repo can share a basename — the canonicalized path's hash keeps
+    // their locks apart.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&crate::scan::real(&wt.to_string_lossy()), &mut h);
     let a = lock_file(
-        &common.join(format!("agent-fleet-retire-{tree}.lock")),
+        &common.join(format!(
+            "agent-fleet-retire-{tree}-{:x}.lock",
+            std::hash::Hasher::finish(&h)
+        )),
         wait,
         "another fleet retire of this worktree",
     )
@@ -673,6 +702,7 @@ pub async fn finish(
     // hook to judge it, a refusal.
     let left = crate::scan::wait_free(tree, LINGER).await;
     if !left.is_empty() {
+        let mut stop_err = String::new();
         if let Some(procs) = crate::scan::table_wait().await
             && let (own, _) = crate::scan::occupants(
                 &procs,
@@ -680,19 +710,24 @@ pub async fn finish(
                 &crate::scan::lineage(&procs, std::process::id()),
             )
             && !own.is_empty()
-            && let Ok(line) = crate::scan::stop(&own, wt, crate::scan::GRACE).await
         {
-            clean.stopped = line;
+            match crate::scan::stop(&own, wt, crate::scan::GRACE).await {
+                Ok(line) => clean.stopped = line,
+                Err(e) => stop_err = e,
+            }
         }
         let left = crate::scan::wait_free(tree, LINGER).await;
         if plan.script.is_none() && !left.is_empty() {
-            let stopped = match clean.text() {
+            let mut note = match clean.text() {
                 t if t.is_empty() => String::new(),
                 t => format!("; {t} first"),
             };
+            if !stop_err.is_empty() {
+                note = format!("{note}; {stop_err}");
+            }
             return Ok((
                 Outcome::Refused(format!(
-                    "{wt} still has processes in it ({left:?}), and no `retire` hook judges them{stopped}; nothing removed"
+                    "{wt} still has processes in it ({left:?}), and no `retire` hook judges them{note}; nothing removed"
                 )),
                 clean,
             ));
@@ -907,6 +942,9 @@ pub struct PathArgs<'a> {
 }
 
 async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
+    if h.wt.trim().is_empty() {
+        bail!("--worktree needs a path");
+    }
     let tree = Path::new(h.wt);
     if !tree.exists() {
         return Ok(done(true, format!("{} was already retired", h.wt)));
@@ -945,8 +983,10 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         .assigned_worktrees(h.host)
         .into_iter()
         .find(|(_, t)| {
-            t.as_deref()
-                .is_some_and(|a| crate::scan::inside(&wt, a) || crate::scan::inside(a, &wt))
+            t.as_deref().is_some_and(|a| {
+                let a = crate::scan::real(a);
+                crate::scan::inside(&wt, &a) || crate::scan::inside(&a, &wt)
+            })
         })
     {
         bail!("{wt} is {who}'s worktree, and {who} is up; nothing removed");
@@ -955,18 +995,31 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         a.usage
             .as_ref()
             .and_then(|u| u.cwd.as_deref())
-            .is_some_and(|c| crate::scan::inside(c, &wt))
+            .is_some_and(|c| crate::scan::inside(&crate::scan::real(c), &wt))
             .then_some(id)
     }) {
         bail!("{wt} is {who}'s worktree, and {who} is up; nothing removed");
     }
-    // A spawn in flight (a handoff's new agent not up yet) keeps its claim too.
-    if let Some(s) = h.state.spawns.values().find(|s| {
-        !s.result.as_ref().is_some_and(|r| r.ok)
-            && s.request
+    // A spawn in flight keeps its claim too: a handoff's request names the tree; a fresh
+    // spawn's marker names the agent while its path is still unrecorded; and an answered
+    // spawn whose agent is not up yet has a tree still being landed in.
+    let marked = crate::scan::marked_agent(&wt);
+    if let Some(s) = h.state.spawns.values().find(|s| match &s.result {
+        None => {
+            s.request
                 .worktree
                 .as_deref()
                 .is_some_and(|w| crate::scan::real(w) == wt)
+                || marked.as_deref() == Some(s.request.agent.as_str())
+        }
+        Some(r) if r.ok => {
+            !h.state.agents.contains_key(&s.request.agent)
+                && (marked.as_deref() == Some(s.request.agent.as_str())
+                    || r.worktree
+                        .as_deref()
+                        .is_some_and(|w| crate::scan::real(w) == wt))
+        }
+        Some(_) => false,
     }) {
         bail!(
             "a spawn in flight ({}) already claims {wt}; nothing removed",
@@ -1531,6 +1584,93 @@ mod tests {
         .await;
         assert!(!done.ok);
         assert!(f.wt.exists(), "a refused retire removes nothing");
+    }
+
+    #[tokio::test]
+    async fn a_retire_by_worktree_path_refuses_a_spawn_still_landing() {
+        let f = fx();
+        let mut s = crate::state::State::default();
+        let req = |wt: Option<String>| crate::event::SpawnRequested {
+            name: "dv-9".into(),
+            agent: "agent:h/s/dv-9".into(),
+            host: "h".into(),
+            session: "s".into(),
+            repo: "o/r".into(),
+            issue: None,
+            branch: "b".into(),
+            profile: "p".into(),
+            brief: String::new(),
+            level: None,
+            lead: None,
+            worktree: wt,
+            replaces: None,
+            in_place: false,
+            why: String::new(),
+        };
+        let spawn = |request, result| crate::state::Spawn {
+            request,
+            by: "x".into(),
+            project: "p".into(),
+            result,
+            since: chrono::Utc::now(),
+            answered: None,
+        };
+        macro_rules! run {
+            () => {
+                run_path(&PathArgs {
+                    state: &s,
+                    wt: f.wt(),
+                    host: "h",
+                    decide: None,
+                    machine: None,
+                    data_dir: f.co.parent().unwrap(),
+                })
+                .await
+            };
+        }
+        // An unanswered handoff names the tree it lands in.
+        s.spawns
+            .insert("e1".into(), spawn(req(Some(f.wt().to_string())), None));
+        let done = run!();
+        assert!(
+            !done.ok && done.text.contains("spawn in flight"),
+            "{}",
+            done.text
+        );
+        // An unanswered fresh spawn's path is unrecorded — the marker names its agent.
+        s.spawns.get_mut("e1").unwrap().request.worktree = None;
+        let gd = crate::scan::worktree_gitdir(f.wt()).unwrap();
+        std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-9").unwrap();
+        let done = run!();
+        assert!(
+            !done.ok && done.text.contains("spawn in flight"),
+            "{}",
+            done.text
+        );
+        // Answered ok but the agent is not up yet: still landing.
+        s.spawns.get_mut("e1").unwrap().result = Some(crate::event::SpawnResult {
+            agent: "agent:h/s/dv-9".into(),
+            ok: true,
+            pane: Some("p".into()),
+            worktree: Some(f.wt().to_string()),
+            error: None,
+        });
+        let done = run!();
+        assert!(
+            !done.ok && done.text.contains("spawn in flight"),
+            "{}",
+            done.text
+        );
+        // A failed spawn claims nothing: the tree is free to retire.
+        s.spawns.get_mut("e1").unwrap().result = Some(crate::event::SpawnResult {
+            agent: "agent:h/s/dv-9".into(),
+            ok: false,
+            pane: None,
+            worktree: Some(f.wt().to_string()),
+            error: Some("boom".into()),
+        });
+        let done = run!();
+        assert!(done.ok, "{}", done.text);
     }
 
     #[tokio::test]

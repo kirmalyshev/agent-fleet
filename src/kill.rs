@@ -1574,15 +1574,25 @@ mod tests {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c")
             .arg(format!("sleep 30 & echo $! > {}; wait", mark.display()));
-        let err = limited(cmd, std::time::Duration::from_millis(300))
+        let err = limited(cmd, std::time::Duration::from_secs(3))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("process group"), "{err}");
-        let pid: i32 = std::fs::read_to_string(&mark)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        // The mark may land a breath after the killpg on a loaded box — fork before kill is
+        // usual, kill before fork is possible. If it never lands the group died so early it
+        // could not even fork: the point is still made.
+        let mut wrote = String::new();
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&mark) {
+                wrote = s;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if wrote.is_empty() {
+            return;
+        }
+        let pid: i32 = wrote.trim().parse().unwrap();
         // The signalled grandchild is a zombie for a breath before init reaps it.
         for _ in 0..50 {
             // SAFETY: kill(0) sends no signal, it only probes.

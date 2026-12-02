@@ -490,7 +490,7 @@ how many worktrees may hold any of a set of resources at once.
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
-| `orphan` | processes running in a deleted or retired worktree, with their pids |
+| `orphan` | processes running in a deleted or retired worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself) |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
 | `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |
 | `queued` | a process waiting 10 min for a resource, with who holds it |
@@ -845,15 +845,17 @@ an orphan by definition, with no age or device check. And a process reparented t
 service manager (`systemd`, `launchd`), or whose process-group leader is dead, rooted in a
 worktree that is dead to the fleet — a linked worktree the fleet provably made (a spawn's
 record names it, or the spawn's marker sits in the tree's git admin dir) whose recorded
-agents are all down and that nothing is assigned to or spawning into, or a recorded worktree
-like it that is gone from disk — is an orphan once it
+agents are all down and that nothing claims — not assigned, not a spawn in flight (its
+request or the marker's agent name), not a landing agent's — or a recorded worktree like it
+gone from disk while its repo still answers `worktree list` — is an orphan once it
 used no CPU between the scan's two samples or it is two minutes old; a repository's main
 checkout, a live agent's own worktree, a worktree nobody spawned (the user's own, wherever it
 sits) and the fleet's own processes prove nothing this way,
 nor does a process still rooted in another live worktree. The device list is only read when a
 reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet
 kill` accepts them. The same proof inside a live agent's assigned worktree is reported too
-(`stray in a live worktree`) but is never killable — a live agent's tree is its own business.
+(`stray in a live worktree`) but the fleet never proves it killable — the tree's own agent
+can still `kill` the stray itself.
 
 ### The watch tick
 

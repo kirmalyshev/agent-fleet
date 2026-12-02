@@ -426,7 +426,9 @@ struct Ground<'a> {
     assigned: &'a [String],
     /// Worktree → the agents ever spawned on it, from the spawn records.
     owners: &'a HashMap<String, Vec<String>>,
-    /// Worktrees an unanswered or failed spawn claims — the handoff gap.
+    /// Worktrees a spawn still claims — the handoff gap: an unanswered spawn's request
+    /// worktree, a marked tree whose agent has an unanswered spawn, and an answered spawn's
+    /// tree while its agent is not up yet. A failed spawn claims nothing.
     claimed: &'a HashSet<String>,
     /// Agents that are up.
     up: &'a HashSet<String>,
@@ -434,6 +436,8 @@ struct Ground<'a> {
     recorded: &'a [(String, String)],
     /// Worktrees that are on disk (a member of `recorded` missing here is `gone`).
     on_disk: &'a HashSet<String>,
+    /// Repos whose `worktree list` did not answer — their trees are never `gone`.
+    unanswered: &'a HashSet<String>,
     /// `scan::fleet_marked` — a test can stub the filesystem check.
     marked: &'a dyn Fn(&str, Option<&str>) -> bool,
 }
@@ -479,7 +483,9 @@ fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<String>) {
     let gone: Vec<String> = g
         .recorded
         .iter()
-        .filter(|(path, _)| !g.on_disk.contains(path) && dead(path))
+        .filter(|(path, repo)| {
+            !g.on_disk.contains(path) && !g.unanswered.contains(repo) && dead(path)
+        })
         .map(|(path, _)| path.clone())
         .collect();
     let graves: HashSet<&str> = retired.iter().chain(&gone).map(String::as_str).collect();
@@ -1419,9 +1425,15 @@ impl Host {
         let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
         repos.extend(known.values().filter(mine).map(|w| w.state.repo.clone()));
         let mut all = Vec::new();
+        let mut unanswered: HashSet<String> = HashSet::new();
         let herdr = scan::herdr_worktrees();
         for repo in repos {
-            let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
+            let Some(found) = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await else {
+                // A repo that did not answer cannot prove its trees gone: `gone` below must
+                // not count them (a transient git error is not `rm -rf`).
+                unanswered.insert(repo);
+                continue;
+            };
             for w in &found {
                 let key = crate::state::worktree_key(&w.host, &w.path);
                 if known.get(&key).map(|k| &k.state) != Some(w) {
@@ -1440,7 +1452,7 @@ impl Host {
             }
             all.extend(found.into_iter().map(|w| {
                 let linked = w.path != w.repo;
-                (w.path, linked)
+                (crate::scan::real(&w.path), linked)
             }));
         }
         let groups = scan::by_worktree(&procs, &agent_pids, &all, |d| Path::new(d).exists());
@@ -1555,43 +1567,71 @@ impl Host {
             .assigned_worktrees(&self.cfg.host)
             .into_iter()
             .filter_map(|(_, t)| t)
+            .map(|t| crate::scan::real(&t))
             .collect();
+        let up: HashSet<String> = state.agents.keys().cloned().collect();
         let mut owners: HashMap<String, Vec<String>> = HashMap::new();
         let mut claimed: HashSet<String> = HashSet::new();
         for s in state.spawns.values() {
             if s.request.host != self.cfg.host {
-                continue;
+                continue; // another host's spawn claims trees on its own machine
             }
-            if let Some(w) = s
-                .result
-                .as_ref()
-                .filter(|r| r.ok)
-                .and_then(|r| r.worktree.as_deref())
-            {
-                owners
-                    .entry(w.to_string())
-                    .or_default()
-                    .push(s.request.agent.clone());
-            } else {
-                // A spawn still in flight, or one that failed and keeps its tree until the
-                // retire passes: its path is claimed, never a grave.
-                if let Some(w) = s
-                    .request
-                    .worktree
-                    .as_deref()
-                    .or(s.result.as_ref().and_then(|r| r.worktree.as_deref()))
+            match &s.result {
+                // Unanswered: a handoff's request names the tree it lands in.
+                None => {
+                    if let Some(w) = s.request.worktree.as_deref() {
+                        claimed.insert(crate::scan::real(w));
+                    }
+                }
+                Some(r) if r.ok => {
+                    if let Some(w) = r.worktree.as_deref() {
+                        owners
+                            .entry(crate::scan::real(w))
+                            .or_default()
+                            .push(s.request.agent.clone());
+                        // The result landed but the agent is not up yet — a tree its agent
+                        // is still booting into is claimed, never a grave.
+                        if !up.contains(&s.request.agent) {
+                            claimed.insert(crate::scan::real(w));
+                        }
+                    }
+                }
+                // A failed spawn keeps no claim — its tree's uncommitted work is for a
+                // retire's --decide, not for holding the ground hostage.
+                Some(_) => {}
+            }
+        }
+        // A fresh spawn's worktree is not in its request — the spawn marks the tree before
+        // the answer lands and the marker names the agent, so a marked tree a landing spawn
+        // owns is claimed the same: unanswered, or answered while the agent is not up.
+        let pending: HashSet<&str> = state
+            .spawns
+            .values()
+            .filter(|s| {
+                s.request.host == self.cfg.host
+                    && match &s.result {
+                        None => true,
+                        Some(r) => r.ok && !up.contains(&s.request.agent),
+                    }
+            })
+            .map(|s| s.request.agent.as_str())
+            .collect();
+        if !pending.is_empty() {
+            for (path, linked) in &all {
+                if *linked
+                    && let Some(agent) = scan::marked_agent(path)
+                    && pending.contains(agent.as_str())
                 {
-                    claimed.insert(w.to_string());
+                    claimed.insert(path.clone());
                 }
             }
         }
-        let up: HashSet<String> = state.agents.keys().cloned().collect();
         let recorded: Vec<(String, String)> = known
             .values()
             .filter(mine)
             .map(|k| &k.state)
             .filter(|w| w.path != w.repo)
-            .map(|w| (w.path.clone(), w.repo.clone()))
+            .map(|w| (crate::scan::real(&w.path), w.repo.clone()))
             .collect();
         let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
         let (retired, gone, live) = dead_worktrees(&Ground {
@@ -1602,6 +1642,7 @@ impl Host {
             up: &up,
             recorded: &recorded,
             on_disk: &on_disk,
+            unanswered: &unanswered,
             marked: &crate::scan::fleet_marked,
         });
         let in_deleted: HashSet<u32> = groups
@@ -3719,15 +3760,15 @@ mod tests {
     #[test]
     fn dead_worktrees_split_the_fleets_graves_from_live_ground() {
         let all = vec![
-            ("/r/main".to_string(), false),       // a main checkout: live always
-            ("/hd/w/a".to_string(), true),        // record, owner down: retired
-            ("/hd/w/b".to_string(), true),        // record, but assigned: live
-            ("/else/c".to_string(), true),        // record, owner down: retired
-            ("/else/d".to_string(), true),        // record, owner up: live
-            ("/else/h".to_string(), true),        // human's herdr tree, no record: live
-            ("/hd/w/nested/x".to_string(), true), // live nested under a retired root
-            ("/hd/w/next".to_string(), true),     // a pending spawn's claim: live
-            ("/hd/w/marked".to_string(), true),   // no record, spawn's marker: retired
+            ("/r/main".to_string(), false),      // a main checkout: live always
+            ("/hd/w/a".to_string(), true),       // record, owner down: retired
+            ("/hd/w/b".to_string(), true),       // record, but assigned: live
+            ("/else/c".to_string(), true),       // record, owner down: retired
+            ("/else/d".to_string(), true),       // record, owner up: live
+            ("/else/h".to_string(), true),       // human's herdr tree, no record: live
+            ("/hd/w/a/inner".to_string(), true), // live nested inside a retired root
+            ("/hd/w/next".to_string(), true),    // a pending spawn's claim: live
+            ("/hd/w/marked".to_string(), true),  // no record, spawn's marker: retired
         ];
         // first cwd inside the tree claims it; an assigned cwd also claims an off-disk record
         let assigned = vec!["/hd/w/b/sub".to_string(), "/hd/w/assigned/x".to_string()];
@@ -3736,7 +3777,7 @@ mod tests {
             ("/hd/w/b".to_string(), vec!["up-agent".to_string()]),
             ("/else/c".to_string(), vec!["gone-agent".to_string()]),
             ("/else/d".to_string(), vec!["up-agent".to_string()]),
-            ("/hd/w/nested/x".to_string(), vec!["up-agent".to_string()]),
+            ("/hd/w/a/inner".to_string(), vec!["up-agent".to_string()]),
         ]);
         let claimed = HashSet::from(["/hd/w/next".to_string()]);
         let up = HashSet::from(["up-agent".to_string()]);
@@ -3745,8 +3786,10 @@ mod tests {
             ("/hd/w/old-f".to_string(), "/r/main".to_string()), // gone, marked: a grave
             ("/hd/w/b".to_string(), "/r/main".to_string()),   // on disk: not gone
             ("/hd/w/assigned".to_string(), "/r/main".to_string()), // off disk, assigned
+            ("/hd/w/silent".to_string(), "/r/mum".to_string()), // repo did not answer: never gone
         ];
         let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+        let unanswered: HashSet<String> = ["/r/mum".to_string()].into_iter().collect();
         let marked = |p: &str, _repo: Option<&str>| matches!(p, "/hd/w/marked" | "/hd/w/old-f");
         let (retired, gone, live) = dead_worktrees(&Ground {
             all: &all,
@@ -3756,11 +3799,12 @@ mod tests {
             up: &up,
             recorded: &recorded,
             on_disk: &on_disk,
+            unanswered: &unanswered,
             marked: &marked,
         });
         assert_eq!(retired, vec!["/hd/w/a", "/else/c", "/hd/w/marked"]);
         assert_eq!(gone, vec!["/hd/w/old-f"]);
-        assert!(live.contains(&"/hd/w/nested/x".to_string()));
+        assert!(live.contains(&"/hd/w/a/inner".to_string()));
         assert!(live.contains(&"/else/h".to_string()));
         assert!(live.contains(&"/r/main".to_string()));
         assert!(!live.iter().any(|p| retired.contains(p) || gone.contains(p)));

@@ -456,19 +456,32 @@ pub fn worktree_gitdir(path: &str) -> Option<PathBuf> {
 /// Whether a spawn left its marker on this worktree: read the on-disk `.git` pointer when the
 /// tree exists; for a deleted tree guess the admin dir from its main checkout `repo` and
 /// basename — the marker outlives `rm -rf` of the tree, `git worktree remove` takes it away.
+/// The guessed admin dir must prove it is that tree's — its `gitdir` file still names the
+/// tree's `.git` — or a stray marker file would mark any tree with a colliding basename.
 pub fn fleet_marked(path: &str, repo: Option<&str>) -> bool {
     if let Some(gd) = worktree_gitdir(path)
         && gd.join(SPAWN_MARK).is_file()
     {
         return true;
     }
-    repo.is_some_and(|r| {
-        Path::new(r)
-            .join(".git/worktrees")
-            .join(Path::new(path).file_name().unwrap_or_default())
-            .join(SPAWN_MARK)
-            .is_file()
-    })
+    let Some(repo) = repo else { return false };
+    let gd = Path::new(repo)
+        .join(".git/worktrees")
+        .join(Path::new(path).file_name().unwrap_or_default());
+    let back = gd.join("gitdir");
+    gd.join(SPAWN_MARK).is_file()
+        && std::fs::read_to_string(back)
+            .is_ok_and(|s| s.trim() == Path::new(path).join(".git").to_string_lossy())
+}
+
+/// The agent name a spawn's marker carries on this worktree's admin dir, if the tree is on
+/// disk and marked. A fresh spawn writes it before `spawn.result` exists — the marker names
+/// an in-flight spawn's agent where the record cannot name the tree yet.
+pub fn marked_agent(path: &str) -> Option<String> {
+    std::fs::read_to_string(worktree_gitdir(path)?.join(SPAWN_MARK))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn herdr_dir(config: &str, home: &Path) -> PathBuf {
@@ -484,10 +497,10 @@ fn herdr_dir(config: &str, home: &Path) -> PathBuf {
 }
 
 /// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
-pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Vec<WorktreeState> {
-    let Some(list) = git(repo, &["worktree", "list", "--porcelain"]).await else {
-        return Vec::new();
-    };
+/// `None` when the repo did not answer — the caller must not count its trees as gone on a
+/// transient git failure.
+pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<Vec<WorktreeState>> {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
     let mut out = Vec::new();
     for (path, head, branch) in parse_worktrees(&list) {
         let Some(last) = git(&path, &["log", "-1", "--format=%cI"]).await else {
@@ -555,7 +568,7 @@ pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Vec<Work
             in_main,
         });
     }
-    out
+    Some(out)
 }
 
 /// A lock as the host reads it: who holds it and who queues for it, oldest first.
@@ -1068,9 +1081,11 @@ pub const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// TERM, then KILL after `grace`, each of `them` still in `dir`, plus everything the table
 /// shows still parented under one of them — a proved leftover's children are the same leak
-/// wherever they run, so they are matched by identity (pid + start) instead of cwd. The table
-/// is re-read before each signal, and a pid whose start time changed (reused) is never hit.
-/// `Err` when one survives: the worktree then stays.
+/// wherever they run, so they are matched by identity (pid + start) instead of cwd, and the
+/// sweep re-runs while one stands so a post-snapshot fork is not a pardon. The fleet's own
+/// pids and anything under them are never a child of ours to kill, whatever the parentage
+/// says. The table is re-read before each signal, and a pid whose start time changed (reused)
+/// is never hit. `Err` when one survives: the worktree then stays.
 pub async fn stop(
     them: &[Leftover],
     dir: &str,
@@ -1090,33 +1105,53 @@ pub async fn stop(
             .await
             .ok_or_else(|| "processes unknown: no cwd readable".to_string())
     };
-    let now = read().await?;
-    let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
-    // Children of a proved leftover are the same leak wherever they run — cwd inside `dir`
-    // was never their proof, so they are matched by identity (pid + start) alone.
-    let mut leak: HashMap<u32, String> = them.iter().map(|l| (l.pid, String::new())).collect();
-    descendants(&now, &mut leak);
-    let mut extra: Vec<Leftover> = leak
-        .keys()
-        .filter(|pid| them.iter().all(|l| l.pid != **pid))
-        .filter_map(|pid| {
-            let p = now.0.get(pid)?;
-            (!p.zombie).then(|| Leftover {
-                pid: *pid,
+    // Identity for the children swept up below: cwd outside `dir` was never their proof, so
+    // they are matched by pid + start alone. A zombie is already dead (an init late to reap
+    // is not "survived KILL"), and no start time means identity cannot be proved — no signal.
+    let same = |procs: &Procs, l: &Leftover| {
+        procs
+            .0
+            .get(&l.pid)
+            .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
+    };
+    // The children a still-proved leftover has in `procs` that we have not signalled yet:
+    // TERMed and queued for the same deadline. The fleet's own pids and anything under them
+    // are never ours to kill, whatever the parentage says.
+    let sweep = |procs: &Procs,
+                 them: &[&Leftover],
+                 extra: &mut Vec<Leftover>,
+                 signalled: &mut HashSet<u32>| {
+        let guarded = fleet_pids(procs);
+        let mut leak: HashMap<u32, String> = them.iter().map(|l| (l.pid, String::new())).collect();
+        descendants(procs, &mut leak);
+        for pid in leak.keys().copied() {
+            let Some(p) = procs.0.get(&pid) else { continue };
+            if signalled.contains(&pid)
+                || them.iter().any(|l| l.pid == pid)
+                || p.zombie
+                || p.started.is_none()
+                || guarded.contains(&pid)
+                || procs.under_any(pid, &guarded)
+            {
+                continue;
+            }
+            signalled.insert(pid);
+            signal(pid, libc::SIGTERM);
+            extra.push(Leftover {
+                pid,
                 started: p.started,
                 command: p.args.clone().unwrap_or_else(|| p.name.clone()),
-            })
-        })
-        .collect();
-    extra.sort_by_key(|l| l.pid);
-    let same =
-        |procs: &Procs, l: &Leftover| procs.0.get(&l.pid).is_some_and(|p| p.started == l.started);
+            });
+        }
+    };
+    let now = read().await?;
+    let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
+    let mut extra: Vec<Leftover> = Vec::new();
+    let mut signalled: HashSet<u32> = HashSet::new();
     for l in &them {
         signal(l.pid, libc::SIGTERM);
     }
-    for l in &extra {
-        signal(l.pid, libc::SIGTERM);
-    }
+    sweep(&now, &them, &mut extra, &mut signalled);
     let deadline = std::time::Instant::now() + grace;
     let mut left = them.clone();
     let mut left_x = extra.clone();
@@ -1124,7 +1159,10 @@ pub async fn stop(
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let now = read().await?;
         left.retain(|l| still(&now, l));
-        left_x.retain(|l| same(&now, l));
+        // A leftover still standing may have forked since the last read — its young are the
+        // same leak; the one-shot snapshot that missed them is not a pardon.
+        sweep(&now, &left, &mut extra, &mut signalled);
+        left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
     }
     for l in &left {
         signal(l.pid, libc::SIGKILL);
@@ -1240,16 +1278,15 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
     let Some(p) = procs.0.get(&pid) else {
         return false;
     };
-    if p.ppid == 1
-        || procs
-            .0
-            .get(&p.ppid)
-            .is_some_and(|parent| matches!(parent.name.as_str(), "systemd" | "launchd"))
-    {
+    let parent = procs.0.get(&p.ppid);
+    if p.ppid == 1 || parent.is_some_and(|x| matches!(x.name.as_str(), "systemd" | "launchd")) {
         return true;
     }
+    // A dead group leader alone proves nothing — a pipeline's leader exits while the shell
+    // that still parents its members lives on. It counts only with the parent gone too.
     p.pgid
         .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
+        && parent.is_none_or(|x| x.zombie)
 }
 
 /// The floor for the worktree proofs, as `STRAY_LEADER_MIN`'s: long enough that a process
@@ -1319,7 +1356,8 @@ pub fn worktree_orphans(
 
 /// The `why` of a reparented process found inside a worktree an agent still runs: the fleet
 /// reports it (#230's leak made visible where the tree lives) but never proves it killable —
-/// a live agent's tree is its own business. `doctor` shows it without a kill hint.
+/// a live agent's tree is its own business (its agent can still `kill` the stray itself).
+/// `doctor` shows it without a kill hint.
 pub const LIVE_WHY: &str = "stray in a live worktree";
 
 /// Strays in `trees` — the worktrees up agents are assigned — with the same proofs
@@ -1934,7 +1972,7 @@ mod tests {
             && cd ../r && echo v > c.txt && git add c.txt && git commit -q -m 'feature (#1)' && git push -q origin main",
         );
         let r = dir.path().join("r");
-        let wts = worktrees("h", r.to_str().unwrap(), None).await;
+        let wts = worktrees("h", r.to_str().unwrap(), None).await.unwrap();
         let by = |b: &str| wts.iter().find(|w| w.branch.as_deref() == Some(b)).unwrap();
         assert!(
             by("sq").in_main && by("sq").files.is_empty(),
@@ -1972,7 +2010,7 @@ mod tests {
         let repo = repo.canonicalize().unwrap();
         let r = repo.to_str().unwrap();
         assert_eq!(repo_of(&format!("{}/../w", r)).await.as_deref(), Some(r));
-        let mut wts = worktrees("h", r, repo.parent()).await;
+        let mut wts = worktrees("h", r, repo.parent()).await.unwrap();
         wts.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(wts.len(), 2, "{wts:#?}");
         let w = wts
@@ -1987,7 +2025,7 @@ mod tests {
         assert!(w.herdr, "a linked worktree under the herdr directory");
         let main = wts.iter().find(|w| w.path == r).unwrap();
         assert!(!main.herdr, "a main checkout is never herdr's");
-        let none = worktrees("h", r, None).await;
+        let none = worktrees("h", r, None).await.unwrap();
         assert!(none.iter().all(|w| !w.herdr), "no herdr directory known");
         assert!(w.files.contains(&"b.txt".to_string()), "{:?}", w.files);
         assert!(
@@ -2170,8 +2208,9 @@ mod tests {
             (26, at(1, 26, "/w/live/x")),
             // reparented under a live tree nested inside a grave path: not proved
             (29, at(1, 29, "/wt/ret/live/x")),
-            // its group leader died: reparented without ppid 1, proved under a gone root
-            (27, at(6, 99, "/wt/gone/y")),
+            // its group leader died and its parent is gone from the table: reparented
+            // without ppid 1, proved under a gone root
+            (27, at(66, 99, "/wt/gone/y")),
             // `by_worktree` already grouped it under the deleted root: cwd needn't match
             (28, at(1, 28, "/far/away")),
             (6, {
@@ -2210,6 +2249,56 @@ mod tests {
     }
 
     #[test]
+    fn live_strays_flags_a_reparented_stray_in_a_live_worktree_but_kills_nothing() {
+        let now = Utc::now();
+        let at = |ppid: u32, pgid: u32, cwd: &str| {
+            let mut p = proc(ppid, 0, cwd, false);
+            p.name = "node".into();
+            p.pgid = Some(pgid);
+            p.started = Some(now - chrono::Duration::hours(1));
+            p
+        };
+        let t = Procs(HashMap::from([
+            // a live parent, its own group leader
+            (5, {
+                let mut p = proc(0, 0, "/w/live", false);
+                p.pgid = Some(5);
+                p
+            }),
+            // reparented into the live tree, old: the flag
+            (30, at(1, 30, "/w/live/x")),
+            // reparented into it but young and busy: not proved
+            (31, {
+                let mut p = at(1, 31, "/w/live/x");
+                p.started = Some(now);
+                p.cpu_ms = 9;
+                p
+            }),
+            // a live parent in the tree: the stray's own shell still owns it
+            (32, at(5, 5, "/w/live/x")),
+            // reparented in a dead worktree: `worktree_orphans`'s ground, not this one's
+            (33, at(1, 33, "/wt/dead/x")),
+            // a fleet process is never flagged
+            (34, {
+                let mut p = at(1, 34, "/w/live/x");
+                p.name = "agent-fleet".into();
+                p
+            }),
+            // the caller's own pids are never flagged
+            (35, at(1, 35, "/w/live/x")),
+        ]));
+        let mut before = Procs::default();
+        for (&pid, p) in &t.0 {
+            before.0.insert(pid, p.clone());
+        }
+        before.0.get_mut(&31).unwrap().cpu_ms = 0;
+        let trees = vec!["/w/live".to_string()];
+        let exclude: HashSet<u32> = [35].into_iter().collect();
+        let found = live_strays(&t, &before, &trees, &exclude, now, ORPHAN_MIN);
+        assert_eq!(found, HashMap::from([(30, LIVE_WHY)]));
+    }
+
+    #[test]
     fn fleet_marked_reads_the_pointer_then_the_gone_trees_admin_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -2226,6 +2315,15 @@ mod tests {
         std::fs::write(gd.join(SPAWN_MARK), "agent-x").unwrap();
         assert!(fleet_marked(&w, Some(&r)), "the pointer finds the marker");
         std::fs::remove_dir_all(&wt).unwrap();
+        assert!(
+            !fleet_marked(&w, Some(&r)),
+            "a marker alone proves nothing: the admin dir must name the tree back"
+        );
+        std::fs::write(
+            gd.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
         assert!(
             fleet_marked(&w, Some(&r)),
             "rm -rf of the tree leaves the marker in the admin dir"
