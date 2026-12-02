@@ -120,14 +120,34 @@ struct Local {
     epoch: u64,
 }
 
-/// One consistent read of the replica: `state` is the fold of `events`, both frozen at the
-/// same instant. The per-tick loops share snapshots through `Host::view` instead of each
+/// One consistent read of the replica: `state` is the fold of the whole log, both frozen at
+/// the same instant. The per-tick loops share snapshots through `Host::view` instead of each
 /// re-reading and re-folding the whole log.
 #[derive(Clone, Default)]
 pub(crate) struct View {
-    /// The log through `state.last`, in arrival order.
+    /// The share of the log the loops' dedupe scans read (`dedupe_worthy`'s kinds), in
+    /// arrival order, capped at `VIEW_EVENTS_MAX`. The whole log is in the replica; holding
+    /// all of it here is what grew the host without bound (#228).
     pub(crate) events: Vec<Event>,
     pub(crate) state: State,
+}
+
+/// The most events `View.events` holds. Its scans dedupe over an episode, a report's life or
+/// `orphanpr::RETELL` and this fleet's mail is hundreds of events a day, so the tail still
+/// reaches weeks back — while a hard cap is what bounds the host's RSS (#228).
+const VIEW_EVENTS_MAX: usize = if cfg!(test) { 64 } else { 32_768 };
+
+/// What the dedupe scans keep from the log (`View.events`): `msg.sent` and `msg.delivered`
+/// (`unsent`, `stuck`'s escalation index), `agent.renamed` (`adopt::serve`), and `agent.up` /
+/// `agent.state` sightings of `working` (`reached_working`). The rest — health, usage,
+/// signals — is the bulk of the log and none of the scans'.
+fn dedupe_worthy(e: &Event) -> bool {
+    match &e.body {
+        Body::Known(Known::MsgSent(_) | Known::MsgDelivered(_) | Known::AgentRenamed(_)) => true,
+        Body::Known(Known::AgentState(d)) => d.state == AgentState::Working,
+        Body::Known(Known::AgentUp(u)) => u.state == AgentState::Working,
+        _ => false,
+    }
 }
 
 pub(crate) struct Host {
@@ -478,7 +498,7 @@ impl Host {
     /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {
         let mut cur = self.view.lock().unwrap();
-        let last = cur.events.last().map(|e| e.id.clone());
+        let last = cur.state.last.clone();
         let new = {
             let replica = self.replica.lock().unwrap();
             match replica.after(last.as_deref(), usize::MAX >> 1) {
@@ -497,7 +517,12 @@ impl Host {
         let mut next = (**cur).clone();
         for e in new {
             next.state.apply(&e);
-            next.events.push(e);
+            if dedupe_worthy(&e) {
+                next.events.push(e);
+            }
+        }
+        if next.events.len() > VIEW_EVENTS_MAX {
+            next.events.drain(..next.events.len() - VIEW_EVENTS_MAX);
         }
         *cur = Arc::new(next);
         Ok(cur.clone())
@@ -3301,19 +3326,111 @@ mod tests {
                 id: "agent:h/s/a".into(),
             },
             "p",
-            Known::TaskCreated(TaskCreated {
-                title: "t".into(),
-                url: None,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "task:p/1".into(),
+                text: "hi".into(),
+                closes: Vec::new(),
             }),
         )
-        .task("task:p/1")
         .into_event();
         host.replica.lock().unwrap().append(&e).unwrap();
         let grown = host.view().unwrap();
         assert!(!Arc::ptr_eq(&first, &grown));
         assert_eq!(grown.events.last().map(|e| &e.id), Some(&e.id));
-        assert_eq!(grown.state, State::fold(&grown.events));
+        let all = host.replica.lock().unwrap().all().unwrap();
+        assert_eq!(grown.state, State::fold(&all));
         assert!(Arc::ptr_eq(&grown, &host.view().unwrap()));
+    }
+
+    /// `View.events` keeps only the kinds the dedupe scans read, and never more than
+    /// `VIEW_EVENTS_MAX` of them: the replica grows, this does not (#228).
+    #[tokio::test]
+    async fn the_view_keeps_a_bounded_dedupe_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            herdr_socket: dir.path().join("none.sock"),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let host = Host::new(
+            cfg,
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        );
+        let actor = || Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/a".into(),
+        };
+        let mut tell_ids = Vec::new();
+        for n in 0..VIEW_EVENTS_MAX + 16 {
+            let health = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::HostHealth(Box::new(HostHealth {
+                    host: "h".into(),
+                    disk_free: n as u64,
+                    disk_total: 1,
+                    agents: 0,
+                    machine: None,
+                    disk: None,
+                    repos: Vec::new(),
+                    stats: None,
+                    commit: None,
+                    behind_since: None,
+                })),
+            )
+            .into_event();
+            host.replica.lock().unwrap().append(&health).unwrap();
+            let tell = Envelope::new(
+                actor(),
+                "p",
+                Known::MsgSent(MsgSent {
+                    to: "agent:h/s/b".into(),
+                    kind: "FYI".into(),
+                    reference: format!("r{n}"),
+                    text: "x".into(),
+                    closes: Vec::new(),
+                }),
+            )
+            .into_event();
+            tell_ids.push(tell.id.clone());
+            host.replica.lock().unwrap().append(&tell).unwrap();
+        }
+        let v = host.view().unwrap();
+        assert_eq!(
+            v.events.len(),
+            VIEW_EVENTS_MAX,
+            "capped, however the log grows"
+        );
+        assert!(v.events.iter().all(dedupe_worthy));
+        assert_eq!(
+            v.events.first().map(|e| &e.id),
+            tell_ids.get(16),
+            "the first 16 tells are evicted"
+        );
+        assert_eq!(
+            v.state.last.as_deref(),
+            tell_ids.last().map(String::as_str),
+            "the fold still sees the newest event"
+        );
     }
 
     #[tokio::test]

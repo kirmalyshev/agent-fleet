@@ -378,6 +378,11 @@ pub struct MachineStats {
     pub cores: u32,
     pub memory_used: u64,
     pub memory_total: u64,
+    /// Swap in use and provisioned, bytes; zero when the platform cannot read them.
+    #[serde(default)]
+    pub swap_used: u64,
+    #[serde(default)]
+    pub swap_total: u64,
 }
 
 /// One large directory in a host's cached disk-use breakdown.

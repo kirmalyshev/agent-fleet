@@ -11,6 +11,8 @@
 # base = "origin/main"           # branch point for a new worktree
 # max_load_per_core = 2.0        # refuse/reroute a spawn when the target's 5-minute load per core is higher
 # min_disk_free_gb = 5           # and when its last statvfs sample leaves less free on the worktree volume
+# min_memory_free_gb = 2         # and when its last heartbeat leaves less memory available
+# max_swap_used_gb = 1           # and when it is past this much swap: a swapping host refuses spawns
 brief = "brief.md"               # brief template next to this file; @@KEY@@ placeholders: NAME, KIND, PROGRAM,
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`
