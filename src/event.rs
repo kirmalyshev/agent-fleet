@@ -389,7 +389,8 @@ pub struct MachineStats {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DiskEntry {
-    /// Which scan produced it: `home`, `worktrees` or `cache`.
+    /// What it measures: `worktrees` (one worktree), `cache`, `swap`, or `other` (used minus
+    /// everything measured, never walked).
     pub root: String,
     pub path: String,
     pub bytes: u64,
