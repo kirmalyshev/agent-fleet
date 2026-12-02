@@ -243,7 +243,7 @@ impl Default for Limits {
             min_memory_free: crate::spawn::disk_floor_bytes(
                 crate::spawn::DEFAULT_MIN_MEMORY_FREE_GB,
             ),
-            max_swap_used: crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MAX_SWAP_USED_GB),
+            max_swap_used: u64::MAX,
         }
     }
 }

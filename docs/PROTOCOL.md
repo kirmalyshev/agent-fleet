@@ -955,8 +955,9 @@ names the binary), picks the rule — `--profile`, `--host` and `--level` overri
 host must also be under its machine-pressure limits before the request is written: the 5-minute
 load per online core of its last `host.health` at or below fleet.toml `max_load_per_core` (default
 2.0), statvfs free bytes on the worktree volume at or above `min_disk_free_gb` (default 5),
-memory available at or above `min_memory_free_gb` (default 2), and swap in use at or below
-`max_swap_used_gb` (default 1 — a swapping host refuses spawns). A
+memory available at or above `min_memory_free_gb` (default 2), and — only when fleet.toml sets
+`max_swap_used_gb` — swap in use at or below it (off by default: cold swap says nothing about
+thrashing). A
 host whose heartbeat omits machine numbers is not condemned for load; its disk numbers are part of
 every heartbeat. A rule with one host (or an explicit `--host`) refuses with the exact pressure;
 a rule's ordered host list skips an over-limit host for another listed host under the limits, and
