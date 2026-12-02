@@ -389,7 +389,7 @@ supervisor restarts it rather than leaving a host that looks healthy and no long
 
 Machine load and memory are read with every minute's `host.health` (`/proc` on Linux, `sysctl` and
 `vm_stat` on macOS). Free disk is a statvfs read of the worktree volume, never a traversal. The
-separate answer to what uses the disk is a cached `dust` scan refreshed at most every 30 minutes (on macOS it skips the TCC-protected home folders Desktop, Documents, Downloads, Pictures, Movies, Music and Library, so it never triggers an access prompt);
+separate answer to what uses the disk is a cached `dust` scan refreshed at most every 30 minutes (on macOS the home scan lists home's children itself and hands dust only the unprotected ones — never the TCC-protected folders Desktop, Documents, Downloads, Pictures, Movies, Music and Library, and never a symlink, which dust would follow — so no protected path is even named on its argv and no access prompt can fire);
 it is absent when `dust` is not installed or a scan fails, and never decides whether free space is
 low.
 
