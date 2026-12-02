@@ -1217,6 +1217,19 @@ pub async fn stop(
 /// holds, wherever those panes run. A mux is never a leftover and nothing under it is ours.
 const MUXES: &[&str] = &["tmux", "screen", "zellij", "abduco", "dtach"];
 
+/// A multiplexer by any of the names it takes: `comm` can carry a suffix (`tmux: server`)
+/// or a case (a daemonized `SCREEN`), and argv0's basename is a fallback for both.
+fn mux_named(p: &Proc) -> bool {
+    fn base(s: &str) -> &str {
+        let s = s.rsplit('/').next().unwrap_or(s).trim_start_matches('-');
+        s.split(':').next().unwrap_or(s)
+    }
+    let argv0 = p.args.as_deref().and_then(|a| a.split_whitespace().next());
+    std::iter::once(p.name.as_str())
+        .chain(argv0)
+        .any(|n| MUXES.iter().any(|m| base(n).eq_ignore_ascii_case(m)))
+}
+
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
 /// program (`kill::AGENTS`), and a session multiplexer's server (`MUXES`). Anything under
@@ -1229,7 +1242,7 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
             p.name == "herdr"
                 || p.name == "agent-fleet"
                 || crate::kill::AGENTS.contains(&p.name.as_str())
-                || MUXES.contains(&p.name.as_str())
+                || mux_named(p)
         })
         .map(|(&pid, _)| pid)
         .collect()
@@ -2174,16 +2187,28 @@ mod tests {
             (21, at(20, "zsh")),
             // A tmux server launched in the tree daemonizes and keeps the tree as cwd — the
             // reparented shape of a leftover — but it is never proved, and the pane it holds
-            // in the tree is never swept either.
-            (22, at(1, "tmux")),
+            // in the tree is never swept either. Its comm is "tmux: server", not "tmux".
+            (22, at(1, "tmux: server")),
             (23, at(22, "bash")),
+            // A screen daemon reports itself as SCREEN.
+            (24, at(1, "SCREEN")),
+            (25, at(24, "sh")),
         ]));
         let me: HashSet<u32> = [15].into_iter().collect();
         let (own, foreign) = occupants(&t, "/w/dv-9", &me);
         assert_eq!(own.iter().map(|l| l.pid).collect::<Vec<_>>(), vec![10, 11]);
         assert_eq!(
             foreign,
-            vec!["agent-fleet", "bash", "claude", "node", "tmux", "zsh"]
+            vec![
+                "SCREEN",
+                "agent-fleet",
+                "bash",
+                "claude",
+                "node",
+                "sh",
+                "tmux: server",
+                "zsh"
+            ]
         );
     }
 

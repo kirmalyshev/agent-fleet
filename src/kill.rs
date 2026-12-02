@@ -38,71 +38,54 @@ pub fn table() -> Result<Table> {
 /// `cmd` run to the end, or its whole process group killed after `limit`: the direct child
 /// alone is never the whole story — a script's children outlive it and reparent to init, the
 /// orphan a timed-out tool call used to leave (#230). `cmd` gets `kill_on_drop` and its own
-/// process group (`process_group(0)`), and whatever stdio `.output()` would set. The detached
-/// group cuts the child off from signals sent to ours — a Ctrl-C would leave it running,
-/// still holding whatever it inherited (a retire hook's lock fd) — so while the child lives a
-/// forwarder answers a fatal signal by killing the group and re-raising, and is gone the
-/// moment the child is (a signal landing after that finds the default disposition, as before).
+/// process group (`process_group(0)`), and whatever stdio `.output()` would set.
 pub async fn limited(
     mut cmd: tokio::process::Command,
     limit: std::time::Duration,
 ) -> Result<std::process::Output> {
+    cmd.process_group(0);
+    run(cmd, limit, true).await
+}
+
+/// `limited`, but the child shares the caller's process group — the `retire` hook, which
+/// holds the retire lock's fd: in its own group a signal sent to the caller's group (a
+/// Ctrl-C, a group kill) would leave it running and holding the lock. A timeout then kills
+/// the child alone — `kill_on_drop` — since there is no group of its own to killpg.
+pub async fn limited_in_group(
+    cmd: tokio::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output> {
+    run(cmd, limit, false).await
+}
+
+async fn run(
+    mut cmd: tokio::process::Command,
+    limit: std::time::Duration,
+    grouped: bool,
+) -> Result<std::process::Output> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    cmd.process_group(0).kill_on_drop(true);
+    cmd.kill_on_drop(true);
     let child = cmd.spawn().context("spawn")?;
     let pid = child.id();
-    let _forward = pid.map(ForwardOnSignal::new);
     match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(out) => Ok(out.context("wait")?),
         Err(_) => {
-            if let Some(pid) = pid {
+            if grouped && let Some(pid) = pid {
                 // SAFETY: kill only sends a signal; the negative pid is the child's own
                 // process group, never another tree's.
                 unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
             }
             bail!(
-                "timed out after {}s, its process group killed",
-                limit.as_secs()
+                "timed out after {}s, {} killed",
+                limit.as_secs(),
+                if grouped {
+                    "its process group"
+                } else {
+                    "the child"
+                }
             )
-        }
-    }
-}
-
-/// On SIGINT, SIGTERM or SIGHUP, kills `pgid`'s whole group and dies by the signal itself —
-/// what the default disposition does, plus the detached group no signal would have reached.
-/// `signal-hook-registry` registrations, not `tokio::signal` streams: a tokio `Signal` leaves
-/// its handler installed after it drops, and the host would stay deaf to SIGTERM after the
-/// first `limited` call. Dropped with the child wait — including when `limited`'s own future
-/// is dropped mid-wait — and `unregister` hands the previous disposition back.
-struct ForwardOnSignal(Vec<signal_hook_registry::SigId>);
-
-impl ForwardOnSignal {
-    fn new(pgid: u32) -> Self {
-        let mut ids = Vec::new();
-        for &sig in &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            let action = move || unsafe {
-                libc::kill(-(pgid as i32), libc::SIGKILL);
-                libc::signal(sig, libc::SIG_DFL);
-                libc::raise(sig);
-            };
-            // SAFETY: the action is async-signal-safe — it signals the child's own process
-            // group, puts the default disposition back and re-raises so the process still
-            // dies by the signal, not by a swallow.
-            match unsafe { signal_hook_registry::register(sig, action) } {
-                Ok(id) => ids.push(id),
-                Err(_) => break,
-            }
-        }
-        Self(ids)
-    }
-}
-
-impl Drop for ForwardOnSignal {
-    fn drop(&mut self) {
-        for id in self.0.drain(..) {
-            signal_hook_registry::unregister(id);
         }
     }
 }
@@ -1610,28 +1593,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_limited_call_leaves_the_signal_dispositions_it_found() {
-        // The forwarder unregisters: a host that ran `limited` still dies by SIGTERM.
-        let disposition = |sig: i32| unsafe {
-            let mut old = std::mem::zeroed::<libc::sigaction>();
-            libc::sigaction(sig, std::ptr::null(), &mut old);
-            old.sa_sigaction
-        };
-        let sigs = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-        let before: Vec<_> = sigs.iter().map(|&s| disposition(s)).collect();
-        limited(
-            tokio::process::Command::new("true"),
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        for (sig, was) in sigs.iter().zip(&before) {
-            assert_eq!(
-                disposition(*sig),
-                *was,
-                "signal {sig} kept a swallowing disposition"
-            );
-        }
+    async fn a_hook_child_shares_the_callers_process_group() {
+        // The retire hook must not detach: a signal sent to the caller's group reaches it.
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", "ps -o pgid= -p $$"]);
+        let out = limited_in_group(c, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        let theirs: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        // SAFETY: getpgrp cannot fail.
+        assert_eq!(theirs, unsafe { libc::getpgrp() });
     }
 
     #[tokio::test]

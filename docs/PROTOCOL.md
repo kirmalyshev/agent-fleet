@@ -928,10 +928,10 @@ group — a setsid'd daemon — is a tree of its own. With no `retire` hook to j
 still held by one of these is refused as before.
 A hook or command that outlives its time limit (the `ready` and `retire` scripts, the sweep,
 a tool call the host checks) is killed with its whole process group — its grandchildren go
-with it, where a lone `kill` of the child used to orphan them. The group's own group also
-means a signal sent to the caller's group (a Ctrl-C on `agent-fleet retire`) never reaches it;
-while the child lives the caller forwards a fatal signal to the child's group and dies with
-the signal's code, so an interrupted retire leaves no hook still holding the lock fd. `[merge]` for `agent-fleet merge` (see Merging),
+with it, where a lone `kill` of the child used to orphan them. The `retire` hook alone keeps
+the caller's process group instead: a signal sent to the caller's group (a Ctrl-C on
+`agent-fleet retire`) reaches it too, so an interrupted retire leaves no hook still holding
+the lock fd — and its timeout can only kill the hook itself. `[merge]` for `agent-fleet merge` (see Merging),
 `[vars]` for extra tokens, `[profiles]` —
 a `kind` (the `agent.start`/`agent.quota` program), `args`, `unset_env`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, and an optional profile-level

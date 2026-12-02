@@ -456,7 +456,7 @@ pub async fn run_hook(
             Ok(())
         });
     }
-    let out = crate::kill::limited(cmd, Duration::from_secs(5 * 60))
+    let out = crate::kill::limited_in_group(cmd, Duration::from_secs(5 * 60))
         .await
         .with_context(|| format!("{what} did not finish"))?;
     if !out.status.success() {
