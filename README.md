@@ -439,6 +439,23 @@ loopback (`--listen 127.0.0.1:7710 --listen <address>:7710`); it refuses `0.0.0.
 machine run a host with `AGENT_FLEET_HUB=http://<address>:7710` and a token file: a copy of the
 shared token, or better a token minted for that host (see [SECURITY.md](SECURITY.md)).
 
+**Check presets.** The host knows nothing about any one toolchain until a project asks. It
+measures only the caches every toolchain fills (`~/.cache`, `~/.npm`, `~/.bun/install/cache`,
+`~/.cargo/registry`, `~/Library/Caches/agent-fleet`) and treats no process as a device tool. A
+project turns a compiled-in preset on in its `fleet.toml`; a host applies it when any repository
+it serves does:
+
+```toml
+[checks]
+ios = true
+```
+
+`ios` adds the iOS caches (`~/.maestro`, `~/Library/Caches/ms-playwright`,
+`~/Library/Developer/Xcode/DerivedData`, `~/Library/Developer/CoreSimulator/Devices`, headless
+Chrome profiles) to the disk breakdown, and makes `xcodebuild`, `maestro`, `simctl`, `idb`,
+`xctest`, the WebDriverAgent runner, `log stream` and Maestro's `java` device tools: working while
+they run, and orphans once their session or device is gone.
+
 ## How it works
 
 agent-fleet is one event log. Every fact (an agent came up, a task was claimed, a blocker was

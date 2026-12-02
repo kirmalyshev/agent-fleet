@@ -122,6 +122,12 @@ profile = "claude"
 # gate = "scripts/merge-gate.sh"  # run in the base branch's tree (a detached origin/<base> worktree when the checkout is not on it) with the head sha as $1; absent = the required CI checks
 # host = "laptop"                # the fleet host that runs the merge and its gate; absent = where the CLI runs
 
+# Compiled-in check presets, all off by default. A host applies one when any repository it
+# serves turns it on.
+# [checks]
+# ios = true                     # measure Xcode/simulator/Maestro/Playwright caches; treat
+#                                #   xcodebuild, simctl, maestro, idb, xctest, WDA as device tools
+
 # Repositories connected on this machine: "owner/repo" = "<checkout>". Edit with
 # `agent-fleet repo add <owner/repo> [<dir>]` and `agent-fleet repo rm <owner/repo>`; the host
 # re-reads this table at each spawn and each scan, so no restart is needed.

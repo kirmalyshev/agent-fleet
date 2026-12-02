@@ -1670,7 +1670,12 @@ async fn main() -> Result<()> {
                             .map(|w| (w.pid, (r.resource.clone(), w.since)))
                     })
                     .collect();
-                let sample = watch::Sample::take(&claimed, waiting).await;
+                // The `ios` preset as the host reads it, from this machine's connected repos.
+                let machine = spawn::machine_dir(&ctx.cli.instance);
+                let ios = machine.as_deref().is_some_and(|m| {
+                    setup::registered(m).is_ok_and(|r| spawn::ios_on(&r, Some(m)))
+                });
+                let sample = watch::Sample::take(&claimed, waiting, ios).await;
                 claimed
                     .iter()
                     .map(|&p| {
@@ -2524,7 +2529,7 @@ fn write_script(path: &std::path::Path, body: &str) {
 mod tests {
     use super::*;
 
-    /// Kirill's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
+    /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
     /// acks it, so it is read and never rung again; one left unacked is due for a retransmit.
     #[test]
     fn a_tell_read_at_the_next_turn_is_acked_and_an_unacked_one_comes_due() {

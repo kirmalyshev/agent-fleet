@@ -107,6 +107,9 @@ pub struct Seen {
     /// When each process's stdout/stderr file last changed; `None` when it could not be read,
     /// and then nothing is proved hung.
     pub output_at: Option<HashMap<u32, DateTime<Utc>>>,
+    /// The `ios` check preset is on (`[checks] ios = true`): its device tools work while they
+    /// run. Off, no process is a device tool.
+    pub ios: bool,
 }
 
 /// The classifier's memory between ticks: the last table and each process's idle streak.
@@ -290,13 +293,14 @@ impl<'a> Tick<'a> {
         self.seen.output_at.as_ref()?.get(&pid).copied()
     }
 
-    /// Why `pid` is working on its own, if it is: a device tool other than `simctl bootstatus`,
+    /// Why `pid` is working on its own, if it is: an `ios` preset device tool other than
+    /// `simctl bootstatus`,
     /// over 1% CPU, its output file changed, or a child started since the last tick.
     fn works(&self, pid: u32) -> Option<String> {
         let p = &self.now.0[&pid];
         let bootstatus = p.args.as_deref().is_some_and(|a| a.contains("bootstatus"));
         let used = self.used(pid);
-        if crate::scan::device_tool(p) && !bootstatus {
+        if self.seen.ios && crate::scan::device_tool(p) && !bootstatus {
             Some("is a device tool".into())
         } else if used.saturating_mul(100) > self.ms {
             Some(format!("used {used} ms of CPU in {} ms", self.ms))
@@ -738,7 +742,11 @@ pub struct Sample {
 
 impl Sample {
     /// Two process tables `CONFIRM` apart, then the watch's `lsof` reads over `pids`' trees.
-    pub async fn take(pids: &[u32], waiting: HashMap<u32, (String, DateTime<Utc>)>) -> Self {
+    pub async fn take(
+        pids: &[u32],
+        waiting: HashMap<u32, (String, DateTime<Utc>)>,
+        ios: bool,
+    ) -> Self {
         let before = Procs::read();
         let start = std::time::Instant::now();
         tokio::time::sleep(CONFIRM).await;
@@ -747,6 +755,7 @@ impl Sample {
         let trees: Vec<u32> = pids.iter().flat_map(|&p| now.tree(p)).collect();
         let mut seen = Seen {
             waiting,
+            ios,
             ..Seen::default()
         };
         if let Some(((listening, connected), output_at)) = machine(&trees).await {
@@ -1008,7 +1017,10 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     let s = &view.state;
     let me = host.cfg.host.clone();
     let walked: HashSet<String> = shells.iter().map(|(a, _)| a.clone()).collect();
-    let mut seen = Seen::default();
+    let mut seen = Seen {
+        ios: host.cfg.ios(),
+        ..Seen::default()
+    };
     for (agent, shell) in &shells {
         for (&pid, p) in &procs.0 {
             if p.ppid == *shell {
@@ -1159,7 +1171,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             |c| matches!(&c.verdict, Verdict::Orphan { why } if why.contains("lock owner dead")),
         )
     });
-    let devices = if lock_dead {
+    let devices = if lock_dead && seen.ios {
         booted().await
     } else {
         Vec::new()
@@ -1510,11 +1522,11 @@ mod tests {
 
     #[test]
     fn a_pipe_reader_beside_a_working_producer_is_not_hung() {
-        // `eait-merge | tail -15`: both are children of the tool shell; the producer works.
+        // `app-merge | tail -15`: both are children of the tool shell; the producer works.
         let mut w = Watch::default();
         let pipe = |cpu| {
             tree(&[
-                (30, SHELL, "bash", "bash eait-merge", cpu, 20),
+                (30, SHELL, "bash", "bash app-merge", cpu, 20),
                 (40, SHELL, "tail", "tail -15", 0, 20),
             ])
         };

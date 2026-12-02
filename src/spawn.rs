@@ -90,6 +90,29 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub merge: crate::merge::Config,
+    /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
+    #[serde(default)]
+    pub checks: Checks,
+}
+
+/// `[checks]` in fleet.toml. Every preset is off unless the project turns it on.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checks {
+    /// The iOS preset: the host measures the Xcode, simulator, Maestro, Playwright and headless
+    /// Chrome caches (`host::IOS_CACHE_ROOTS`), and their tools are device tools
+    /// (`scan::device_tool`): working while they run, strays once their session is dead.
+    #[serde(default)]
+    pub ios: bool,
+}
+
+/// The `ios` preset is on for a host when any checkout it serves turns it on, in the fleet.toml
+/// the host reads for that checkout (`load_in`). A checkout whose fleet.toml cannot be read
+/// turns nothing on.
+pub fn ios_on(checkouts: &BTreeMap<String, PathBuf>, machine: Option<&Path>) -> bool {
+    checkouts
+        .values()
+        .any(|c| load_in(c, machine).is_ok_and(|(f, _)| f.checks.ios))
 }
 
 fn default_session() -> String {
