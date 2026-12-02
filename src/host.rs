@@ -359,7 +359,13 @@ async fn dust_scan(root: &Path, home: &Path, label: &str, lines: usize) -> Vec<D
     if !out.status.success() {
         return Vec::new();
     }
-    crate::stats::parse_dust_json(label, &String::from_utf8_lossy(&out.stdout))
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut entries = crate::stats::parse_dust_json(label, &s);
+    if entries.is_empty() && depth == 0 && roots.len() == 1 {
+        // One root at depth 0: dust drops the "(total)" wrapper; the top node is the root.
+        entries = crate::stats::parse_dust_self(label, &s);
+    }
+    entries
 }
 
 /// The cached answer to "what uses the disk": top directories under home, herdr's worktree
@@ -2538,6 +2544,12 @@ mod tests {
         let w = home.join("code");
         assert_eq!(dust_plan(&w, home, true), (vec![w], 1));
         assert!(dust_plan(&home.join("gone"), home, false).0.is_empty());
+
+        // A home holding only protected folders leaves nothing to scan.
+        let bare = tempfile::tempdir().unwrap();
+        std::fs::create_dir(bare.path().join("Music")).unwrap();
+        std::fs::create_dir(bare.path().join("Library")).unwrap();
+        assert!(dust_plan(bare.path(), bare.path(), true).0.is_empty());
     }
 
     #[test]

@@ -388,6 +388,24 @@ pub(crate) fn parse_dust_json(root: &str, s: &str) -> Vec<DiskEntry> {
         .collect()
 }
 
+/// The one entry in a `dust -j -o b -d 0` report on a single root: dust drops the `(total)`
+/// wrapper and the root itself is the top node, `children` empty. A `(total)` report and
+/// anything unparseable read as empty.
+pub(crate) fn parse_dust_self(root: &str, s: &str) -> Vec<DiskEntry> {
+    let entry = serde_json::from_str::<serde_json::Value>(s)
+        .ok()
+        .and_then(|v| {
+            let name = v.get("name")?.as_str()?.to_string();
+            let bytes = v.get("size")?.as_str()?.strip_suffix('B')?.parse().ok()?;
+            (name != "(total)").then_some(DiskEntry {
+                root: root.into(),
+                path: name,
+                bytes,
+            })
+        });
+    entry.into_iter().collect()
+}
+
 /// Keep a cached disk-use breakdown small enough that its `host.health` stays far below the
 /// event-size limit, however long the paths are. The first entry is kept even when it alone fills
 /// the budget: the largest directory is exactly what a low-disk refusal needs.
@@ -600,5 +618,22 @@ Pages occupied by compressor: 50.
             "the largest stays"
         );
         assert_eq!(fit_disk_entries(d, 10_000).len(), 2);
+    }
+
+    #[test]
+    fn dust_self_json_names_the_lone_depth0_root() {
+        // One root at `-d 0`: dust drops the "(total)" wrapper, the root is the top node.
+        let j = r#"{"size":"4096B","name":"/h/code","children":[]}"#;
+        let d = parse_dust_self("home", j);
+        assert_eq!(
+            d.iter()
+                .map(|e| (e.path.as_str(), e.bytes))
+                .collect::<Vec<_>>(),
+            vec![("/h/code", 4096)]
+        );
+        assert!(parse_dust_self("home", "not json").is_empty());
+        // A multi-root "(total)" report is never mistaken for a self report.
+        let j = r#"{"size":"3B","name":"(total)","children":[]}"#;
+        assert!(parse_dust_self("home", j).is_empty());
     }
 }
