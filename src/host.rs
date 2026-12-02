@@ -288,7 +288,8 @@ async fn live_devices() -> Option<HashSet<String>> {
     )
 }
 
-/// Home folders macOS guards with TCC: walking one makes the host (re)ask the user for access.
+/// Home folders macOS guards with TCC: touching one — even a `stat`, as a `dust -X`
+/// exclusion still performs — makes the host (re)ask the user for access.
 const TCC_PROTECTED: [&str; 7] = [
     "Desktop",
     "Documents",
@@ -299,36 +300,75 @@ const TCC_PROTECTED: [&str; 7] = [
     "Library",
 ];
 
-/// The `dust` argv for one root. On macOS, scanning `home` itself excludes the TCC-protected
-/// folders so the scan never triggers an access prompt.
-fn dust_args(root: &Path, lines: usize, home: &Path, macos: bool) -> Vec<String> {
-    let mut args: Vec<String> = ["-j", "-o", "b", "-P", "-d", "1", "-n"]
-        .map(String::from)
-        .into();
-    args.push(lines.to_string());
+/// `home`'s children a scan may descend into on macOS: everything but the TCC-protected
+/// folders and symlinks (dust follows a link handed to it as a root). The names are listed
+/// here — reading a name in `home` needs no grant — so a protected folder's path never
+/// reaches dust at all.
+fn home_children(home: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| !t.is_symlink())
+                && !TCC_PROTECTED
+                    .iter()
+                    .any(|d| e.file_name() == std::ffi::OsStr::new(d))
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The roots one scan descends into and the depth below them. On macOS the `home` scan
+/// passes the children `home_children` chose (depth 0 reports each root itself); anything
+/// else scans the root's own children.
+fn dust_plan(root: &Path, home: &Path, macos: bool) -> (Vec<PathBuf>, usize) {
     if macos && root == home {
-        for d in TCC_PROTECTED {
-            args.push("-X".into());
-            args.push(home.join(d).display().to_string());
-        }
+        (home_children(home), 0)
+    } else if root.is_dir() {
+        (vec![root.to_path_buf()], 1)
+    } else {
+        (Vec::new(), 1)
     }
-    args.push(root.display().to_string());
+}
+
+/// The `dust` argv for one scan: a JSON byte report at `depth` below each root, capped at
+/// `lines` entries. No path ever appears in a filter — on macOS only pre-cleared roots do.
+/// Roots go as `OsString`s: a non-UTF-8 name survives to dust unmangled.
+fn dust_args(roots: &[PathBuf], depth: usize, lines: usize) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["-j", "-o", "b", "-P", "-d"]
+        .map(std::ffi::OsString::from)
+        .into();
+    args.push(depth.to_string().into());
+    args.push("-n".into());
+    args.push(lines.to_string().into());
+    args.extend(roots.iter().map(|r| r.as_os_str().to_os_string()));
     args
 }
 
 async fn dust_scan(root: &Path, home: &Path, label: &str, lines: usize) -> Vec<DiskEntry> {
-    if !root.is_dir() {
+    let (roots, depth) = dust_plan(root, home, cfg!(target_os = "macos"));
+    if roots.is_empty() {
         return Vec::new();
     }
     let mut run = tokio::process::Command::new("dust");
-    run.args(dust_args(root, lines, home, cfg!(target_os = "macos")));
+    run.args(dust_args(&roots, depth, lines));
     let Ok(out) = crate::kill::limited(run, DUST_TIMEOUT).await else {
         return Vec::new();
     };
     if !out.status.success() {
         return Vec::new();
     }
-    crate::stats::parse_dust_json(label, &String::from_utf8_lossy(&out.stdout))
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut entries = crate::stats::parse_dust_json(label, &s);
+    if entries.is_empty() && depth == 0 && roots.len() == 1 {
+        // One root at depth 0: dust drops the "(total)" wrapper; the top node is the root.
+        entries = crate::stats::parse_dust_self(label, &s);
+    }
+    entries
 }
 
 /// The cached answer to "what uses the disk": top directories under home, herdr's worktree
@@ -2464,22 +2504,56 @@ mod tests {
     use tokio::net::UnixListener;
 
     #[test]
-    fn dust_args_skip_tcc_dirs_under_the_scanned_home() {
-        let home = Path::new("/h");
-        let args = dust_args(home, 12, home, true);
-        let x: Vec<_> = args
-            .windows(2)
-            .filter(|w| w[0] == "-X")
-            .map(|w| w[1].clone())
-            .collect();
+    fn dust_argv_never_names_or_descends_into_a_tcc_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
         for d in TCC_PROTECTED {
-            assert!(x.contains(&format!("/h/{d}")), "{d} not excluded: {args:?}");
+            std::fs::create_dir(home.join(d)).unwrap();
         }
-        assert_eq!(args.last().unwrap(), "/h");
-        assert_eq!(args[..8], ["-j", "-o", "b", "-P", "-d", "1", "-n", "12"]);
-        // Not macOS, or not the home root: no exclusions.
-        assert!(!dust_args(home, 12, home, false).contains(&"-X".to_string()));
-        assert!(!dust_args(Path::new("/w"), 8, home, true).contains(&"-X".to_string()));
+        std::fs::create_dir(home.join(".hidden")).unwrap();
+        std::fs::create_dir(home.join("code")).unwrap();
+        std::fs::write(home.join("loose.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join("Music"), home.join("tunes")).unwrap();
+
+        let (roots, depth) = dust_plan(home, home, true);
+        assert_eq!(
+            depth, 0,
+            "chosen children are scanned as roots, not re-descended"
+        );
+        let args = dust_args(&roots, depth, 12);
+        assert!(
+            !args.contains(&std::ffi::OsStr::new("-X").into()),
+            "no path filters: {args:?}"
+        );
+        for a in &args {
+            for d in TCC_PROTECTED {
+                assert!(
+                    !Path::new(a).starts_with(home.join(d)),
+                    "{} is or descends into {d}: {args:?}",
+                    Path::new(a).display()
+                );
+            }
+        }
+        // Kept: plain dirs, dotdirs and files. Dropped: protected names and a symlink
+        // (dust follows a link handed to it as a root).
+        for n in ["code", ".hidden", "loose.txt"] {
+            assert!(roots.contains(&home.join(n)), "{n} dropped: {roots:?}");
+        }
+        #[cfg(unix)]
+        assert!(!roots.contains(&home.join("tunes")));
+
+        // Not macOS, or not the home root: the root itself, one level down.
+        assert_eq!(dust_plan(home, home, false), (vec![home.to_path_buf()], 1));
+        let w = home.join("code");
+        assert_eq!(dust_plan(&w, home, true), (vec![w], 1));
+        assert!(dust_plan(&home.join("gone"), home, false).0.is_empty());
+
+        // A home holding only protected folders leaves nothing to scan.
+        let bare = tempfile::tempdir().unwrap();
+        std::fs::create_dir(bare.path().join("Music")).unwrap();
+        std::fs::create_dir(bare.path().join("Library")).unwrap();
+        assert!(dust_plan(bare.path(), bare.path(), true).0.is_empty());
     }
 
     #[test]
