@@ -743,8 +743,8 @@ refuses, killing nothing, when any pid is:
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
 main checkout) (on Linux, still in that directory). It kills an orphan (parent pid 1,
-`systemd` or `launchd`) whose working directory is inside the caller's worktree, unless
-that path is also inside a worktree
+`systemd` or `launchd`) whose working directory is inside the caller's worktree, and every
+descendant of that orphan with it, unless the orphan's path is also inside a worktree
 recorded for another agent. The caller's worktree is the one from its most recent `spawn.result`
 answered ok on this host, never one it requested for itself and never its pane's live cwd. An
 agent no one else spawned (started by hand in a pane) has instead the worktree holding the first
