@@ -72,6 +72,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
 | `src/stuck.rs` | Why a stuck agent is stuck, read off its screen, and the once-per-episode actions. |
+| `src/cache.rs` | Legacy agent-named cache dirs under `~/.cache`: spawn-proof attribution, sizing and removal only when no process has one open. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/quota.rs` | Each agent program's usage quota and `hook statusline`. |

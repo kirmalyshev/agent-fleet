@@ -393,14 +393,15 @@ pub(crate) fn parse_dust_json(root: &str, s: &str) -> Vec<DiskEntry> {
                 root: root.into(),
                 path: c.get("name")?.as_str()?.to_string(),
                 bytes,
+                agent: None,
             })
         })
         .collect()
 }
 
-/// The one entry in a `dust -j -o b -d 0` report on a single root: dust drops the `(total)`
-/// wrapper and the root itself is the top node, `children` empty. A `(total)` report and
-/// anything unparseable read as empty.
+/// The root's own entry in a `dust -j -o b` report on a single root: dust drops the `(total)`
+/// wrapper and the root itself is the top node. Any `children` are the caller's to read. A
+/// `(total)` report and anything unparseable read as empty.
 pub(crate) fn parse_dust_self(root: &str, s: &str) -> Vec<DiskEntry> {
     let entry = serde_json::from_str::<serde_json::Value>(s)
         .ok()
@@ -411,6 +412,7 @@ pub(crate) fn parse_dust_self(root: &str, s: &str) -> Vec<DiskEntry> {
                 root: root.into(),
                 path: name,
                 bytes,
+                agent: None,
             })
         });
     entry.into_iter().collect()
@@ -425,7 +427,11 @@ pub(crate) fn fit_disk_entries(mut entries: Vec<DiskEntry>, budget: usize) -> Ve
     let mut used = 0;
     for e in entries {
         // root, path, punctuation and the decimal byte count; a conservative JSON-size proxy.
-        let cost = e.root.len() + e.path.len() + e.bytes.to_string().len() + 40;
+        let cost = e.root.len()
+            + e.path.len()
+            + e.agent.as_deref().unwrap_or_default().len()
+            + e.bytes.to_string().len()
+            + 40;
         if !out.is_empty() && used + cost > budget {
             break;
         }

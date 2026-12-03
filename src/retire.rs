@@ -531,7 +531,8 @@ pub fn patches_dir(configured: Option<&str>, home: Option<&Path>, data: &Path) -
 }
 
 /// What a retire needs besides the tree: the checkout whose `retire` hook runs, the hook, the
-/// base ref, where stash writes, and the command a refusal tells its reader to run.
+/// base ref, where stash writes, the agent caches to take, and the command a refusal tells its
+/// reader to run.
 pub struct Plan<'a> {
     pub checkout: &'a Path,
     /// fleet.toml's `retire` hook; None: `git worktree remove` (`run_hook`).
@@ -539,6 +540,9 @@ pub struct Plan<'a> {
     pub base: &'a str,
     pub patches: &'a Path,
     pub decide_cmd: &'a str,
+    /// The agent's cache dirs to take with the tree: only those it alone is proven to own
+    /// (`cache::owned_by`), each removed only when no process has it open.
+    pub cache: &'a [PathBuf],
 }
 
 /// Under the locks, before anything irreversible: may this retire go on?
@@ -613,6 +617,10 @@ pub struct Clean {
     pub stopped: String,
     /// Bytes the tree held before removal, when `du` answered.
     pub freed: Option<u64>,
+    /// Bytes in agent-named cache dirs removed with the tree.
+    pub cache_freed: u64,
+    /// Cache dirs left behind and why (`in use`, or the removal error).
+    pub cache_notes: Vec<String>,
 }
 
 impl Clean {
@@ -625,11 +633,26 @@ impl Clean {
             }
             out += &format!("freed {}", crate::scan::bytes(b));
         }
+        if self.cache_freed > 0 {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &format!("cache freed {}", crate::scan::bytes(self.cache_freed));
+        }
+        if !self.cache_notes.is_empty() {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &format!("cache left: {}", self.cache_notes.join(", "));
+        }
         out
     }
-    /// Nothing stopped and nothing measured.
+    /// Nothing stopped, measured, or left a note.
     pub fn empty(&self) -> bool {
-        self.stopped.is_empty() && self.freed.is_none()
+        self.stopped.is_empty()
+            && self.freed.is_none()
+            && self.cache_freed == 0
+            && self.cache_notes.is_empty()
     }
 }
 
@@ -735,6 +758,16 @@ pub async fn finish(
     }
     clean.freed = crate::scan::dir_bytes_wait(tree).await;
     run_hook(plan.checkout, wt, plan.script, &extra, b).await?;
+    for dir in plan.cache {
+        match crate::cache::remove_unused(dir).await {
+            Ok(Some(f)) => {
+                clean.cache_freed += f.bytes;
+                clean.cache_notes.extend(f.note(dir));
+            }
+            Ok(None) => clean.cache_notes.push(format!("{} in use", dir.display())),
+            Err(e) => clean.cache_notes.push(e),
+        }
+    }
     Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
 }
 
@@ -862,6 +895,9 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     let (cfg, _) = crate::spawn::load_in(&checkout, h.machine.as_deref())?;
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
     let patches = patches_dir(cfg.retire_patches.as_deref(), home.as_deref(), h.data_dir)?;
+    let cache = crate::cache::root()
+        .map(|root| crate::cache::owned_by(h.state, h.host, &root, &sp.request.agent, true))
+        .unwrap_or_default();
     let cmd = format!("agent-fleet retire {agent}");
     let plan = Plan {
         checkout: &checkout,
@@ -869,6 +905,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         base: &cfg.base,
         patches: &patches,
         decide_cmd: &cmd,
+        cache: &cache,
     };
     // Locked, then read, all BEFORE the pane closes: a refusal leaves the agent up and starts no
     // host retire; the host's retire of the close that does follow waits on these locks and finds
@@ -1069,6 +1106,10 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         home.as_deref(),
         h.data_dir,
     )?;
+    let cache = match (crate::cache::root(), marked.as_deref()) {
+        (Some(root), Some(agent)) => crate::cache::owned_by(h.state, h.host, &root, agent, false),
+        _ => Vec::new(),
+    };
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
     let plan = Plan {
         checkout: &repo,
@@ -1076,6 +1117,7 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         base: &base,
         patches: &patches,
         decide_cmd: &cmd,
+        cache: &cache,
     };
     let (outcome, clean) = guarded(&plan, &wt, h.decide, WAIT).await?;
     let tail = match clean.text() {
@@ -1499,6 +1541,7 @@ mod tests {
                 base: "main",
                 patches: &self.patches,
                 decide_cmd: "agent-fleet retire dv-1",
+                cache: &[],
             }
         }
         fn wt(&self) -> &str {
@@ -1615,6 +1658,29 @@ mod tests {
         );
         assert!(!f.wt.exists());
         assert_eq!(f.read("hook-args"), "", "the configured hook ran");
+    }
+
+    #[tokio::test]
+    async fn a_retire_removes_the_agents_named_cache_dirs_with_the_tree() {
+        let f = fx();
+        let cache_root = f.co.parent().unwrap().join("cache-root");
+        for dir in ["dv-1-shots", "dv-1.old", "dv-10"] {
+            std::fs::create_dir_all(cache_root.join(dir)).unwrap();
+            std::fs::write(cache_root.join(dir).join("x"), vec![0u8; 11]).unwrap();
+        }
+        let dirs = [cache_root.join("dv-1-shots"), cache_root.join("dv-1.old")];
+        let mut plan = f.plan();
+        plan.cache = &dirs;
+        let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        assert!(!cache_root.join("dv-1-shots").exists());
+        assert!(!cache_root.join("dv-1.old").exists());
+        assert!(
+            cache_root.join("dv-10").exists(),
+            "another agent's cache stays"
+        );
+        assert!(clean.cache_freed >= 22, "{clean:?}");
+        assert!(clean.text().contains("cache freed"), "{}", clean.text());
     }
 
     #[tokio::test]

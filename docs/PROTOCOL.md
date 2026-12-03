@@ -73,7 +73,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`) | | host |
 | | `agent.down` | agent, reason? | | host |
 | | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
-| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
+| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
@@ -291,7 +291,9 @@ ULID that arrives late is still returned after the cursor, so a follower never m
 `GET /state` returns `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
 keyed by agent id, `spawns` (the request, who asked, the result) keyed by `spawn.requested` id
 — kept for 24 h after its answer (or its request, when unanswered), and never while the agent
-is still up — `updates` (who asked, each host's `update.result`) keyed by `update.requested` id,
+is still up — `spawned` (every agent a spawn answered `ok`, the compact indefinite proof cache
+attribution uses after the full spawn record prunes), `updates` (who asked, each host's
+`update.result`) keyed by `update.requested` id,
 kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (agent, by, why,
@@ -429,7 +431,17 @@ separate answer to what uses the disk is a cached breakdown refreshed at most ev
 measures only each herdr worktree, each served checkout's `.claude/worktrees`, and a fixed list of
 build caches (`~/.cache`, `~/.npm`, bun's and cargo's caches, `~/.maestro`, Playwright, Xcode
 DerivedData, CoreSimulator devices, the headless Chrome profiles), so no TCC folder or network
-volume is ever opened and macOS never asks for access. One breakdown spends at most 10 s,
+volume is ever opened and macOS never asks for access. A cache root is measured one direct
+child deep. Under `~/.cache`, a direct child named exactly an agent's short name, or that name
+plus `-` or `.` and a suffix, becomes its own breakdown entry with `agent` when successful spawn
+proofs attribute the short name to exactly one agent on this host; those bytes leave the root's
+unowned remainder exactly once. A name another agent also claims (another session's same short
+name, an overlapping name, a live agent no spawn proves, a spawn in flight) is ambiguous and
+stays unowned, and so does a name without a `-` (`go`, `uv`: a shared tool cache), a
+well-known tool cache whatever an agent is called (`ms-playwright`, `go-build`, `node-gyp`,
+`pre-commit`, `google-chrome*`, `cargo`, `pip`, `uv`, `agent-fleet`, ...) and the fleet's own
+scratch base. `AGENT_FLEET_CACHE_ROOT`, when set, replaces `~/.cache` as the root read here,
+by `doctor` and by `retire`. One breakdown spends at most 10 s,
 measuring roots one at a time, never-measured first; a root it does not reach keeps its last
 size, and one that cannot finish even with the whole 10 s is tried last. Swap is
 the size `sysctl vm.swapusage` or `/proc/meminfo` reports, and `other` is the volume's used bytes
@@ -913,6 +925,16 @@ process's directory is known on Linux only), re-sent without `program` once the 
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
 the directory's size in MB, and `no agent up` when that agent is not up; an empty one gets none.
 
+`doctor` reads `~/.cache` for `cache` findings: each direct directory whose name successful spawn
+proofs attribute to exactly one agent on this machine (exactly the short name, or that name plus
+`-` or `.` and a suffix), whose agent is down, is reported with its recursive file-byte size. A
+live agent's cache is its own business, and an ambiguous name (as in the disk breakdown) is
+attributed to nobody. An agent with a spawn under its id still in flight is not down: the respawn reuses
+its caches. `doctor --apply` removes a down agent's attributed cache directory only when the
+process probe proves no live process has its cwd or an open file under it, twice: once in place,
+then again after the directory is moved aside under a dot-name, so nothing that opens it between
+the two looks is lost; a busy or unproven one is moved back, left and reported.
+
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
 `[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch and that has had no
 update for `days` (default 3) is named with its age, the issues it closes and their state. `doctor --apply` closes it, with a comment and the branch kept, only when every issue it closes is closed or closed by a newer
@@ -1046,7 +1068,12 @@ processes still in the tree and unpushed submodule work, and forces only past ch
 `--decide` accepted or clean, pushed submodules; the host's retire of a closed pane runs nothing). Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says so in its result
-(`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Only a proved
+(`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Under the same
+locks it removes the retiring agent's legacy cache directories directly under `~/.cache` (the
+short name exact, or plus `-` or `.` and a suffix, attributed to it alone as in the disk
+breakdown, and not while a respawn under its id is in flight) when no live process has one
+open (proved as for `doctor --apply`), reporting
+their bytes as `cache freed`; a busy or unproven cache is left and named in the result. Only a proved
 leftover is stopped: one reparented to init or a service manager, or under a dead group
 leader, plus a descendant still inside one's own process group; a process that is
 an agent program, under the multiplexer, a session multiplexer's server (a `tmux` or `screen`

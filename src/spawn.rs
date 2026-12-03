@@ -1493,6 +1493,7 @@ pub(crate) async fn run_retire(
     retire: &str,
     base: &str,
     agent: &str,
+    cache: &[PathBuf],
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
     let cmd = format!("agent-fleet retire {}", short(agent));
@@ -1502,6 +1503,7 @@ pub(crate) async fn run_retire(
         base,
         patches: &patches,
         decide_cmd: &cmd,
+        cache,
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
@@ -1521,7 +1523,16 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
     };
     let (cfg, _) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
     match &cfg.retire {
-        Some(r) => run_retire(&checkout, worktree, r, &cfg.base, agent).await,
+        Some(r) => {
+            // No view, no proof: the caches stay (doctor names them once the view is back).
+            let cache = match (crate::cache::root(), host.view()) {
+                (Some(root), Ok(v)) => {
+                    crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
+                }
+                _ => Vec::new(),
+            };
+            run_retire(&checkout, worktree, r, &cfg.base, agent, &cache).await
+        }
         None => Ok(()),
     }
 }
@@ -3347,6 +3358,7 @@ default_expect = 30
                     root: "home".into(),
                     path: "/u/big".into(),
                     bytes: 8_000_000_000,
+                    agent: None,
                 }],
             }),
             repos: vec!["o/r".into()],
@@ -4379,6 +4391,7 @@ profile = "devin"
             "r.sh",
             "origin/main",
             "agent:h/s/a",
+            &[],
         )
         .await
         .unwrap();
@@ -4399,6 +4412,7 @@ profile = "devin"
             "r.sh",
             "origin/main",
             "agent:h/s/a",
+            &[],
         )
         .await
         .unwrap_err()
@@ -4410,6 +4424,7 @@ profile = "devin"
             "missing.sh",
             "origin/main",
             "agent:h/s/a",
+            &[],
         )
         .await
         .unwrap_err()
