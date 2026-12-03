@@ -138,6 +138,15 @@ pub struct State {
     pub unknown: u64,
 }
 
+/// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
+/// an `--in-place` spawn made that checkout the agent's own home.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignedWorktree {
+    pub agent: String,
+    pub worktree: Option<String>,
+    pub in_place: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Host {
     pub disk_free: u64,
@@ -2002,7 +2011,16 @@ impl State {
     /// impersonation. The hub's one shared bearer token already lets any holder post as any
     /// actor id, a fleet-wide limit out of scope here.
     pub fn assigned_worktrees(&self, host: &str) -> Vec<(String, Option<String>)> {
-        let mut out: BTreeMap<&str, (DateTime<Utc>, Option<String>)> = BTreeMap::new();
+        self.assigned_worktree_details(host)
+            .into_iter()
+            .map(|a| (a.agent, a.worktree))
+            .collect()
+    }
+
+    /// `assigned_worktrees`, with whether the assigning spawn was `--in-place`: that spawn's
+    /// checkout is the agent's home, where a spawn into an existing checkout is not.
+    pub fn assigned_worktree_details(&self, host: &str) -> Vec<AssignedWorktree> {
+        let mut out: BTreeMap<&str, (DateTime<Utc>, Option<String>, bool)> = BTreeMap::new();
         for s in self.spawns.values() {
             let agent = s.request.agent.as_str();
             if s.request.host != host || s.by == agent || !self.agents.contains_key(agent) {
@@ -2014,21 +2032,25 @@ impl State {
                 .filter(|r| r.ok)
                 .and_then(|r| r.worktree.clone())
             else {
-                out.entry(agent).or_insert((s.since, None));
+                out.entry(agent).or_insert((s.since, None, false));
                 continue;
             };
-            let slot = out.entry(agent).or_insert((s.since, None));
+            let slot = out.entry(agent).or_insert((s.since, None, false));
             if slot.1.is_none() || s.since >= slot.0 {
-                *slot = (s.since, Some(tree));
+                *slot = (s.since, Some(tree), s.request.in_place);
             }
         }
         for (id, a) in &self.agents {
             if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id)) {
-                out.entry(id).or_insert((a.since, Some(cwd.clone())));
+                out.entry(id).or_insert((a.since, Some(cwd.clone()), false));
             }
         }
         out.into_iter()
-            .map(|(a, (_, t))| (a.to_string(), t))
+            .map(|(a, (_, worktree, in_place))| AssignedWorktree {
+                agent: a.to_string(),
+                worktree,
+                in_place,
+            })
             .collect()
     }
 
@@ -2316,6 +2338,63 @@ mod tests {
         // an agent nobody spawned is absent: its root fails closed
         s.spawns.clear();
         assert!(s.assigned_worktrees("h").is_empty());
+    }
+
+    #[test]
+    fn assigned_worktree_details_marks_only_an_in_place_spawn() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: now,
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        let spawn = |request: SpawnRequested, since| Spawn {
+            request,
+            by: "agent:h/s/coord".into(),
+            project: "p".into(),
+            result: Some(SpawnResult {
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: None,
+                worktree: Some("/checkout/main".into()),
+                error: None,
+            }),
+            since,
+            answered: None,
+        };
+        s.spawns.insert("e1".into(), spawn(req.clone(), now));
+        assert_eq!(
+            s.assigned_worktree_details("h")[0],
+            AssignedWorktree {
+                agent: "agent:h/s/a".into(),
+                worktree: Some("/checkout/main".into()),
+                in_place: false,
+            }
+        );
+        let mut in_place = req;
+        in_place.in_place = true;
+        s.spawns.insert(
+            "e2".into(),
+            spawn(in_place, now + chrono::Duration::minutes(1)),
+        );
+        assert!(
+            s.assigned_worktree_details("h")[0].in_place,
+            "the latest successful spawn carries the home rule"
+        );
     }
 
     #[test]
