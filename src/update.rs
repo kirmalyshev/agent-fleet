@@ -927,7 +927,12 @@ pub fn on_path(path: &std::ffi::OsStr) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     std::env::split_paths(path)
         .map(|d| d.join("agent-fleet"))
-        .filter(|p| p.is_file())
+        // As the shell sees it: a file without an execute bit is passed over.
+        .filter(|p| {
+            use std::os::unix::fs::PermissionsExt;
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
         .filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
         .collect()
 }
@@ -1014,8 +1019,13 @@ mod tests {
         for d in [&a, &b, &none] {
             std::fs::create_dir(d).unwrap();
         }
-        std::fs::write(a.join("agent-fleet"), "").unwrap();
-        std::fs::write(b.join("agent-fleet"), "").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for d in [&a, &b, &none] {
+            let f = d.join("agent-fleet");
+            std::fs::write(&f, "").unwrap();
+            let mode = if d == &none { 0o644 } else { 0o755 };
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
         let path = std::env::join_paths([&none, &b, &a, &b]).unwrap();
         assert_eq!(
             on_path(&path),

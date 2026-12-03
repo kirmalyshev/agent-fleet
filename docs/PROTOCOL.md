@@ -1370,7 +1370,8 @@ for every `agent-fleet` file: when the first one is not the build this host now 
 one is, it prints a WARNING naming both paths and what each one's `--version` says, since every
 call through `PATH` runs the earlier copy (#332). `agent-fleet doctor` reports the same as a `path`
 finding. Neither ever moves or deletes a file. With no file on `PATH` that is the host's build
-(the host has not restarted onto it yet), nothing is claimed. Its writers list names `host` only, and
+(the host has not restarted onto it yet), nothing is claimed. A shadow too old to read the
+hub's state cannot report itself: run `doctor` by the installed binary's full path then. Its writers list names `host` only, and
 the CLI writes it as `host:<this machine>`, but that is a schema rule, **not access control**:
 the hub has one shared token and an actor names itself, so anyone holding the token can still
 write it, as any other event. Treat the token as the right to restart the fleet.
