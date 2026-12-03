@@ -1056,15 +1056,18 @@ pub fn rooted_in(dir: &Path) -> Vec<u32> {
 }
 
 /// Processes on this machine, other than this one, with their cwd or any open file under
-/// `dir`. Linux reads `/proc`'s fd links; macOS reads one global `lsof` table. Best effort
-/// across users —
-/// the same user's agent processes, which are what these dirs hold, are always visible.
+/// `dir`. Linux reads `/proc`'s fd links; macOS reads one global `lsof` table. Fails closed:
+/// a path that does not resolve, a table that could not be read whole, or a same-user process
+/// whose fds cannot be read is an Err, never "unused". Other users' processes are skipped —
+/// these dirs are the user's own agents'. Memory maps of closed files are not seen.
 pub async fn open_in(dir: &Path) -> Result<Vec<u32>, String> {
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir = std::fs::canonicalize(dir)
+        .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?;
     if cfg!(target_os = "linux") {
         let probe = dir.clone();
         return tokio::task::spawn_blocking(move || linux_open_in(&probe))
             .await
+            .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?
             .map_err(|e| format!("open-file probe of {}: {e}", dir.display()));
     }
     let mut cmd = tokio::process::Command::new(lsof_path());
@@ -1072,54 +1075,92 @@ pub async fn open_in(dir: &Path) -> Result<Vec<u32>, String> {
     let out = crate::kill::limited(cmd, BLOCK_MAX)
         .await
         .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?;
-    // lsof exits 1 for no matches; anything worse is a partial table, never a proof of unused.
-    if !out.status.success() && out.status.code() != Some(1) {
+    // With no selection lsof has no "no matches" exit: anything but success is a partial table.
+    if !out.status.success() {
         return Err(format!(
-            "open-file probe of {}: {}",
+            "open-file probe of {}: lsof {}: {}",
             dir.display(),
+            out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let mut pids = rooted_in_lsof(
+    open_in_lsof(
         &String::from_utf8_lossy(&out.stdout),
         &dir.to_string_lossy(),
-    );
-    pids.retain(|&p| p != std::process::id());
+        std::process::id(),
+    )
+    .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))
+}
+
+/// The pids other than `me` with a file under `dir` in an `lsof -Fpn` table. A table that
+/// does not list `me` (which always has files open) is partial, and proves nothing.
+fn open_in_lsof(out: &str, dir: &str, me: u32) -> Result<Vec<u32>, String> {
+    let mine = format!("p{me}");
+    if !out.lines().any(|l| l == mine) {
+        return Err("lsof table does not list this process: partial".into());
+    }
+    let mut pids = rooted_in_lsof(out, dir);
+    pids.retain(|&p| p != me);
     Ok(pids)
 }
 
 #[cfg(target_os = "linux")]
-fn linux_open_in(dir: &Path) -> Vec<u32> {
+fn linux_open_in(dir: &Path) -> Result<Vec<u32>, String> {
+    use std::io::ErrorKind;
     let dir = dir.to_string_lossy();
     let me = std::process::id();
-    let mut out: Vec<u32> = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|&pid| pid != me)
-        .filter(|pid| {
-            std::fs::read_dir(format!("/proc/{pid}/fd"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|fd| {
-                    std::fs::read_link(fd.path())
-                        .ok()
-                        .is_some_and(|p| inside(&p.to_string_lossy(), &dir))
-                })
-                || std::fs::read_link(format!("/proc/{pid}/cwd"))
-                    .ok()
-                    .is_some_and(|p| inside(&p.to_string_lossy(), &dir))
-        })
-        .collect();
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() }.to_string();
+    // An unreadable fd table of the user's own process (a non-dumpable browser helper) could
+    // hold the dir: refuse. Another user's, or one that exited meanwhile, cannot.
+    let blocks = |pid: u32, e: &std::io::Error| match e.kind() {
+        ErrorKind::NotFound => false,
+        ErrorKind::PermissionDenied => std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .map_or(true, |st| {
+                st.lines()
+                    .find_map(|l| l.strip_prefix("Uid:"))
+                    .and_then(|u| u.split_whitespace().next())
+                    .is_none_or(|real| real == uid)
+            }),
+        _ => true,
+    };
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))? {
+        let e = e.map_err(|e| format!("/proc: {e}"))?;
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let mut hit = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            Ok(p) => inside(&p.to_string_lossy(), &dir),
+            Err(e) if blocks(pid, &e) => return Err(format!("pid {pid} cwd: {e}")),
+            Err(_) => false,
+        };
+        match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+            Ok(fds) => {
+                // A fd closed between listing and reading is gone, not a holder.
+                hit = hit
+                    || fds.flatten().any(|fd| {
+                        std::fs::read_link(fd.path())
+                            .is_ok_and(|p| inside(&p.to_string_lossy(), &dir))
+                    });
+            }
+            Err(e) if blocks(pid, &e) => return Err(format!("pid {pid} fds: {e}")),
+            Err(_) => {}
+        }
+        if hit {
+            out.push(pid);
+        }
+    }
     out.sort_unstable();
-    out
+    Ok(out)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn linux_open_in(_dir: &Path) -> Vec<u32> {
-    Vec::new()
+fn linux_open_in(_dir: &Path) -> Result<Vec<u32>, String> {
+    Ok(Vec::new())
 }
 
 /// Waits up to `max` for every process rooted in `dir` to leave; what is still there after.
@@ -2555,6 +2596,17 @@ mod tests {
         let infra: HashSet<u32> = [1].into_iter().collect();
         assert!(t.under_any(3, &infra));
         assert!(!t.under_any(3, &HashSet::new()));
+    }
+
+    #[test]
+    fn an_open_file_table_without_this_process_proves_nothing() {
+        let out = "p10\nn/w/a\np42\nn/bin/x\n";
+        assert_eq!(open_in_lsof(out, "/w/a", 42), Ok(vec![10]));
+        assert!(
+            open_in_lsof(out, "/w/a", 7).is_err(),
+            "a table missing this very process is partial"
+        );
+        assert!(open_in_lsof("", "/w/a", 7).is_err());
     }
 
     #[test]

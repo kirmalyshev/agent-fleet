@@ -530,14 +530,6 @@ pub fn patches_dir(configured: Option<&str>, home: Option<&Path>, data: &Path) -
     }
 }
 
-/// The agent-named cache directories a retire takes with its tree: direct children of `root`
-/// named `<name>`, `<name>-…` or `<name>.…` for `agent`'s name (`cache::dirs_in`).
-#[derive(Clone, Copy)]
-pub struct CachePlan<'a> {
-    pub agent: &'a str,
-    pub root: &'a Path,
-}
-
 /// What a retire needs besides the tree: the checkout whose `retire` hook runs, the hook, the
 /// base ref, where stash writes, the agent caches to take, and the command a refusal tells its
 /// reader to run.
@@ -548,7 +540,9 @@ pub struct Plan<'a> {
     pub base: &'a str,
     pub patches: &'a Path,
     pub decide_cmd: &'a str,
-    pub cache: Option<CachePlan<'a>>,
+    /// The agent's cache dirs to take with the tree: only those it alone is proven to own
+    /// (`cache::owned_by`), each removed only when no process has it open.
+    pub cache: &'a [PathBuf],
 }
 
 /// Under the locks, before anything irreversible: may this retire go on?
@@ -764,13 +758,11 @@ pub async fn finish(
     }
     clean.freed = crate::scan::dir_bytes_wait(tree).await;
     run_hook(plan.checkout, wt, plan.script, &extra, b).await?;
-    if let Some(cache) = plan.cache {
-        for dir in crate::cache::dirs_in(cache.root, cache.agent) {
-            match crate::cache::remove_unused(&dir).await {
-                Ok(Some(bytes)) => clean.cache_freed += bytes,
-                Ok(None) => clean.cache_notes.push(format!("{} in use", dir.display())),
-                Err(e) => clean.cache_notes.push(e),
-            }
+    for dir in plan.cache {
+        match crate::cache::remove_unused(dir).await {
+            Ok(Some(bytes)) => clean.cache_freed += bytes,
+            Ok(None) => clean.cache_notes.push(format!("{} in use", dir.display())),
+            Err(e) => clean.cache_notes.push(e),
         }
     }
     Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
@@ -900,7 +892,9 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     let (cfg, _) = crate::spawn::load_in(&checkout, h.machine.as_deref())?;
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
     let patches = patches_dir(cfg.retire_patches.as_deref(), home.as_deref(), h.data_dir)?;
-    let cache_root = crate::cache::root();
+    let cache = crate::cache::root()
+        .map(|root| crate::cache::owned_by(h.state, h.host, &root, &sp.request.agent))
+        .unwrap_or_default();
     let cmd = format!("agent-fleet retire {agent}");
     let plan = Plan {
         checkout: &checkout,
@@ -908,10 +902,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         base: &cfg.base,
         patches: &patches,
         decide_cmd: &cmd,
-        cache: cache_root.as_deref().map(|root| CachePlan {
-            agent: &sp.request.agent,
-            root,
-        }),
+        cache: &cache,
     };
     // Locked, then read, all BEFORE the pane closes: a refusal leaves the agent up and starts no
     // host retire; the host's retire of the close that does follow waits on these locks and finds
@@ -1112,7 +1103,10 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         home.as_deref(),
         h.data_dir,
     )?;
-    let cache_root = crate::cache::root();
+    let cache = match (crate::cache::root(), marked.as_deref()) {
+        (Some(root), Some(agent)) => crate::cache::owned_by(h.state, h.host, &root, agent),
+        _ => Vec::new(),
+    };
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
     let plan = Plan {
         checkout: &repo,
@@ -1120,9 +1114,7 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         base: &base,
         patches: &patches,
         decide_cmd: &cmd,
-        cache: cache_root
-            .as_deref()
-            .and_then(|root| marked.as_deref().map(|agent| CachePlan { agent, root })),
+        cache: &cache,
     };
     let (outcome, clean) = guarded(&plan, &wt, h.decide, WAIT).await?;
     let tail = match clean.text() {
@@ -1546,7 +1538,7 @@ mod tests {
                 base: "main",
                 patches: &self.patches,
                 decide_cmd: "agent-fleet retire dv-1",
-                cache: None,
+                cache: &[],
             }
         }
         fn wt(&self) -> &str {
@@ -1673,11 +1665,9 @@ mod tests {
             std::fs::create_dir_all(cache_root.join(dir)).unwrap();
             std::fs::write(cache_root.join(dir).join("x"), vec![0u8; 11]).unwrap();
         }
+        let dirs = [cache_root.join("dv-1-shots"), cache_root.join("dv-1.old")];
         let mut plan = f.plan();
-        plan.cache = Some(CachePlan {
-            agent: "agent:h/s/dv-1",
-            root: &cache_root,
-        });
+        plan.cache = &dirs;
         let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
         assert_eq!(outcome, Outcome::Retired);
         assert!(!cache_root.join("dv-1-shots").exists());

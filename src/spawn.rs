@@ -1493,9 +1493,9 @@ pub(crate) async fn run_retire(
     retire: &str,
     base: &str,
     agent: &str,
+    cache: &[PathBuf],
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
-    let cache_root = crate::cache::root();
     let cmd = format!("agent-fleet retire {}", short(agent));
     let plan = crate::retire::Plan {
         checkout,
@@ -1503,9 +1503,7 @@ pub(crate) async fn run_retire(
         base,
         patches: &patches,
         decide_cmd: &cmd,
-        cache: cache_root
-            .as_deref()
-            .map(|root| crate::retire::CachePlan { agent, root }),
+        cache,
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
@@ -1525,7 +1523,16 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
     };
     let (cfg, _) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
     match &cfg.retire {
-        Some(r) => run_retire(&checkout, worktree, r, &cfg.base, agent).await,
+        Some(r) => {
+            // No view, no proof: the caches stay (doctor names them once the view is back).
+            let cache = match (crate::cache::root(), host.view()) {
+                (Some(root), Ok(v)) => {
+                    crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent)
+                }
+                _ => Vec::new(),
+            };
+            run_retire(&checkout, worktree, r, &cfg.base, agent, &cache).await
+        }
         None => Ok(()),
     }
 }
@@ -2100,7 +2107,7 @@ async fn run_spawn(
             }
         }
         None => eprintln!(
-            "agent-fleet host: spawn {}: no scratch dir for {} (no home directory?); TMPDIR and XDG_CACHE_HOME left as is",
+            "agent-fleet host: spawn {}: no scratch dir for {} (no home directory?); TMPDIR left as is",
             r.name, r.agent
         ),
     }
@@ -4383,6 +4390,7 @@ profile = "devin"
             "r.sh",
             "origin/main",
             "agent:h/s/a",
+            &[],
         )
         .await
         .unwrap();
@@ -4403,6 +4411,7 @@ profile = "devin"
             "r.sh",
             "origin/main",
             "agent:h/s/a",
+            &[],
         )
         .await
         .unwrap_err()
@@ -4414,6 +4423,7 @@ profile = "devin"
             "missing.sh",
             "origin/main",
             "agent:h/s/a",
+            &[],
         )
         .await
         .unwrap_err()
@@ -5971,7 +5981,7 @@ profile = "devin"
             "{}",
             texts[0]
         );
-        for v in ["TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME"] {
+        for v in ["TMPDIR", "TMP", "TEMP"] {
             assert!(
                 texts[1].contains(&format!("{v}='"))
                     && texts[1].contains(&format!(

@@ -425,8 +425,10 @@ volume is ever opened and macOS never asks for access. A cache root is measured 
 child deep. Under `~/.cache`, a direct child named exactly an agent's short name, or that name
 plus `-` or `.` and a suffix, becomes its own breakdown entry with `agent` when successful spawn
 proofs attribute the short name to exactly one agent on this host; those bytes leave the root's
-unowned remainder exactly once. A short name shared across sessions is ambiguous and stays
-unowned. One breakdown spends at most 10 s,
+unowned remainder exactly once. A name another agent also claims (another session's same short
+name, an overlapping name, a live agent no spawn proves, a spawn in flight) is ambiguous and
+stays unowned, and so does a name without a `-` (`go`, `uv`: a shared tool cache) or the
+fleet's own scratch base. One breakdown spends at most 10 s,
 measuring roots one at a time, never-measured first; a root it does not reach keeps its last
 size, and one that cannot finish even with the whole 10 s is tried last. Swap is
 the size `sysctl vm.swapusage` or `/proc/meminfo` reports, and `other` is the volume's used bytes
@@ -911,8 +913,8 @@ the directory's size in MB, and `no agent up` when that agent is not up; an empt
 `doctor` reads `~/.cache` for `cache` findings: each direct directory whose name successful spawn
 proofs attribute to exactly one agent on this machine (exactly the short name, or that name plus
 `-` or `.` and a suffix), whose agent is down, is reported with its recursive file-byte size. A
-live agent's cache is its own business, and an ambiguous shared short name is attributed to
-nobody. `doctor --apply` removes a down agent's attributed cache directory only when the process
+live agent's cache is its own business, and an ambiguous name (as in the disk breakdown) is
+attributed to nobody. `doctor --apply` removes a down agent's attributed cache directory only when the process
 probe proves no live process has its cwd or an open file under it; a busy or unproven one is left
 and reported.
 
@@ -1051,7 +1053,8 @@ the tree goes, a retire waits for the closed pane's processes to leave it, then 
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says so in its result
 (`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Under the same
 locks it removes the retiring agent's legacy cache directories directly under `~/.cache` (the
-short name exact, or plus `-` or `.` and a suffix) when no live process has one open, reporting
+short name exact, or plus `-` or `.` and a suffix, attributed to it alone as in the disk
+breakdown) when no live process has one open, reporting
 their bytes as `cache freed`; a busy or unproven cache is left and named in the result. Only a proved
 leftover is stopped: one reparented to init or a service manager, or under a dead group
 leader, plus a descendant still inside one's own process group; a process that is
@@ -1201,7 +1204,7 @@ Required `unset_env` entries are then typed as one idempotent `unset` command en
 attempt-specific arithmetic confirmation whose expansion is valid only while those variables are
 unset. Bytes accepted by herdr are not enough: only the confirmation proves the scrubbed state,
 even if a terminal reply's semicolon split the typed command. On timeout the whole command is ctrl-c'd and retried, up to 5 tries.
-`TMPDIR`, `TMP`, `TEMP` and `XDG_CACHE_HOME` are exported there as the agent's scratch dir, outside any checkout:
+`TMPDIR`, `TMP` and `TEMP` are exported there as the agent's scratch dir, outside any checkout:
 `<cache dir>/agent-fleet/tmp/<session>/<name>` (`~/.cache/agent-fleet/tmp/...` on Linux,
 `~/Library/Caches/agent-fleet/tmp/...` on macOS), created by the same confirmed line. The host removes it when the agent's pane or workspace closes (not when
 the agent only leaves its pane, nor when a pane it left closes later), so `agent-fleet retire`,

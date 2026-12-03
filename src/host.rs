@@ -503,7 +503,7 @@ async fn dust_scan(
 /// what a nested path belongs to.
 async fn cache_dust_scan(
     root: &Path,
-    agents: &BTreeMap<String, String>,
+    agents: &BTreeMap<String, Option<String>>,
     limit: Duration,
 ) -> Vec<DiskEntry> {
     let roots = [root.to_path_buf()];
@@ -534,7 +534,11 @@ fn with_swap_and_other(mut measured: Vec<DiskEntry>, swap: u64, used: u64) -> Ve
 /// Split one `.cache` depth-1 dust report into the agent-owned direct children it can prove
 /// through spawn records, plus the unowned remainder as the root's entry. Attributed bytes are
 /// subtracted once, so the breakdown never double-counts them.
-fn split_cache_dust(root: &Path, json: &str, agents: &BTreeMap<String, String>) -> Vec<DiskEntry> {
+fn split_cache_dust(
+    root: &Path,
+    json: &str,
+    agents: &BTreeMap<String, Option<String>>,
+) -> Vec<DiskEntry> {
     let Some(total) = crate::stats::parse_dust_self("cache", json).pop() else {
         return Vec::new();
     };
@@ -547,9 +551,11 @@ fn split_cache_dust(root: &Path, json: &str, agents: &BTreeMap<String, String>) 
         let Some(name) = crate::cache::owner_name(&dir, agents.keys().map(String::as_str)) else {
             continue;
         };
-        let agent = &agents[name];
+        let Some(agent) = agents[name].clone() else {
+            continue;
+        };
         owned_bytes = owned_bytes.saturating_add(e.bytes);
-        e.agent = Some(agent.clone());
+        e.agent = Some(agent);
         owned.push(e);
     }
     let mut out = Vec::new();
@@ -599,7 +605,7 @@ async fn dust_breakdown(
     volume: PathBuf,
     checkouts: Vec<PathBuf>,
     ios: bool,
-    cache_agents: &BTreeMap<String, String>,
+    cache_agents: &BTreeMap<String, Option<String>>,
     sizes: &mut Sizes,
 ) -> Vec<DiskEntry> {
     if !on_path("dust") {
@@ -3191,7 +3197,7 @@ mod tests {
 
     #[test]
     fn cache_dust_is_split_into_agent_owned_dirs_and_the_unowned_remainder() {
-        let agents = BTreeMap::from([("dv-1".to_string(), "agent:h/s/dv-1".to_string())]);
+        let agents = BTreeMap::from([("dv-1".to_string(), Some("agent:h/s/dv-1".to_string()))]);
         let json = r#"{"size":"100B","name":"/h/.cache","children":[
             {"size":"40B","name":"/h/.cache/dv-1-shots","children":[]},
             {"size":"30B","name":"/h/.cache/other","children":[]},

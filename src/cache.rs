@@ -93,6 +93,14 @@ async fn remove_unused_with(
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(format!("{} is not a real directory", dir.display()));
     }
+    // lsof escapes non-ASCII and control bytes in the names it prints: such a path could never
+    // match its table, so "nobody has it open" would be unproven.
+    if !dir
+        .to_str()
+        .is_some_and(|p| p.chars().all(|c| c.is_ascii() && !c.is_ascii_control()))
+    {
+        return Err(format!("{} is not plain ASCII", dir.display()));
+    }
     let bytes = crate::tmpdir::size(dir);
     if !probe.await?.is_empty() {
         return Ok(None);
@@ -102,52 +110,61 @@ async fn remove_unused_with(
         .map_err(|e| format!("remove {}: {e}", dir.display()))
 }
 
-/// The short cache-dir names successful fleet spawns on this host have claim to, mapped to
-/// their agent ids. A short name two sessions share is no attribution at all: a byte under it
-/// cannot be pinned to one agent. Short herdr ids never collide inside one session, so the
-/// ambiguity is cross-session only.
-pub fn spawn_names(s: &State, host: &str) -> BTreeMap<String, String> {
-    let mut names: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for sp in s
-        .spawns
-        .values()
-        .filter(|sp| sp.request.host == host && sp.result.as_ref().is_some_and(|r| r.ok))
-    {
-        if let Some(name) = name_of(&sp.request.agent) {
-            names.entry(name).or_default().insert(&sp.request.agent);
+/// Every short cache-dir name an agent on this host claims, mapped to the one agent id it is
+/// attributed to, or None when it cannot be. Claimants are successful spawns (the record, or
+/// the compact `spawned` proof that outlives it), spawns still in flight and live agents; only
+/// a name exactly one claimant holds, and a successful spawn proves, is attributed. An
+/// unattributed name still claims: a dir it matches is never pinned on an overlapping name.
+/// Short herdr ids never collide inside one session, so a same-name clash is cross-session.
+/// A name without a `-` claims nothing: `go`, `uv` or `node` would otherwise own the shared
+/// `go-build`, `uv` or `node-gyp` tool caches.
+pub fn spawn_names(s: &State, host: &str) -> BTreeMap<String, Option<String>> {
+    let mut claims: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut proven: BTreeSet<&str> = BTreeSet::new();
+    let on_host = |id: &str| crate::state::agent_host(id) == Some(host);
+    for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
+        match &sp.result {
+            Some(r) if !r.ok => continue,
+            Some(_) => {
+                proven.insert(&sp.request.agent);
+            }
+            None => {}
         }
+        claims_of(&mut claims, &sp.request.agent);
     }
-    // The compact proof outlives the 24 h spawn record; a cache of an agent retired before
-    // that prune is still attributable. Current records join it so a state built by hand (and
-    // any event the reducer has not yet folded) proves the same way.
-    for id in &s.spawned {
-        if crate::state::agent_host(id) != Some(host) {
-            continue;
-        }
-        if let Some(name) = name_of(id) {
-            names.entry(name).or_default().insert(id);
-        }
+    for id in s.spawned.iter().filter(|id| on_host(id)) {
+        proven.insert(id);
+        claims_of(&mut claims, id);
     }
-    names
+    for id in s.agents.keys().filter(|id| on_host(id)) {
+        claims_of(&mut claims, id);
+    }
+    claims
         .into_iter()
-        .filter_map(|(name, ids)| {
-            (ids.len() == 1).then(|| (name.to_string(), ids.iter().next().unwrap().to_string()))
+        .map(|(name, ids)| {
+            let one = ids
+                .iter()
+                .next()
+                .filter(|id| ids.len() == 1 && proven.contains(*id));
+            (name.to_string(), one.map(|id| id.to_string()))
         })
         .collect()
 }
 
-/// Every direct directory under `root` whose name belongs to `agent` (`dirs_in` never follows
-/// a symlink, so removal can never leave `root` through one).
-pub fn dirs_in(root: &Path, agent: &str) -> Vec<PathBuf> {
-    let Some(name) = name_of(agent) else {
-        return Vec::new();
-    };
-    direct_dirs(root)
+fn claims_of<'a>(claims: &mut BTreeMap<&'a str, BTreeSet<&'a str>>, id: &'a str) {
+    if let Some(name) = name_of(id).filter(|n| n.contains('-')) {
+        claims.entry(name).or_default().insert(id);
+    }
+}
+
+/// The cache dirs under `root` that `agent` alone is proven to own (`owned_in`): what a
+/// retire takes. A dir another spawned agent's name also matches stays, and so does every dir
+/// of an agent no spawn proves.
+pub fn owned_by(s: &State, host: &str, root: &Path, agent: &str) -> Vec<PathBuf> {
+    owned_in(s, host, root)
         .into_iter()
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| matches(&n.to_string_lossy(), name))
-        })
+        .filter(|o| o.agent == agent)
+        .map(|o| o.path)
         .collect()
 }
 
@@ -156,13 +173,17 @@ pub fn dirs_in(root: &Path, agent: &str) -> Vec<PathBuf> {
 /// neither: a cache removal must never guess which agent made it.
 pub fn owned_in(s: &State, host: &str, root: &Path) -> Vec<Owned> {
     let names = spawn_names(s, host);
+    // The fleet's own scratch base (`~/.cache/agent-fleet/tmp` on Linux) holds every live
+    // agent's TMPDIR: no name ever owns the dir above it.
+    let base = crate::tmpdir::base();
     direct_dirs(root)
         .into_iter()
+        .filter(|path| !base.as_deref().is_some_and(|b| b.starts_with(path)))
         .filter_map(|path| {
             let dir = path.file_name()?.to_string_lossy();
             let name = owner_name(&dir, names.keys().map(String::as_str))?;
             Some(Owned {
-                agent: names[name].clone(),
+                agent: names[name].clone()?,
                 path: path.clone(),
             })
         })
@@ -384,16 +405,116 @@ mod tests {
     }
 
     #[test]
-    fn dirs_in_names_every_matching_real_directory() {
+    fn owned_by_takes_only_what_the_agent_alone_is_proven_to_own() {
         let d = tempfile::tempdir().unwrap();
-        for dir in ["dv-1", "dv-1-a", "dv-1.a", "dv-10"] {
+        for dir in ["dv-1", "dv-1-a", "dv-1.a", "dv-10", "dv-1-shots"] {
             std::fs::create_dir(d.path().join(dir)).unwrap();
         }
-        let got: Vec<String> = dirs_in(d.path(), "agent:h/s/dv-1")
-            .into_iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(got, vec!["dv-1", "dv-1-a", "dv-1.a"]);
-        assert!(dirs_in(Path::new("/definitely/missing"), "agent:h/s/dv-1").is_empty());
+        let mut s = State::default();
+        s.spawns
+            .insert("a".into(), spawn("agent:h/s/dv-1", "h", true));
+        s.spawns
+            .insert("b".into(), spawn("agent:h/s/dv-1-shots", "h", true));
+        let names = |v: Vec<PathBuf>| -> Vec<String> {
+            v.into_iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(owned_by(&s, "h", d.path(), "agent:h/s/dv-1")),
+            vec!["dv-1", "dv-1-a", "dv-1.a"],
+            "dv-1-shots may be the live dv-1-shots' own cache: never taken by dv-1's retire"
+        );
+        assert!(
+            owned_by(&s, "h", d.path(), "agent:h/s/dv-9").is_empty(),
+            "no spawn proof, nothing to take"
+        );
+        s.spawns
+            .insert("c".into(), spawn("agent:h/two/dv-1", "h", true));
+        assert!(
+            owned_by(&s, "h", d.path(), "agent:h/s/dv-1").is_empty(),
+            "a short name two sessions share is attributed to neither"
+        );
+        assert!(owned_by(&s, "h", Path::new("/definitely/missing"), "agent:h/s/dv-1").is_empty());
+    }
+
+    #[test]
+    fn a_live_unspawned_agent_or_a_spawn_in_flight_makes_a_name_ambiguous() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("dv-1-shots")).unwrap();
+        let mut s = State::default();
+        s.spawned.insert("agent:h/one/dv-1".into());
+        assert_eq!(owned_in(&s, "h", d.path()).len(), 1);
+        // An adopted agent (no spawn proof) with the same short name, in another session.
+        s.agents.insert(
+            "agent:h/two/dv-1".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        assert!(owned_in(&s, "h", d.path()).is_empty(), "live claimant");
+        s.agents.clear();
+        // A spawn of an overlapping name, not yet answered.
+        let mut sp = spawn("agent:h/one/dv-1-shots", "h", true);
+        sp.result = None;
+        s.spawns.insert("p".into(), sp);
+        assert!(owned_in(&s, "h", d.path()).is_empty(), "in-flight claimant");
+    }
+
+    #[test]
+    fn a_name_without_a_dash_claims_no_shared_tool_cache() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["go-build", "uv", "node-gyp"] {
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        let mut s = State::default();
+        for (k, a) in [
+            ("a", "agent:h/s/go"),
+            ("b", "agent:h/s/uv"),
+            ("c", "agent:h/s/node"),
+        ] {
+            s.spawns.insert(k.into(), spawn(a, "h", true));
+        }
+        assert!(owned_in(&s, "h", d.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_unused_refuses_a_path_the_probe_cannot_match_byte_for_byte() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path().join("dv-1-sh\u{e9}ts");
+        std::fs::create_dir(&cache).unwrap();
+        let err = remove_unused_with(&cache, async { Ok(Vec::new()) })
+            .await
+            .expect_err("lsof escapes non-ASCII bytes: a match could never be proven");
+        assert!(err.contains("not plain ASCII"), "{err}");
+        assert!(cache.exists());
+    }
+
+    #[tokio::test]
+    async fn remove_unused_refuses_a_symlink_or_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("x"), "x").unwrap();
+        let link = d.path().join("dv-1-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let file = d.path().join("dv-1-file");
+        std::fs::write(&file, "x").unwrap();
+        for p in [&link, &file] {
+            assert!(
+                remove_unused_with(p, async { Ok(Vec::new()) })
+                    .await
+                    .is_err()
+            );
+            assert!(p.exists());
+        }
+        assert!(real.join("x").exists());
     }
 }
