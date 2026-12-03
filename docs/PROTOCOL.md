@@ -322,7 +322,13 @@ The host agent of the recipient's machine types it into the agent as
 The `[fleet` prefix marks the turn as machine-sent, so it is never mistaken for a human
 instruction. The host agent rings an `idle` or `done` agent, never a blocked one, and writes `msg.delivered`
 only after it has itself observed and logged the agent turning `working` after the prompt: a prompt
-that was merely submitted proves nothing. A busy `claude` agent is the one exception. It queues input
+that was merely submitted proves nothing. A `working` blip can be only the typing's redraw: a wedged
+codex pane flips `working` for a second and back to `done` with no turn. So for an agent whose
+program (the agent's current kind) has reported a `prompt` signal before, the host also waits up to
+20 s for a `prompt` from it after the ring, once per recipient per pass. Without one,
+`msg.delivered` records `observed: done` (and the host counts a ring failure); the fold treats it
+like any acked delivery: the tell stays unread and is retransmitted on its usual backoff, and the
+deaf-agent `STALLED` is what tells the lead. A busy `claude` agent is the one exception. It queues input
 typed mid-turn, so it is rung at once (its pane re-read as `working`) and `msg.delivered` is
 written once the doorbell's event id shows on its screen 2 s later. It is never rung while its
 screen shows a selection dialog (`Do you want to…`, a `❯ 1.` option list, `Esc to cancel`): the tell
