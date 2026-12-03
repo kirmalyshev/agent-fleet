@@ -571,10 +571,11 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
 /// it sits at its input box. `Blocked` with the reset is the rate-limit notice as the last
 /// thing above an idle box, until the reset; past the reset, or an empty box with no spinner,
 /// is `Idle`; a spinner or the busy box is `Working`. `None`: no box found, or text typed in it.
+/// The third field says the reset is a clock time off the screen, not a countdown from `now`.
 pub(crate) fn devin_screen(
     screen: &str,
     now: DateTime<Utc>,
-) -> Option<(AgentState, Option<DateTime<Utc>>)> {
+) -> Option<(AgentState, Option<DateTime<Utc>>, bool)> {
     let lines: Vec<&str> = screen.lines().collect();
     let rule = |l: &str| l.starts_with(&"─".repeat(10));
     let top = (0..lines.len().saturating_sub(1))
@@ -585,7 +586,7 @@ pub(crate) fn devin_screen(
         .iter()
         .any(|l| l.contains("(esc"));
     if spinner || input.starts_with("Guide Devin while it works") {
-        return Some((AgentState::Working, None));
+        return Some((AgentState::Working, None, false));
     }
     if !(input.is_empty() || input.starts_with("Ask Devin to build features")) {
         return None;
@@ -598,16 +599,20 @@ pub(crate) fn devin_screen(
         .take_while(|l| !l.trim().is_empty())
         .copied()
         .collect();
-    let limited = block.last().is_some_and(|l| alert_icon(l))
-        && block
-            .iter()
-            .any(|l| l.to_lowercase().contains("rate limit"));
-    if !limited {
-        return Some((AgentState::Idle, None));
-    }
-    let until = block
+    // A warning icon: `✓`/`ℹ` open every tool line and info, and a command may name the phrase.
+    let limited = block.last().is_some_and(|l| {
+        alert_icon(l)
+            && !["✓", "ℹ", "[i]"]
+                .iter()
+                .any(|i| l.trim_start().starts_with(i))
+    }) && block
         .iter()
-        .find_map(|l| reset_at(l, now))
+        .any(|l| l.to_lowercase().contains("rate limit"));
+    if !limited {
+        return Some((AgentState::Idle, None, false));
+    }
+    let fixed = block.iter().find_map(|l| reset_at(l, now));
+    let until = fixed
         .or_else(|| block.iter().find_map(|l| retry_in(l)).map(|w| now + w))
         .unwrap_or(now + RL_DEFAULT);
     let state = if now < until {
@@ -615,10 +620,10 @@ pub(crate) fn devin_screen(
     } else {
         AgentState::Idle
     };
-    Some((state, Some(until)))
+    Some((state, Some(until), fixed.is_some()))
 }
 
-/// Devin's `(at 15:01 UTC)`: the reset as a clock time, the instant within 12 h of `now`.
+/// Devin's `(at 15:01 UTC)`: the reset as a clock time, from 20 h before `now` to 4 h after.
 fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let rest = &line[line.find("(at ")? + 4..];
     let (hm, tail) = rest.split_once(' ')?;
@@ -628,9 +633,10 @@ fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let (h, m) = hm.split_once(':')?;
     let t = chrono::NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)?;
     let at = now.date_naive().and_time(t).and_utc();
-    Some(if at < now - Duration::hours(12) {
+    // A reset is minutes to hours ahead; one far behind is an old notice still on screen.
+    Some(if at < now - Duration::hours(20) {
         at + Duration::days(1)
-    } else if at > now + Duration::hours(12) {
+    } else if at > now + Duration::hours(4) {
         at - Duration::days(1)
     } else {
         at
@@ -1365,17 +1371,22 @@ mod tests {
         let reset = Some(utc(15, 1));
         assert_eq!(
             devin_screen(&s, utc(14, 51)),
-            Some((AgentState::Blocked, reset))
+            Some((AgentState::Blocked, reset, true))
         );
         // Past the reset the same screen is a pane at its prompt.
         assert_eq!(
             devin_screen(&s, utc(15, 2)),
-            Some((AgentState::Idle, reset))
+            Some((AgentState::Idle, reset, true))
+        );
+        // A notice left on screen half a day after its reset is old, not tomorrow's.
+        assert_eq!(
+            devin_screen(&s, utc(23, 30)),
+            Some((AgentState::Idle, reset, true))
         );
         // An empty box reads the same.
         assert_eq!(
             devin_screen(&devin(LIMIT, ""), utc(14, 51)),
-            Some((AgentState::Blocked, reset))
+            Some((AgentState::Blocked, reset, true))
         );
         // Without the clock time the countdown counts from now.
         let rel = devin(
@@ -1384,7 +1395,7 @@ mod tests {
         );
         assert_eq!(
             devin_screen(&rel, utc(14, 0)),
-            Some((AgentState::Blocked, Some(utc(14, 10))))
+            Some((AgentState::Blocked, Some(utc(14, 10)), false))
         );
     }
 
@@ -1396,7 +1407,7 @@ mod tests {
         );
         assert_eq!(
             devin_screen(&idle, utc(14, 0)),
-            Some((AgentState::Idle, None))
+            Some((AgentState::Idle, None, false))
         );
         let busy = devin(
             " ✓ Edited ./a.rs +1\n\n⠈⠃ Thinking · 2m 45s (esc twice to interrupt)",
@@ -1404,7 +1415,7 @@ mod tests {
         );
         assert_eq!(
             devin_screen(&busy, utc(14, 0)),
-            Some((AgentState::Working, None))
+            Some((AgentState::Working, None, false))
         );
         // A notice above a busy box is history: the turn resumed.
         let resumed = devin(
@@ -1413,7 +1424,7 @@ mod tests {
         );
         assert_eq!(
             devin_screen(&resumed, utc(14, 51)),
-            Some((AgentState::Working, None))
+            Some((AgentState::Working, None, false))
         );
         // A notice further up, the agent's later work below it: not limited.
         let later = devin(
@@ -1422,7 +1433,13 @@ mod tests {
         );
         assert_eq!(
             devin_screen(&later, utc(14, 51)),
-            Some((AgentState::Idle, None))
+            Some((AgentState::Idle, None, false))
+        );
+        // A tool line naming the phrase is no notice.
+        let tool = devin(" ✓ Ran rg 'rate limit' src", "Ask Devin to build features");
+        assert_eq!(
+            devin_screen(&tool, utc(14, 0)),
+            Some((AgentState::Idle, None, false))
         );
         // Text typed in the box, or no box: nothing to say.
         assert_eq!(
@@ -1437,7 +1454,7 @@ mod tests {
         );
         assert_eq!(
             devin_screen(&prose, utc(14, 0)),
-            Some((AgentState::Idle, None))
+            Some((AgentState::Idle, None, false))
         );
     }
 

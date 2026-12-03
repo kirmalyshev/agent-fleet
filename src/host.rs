@@ -2547,6 +2547,8 @@ impl Host {
                     }
                     continue;
                 }
+                let devin =
+                    view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
                 let text = doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
                 // A queued ring is already `working`: there is no new turn to wait for.
                 let params = if queue {
@@ -2575,7 +2577,13 @@ impl Host {
                             QUEUE_CHECK.as_secs()
                         );
                     }
-                    Ok(_) if queue || self.saw_working(&pane, before).await => {
+                    // herdr may keep a Devin pane `working` throughout (#310): its doorbell in
+                    // the transcript is the delivery, never a second typing.
+                    Ok(_)
+                        if queue
+                            || self.saw_working(&pane, before).await
+                            || (devin && self.queued_visible(&pane, id).await == Some(true)) =>
+                    {
                         if queue {
                             // Typed: if `msg.delivered` fails to write, never type it again.
                             typed.insert(id.clone());
@@ -2801,35 +2809,65 @@ impl Host {
             .map(|(p, l)| (p.clone(), l.agent.clone(), l.epoch, l.state))
             .collect();
         for (pane, agent, epoch, was) in panes {
-            let Some(screen) = crate::stuck::screen_of(self, &pane).await else {
-                continue;
-            };
-            if crate::stuck::dialog_open(&screen) {
-                continue;
-            }
-            let Some((state, until)) = crate::stuck::devin_screen(&screen, now) else {
+            let worked = s.agents.get(&agent).and_then(|a| a.worked);
+            // This episode's reset, fixed when first seen: a countdown re-read each pass would
+            // move with the clock and never lift.
+            let recorded = s
+                .signals
+                .get(&agent)
+                .filter(|g| g.signal == "rate_limit" && worked.is_none_or(|w| g.since >= w))
+                .map(|g| {
+                    g.since
+                        + g.detail
+                            .as_deref()
+                            .and_then(crate::stuck::retry_in)
+                            .unwrap_or(chrono::Duration::minutes(5))
+                });
+            let read = crate::stuck::screen_of(self, &pane)
+                .await
+                .filter(|t| !crate::stuck::dialog_open(t));
+            let Some((mut state, until, fixed)) = read
+                .as_deref()
+                .and_then(|t| crate::stuck::devin_screen(t, now))
+            else {
+                // Unreadable or unclassified: a block this loop set ends at its own reset.
+                if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
+                    eprintln!("agent-fleet host: {agent}: rate limit over, screen unread; idle");
+                    self.observe(&pane, epoch, AgentState::Idle).await;
+                }
                 continue;
             };
             if state == AgentState::Blocked
                 && let Some(until) = until
             {
-                let worked = s.agents.get(&agent).and_then(|a| a.worked);
-                let known = s.signals.get(&agent).is_some_and(|g| {
-                    g.signal == "rate_limit" && worked.is_none_or(|w| g.since >= w)
-                });
-                if !known {
+                // The same limit as recorded keeps the recorded reset; only a clock time past it
+                // proves a new one.
+                let new =
+                    recorded.is_none_or(|r| fixed && until > r + chrono::Duration::minutes(1));
+                if new {
                     let mins = ((until - now).num_seconds() + 59) / 60;
                     let detail = format!(
                         "rate limit resets in {mins} minutes (at {} UTC)",
                         until.format("%H:%M")
                     );
-                    self.publish(self.presence(Known::AgentSignal(AgentSignal {
+                    let signal = AgentSignal {
                         agent: agent.clone(),
                         program: "devin".into(),
                         signal: "rate_limit".into(),
                         detail: Some(detail),
-                    })))
-                    .await;
+                    };
+                    // Blocked without its signal would read as a permission prompt: next pass.
+                    if !self
+                        .publish(self.presence(Known::AgentSignal(signal)))
+                        .await
+                    {
+                        eprintln!(
+                            "agent-fleet host: {agent}: rate_limit signal not written; will retry"
+                        );
+                        continue;
+                    }
+                } else if recorded.is_some_and(|r| now >= r) {
+                    state = AgentState::Idle;
                 }
             }
             if state != was {
@@ -3847,6 +3885,64 @@ mod tests {
             until(|| !fake.prompts.lock().unwrap().is_empty()).await,
             "rung at its prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn a_devin_countdown_without_a_clock_time_lifts_at_the_recorded_reset() {
+        // A countdown re-read each pass moves with the clock: the episode's signal fixes it.
+        let dir = tempfile::tempdir().unwrap();
+        let screen = devin_screen(
+            " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes. Send a message to retry\n",
+            "Ask Devin to build features",
+        );
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&screen, false)).await;
+        let mut s = host.view().unwrap().state.clone();
+        let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
+        s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
+        s.signals.insert(
+            "agent:h/s/a".into(),
+            crate::state::Signal {
+                signal: "rate_limit".into(),
+                detail: Some("rate limit resets in 10 minutes".into()),
+                program: "devin".into(),
+                since: ago(11),
+            },
+        );
+        host.devin_screens(&s).await;
+        let v = host.view().unwrap();
+        assert_eq!(v.state.agents["agent:h/s/a"].state, AgentState::Idle);
+        assert_eq!(
+            types(&host).iter().filter(|t| *t == "agent.signal").count(),
+            0 // the recorded one stands
+        );
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "rung at its prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_doorbell_in_a_devin_transcript_is_delivered_once_with_no_working_seen() {
+        // herdr stays `working`, so no state change ever proves the ring: the screen does.
+        let dir = tempfile::tempdir().unwrap();
+        let idle = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&idle, true)).await;
+        host.devin_screens(&host.view().unwrap().state).await;
+        host.wake.notify_one();
+        let delivered = || types(&host).contains(&"msg.delivered".to_string());
+        let mut ok = false;
+        for _ in 0..300 {
+            if delivered() {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ok, "delivered off the transcript");
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
     }
 
     #[tokio::test]
