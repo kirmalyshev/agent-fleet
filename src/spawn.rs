@@ -2586,16 +2586,15 @@ async fn idle(host: &Host, state: &State) {
             Some((repo, fc.idle))
         })
         .collect();
-    // A hand-started agent has no repo: only the projects' `exempt` lists apply to it.
+    // An exempt name is fleet-wide (#295): every project's `exempt` list applies to every
+    // agent, spawned or not. `stale_min` and `auto_retire` stay the spawn repo's.
     let any_exempt: Vec<String> = cfgs.values().flat_map(|c| c.exempt.clone()).collect();
-    let cfg = |id: &str| {
-        find_spawn(state, id)
+    let cfg = |id: &str| crate::idle::Config {
+        exempt: any_exempt.clone(),
+        ..find_spawn(state, id)
             .and_then(|sp| cfgs.get(&sp.request.repo))
             .cloned()
-            .unwrap_or_else(|| crate::idle::Config {
-                exempt: any_exempt.clone(),
-                ..Default::default()
-            })
+            .unwrap_or_default()
     };
     for (agent, act) in crate::idle::due(state, &host.cfg.host, Utc::now(), &cfg) {
         if !agent.starts_with(&prefix) {
@@ -7709,6 +7708,65 @@ profile = "devin"
         s.first_cwd.insert(a.clone(), "/w/asa-ads".into());
         idle(&host, &s).await;
         assert!(msgs(&host).is_empty(), "{:?}", msgs(&host));
+    }
+
+    /// #295: an exempt name is a fleet-wide fact. An agent spawned on repo A, named in repo B's
+    /// `[idle] exempt` only, is never rung nor auto-retired by A's `[idle]`.
+    #[tokio::test]
+    async fn a_spawned_agent_exempt_in_another_repo_is_never_rung_or_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let other = dir.path().join("other");
+        fleet_toml(&other);
+        let toml = other.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nexempt = [\"a\"]\n")).unwrap();
+        let stub = Arc::new(Stub::default());
+        let sock = dir.path().join("herdr.sock");
+        tokio::spawn(stub.clone().serve(UnixListener::bind(&sock).unwrap()));
+        let mut cfg = host_cfg(dir.path(), sock, false);
+        cfg.checkouts.insert("o/b".into(), other);
+        let host = host_of(dir.path(), cfg);
+        let (mut s, a) = idle_for(&host, 60);
+        let mut r = req(None);
+        r.agent = a.clone();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        idle(&host, &s).await;
+        assert!(msgs(&host).is_empty(), "{:?}", msgs(&host));
+        s.reports.insert(
+            a,
+            crate::state::Report {
+                kind: "DONE".into(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(40),
+            },
+        );
+        idle(&host, &s).await;
+        let retires = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(retires, 0);
     }
 
     #[tokio::test]

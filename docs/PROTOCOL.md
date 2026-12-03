@@ -650,7 +650,8 @@ An agent whose claude footer reads `N shell(s) still running` is waiting on its 
 neither rings it `IDLE`/`HELD` nor retires it while the footer shows, for at most 8 h of idling (a shell that never
 ends does not mute it forever); an unreadable screen changes nothing.
 `[idle] exempt = ["name"]` lists agents the host never rings or retires, by agent name or by the
-basename of the worktree they work in; for a hand-started agent every project's list applies.
+basename of the worktree they work in. The name is fleet-wide: every connected project's list applies to every
+agent, spawned or hand-started, while `stale_min` and `auto_retire` stay the spawn repo's.
 
 ## Slow tasks
 
