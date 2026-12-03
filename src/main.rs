@@ -245,7 +245,8 @@ enum Cmd {
         #[arg(long, value_parser = parse_until)]
         until: Option<DateTime<Utc>>,
         /// The agent the keep belongs to when no worktree owns the process; default: the
-        /// caller. Only a domain-lead or the root-coordinator may name another agent.
+        /// caller. A full `agent:` id or the short name of an agent that is up. Only a
+        /// domain-lead or the root-coordinator may name another agent.
         #[arg(long = "for")]
         for_agent: Option<String>,
     },
@@ -2036,9 +2037,16 @@ async fn main() -> Result<()> {
                     me.id
                 );
             }
+            let tree_owner = kill::tree_owner(&assigned, &trees, &cwd);
+            // --for resolves like tell's agent names, and only where it applies: a short name
+            // names an up agent, a full id needs no lookup, an unknown name is refused.
+            let for_agent = match (tree_owner.is_none(), for_agent) {
+                (true, Some(name)) => Some(ctx.resolve_agent(name).await?),
+                _ => for_agent.clone(),
+            };
             let owner = kill::keep_owner(
                 *pid,
-                kill::tree_owner(&assigned, &trees, &cwd),
+                tree_owner,
                 for_agent.as_deref(),
                 &me.id,
                 state.roles.get(&me.id).map(|r| r.level),
@@ -3314,5 +3322,57 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agent-fleet", "hook", "signal", "--bogus", "x", "-f"]).is_ok()
         );
+    }
+
+    /// `--for dv-3956b` resolves like tell's agent names: the up agent's full id; an
+    /// unknown or ambiguous short name is refused.
+    #[test]
+    fn up_named_resolves_a_short_name_to_the_full_id_and_refuses_unknown() {
+        let up = |a: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&up("agent:h/s/dv-3956b"));
+        s.apply(&up("agent:h/s/dv-292"));
+        assert_eq!(up_named(&s, "dv-3956b").unwrap(), "agent:h/s/dv-3956b");
+        let unknown = up_named(&s, "dv-nope").unwrap_err().to_string();
+        assert!(unknown.contains("no agent named dv-nope"), "{unknown}");
+        s.apply(&up("agent:h/t/dv-3956b"));
+        assert!(
+            up_named(&s, "dv-3956b")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        // a downed agent is no resolution target
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/t/dv-3956b".into(),
+                    reason: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(up_named(&s, "dv-3956b").unwrap(), "agent:h/s/dv-3956b");
     }
 }
