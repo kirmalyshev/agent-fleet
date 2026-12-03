@@ -969,12 +969,26 @@ pub fn unsent(
     key: &str,
     since: DateTime<Utc>,
 ) -> Vec<String> {
+    untold(events, to, kind, key, since, None)
+}
+
+/// `unsent`, counting only an earlier tell whose text holds `about` when given: the same
+/// notice, not merely one about the same key.
+pub fn untold(
+    events: &[Event],
+    to: Vec<String>,
+    kind: &str,
+    key: &str,
+    since: DateTime<Utc>,
+    about: Option<&str>,
+) -> Vec<String> {
     to.into_iter()
         .filter(|to| {
             !events.iter().any(|e| {
                 e.ts >= since
                     && matches!(&e.body, Body::Known(Known::MsgSent(m))
-                        if m.kind == kind && m.reference == key && &m.to == to)
+                        if m.kind == kind && m.reference == key && &m.to == to
+                            && about.is_none_or(|a| m.text.contains(a)))
             })
         })
         .collect()
@@ -1203,6 +1217,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             since,
             now,
             text,
+            None,
         )
         .await;
     }
@@ -1261,6 +1276,11 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
                  if they are this run's, release: xcrun simctl shutdown <udids>"
             );
         }
+        // Dated from the process's own start, not the record's: a proof that drops for one
+        // scan and comes back gets a new record `since`, yet it is the same notice (#307).
+        // Only a new proof (`why`) for the same process is news again.
+        let since = procs.0.get(&top).and_then(|p| p.started).unwrap_or(o.since);
+        let about = format!(" is an orphan: {why} —");
         tell(
             host,
             &view.events,
@@ -1268,9 +1288,10 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             c.agent.as_deref(),
             "ORPHAN",
             &key,
-            o.since,
+            since,
             now,
             text,
+            Some(&about),
         )
         .await;
     }
@@ -1298,6 +1319,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             since,
             now,
             text,
+            None,
         )
         .await;
     }
@@ -1316,13 +1338,15 @@ async fn tell(
     since: DateTime<Utc>,
     now: DateTime<Utc>,
     text: String,
+    about: Option<&str>,
 ) {
-    for to in unsent(
+    for to in untold(
         events,
         notice_recipients(s, events, agent, kind, key, since, now),
         kind,
         key,
         since,
+        about,
     ) {
         host.publish(host.presence(Known::MsgSent(MsgSent {
             to,
@@ -2503,6 +2527,48 @@ mod tests {
         .into_event();
         e.ts = ts;
         e
+    }
+
+    #[test]
+    fn an_orphan_notice_is_not_resent_for_the_same_process_and_proof() {
+        // Told at -10 min about a process that started at -60 min; the orphan record then
+        // flapped and came back with since = -1 min.
+        let mut told = notice_sent(at(-10), "agent:h/s/worker", "ORPHAN");
+        if let Body::Known(Known::MsgSent(m)) = &mut told.body {
+            m.text =
+                "sleep (pid 30) is an orphan: launcher dead — kill: agent-fleet kill 30".into();
+        }
+        let log = [told];
+        let to = || vec!["agent:h/s/worker".to_string()];
+        assert_eq!(
+            untold(&log, to(), "ORPHAN", "h:30", at(-1), None),
+            to(),
+            "dated from the flapped record, it would ring again (#307)"
+        );
+        assert!(
+            untold(
+                &log,
+                to(),
+                "ORPHAN",
+                "h:30",
+                at(-60),
+                Some(": launcher dead —")
+            )
+            .is_empty(),
+            "dated from the process start, the same proof was told already"
+        );
+        assert_eq!(
+            untold(
+                &log,
+                to(),
+                "ORPHAN",
+                "h:30",
+                at(-60),
+                Some(": group leader dead —")
+            ),
+            to(),
+            "a new proof is news"
+        );
     }
 
     fn notice_routing(s: &State, log: &[Event], agent: Option<&str>, kind: &str) -> Vec<String> {
