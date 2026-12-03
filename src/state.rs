@@ -2012,6 +2012,7 @@ impl State {
         for id in &released {
             if let Some(t) = self.tasks.get_mut(id) {
                 t.owner = None;
+                t.assigned_at = None;
             }
         }
         if !released.is_empty() {
@@ -4157,6 +4158,32 @@ mod tests {
                 "an explicit retire releases even a {level}'s task"
             );
         }
+    }
+
+    #[test]
+    fn releasing_a_dead_owners_task_clears_its_assignment_age() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/gone".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        assert!(s.tasks["task:p/1"].assigned_at.is_some());
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/s/gone".into(),
+                    reason: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(s.owner_of("task:p/1"), None);
+        assert_eq!(s.tasks["task:p/1"].assigned_at, None);
     }
 
     #[test]

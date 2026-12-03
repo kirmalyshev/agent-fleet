@@ -641,9 +641,9 @@ basename of the worktree they work in; for a hand-started agent every project's 
 
 ## Slow tasks
 
-A project's fleet.toml `[slow]` sets `k` (default `[1, 1.5, 2]`) and `default_expect` in minutes
-(default 60). While a task is open and its owner is up, but is neither a domain-lead nor the root
-coordinator, the owner's host measures its age from the current `task.assigned`. Strictly past
+A project's fleet.toml `[slow]` sets `k` (positive and increasing; default `[1, 1.5, 2]`) and
+`default_expect` in minutes (default 60). While a task is open and its owner is up, but is neither
+a domain-lead nor the root coordinator, the owner's host measures its age from the current `task.assigned`. Strictly past
 `k[0] x expect` it sends the owner one `SLOW` tell whose `ref` is the task id; past `k[1] x` the
 owner's lead hears, and past `k[2] x` the up root coordinator. Each recipient is rung at most once
 per task; the log's `msg.sent` events are the memory, so a host restart does not ring twice. The
