@@ -281,9 +281,69 @@ pub fn homes(
 /// Why a kill of a pid that no longer exists is refused: nothing was there to kill.
 pub const GONE: &str = "no such process";
 
+/// Whether the orphan tree rooted at `proof` belongs in the caller's recorded worktree.
+/// `pid` is the process the caller named; the proof may be that pid or one of its ancestors.
+fn orphan_in_worktree(
+    t: &Table,
+    pid: u32,
+    proof: u32,
+    homes: &Homes,
+    cwd: &dyn Fn(u32) -> Option<String>,
+) -> std::result::Result<(), String> {
+    let at = cwd(proof);
+    let relation = if proof == pid {
+        "it is an orphan".to_string()
+    } else {
+        format!("it descends from orphan {proof} ({})", name(t, proof))
+    };
+    let (Some(root), Some(at)) = (homes.mine.as_deref(), at.as_deref()) else {
+        return Err(if homes.mine.is_none() {
+            format!(
+                "pid {pid} ({}) is not yours: {relation}, but the fleet records no \
+                 worktree for you to attribute it to",
+                name(t, pid)
+            )
+        } else if proof == pid {
+            format!(
+                "pid {pid} ({}) is not yours: an orphan whose working directory is unknown",
+                name(t, pid)
+            )
+        } else {
+            format!(
+                "pid {pid} ({}) is not yours: orphan {proof} ({}) has an unknown working directory",
+                name(t, pid),
+                name(t, proof)
+            )
+        });
+    };
+    if let Some(o) = homes.others.iter().find(|o| *o != root && inside(at, o)) {
+        let what = if proof == pid {
+            format!("is an orphan in {o}")
+        } else {
+            format!("descends from orphan {proof} ({}) in {o}", name(t, proof))
+        };
+        Err(format!(
+            "pid {pid} ({}) {what}, a worktree recorded for another agent",
+            name(t, pid)
+        ))
+    } else if inside(at, root) {
+        Ok(())
+    } else {
+        let what = if proof == pid {
+            "an orphan".to_string()
+        } else {
+            format!("in the tree of orphan {proof} ({})", name(t, proof))
+        };
+        Err(format!(
+            "pid {pid} ({}) is not yours: {what} outside your worktree {root}",
+            name(t, pid)
+        ))
+    }
+}
+
 /// `judge`, plus the caller's recorded worktree (`homes`) and a working-directory lookup: a dev server the
 /// agent backgrounded outlives its Bash shell and is adopted by init, so no ancestry ties it to
-/// the agent any more; an orphan whose cwd is inside `tree` still is the caller's.
+/// the agent any more; an orphan tree whose root's cwd is inside `tree` still is the caller's.
 pub fn judge_in(
     t: &Table,
     me: u32,
@@ -311,41 +371,19 @@ pub fn judge_in(
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
         None if proved(false) => Ok(()),
-        None if is_orphan(t, pid) => {
-            let at = cwd(pid);
-            let (Some(root), Some(at)) = (homes.mine.as_deref(), at.as_deref()) else {
-                return Err(if homes.mine.is_none() {
-                    format!(
-                        "pid {pid} ({}) is not yours: it is an orphan, but the fleet records no \
-                         worktree for you to attribute it to",
-                        name(t, pid)
-                    )
-                } else {
-                    format!(
-                        "pid {pid} ({}) is not yours: an orphan whose working directory is unknown",
-                        name(t, pid)
-                    )
-                });
+        None => {
+            let orphan = std::iter::once(pid)
+                .chain(ancestors(t, pid))
+                .find(|&p| is_orphan(t, p));
+            let Some(proof) = orphan else {
+                return Err(format!(
+                    "pid {pid} ({}) is not yours: no process of yours started it, doctor has not \
+                     proved it an orphan and the watch has not reported it hung",
+                    name(t, pid)
+                ));
             };
-            if let Some(o) = homes.others.iter().find(|o| *o != root && inside(at, o)) {
-                Err(format!(
-                    "pid {pid} ({}) is an orphan in {o}, a worktree recorded for another agent",
-                    name(t, pid)
-                ))
-            } else if inside(at, root) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "pid {pid} ({}) is not yours: an orphan outside your worktree {root}",
-                    name(t, pid)
-                ))
-            }
+            orphan_in_worktree(t, pid, proof, homes, cwd)
         }
-        None => Err(format!(
-            "pid {pid} ({}) is not yours: no process of yours started it, doctor has not \
-             proved it an orphan and the watch has not reported it hung",
-            name(t, pid)
-        )),
     }
 }
 
@@ -1195,27 +1233,48 @@ mod tests {
             },
         );
         t.insert(
+            605,
+            Proc {
+                ppid: 602,
+                name: "worker".into(),
+            },
+        );
+        t.insert(
             603,
             Proc {
                 ppid: 1,
                 name: "bun".into(),
             },
         );
+        t.insert(
+            606,
+            Proc {
+                ppid: 603,
+                name: "worker".into(),
+            },
+        );
         let cwd = |p: u32| match p {
             600..=602 => Some("/w/mine/web".to_string()),
             603 => Some("/w/other/web".to_string()),
+            606 => Some("/w/mine/web".to_string()),
             _ => None,
         };
         let go = |pid| judge_in(&t, ME, pid, |_| false, &mine(), &cwd);
         assert_eq!(go(600), Ok(()), "orphan, cwd in my worktree");
         assert_eq!(go(601), Ok(()), "parent is a user systemd");
-        assert!(
-            go(602).unwrap_err().contains("not yours"),
-            "not orphaned: its parent is a live bun"
+        assert_eq!(
+            go(602),
+            Ok(()),
+            "a child of the reparented root is the same orphan tree"
         );
+        assert_eq!(go(605), Ok(()), "and so is its grandchild");
         assert!(
             go(603).unwrap_err().contains("recorded for another agent"),
             "other worktree"
+        );
+        assert!(
+            go(606).unwrap_err().contains("recorded for another agent"),
+            "the other tree's child is not yours even when its own cwd is in your worktree"
         );
         assert!(
             judge_in(&t, ME, 600, |_| false, &Homes::default(), &cwd).is_err(),
