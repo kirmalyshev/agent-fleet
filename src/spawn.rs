@@ -1266,9 +1266,12 @@ pub fn find_spawn<'a>(state: &'a State, agent: &str) -> Option<&'a Spawn> {
         .max_by_key(|s| s.since)
 }
 
+/// How long `spawn` follows the hub for its `spawn.result`.
+pub(crate) const WAIT: Duration = Duration::from_secs(600);
+
 /// Follows the hub until the request's `spawn.result` arrives (10 min); fails on !ok.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         match client.state().await {
             Ok(s) => {

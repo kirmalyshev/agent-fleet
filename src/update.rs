@@ -27,7 +27,7 @@ pub const RESTART_STATUS: i32 = 75;
 /// rebuild by surprise later.
 pub(crate) const REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(15);
 /// How long `self-update` waits for every host to run its new commit.
-const WAIT: Duration = Duration::from_secs(20 * 60);
+pub(crate) const WAIT: Duration = Duration::from_secs(20 * 60);
 
 /// The first 7 characters of a commit, or `unknown`.
 pub fn short(commit: Option<&str>) -> &str {

@@ -24,8 +24,8 @@ pub const WAIT_MAX: Duration = Duration::minutes(30);
 
 /// Readers at the end of a pipe: idle by design while their writer lives.
 const FILTERS: &[&str] = &[
-    "grep", "egrep", "fgrep", "rg", "awk", "gawk", "sed", "head", "tail", "cut", "tr", "tee", "jq",
-    "cat",
+    "grep", "egrep", "fgrep", "ugrep", "rg", "awk", "gawk", "sed", "head", "tail", "cut", "tr",
+    "tee", "jq", "cat",
 ];
 
 /// The shells an agent runs its commands in; their subtrees are what the agent started.
@@ -368,7 +368,9 @@ impl<'a> Tick<'a> {
     /// `sleep 270` / `timeout 270 cmd`, still inside its own duration plus one watch interval:
     /// it waits for its clock, not for anything that can hang. Past that slack the process is
     /// overdue and judged as any other. `sleep infinity` has no end to be past, so it waits by
-    /// design.
+    /// design. A fleet command that waits by design (#316) is timed the same way by its own
+    /// deadline: a merge on pending checks (its hub wait plus a gate), a spawn on its agent, a
+    /// self-update on its build and lock.
     fn timed_wait(&self, p: &Proc) -> bool {
         let Some(started) = p.started else {
             return false;
@@ -413,6 +415,27 @@ impl<'a> Tick<'a> {
                     })
                     .and_then(secs)
             }
+            // Every global flag takes a value.
+            "agent-fleet" => {
+                words.next();
+                let sub = loop {
+                    match words.next() {
+                        Some(f) if f.starts_with('-') => {
+                            if !f.contains('=') {
+                                words.next();
+                            }
+                        }
+                        other => break other,
+                    }
+                };
+                match sub {
+                    Some("merge") => Some(crate::merge::WAIT + crate::merge::GATE_MAX),
+                    Some("spawn") => Some(crate::spawn::WAIT),
+                    Some("self-update") => Some(crate::update::WAIT + crate::update::LOCK_WAIT),
+                    _ => None,
+                }
+                .map(|d| d.as_secs_f64())
+            }
             _ => None,
         };
         total.is_some_and(|t| {
@@ -446,26 +469,28 @@ impl<'a> Tick<'a> {
                     .filter(|d| *d != q && members.contains(d))
                     .collect()
             };
-            let below = under(pid);
-            // The reader of a pipe whose producer is a follower (`tail -f X | grep …`): one
-            // process group, and the producer waits by design.
+            // The reader of a pipe whose producer is a follower (`tail -f X | grep …`) or a
+            // fleet command that waits (`agent-fleet merge … | grep`): one process group, and
+            // the producer waits by design.
             // ponytail: a non-job-control shell puts every sibling in one group, so only a known
             // filter counts as a reader; match the pipe's inode to cover any other reader.
-            let pgid = self.now.0[&pid].pgid;
-            let filter = FILTERS.contains(&self.now.0[&pid].name.as_str());
-            let piped = below.is_empty()
-                && filter
-                && pgid.is_some()
-                && members
-                    .iter()
-                    .any(|&q| q != pid && self.now.0[&q].pgid == pgid && by_design(q));
+            let piped = |r: u32| {
+                let pgid = self.now.0[&r].pgid;
+                under(r).is_empty()
+                    && FILTERS.contains(&self.now.0[&r].name.as_str())
+                    && pgid.is_some()
+                    && members
+                        .iter()
+                        .any(|&q| q != r && self.now.0[&q].pgid == pgid && by_design(q))
+            };
+            let below = under(pid);
             by_design(pid)
-                || piped
+                || piped(pid)
                 || (wrapper(pid)
                     && !below.is_empty()
                     && below.iter().all(|&q| {
                         if under(q).is_empty() {
-                            by_design(q)
+                            by_design(q) || piped(q)
                         } else {
                             wrapper(q)
                         }
@@ -1906,6 +1931,47 @@ mod tests {
             v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
             "{v:#?}"
         );
+    }
+
+    #[test]
+    fn a_pipeline_on_a_fleet_command_that_waits_by_design_is_not_hung() {
+        // `bash -c 'agent-fleet merge 7 abc | grep x | tail -3'`: the merge waits for a pending
+        // required check (#316). Its readers wait on it, not on a hang.
+        let run = |cmd: &'static str, age: i64| {
+            let mut t = tree(&[
+                (50, SHELL, "bash", "bash -c go", 0, age),
+                (51, 50, "agent-fleet", cmd, 0, age),
+                (52, 50, "ugrep", "ugrep x", 0, age),
+                (53, 50, "tail", "tail -3", 0, age),
+            ]);
+            for pid in [51, 52, 53] {
+                t.0.get_mut(&pid).unwrap().pgid = Some(51);
+            }
+            t
+        };
+        let step = |cmd: &'static str, age: i64| {
+            let mut w = Watch::default();
+            w.step(run(cmd, age), at(0), &seen());
+            w.step(run(cmd, age), at(2), &seen());
+            w.step(run(cmd, age), at(4), &seen())
+        };
+        for cmd in [
+            "agent-fleet merge 7 abc",
+            "/usr/local/bin/agent-fleet --as agent:h/s/l spawn dv-1",
+            "agent-fleet --hub=http://hub self-update",
+        ] {
+            let v = step(cmd, 5);
+            assert!(
+                v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
+                "{cmd}: {v:#?}"
+            );
+        }
+        // Any other fleet command idle that long is judged as any process.
+        let v = step("agent-fleet watch", 5);
+        assert!(matches!(verdict(&v, 51), Some(Verdict::Hung(_))), "{v:#?}");
+        // Past its own deadline (spawn: 10 min) a wedged command is overdue and reported.
+        let v = step("agent-fleet spawn dv-1", 20);
+        assert!(matches!(verdict(&v, 51), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
     #[test]
