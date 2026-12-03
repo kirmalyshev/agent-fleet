@@ -730,8 +730,30 @@ pub(crate) fn codex_screen(
     Some(screen(state, until, until.is_some()))
 }
 
-/// Codex's `try again at 9:26 PM`: a local wall-clock time, the next one within 6 h before
-/// `now` to 18 h after (a 5 h window resets hours ahead; an older one is a stale notice).
+/// When a limit a screen recorded as `sig` lifts: its detail's countdown from when it was
+/// first seen; with none, 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice
+/// with no time is re-checked, never held for good).
+pub(crate) fn recorded_reset(sig: &crate::state::Signal) -> DateTime<Utc> {
+    let wait = sig.detail.as_deref().and_then(retry_in);
+    sig.since
+        + wait.unwrap_or(if sig.signal == "rate_limit" {
+            Duration::minutes(5)
+        } else {
+            QUOTA_WAIT
+        })
+}
+
+/// `until` re-read off a screen names the recorded reset `r` again: the same minute, or that
+/// minute a whole number of days away (a bare clock time left on screen past its reset reads
+/// as tomorrow's).
+pub(crate) fn same_reset(until: DateTime<Utc>, r: DateTime<Utc>) -> bool {
+    let off = (until - r).num_minutes().rem_euclid(24 * 60);
+    off <= 1 || off >= 24 * 60 - 1
+}
+
+/// Codex's `try again at 9:26 PM` (a reset today) or `try again at Dec 4th, 2026 1:15 AM` (on
+/// another day), in local wall-clock time. A bare time is the next one within 6 h before `now`
+/// to 18 h after (a 5 h window resets hours ahead; an older one is a stale notice).
 fn try_again_at(
     notice: &str,
     now: DateTime<Utc>,
@@ -739,25 +761,48 @@ fn try_again_at(
 ) -> Option<DateTime<Utc>> {
     let low = notice.to_lowercase();
     let rest = &low[low.find("try again at ")? + 13..];
-    let mut w = rest.split_whitespace();
-    let hm = w.next()?;
-    let ampm = w.next()?.trim_end_matches(['.', ',']);
-    let (h, m) = hm.split_once(':')?;
+    let words: Vec<&str> = rest
+        .split_whitespace()
+        .map(|w| w.trim_end_matches(['.', ',']))
+        .collect();
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let first = *words.first()?;
+    let month = MONTHS.iter().position(|m| first.starts_with(m));
+    let (date, clock) = match month {
+        Some(m) => {
+            let day: u32 = words
+                .get(1)?
+                .trim_end_matches(char::is_alphabetic)
+                .parse()
+                .ok()?;
+            let year: i32 = words.get(2)?.parse().ok()?;
+            (
+                Some(chrono::NaiveDate::from_ymd_opt(year, m as u32 + 1, day)?),
+                words.get(3..5)?,
+            )
+        }
+        None => (None, words.get(0..2)?),
+    };
+    let (h, m) = clock[0].split_once(':')?;
     let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
-    let h = match (ampm, h) {
+    let h = match (clock[1], h) {
         ("am", 12) => 0,
         ("am", h) if h < 12 => h,
         ("pm", 12) => 12,
         ("pm", h) if h < 12 => h + 12,
         _ => return None,
     };
-    let local = now.with_timezone(&tz);
-    let at = local
-        .date_naive()
+    let day = date.unwrap_or_else(|| now.with_timezone(&tz).date_naive());
+    let at = day
         .and_time(chrono::NaiveTime::from_hms_opt(h, m, 0)?)
         .and_local_timezone(tz)
         .single()?
         .with_timezone(&Utc);
+    if date.is_some() {
+        return Some(at);
+    }
     Some(if at < now - Duration::hours(6) {
         at + Duration::days(1)
     } else if at > now + Duration::hours(18) {
@@ -1553,6 +1598,44 @@ mod tests {
             AgentState::Idle
         );
         assert!(screen_reader("codex").is_some() && screen_reader("claude").is_none());
+        // A reset on another day names its date; none at all is still the limit.
+        let dated = CODEX_LIMIT.replace("9:26 PM", "Dec 4th, 2026 1:15 AM");
+        let d = codex_screen(&codex(&dated, ""), utc(22, 0), cet).unwrap();
+        assert_eq!(
+            (d.state, d.until, d.fixed),
+            (
+                AgentState::Blocked,
+                Some(utc(0, 15) + Duration::days(1)),
+                true
+            )
+        );
+        let later = "■ You’ve hit your usage limit. Upgrade to Pro or try again later.";
+        let l = codex_screen(&codex(later, ""), utc(22, 0), cet).unwrap();
+        assert_eq!((l.state, l.until), (AgentState::Blocked, None));
+    }
+
+    #[test]
+    fn a_recorded_limit_lifts_at_its_reset_and_a_day_shift_is_the_same_reset() {
+        let sig = |signal: &str, detail: Option<&str>| crate::state::Signal {
+            signal: signal.into(),
+            detail: detail.map(str::to_string),
+            program: "codex".into(),
+            since: utc(17, 0),
+        };
+        let quota = sig(
+            "quota",
+            Some("usage limit resets in 60 minutes (at 18:00 UTC)"),
+        );
+        assert_eq!(recorded_reset(&quota), utc(18, 0));
+        assert_eq!(
+            recorded_reset(&sig("quota", Some("usage limit reached"))),
+            utc(17, 30)
+        );
+        assert_eq!(recorded_reset(&sig("rate_limit", None)), utc(17, 5));
+        let r = utc(18, 0);
+        assert!(same_reset(r, r) && same_reset(r + Duration::days(1), r));
+        assert!(same_reset(r + Duration::minutes(1), r));
+        assert!(!same_reset(r + Duration::hours(3), r), "a new limit");
     }
 
     #[test]

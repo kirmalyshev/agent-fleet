@@ -2937,15 +2937,6 @@ impl Host {
                     .get(&agent)
                     .filter(|g| g.signal == signal && worked.is_none_or(|w| g.since >= w))
             };
-            let reset = |g: &crate::state::Signal| {
-                let wait = g.detail.as_deref().and_then(crate::stuck::retry_in);
-                let wait = if g.signal == "rate_limit" {
-                    Some(wait.unwrap_or(chrono::Duration::minutes(5)))
-                } else {
-                    wait
-                };
-                wait.map(|w| g.since + w)
-            };
             let Some(crate::stuck::Screen {
                 mut state,
                 until,
@@ -2957,7 +2948,7 @@ impl Host {
                 let recorded = ["rate_limit", "quota"]
                     .iter()
                     .find_map(|g| episode(g))
-                    .and_then(reset);
+                    .map(crate::stuck::recorded_reset);
                 if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
                     eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
                     self.observe(&pane, epoch, AgentState::Idle).await;
@@ -2966,14 +2957,14 @@ impl Host {
             };
             if state == AgentState::Blocked {
                 let mine = episode(signal);
-                let recorded = mine.and_then(reset);
+                let recorded = mine.map(crate::stuck::recorded_reset);
                 // The same limit as recorded keeps the recorded reset; only a clock time past
-                // it proves a new one.
+                // it, and not that reset again a day on, proves a new one.
                 let new = mine.is_none()
                     || (fixed
-                        && until
-                            .zip(recorded)
-                            .is_some_and(|(u, r)| u > r + chrono::Duration::minutes(1)));
+                        && until.zip(recorded).is_some_and(|(u, r)| {
+                            u > r + chrono::Duration::minutes(1) && !crate::stuck::same_reset(u, r)
+                        }));
                 if new {
                     let what = if signal == "quota" {
                         "usage limit"
