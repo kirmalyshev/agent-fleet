@@ -1784,10 +1784,17 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
     Err(err.context("agent.start"))
 }
 
-/// The brief, as the scripts learned to send it: wait for the input box (`idle`), prompt with a
-/// wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting in the box —
-/// and only an agent still not started gets one re-send. A brief never lands twice.
-async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
+/// codex's input box placeholder. herdr (0.9.5) reports codex 0.172's fresh home screen as `done`,
+/// never `idle`, so for kind codex the box on screen is what "ready for the brief" means (#305).
+const CODEX_READY: &str = "Ask Codex to do anything";
+/// How long a new agent gets to show its input box.
+const READY_FOR_BRIEF_MS: u64 = 120_000;
+
+/// The brief, as the scripts learned to send it: wait for the input box (`idle`; for codex its
+/// placeholder on screen), prompt with a wait for working|blocked|done; a stall gets one Enter —
+/// it ships a paste sitting in the box — and only an agent still not started gets one re-send. A
+/// brief never lands twice.
+async fn brief_send(host: &Host, r: &SpawnRequested, kind: &str, pane: &str) -> Result<()> {
     let sock = &host.cfg.herdr_socket;
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
@@ -1807,9 +1814,24 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
             }),
         )
     };
-    wait(&["idle"], 120_000)
+    if kind == "codex" {
+        herdr_call(
+            sock,
+            "pane.wait_for_output",
+            json!({
+                "pane_id": pane,
+                "source": "visible",
+                "match": { "type": "substring", "value": CODEX_READY },
+                "timeout_ms": READY_FOR_BRIEF_MS,
+            }),
+        )
         .await
-        .context("the agent never went idle")?;
+        .context("codex never showed its input box")?;
+    } else {
+        wait(&["idle"], READY_FOR_BRIEF_MS)
+            .await
+            .context("the agent never went idle")?;
+    }
     if prompt(30_000).await.is_ok() {
         return Ok(());
     }
@@ -2114,8 +2136,8 @@ async fn run_spawn(
         made.pane.as_deref().unwrap_or_default(),
     )
     .await?;
-    if let Err(e) = brief_send(host, r).await {
-        let pane = made.pane.as_deref().unwrap_or_default();
+    let pane = made.pane.as_deref().unwrap_or_default();
+    if let Err(e) = brief_send(host, r, &prof.kind, pane).await {
         let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
         bail!("{e:#}; the screen:\n{screen}");
     }
@@ -5045,6 +5067,56 @@ profile = "devin"
             e.contains("agent_prompt_stalled") && e.contains("(unreadable: herdr pane.read"),
             "{e}"
         );
+    }
+
+    /// codex 0.172's home screen, as a fresh spawn shows it (#305): herdr reports it `done`.
+    const CODEX_HOME_SCREEN: &str = "  >_ OpenAI Codex (v0.172.0)\n\n\
+        \u{203a} Ask Codex to do anything\n\n  \
+        GPT-6-Sol xhigh \u{b7} <worktree> \u{b7} Ready \u{b7} Context 100% left\n  \
+        \u{2190} for agents \u{b7} ? for shortcuts\n";
+
+    #[tokio::test]
+    async fn a_codex_gets_its_brief_once_its_input_box_shows_not_on_herdr_idle() {
+        assert!(CODEX_HOME_SCREEN.contains(CODEX_READY));
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        std::fs::write(
+            &toml_path,
+            format!("{body}\n[profiles.codex]\nkind = \"codex\"\nprefix = \"cx-\"\n"),
+        )
+        .unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                // herdr never says idle for codex's home screen (it says done).
+                ("agent.wait", vec![err("timeout")]),
+            ],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "codex".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        assert!(result(&host).unwrap().ok, "{:?}", result(&host));
+        let calls = stub.calls.lock().unwrap().clone();
+        let at = |m: &str| calls.iter().position(|(n, _)| n == m).unwrap();
+        assert!(at("agent.start") < at("agent.prompt"));
+        assert!(!calls.iter().any(|(n, _)| n == "agent.wait"));
+        let ready = calls
+            .iter()
+            .rfind(|(n, _)| n == "pane.wait_for_output")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(ready["pane_id"], "w:1");
+        assert_eq!(ready["match"]["value"], CODEX_READY);
+        assert!(ready["timeout_ms"].as_u64().unwrap() <= 120_000);
     }
 
     #[tokio::test]

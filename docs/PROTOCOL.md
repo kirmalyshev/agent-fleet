@@ -1069,13 +1069,15 @@ in the same report do not gate a Gemini agy spawn. Every agy spawn is launched w
 the host can watch only the log it assigns. The host reads that file for the program's own
 `Individual quota reached` line.
 
-Every codex spawn is launched with `-c projects={"<worktree>"={trust_level="trusted"}}`: codex
-asks "Trust this folder?" in each directory its config does not list, and a fresh worktree never
-is, so the brief would land on the dialog. The override holds for that run only and replaces
-codex's `projects` table for it, so the path is keyed both as given and with symlinks resolved
-(codex looks up its real cwd); `~/.codex/config.toml` is not written. When an agent never goes
-idle or never takes the brief, the failed `spawn.result` ends with the last non-blank lines of the
-pane's visible screen.
+Every codex spawn is launched with `-c projects={"<worktree>"={trust_level="trusted"}}`: codex asks
+"Trust this folder?" in each directory its config does not list, and a fresh worktree never is, so
+the brief would land on the dialog. The override holds for that run only and replaces codex's
+`projects` table for it, so the path is keyed both as given and with symlinks resolved (codex looks
+up its real cwd); `~/.codex/config.toml` is not written. herdr reports codex's fresh home screen as
+`done`, never `idle`, so a codex spawn sends its brief once the screen shows codex's input box (`Ask
+Codex to do anything`, 120 s at most) and every other kind once herdr says `idle`. When an agent
+never goes idle or never takes the brief, the failed `spawn.result` ends with the last non-blank
+lines of the pane's visible screen.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
