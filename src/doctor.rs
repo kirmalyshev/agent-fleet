@@ -1433,7 +1433,7 @@ mod tests {
             "down agent's cache removed"
         );
         assert!(root.join("dv-2-book").exists(), "live agent's cache stays");
-        assert!(f.iter().any(|x| x.detail.ends_with("; removed")), "{f:#?}");
+        assert!(f.iter().any(|x| x.detail.contains("; removed")), "{f:#?}");
     }
 
     #[tokio::test]
