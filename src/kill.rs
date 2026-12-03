@@ -223,12 +223,38 @@ fn judge(
     judge_in(t, me, pid, proved, &Homes::default(), &|_| None)
 }
 
-/// Why `pid` (its argv `args`) is never signalled: an ssh ControlMaster serves every session
-/// that rides its socket, a remote bridge included, though init is its parent.
-pub fn ssh_master_refusal(pid: u32, args: Option<&str>) -> Option<String> {
-    crate::scan::ssh_master(args).then(|| {
-        format!("pid {pid} is an ssh ControlMaster: killing it cuts every session on its socket")
-    })
+/// Why `pid` is never signalled when it or an ancestor is an ssh ControlMaster: the master and
+/// its ProxyCommand serve every session on its socket, a remote bridge included, though init is
+/// the master's parent. `args` reads a pid's argv (`scan::args_of`); one it cannot read refuses.
+pub fn ssh_master_refusal(
+    t: &Table,
+    pid: u32,
+    args: &dyn Fn(u32) -> std::result::Result<Option<String>, String>,
+) -> Option<String> {
+    for p in std::iter::once(pid).chain(ancestors(t, pid)) {
+        match args(p) {
+            Err(e) => {
+                return Some(format!(
+                    "pid {pid}: the argv of {p} is unreadable ({e}), so it may be an ssh \
+                     ControlMaster's"
+                ));
+            }
+            Ok(a) if crate::scan::ssh_master(a.as_deref()) => {
+                let what = if p == pid {
+                    "is".to_string()
+                } else {
+                    format!("runs under {p}, which is")
+                };
+                return Some(format!(
+                    "pid {pid} ({}) {what} an ssh ControlMaster: killing it cuts every session \
+                     on its socket",
+                    name(t, pid)
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    None
 }
 
 /// An orphan: its parent is init, or a user's service manager.
@@ -1001,14 +1027,57 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn an_ssh_control_master_is_never_killable() {
-        let why = ssh_master_refusal(45, Some("ssh: /tmp/cm/a1b2c3 [mux]")).unwrap();
+    fn an_ssh_control_master_and_its_proxy_are_never_killable() {
+        let t: Table = [
+            (
+                1,
+                Proc {
+                    ppid: 0,
+                    name: "launchd".into(),
+                },
+            ),
+            (
+                45,
+                Proc {
+                    ppid: 1,
+                    name: "ssh".into(),
+                },
+            ),
+            (
+                46,
+                Proc {
+                    ppid: 45,
+                    name: "nc".into(),
+                },
+            ),
+            (
+                47,
+                Proc {
+                    ppid: 1,
+                    name: "ssh".into(),
+                },
+            ),
+        ]
+        .into();
+        let args = |p: u32| -> std::result::Result<Option<String>, String> {
+            Ok(match p {
+                45 => Some("ssh: /tmp/cm/a1b2c3 [mux]".into()),
+                46 => Some("nc host 22".into()),
+                47 => Some("/usr/bin/ssh host true".into()),
+                _ => None,
+            })
+        };
+        let why = ssh_master_refusal(&t, 45, &args).unwrap();
         assert!(
             why.contains("pid 45") && why.contains("ControlMaster"),
             "{why}"
         );
-        assert_eq!(ssh_master_refusal(46, Some("/usr/bin/ssh host true")), None);
-        assert_eq!(ssh_master_refusal(47, None), None);
+        let why = ssh_master_refusal(&t, 46, &args).unwrap();
+        assert!(why.contains("pid 46") && why.contains("45"), "{why}");
+        assert_eq!(ssh_master_refusal(&t, 47, &args), None);
+        // An argv kill cannot read fails closed.
+        let blind = |_: u32| -> std::result::Result<Option<String>, String> { Err("ps".into()) };
+        assert!(ssh_master_refusal(&t, 47, &blind).is_some());
     }
 
     /// herdr → pane shell → claude → Bash tool shell → script → agent-fleet kill, a second agent

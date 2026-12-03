@@ -1915,8 +1915,7 @@ async fn main() -> Result<()> {
             let refused: Vec<(u32, String)> = pids
                 .iter()
                 .filter_map(|&pid| {
-                    if let Some(why) = kill::ssh_master_refusal(pid, scan::args_of(pid).as_deref())
-                    {
+                    if let Some(why) = kill::ssh_master_refusal(&t, pid, &scan::args_of) {
                         return Some((pid, why));
                     }
                     kill::judge_in(

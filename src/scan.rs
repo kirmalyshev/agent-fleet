@@ -789,25 +789,63 @@ pub fn stray(
     (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
 }
 
-/// An ssh ControlMaster that ControlPersist backgrounded: ssh retitles it `ssh: <ControlPath>
-/// [mux]`, and init is its parent while it serves every later ssh/git call that rides its socket.
+/// An ssh ControlMaster: one ControlPersist backgrounded (ssh retitles it `ssh: <ControlPath>
+/// [mux]`, init is its parent), or one started by hand (`-M`, alone or in a flag cluster, or a
+/// ControlMaster option other than `no`). Every later ssh/git call rides its socket.
 pub fn ssh_master(args: Option<&str>) -> bool {
-    args.is_some_and(|a| a.starts_with("ssh: ") && a.trim_end().ends_with("[mux]"))
+    let Some(a) = args else { return false };
+    if a.starts_with("ssh: ") && a.trim_end().ends_with("[mux]") {
+        return true;
+    }
+    let mut w = a.split_whitespace();
+    if w.next()
+        .is_none_or(|argv0| argv0.rsplit('/').next() != Some("ssh"))
+    {
+        return false;
+    }
+    let w: Vec<&str> = w.collect();
+    let master_opt = |o: &str| {
+        o.strip_prefix("ControlMaster=")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("no"))
+    };
+    w.iter()
+        .enumerate()
+        .any(|(i, f)| match f.strip_prefix('-') {
+            Some("o") => w.get(i + 1).is_some_and(|o| master_opt(o)),
+            Some(o) if o.starts_with('o') => master_opt(&o[1..]),
+            Some(c) => {
+                !c.is_empty() && c.chars().all(|x| x.is_ascii_alphabetic()) && c.contains('M')
+            }
+            None => false,
+        })
 }
 
-/// Drop every ssh ControlMaster from `proved`: killing one cuts every session on its socket.
+/// Drop every ssh ControlMaster, and what runs under one (its ProxyCommand), from `proved`:
+/// killing either cuts every session on its socket. Proofs that skip `fleet_pids` already
+/// skip them; this covers the ones that do not (device and lock proofs).
 pub fn spare_ssh_masters(procs: &Procs, proved: &mut HashMap<u32, String>) {
-    proved.retain(|p, _| !ssh_master(procs.0.get(p).and_then(|x| x.args.as_deref())));
+    let masters: HashSet<u32> = procs
+        .0
+        .iter()
+        .filter(|(_, p)| ssh_master(p.args.as_deref()))
+        .map(|(&pid, _)| pid)
+        .collect();
+    proved.retain(|&p, _| !masters.contains(&p) && !procs.under_any(p, &masters));
 }
 
-/// `pid`'s argv as `ps` shows it (a retitled process shows its title); `None` when it is gone.
-pub fn args_of(pid: u32) -> Option<String> {
+/// `pid`'s full argv as `ps` shows it (a retitled process shows its title): `Ok(None)` when the
+/// process is gone, `Err` when it is alive and `ps` could not say.
+pub fn args_of(pid: u32) -> Result<Option<String>, String> {
     let out = std::process::Command::new("ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
         .output()
-        .ok()?;
+        .map_err(|e| format!("ps: {e}"))?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    match (out.status.success() && !s.is_empty(), alive(pid)) {
+        (true, _) => Ok(Some(s)),
+        (false, false) => Ok(None),
+        (false, true) => Err(format!("ps exited {} with no argv", out.status)),
+    }
 }
 
 /// Every process still parented into a proved orphan joins the proof, inheriting its
@@ -1392,7 +1430,8 @@ fn mux_named(p: &Proc) -> bool {
 
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::AGENTS`), and a session multiplexer's server (`MUXES`). Anything under
+/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`) and an ssh ControlMaster
+/// (`ssh_master`), whose socket other sessions ride. Anything under
 /// one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
     procs
@@ -1403,6 +1442,7 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
                 || p.name == "agent-fleet"
                 || crate::kill::AGENTS.contains(&p.name.as_str())
                 || mux_named(p)
+                || ssh_master(p.args.as_deref())
         })
         .map(|(&pid, _)| pid)
         .collect()
@@ -2023,10 +2063,33 @@ mod tests {
         spare_ssh_masters(&procs, &mut proved);
         let mut left: Vec<u32> = proved.into_keys().collect();
         left.sort_unstable();
-        assert_eq!(left, [501, 502], "only the [mux] master is spared");
-        assert!(!ssh_master(Some("/usr/bin/ssh -M -S /tmp/cm/x host")));
-        assert!(!ssh_master(Some("vim notes [mux]")));
+        assert_eq!(
+            left,
+            [501],
+            "the [mux] master and its ProxyCommand are spared"
+        );
+        // A master started by hand keeps its argv: -M (alone or in a flag cluster) or a
+        // ControlMaster option other than `no`.
+        for master in [
+            "/usr/bin/ssh -M -S /tmp/cm/x host",
+            "ssh -fNM -S /tmp/cm/x host",
+            "ssh -MM host",
+            "ssh -o ControlMaster=auto host",
+            "ssh -oControlMaster=yes host",
+        ] {
+            assert!(ssh_master(Some(master)), "{master}");
+        }
+        for not in [
+            "ssh -o ControlMaster=no host",
+            "ssh -i /k/Mine host",
+            "/usr/bin/ssh -fN host",
+            "vim notes [mux]",
+            "vim -M notes",
+        ] {
+            assert!(!ssh_master(Some(not)), "{not}");
+        }
         assert!(!ssh_master(None));
+        assert!(fleet_pids(&procs).contains(&500));
     }
 
     #[test]
@@ -2444,6 +2507,14 @@ mod tests {
             // A screen daemon reports itself as SCREEN.
             (24, at(1, "SCREEN")),
             (25, at(24, "sh")),
+            // An ssh ControlMaster a `git push` in the tree backgrounded keeps the tree as cwd;
+            // it and its ProxyCommand serve other sessions: never a leftover.
+            (26, {
+                let mut p = at(1, "ssh");
+                p.args = Some("ssh: /tmp/cm/a1b2c3 [mux]".into());
+                p
+            }),
+            (27, at(26, "nc")),
         ]));
         let me: HashSet<u32> = [15].into_iter().collect();
         let (own, foreign) = occupants(&t, "/w/dv-9", &me);
@@ -2455,8 +2526,10 @@ mod tests {
                 "agent-fleet",
                 "bash",
                 "claude",
+                "nc",
                 "node",
                 "sh",
+                "ssh",
                 "tmux: server",
                 "zsh"
             ]

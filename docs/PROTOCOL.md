@@ -503,7 +503,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   agent's tree, are grouped per worktree (`worktree.procs`). A process still running in a
   *deleted* directory beside the worktrees is an orphan: nothing that could stop it knows it is
   there. An ssh ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
-  ControlPersist backgrounds it) is never an orphan: every later ssh/git call rides its socket.
+  ControlPersist backgrounds it; or an `ssh -M`) and what runs under it are never orphans:
+  every later ssh/git call rides its socket.
   Git calls run with `GIT_OPTIONAL_LOCKS=0`, so a scan never takes an agent's index lock.
 
 - **Resources.** Every 5 seconds, each lock given as `--lock <name>=<dir>`. A lock is a
@@ -806,7 +807,9 @@ refuses, killing nothing, when any pid is:
 - a terminal multiplexer (`herdr`), a pane's shell, an agent (`claude`, `devin`, `codex`, `agy`, or what
   a pane's shell runs), an `agent-fleet` daemon, or an ancestor of any of them;
 - the caller's own ancestor (its shell, its script's parent, its agent);
-- an ssh ControlMaster (`ssh: <ControlPath> [mux]`): it serves every session on its socket;
+- an ssh ControlMaster (`ssh: <ControlPath> [mux]`, or an `ssh` started with `-M` or a
+  ControlMaster option other than `no`) or what runs under one (its ProxyCommand): they serve
+  every session on its socket. An argv `kill` cannot read refuses too;
 - inside another agent's process tree, unless a `proc.hung` report names it and `kill`'s own
   look at the process agrees (below).
 
@@ -1033,7 +1036,8 @@ leftover is stopped: one reparented to init or a service manager, or under a dea
 leader, plus a descendant still inside one's own process group; a process that is
 an agent program, under the multiplexer, a session multiplexer's server (a `tmux` or `screen`
 daemon keeps the tree as its cwd but is never a leftover, and the panes it holds are never
-swept), under a live parent the fleet cannot name (an ssh shell, an editor), in another
+swept), an ssh ControlMaster or its ProxyCommand (a `git push` in the tree can leave one
+there), under a live parent the fleet cannot name (an ssh shell, an editor), in another
 agent's tree or the caller's own is never stopped, and a descendant that left the leftover's
 group — a setsid'd daemon — is a tree of its own. With no `retire` hook to judge it a tree
 still held by one of these is refused as before.
