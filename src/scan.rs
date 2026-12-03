@@ -821,70 +821,59 @@ pub fn ssh_master(args: Option<&str>) -> bool {
 }
 
 /// Processes that detach to init by design, each owned through something still live: an ssh
-/// ControlMaster (`ssh_master`: every session on its socket rides it, #300) and a Chrome crashpad
-/// handler whose `--database=` lies in the profile of a live Chrome (`crashpad_held`, #324).
-/// Neither is ever an orphan while that holds; a crashpad whose Chrome is gone is one again.
+/// ControlMaster (`ssh_master`: every session on its socket rides it, #300) and a crashpad
+/// handler while the browser it was started for lives (`crashpad_held`, #324). Neither is ever
+/// an orphan while that holds; a crashpad whose browser is gone is one again.
 pub fn detached_by_design(procs: &Procs) -> HashSet<u32> {
-    let profiles: Vec<Option<String>> = procs
-        .0
-        .values()
-        .filter_map(|p| chrome_profile(p.args.as_deref()?))
-        .collect();
     procs
         .0
         .iter()
-        .filter(|(_, p)| {
-            ssh_master(p.args.as_deref())
-                || p.args
-                    .as_deref()
-                    .and_then(crashpad_db)
-                    .is_some_and(|db| crashpad_held(&db, &profiles))
-        })
+        .filter(|(_, p)| ssh_master(p.args.as_deref()) || crashpad_held(p, procs))
         .map(|(&pid, _)| pid)
         .collect()
 }
 
-/// The value of `--flag=` in a one-line argv: up to the next ` --`, so a path with spaces
-/// (`Application Support`) survives.
-fn flag_value(args: &str, flag: &str) -> Option<String> {
-    let rest = &args[args.find(&format!(" {flag}="))? + flag.len() + 2..];
-    Some(rest.split(" --").next()?.trim_end().to_string())
+/// argv[0] of a one-line argv: up to the first ` --` (a path may hold spaces).
+fn argv0(args: &str) -> &str {
+    args.split(" --").next().unwrap_or(args).trim_end()
 }
 
-/// argv[0]'s file name, lowercased: the part before the first ` -` (a path may hold spaces).
-fn argv0_name(args: &str) -> String {
-    let argv0 = args.split(" -").next().unwrap_or(args);
-    argv0.rsplit('/').next().unwrap_or(argv0).to_lowercase()
+/// The install a crashpad handler belongs to: its `.app` bundle on macOS
+/// (`/Applications/Google Chrome.app/`), else its binary's directory (`/opt/google/chrome/`).
+fn crashpad_install(args: &str) -> Option<&str> {
+    let a = argv0(args);
+    if !a.rsplit('/').next()?.contains("crashpad_handler") {
+        return None;
+    }
+    Some(match a.find(".app/") {
+        Some(i) => &a[..i + 5],
+        None => &a[..a.rfind('/')? + 1],
+    })
 }
 
-/// A Chrome or Chromium process (helpers included): `Some(Some(dir))` for its
-/// `--user-data-dir`, `Some(None)` for the default profile; `None` for anything else.
-fn chrome_profile(args: &str) -> Option<Option<String>> {
-    let n = argv0_name(args);
-    ((n.contains("chrome") || n.contains("chromium")) && !n.contains("crashpad"))
-        .then(|| flag_value(args, "--user-data-dir"))
-}
+/// How long after its browser starts Chrome (or an Electron app) starts its crashpad handler.
+const CRASHPAD_START: i64 = 30;
 
-/// A crashpad handler's database dir.
-fn crashpad_db(args: &str) -> Option<String> {
-    argv0_name(args)
-        .contains("crashpad_handler")
-        .then(|| flag_value(args, "--database"))?
-}
-
-/// Where Chrome and Chromium keep their default profile, macOS and Linux.
-const CHROME_DEFAULT_PROFILES: &[&str] = &[
-    "/Library/Application Support/Google/Chrome/",
-    "/Library/Application Support/Chromium/",
-    "/.config/google-chrome/",
-    "/.config/chromium/",
-];
-
-/// Whether a crashpad database lies in one of the live Chrome `profiles`.
-fn crashpad_held(db: &str, profiles: &[Option<String>]) -> bool {
-    profiles.iter().any(|p| match p {
-        Some(dir) => inside(db, dir),
-        None => CHROME_DEFAULT_PROFILES.iter().any(|d| db.contains(d)),
+/// Whether `p` is a crashpad handler whose browser lives: a main process (no `--type=`) of the
+/// same install that started at most `CRASHPAD_START` s before it. The crashpad database is no
+/// tie (Chrome keeps the default one whatever `--user-data-dir` says), and another Chrome of
+/// the same install, started later, does not hold a dead one's handler.
+fn crashpad_held(p: &Proc, procs: &Procs) -> bool {
+    let (Some(args), Some(at)) = (p.args.as_deref(), p.started) else {
+        return false;
+    };
+    let Some(install) = crashpad_install(args) else {
+        return false;
+    };
+    procs.0.values().any(|b| {
+        b.args.as_deref().is_some_and(|ba| {
+            argv0(ba).starts_with(install)
+                && crashpad_install(ba).is_none()
+                && !ba.contains(" --type=")
+        }) && b.started.is_some_and(|bs| {
+            let d = (at - bs).num_seconds();
+            (0..=CRASHPAD_START).contains(&d)
+        })
     })
 }
 
@@ -2334,39 +2323,42 @@ mod tests {
     }
 
     #[test]
-    fn a_crashpad_handler_is_held_by_the_live_chrome_whose_profile_holds_its_database() {
-        let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
-                 \x20 600      1    600   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /opt/chrome/chrome_crashpad_handler --monitor-self --database=/h/.cache/dv-1-shots/profile/Crashpad --url=x\n\
-                 \x20 601      1    601   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /opt/chrome/chrome_crashpad_handler --database=/h/gone/Crashpad\n\
-                 \x20 602      1    602   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /Applications/Google Chrome.app/Contents/Frameworks/x/chrome_crashpad_handler --database=/Users/u/Library/Application Support/Google/Chrome/Crashpad --url=y\n\
-                 \x20 700     50    700   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /opt/chrome/chrome --headless --user-data-dir=/h/.cache/dv-1-shots/profile --no-first-run\n";
-        let procs = Procs(parse_ps(s));
-        let proved =
-            || -> HashMap<u32, String> { [600, 601, 602].map(|p| (p, "dead".to_string())).into() };
-        let left = |mut p: HashMap<u32, String>, procs: &Procs| {
+    fn a_crashpad_handler_is_held_while_the_browser_it_was_started_for_lives() {
+        let app = "/Applications/Google Chrome.app/Contents";
+        let pad = format!(
+            "{app}/Frameworks/G.framework/Helpers/chrome_crashpad_handler --monitor-self --database=/Users/u/Library/Application Support/Google/Chrome/Crashpad"
+        );
+        let s = format!(
+            "    1      0      1  12345   0:05.50 Sat Nov 15 10:00:01 2025 S /sbin/launchd\n\
+             \x20 600      1    600   2048   0:01.00 Sat Nov 15 18:00:02 2025 S {pad}\n\
+             \x20 601      1    601   2048   0:01.00 Sat Nov 15 12:00:02 2025 S {pad}\n\
+             \x20 602      1    602   2048   0:01.00 Sat Nov 15 18:00:03 2025 S /opt/google/chrome/chrome_crashpad_handler --database=/h/.config/google-chrome/Crash Reports\n\
+             \x20 700     50    700   2048   0:01.00 Sat Nov 15 18:00:01 2025 S {app}/MacOS/Google Chrome --user-data-dir=/h/.cache/dv-1-shots/profile --headless\n\
+             \x20 701    700    700   2048   0:01.00 Sat Nov 15 18:00:02 2025 S {app}/Frameworks/G.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer) --type=renderer\n\
+             \x20 800     50    800   2048   0:01.00 Sat Nov 15 18:00:01 2025 S node /x/chrome-devtools-mcp/build/index.js\n"
+        );
+        let left = |procs: &Procs| {
+            let mut p: HashMap<u32, String> =
+                [600, 601, 602].map(|p| (p, "dead".to_string())).into();
             spare_detached(procs, &mut p);
             let mut v: Vec<u32> = p.into_keys().collect();
             v.sort_unstable();
             v
         };
+        let procs = Procs(parse_ps(&s));
         assert_eq!(
-            left(proved(), &procs),
+            left(&procs),
             [601, 602],
-            "held by the headless Chrome; no Chrome on the default profile"
+            "600 is the live Chrome's; 601 outlived an earlier Chrome; no Linux Chrome runs"
         );
-        // Chrome on its default profile (no --user-data-dir) holds the default database.
-        let with_default = format!(
-            "{s}\x20 701     50    701   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n"
-        );
-        assert_eq!(left(proved(), &Procs(parse_ps(&with_default))), [601]);
-        // Its Chrome gone, the handler is an ordinary orphan again.
+        assert!(fleet_pids(&procs).contains(&600) && !fleet_pids(&procs).contains(&601));
+        // Its Chrome gone, the handler is an ordinary orphan again (helpers do not hold it).
         let gone: String = s
             .lines()
             .filter(|l| !l.contains(" 700 "))
             .map(|l| format!("{l}\n"))
             .collect();
-        assert_eq!(left(proved(), &Procs(parse_ps(&gone))), [600, 601, 602]);
-        assert!(fleet_pids(&procs).contains(&600) && !fleet_pids(&procs).contains(&601));
+        assert_eq!(left(&Procs(parse_ps(&gone))), [600, 601, 602]);
     }
 
     #[test]
