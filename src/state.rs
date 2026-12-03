@@ -1741,10 +1741,9 @@ impl State {
             }
             // A keep speaks only for its own host: the writer must be an agent of that host
             // naming an owner of that host.
-            Known::ProcessKept(d)
-                if e.actor.kind != crate::event::ActorKind::Agent
-                    || agent_host(&e.actor.id) != Some(d.host.as_str())
-                    || agent_host(&d.agent) != Some(d.host.as_str()) => {}
+            // Any agent of the instance may keep, wherever its pane is (#328): a job it started
+            // on another host over ssh. Who may post as whom is the hub's token scopes' rule.
+            Known::ProcessKept(_) if e.actor.kind != crate::event::ActorKind::Agent => {}
             Known::ProcessKept(d) => {
                 self.kept.insert(
                     format!("{}:{}", d.host, d.pid),
@@ -2420,11 +2419,12 @@ mod tests {
             (&"agent:h/s/a".to_string(), &"agent:h/s/a".to_string())
         );
         assert_eq!(s.kept["h:43"].by, "agent:h/s/lead");
-        // a writer on another host folds nothing, nor does a keep naming a foreign owner
-        s.apply(&keep(44, "agent:h/s/a", "agent:x/s/a", None));
-        s.apply(&keep(45, "agent:x/s/a", "agent:h/s/a", None));
-        assert!(!s.kept.contains_key("h:44"));
-        assert!(!s.kept.contains_key("h:45"));
+        // an agent of the same instance whose pane is on another host keeps a pid here: a job
+        // it started over ssh (#328); the hub's token scopes decide who may post as whom
+        s.apply(&keep(44, "agent:x/s/a", "agent:x/s/a", None));
+        s.apply(&keep(45, "agent:x/s/b", "agent:x/s/root", None));
+        assert_eq!(s.kept["h:44"].agent, "agent:x/s/a");
+        assert_eq!(s.kept["h:45"].by, "agent:x/s/root");
         // a host actor is no keep writer either
         s.apply(
             &ev(
@@ -2483,7 +2483,14 @@ mod tests {
             .re(re)
             .into_event(),
         );
-        assert!(s.kept.is_empty(), "retire ended 42 and 43");
+        let mut left: Vec<&String> = s.kept.keys().collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["h:44", "h:45"],
+            "retire ended 42 and 43, not others' keeps"
+        );
+        s.kept.clear();
         // a refused or failed retire ends nothing
         s.apply(&keep(48, "agent:h/s/b", "agent:h/s/b", None));
         let req = ev(

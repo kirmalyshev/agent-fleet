@@ -422,6 +422,27 @@ pub fn tree_owner(
         .map(|(_, id)| id.clone())
 }
 
+/// A keep's writer and owner must be agents the hub knows (`known`: up in this instance),
+/// on any host: an agent whose pane is on another host keeps the job it started here over ssh
+/// (#328). Who may keep what is `keep_owner`'s to decide.
+pub fn keep_parties(
+    me: &str,
+    owner: &str,
+    known: &dyn Fn(&str) -> bool,
+) -> std::result::Result<(), String> {
+    if !known(me) {
+        return Err(format!(
+            "{me} is no agent the hub knows up; who is keeping?"
+        ));
+    }
+    if !known(owner) {
+        return Err(format!(
+            "the keep's owner {owner} is no agent the hub knows up"
+        ));
+    }
+    Ok(())
+}
+
 /// Why a kill of a pid that no longer exists is refused: nothing was there to kill.
 pub const GONE: &str = "no such process";
 
@@ -1569,6 +1590,23 @@ mod tests {
             held_trees("agent:h/s/dv-9", &trees, &recorded, None, &[])
                 .contains(&"/wt/r/handed".to_string())
         );
+    }
+
+    #[test]
+    fn a_keep_takes_any_known_agent_of_the_instance_wherever_its_pane_is() {
+        let known = |id: &str| ["agent:mac/s/dv-1", "agent:mac/s/root"].contains(&id);
+        assert_eq!(
+            keep_parties("agent:mac/s/dv-1", "agent:mac/s/dv-1", &known),
+            Ok(())
+        );
+        assert_eq!(
+            keep_parties("agent:mac/s/root", "agent:mac/s/dv-1", &known),
+            Ok(())
+        );
+        let who = keep_parties("agent:mac/s/ghost", "agent:mac/s/dv-1", &known).unwrap_err();
+        assert!(who.contains("agent:mac/s/ghost"), "{who}");
+        let whose = keep_parties("agent:mac/s/root", "agent:mac/s/ghost", &known).unwrap_err();
+        assert!(whose.contains("owner agent:mac/s/ghost"), "{whose}");
     }
 
     #[test]

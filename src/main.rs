@@ -2093,17 +2093,8 @@ async fn main() -> Result<()> {
                 .map(|(a, t)| (a, t.map(|t| scan::real(&t))))
                 .collect();
             let me = ctx.me().await?;
-            if me
-                .id
-                .strip_prefix("agent:")
-                .and_then(|r| r.split('/').next())
-                != Some(host.as_str())
-            {
-                bail!(
-                    "a keep speaks only for this host: {} is not an agent of {host}",
-                    me.id
-                );
-            }
+            let known = |id: &str| state.agents.contains_key(id);
+            kill::keep_parties(&me.id, &me.id, &known).map_err(|e| anyhow::anyhow!("{e}"))?;
             let tree_owner = kill::tree_owner(&assigned, &trees, &cwd);
             // --for resolves like tell's agent names, and only where it applies: a short name
             // names an up agent, a full id needs no lookup, an unknown name is refused.
@@ -2120,13 +2111,7 @@ async fn main() -> Result<()> {
                 |o| state.chain(o).contains(&me.id.as_str()),
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-            if owner
-                .strip_prefix("agent:")
-                .and_then(|r| r.split('/').next())
-                != Some(host.as_str())
-            {
-                bail!("the keep's owner {owner} is not an agent of {host}");
-            }
+            kill::keep_parties(&me.id, &owner, &known).map_err(|e| anyhow::anyhow!("{e}"))?;
             ctx.write(Envelope::new(
                 me,
                 &ctx.cli.project,

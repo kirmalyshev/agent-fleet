@@ -108,7 +108,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.done` | repo, pr, sha, commit? — a PR `merge` merged; a record, the state keeps nothing | | agent, host |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since? — no `why` clears the report | | host |
-| | `proc.kept` | host, pid, agent, why, until?, started — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional; for a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Folded only from an agent actor of that host naming an agent of that host, a re-keep replaces, and an `until` already past folds nothing | | agent |
+| | `proc.kept` | host, pid, agent, why, until?, started — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional; for a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Folded from any agent actor of the instance, wherever its pane is (a job it started on another host over ssh, #328); which agent may post as whom is the hub's token scopes' rule. A re-keep replaces, and an `until` already past folds nothing | | agent |
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record | | host |
@@ -1005,7 +1005,10 @@ A process a `proc.kept` still covers — the pid's start time still the one it d
 `until` not passed — carries no proof at all: the scan reports nothing for it, a stale
 record clears, and no hot group can stop through it. `agent-fleet keep <pid> --why
 <reason> [--until <time>]` writes one, only for the agent whose assigned worktree the
-process runs in, or its lead; the keep ends when `until` passes, when the pid is reused,
+process runs in, or its lead (for a process no worktree owns: the caller itself, or with
+`--for <agent>` a domain-lead or the root-coordinator). The keeper and the owner must be
+agents the hub knows up, on any host: an agent whose pane is on another host keeps, on this
+one, the job it started here over ssh. An id the hub does not know is refused. The keep ends when `until` passes, when the pid is reused,
 or when the owning agent retires, and `ps`, `doctor` (a `kept` finding) and `agent-fleet
 proc` show it while it holds.
 
