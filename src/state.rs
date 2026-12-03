@@ -715,6 +715,9 @@ pub const UNREAD_ESCALATE: chrono::Duration = chrono::Duration::minutes(10);
 /// Status reports: nothing for the recipient to act on now, nor for their sender if unread.
 const STATUS_KINDS: [&str; 5] = ["MERGED", "DONE", "RETIRE", "OPEN", "FIX"];
 
+/// Informational tells: nothing for the recipient to act on, nor for their sender if unread.
+const INFORMATIONAL_KINDS: [&str; 3] = ["ACK", "INFO", "FYI"];
+
 /// A tell whose recipient is not up this long after it was sent goes to the coordinator.
 pub const GONE_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 
@@ -797,7 +800,8 @@ impl State {
 
     /// Tells to a `working` agent on `host` still unread (delivered or not) `UNREAD_ESCALATE` after
     /// the send, as `(id, letter)`: one `UNREAD` tell back to each sender that is up, once per tell
-    /// (`escalated`). The tell stays queued. Status reports and the fleet's own letters never go back.
+    /// (`escalated`). The tell stays queued. Status reports, informational tells and the fleet's
+    /// own letters never go back.
     pub fn escalations(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.msgs
             .iter()
@@ -806,6 +810,7 @@ impl State {
                 !self.escalated.contains(*id)
                     && ![DEADLETTER, UNREAD].contains(&m.kind.as_str())
                     && !STATUS_KINDS.contains(&m.kind.as_str())
+                    && !INFORMATIONAL_KINDS.contains(&m.kind.as_str())
                     && now - m.since >= UNREAD_ESCALATE
                     && !m.expired(now)
                     && self.agents.contains_key(&m.from)
@@ -3339,6 +3344,63 @@ mod tests {
     }
 
     #[test]
+    fn informational_tells_never_go_back_unread_while_a_task_does() {
+        let now = Utc::now();
+        let (worker, lead) = ("agent:h/s/worker", "agent:h/s/lead");
+        let up = |agent: &str, state: AgentState| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state,
+                }),
+            )
+            .into_event();
+            e.ts = now - chrono::Duration::minutes(30);
+            e
+        };
+        let tell = |kind: &str| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::MsgSent(MsgSent {
+                    to: worker.into(),
+                    kind: kind.into(),
+                    reference: "x#1".into(),
+                    text: "nothing to do".into(),
+                    closes: Vec::new(),
+                }),
+            )
+            .into_event();
+            e.ts = now - chrono::Duration::minutes(11);
+            e
+        };
+        for kind in ["ACK", "INFO", "FYI"] {
+            let events = [
+                up(worker, AgentState::Working),
+                up(lead, AgentState::Idle),
+                tell(kind),
+            ];
+            let s = State::fold(&events);
+            assert!(s.escalations("h", now).is_empty(), "{kind}");
+        }
+
+        let events = [
+            up(worker, AgentState::Working),
+            up(lead, AgentState::Idle),
+            tell("TASK"),
+        ];
+        let s = State::fold(&events);
+        assert_eq!(s.escalations("h", now).len(), 1, "TASK");
+    }
+
+    #[test]
     fn a_tell_a_working_agent_leaves_unread_goes_back_to_its_sender_once_and_stays_queued() {
         let now = Utc::now();
         let mut s = State::default();
@@ -3376,7 +3438,7 @@ mod tests {
         s.unread.insert(
             "rung".into(),
             Unread {
-                msg: msg("agent:h/s/lead", "FYI", 20),
+                msg: msg("agent:h/s/lead", "TASK", 20),
                 delivered: now - chrono::Duration::minutes(15),
                 rings: 2,
             },
