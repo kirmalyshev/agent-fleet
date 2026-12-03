@@ -1071,6 +1071,18 @@ impl State {
 
     /// The live keep covering `pid` on `host`, only while `started` still matches the
     /// process it named (pid reuse ends it; `None` fails closed) and `until` has not passed.
+    /// Whether `actor`, an agent of another host than the pid's, may keep it for `owner`.
+    fn may_keep_from_afar(&self, actor: &str, owner: &str) -> bool {
+        use crate::event::Level;
+        self.agents.contains_key(owner)
+            && (actor == owner
+                || self.chain(owner).contains(&actor)
+                || matches!(
+                    self.roles.get(actor).map(|r| r.level),
+                    Some(Level::DomainLead | Level::RootCoordinator)
+                ))
+    }
+
     pub fn keep_of(
         &self,
         host: &str,
@@ -1739,12 +1751,15 @@ impl State {
                     }
                 }
             }
-            // A keep speaks only for its own host: the writer must be an agent of that host
-            // naming an owner of that host.
+            // A keep is written by an agent. One of the pid's own host folds as before. One from
+            // another host (a job its agent started there over ssh, #328) folds only with the
+            // standing `keep_owner` asks, checked here because a host's token must not silence
+            // another host's processes: the owner is up, and the writer is the owner, in the
+            // owner's lead chain, or a domain-lead or the root-coordinator.
             Known::ProcessKept(d)
                 if e.actor.kind != crate::event::ActorKind::Agent
-                    || agent_host(&e.actor.id) != Some(d.host.as_str())
-                    || agent_host(&d.agent) != Some(d.host.as_str()) => {}
+                    || (agent_host(&e.actor.id) != Some(d.host.as_str())
+                        && !self.may_keep_from_afar(&e.actor.id, &d.agent)) => {}
             Known::ProcessKept(d) => {
                 self.kept.insert(
                     format!("{}:{}", d.host, d.pid),
@@ -2420,11 +2435,58 @@ mod tests {
             (&"agent:h/s/a".to_string(), &"agent:h/s/a".to_string())
         );
         assert_eq!(s.kept["h:43"].by, "agent:h/s/lead");
-        // a writer on another host folds nothing, nor does a keep naming a foreign owner
-        s.apply(&keep(44, "agent:h/s/a", "agent:x/s/a", None));
-        s.apply(&keep(45, "agent:x/s/a", "agent:h/s/a", None));
-        assert!(!s.kept.contains_key("h:44"));
-        assert!(!s.kept.contains_key("h:45"));
+        // an agent of the same instance whose pane is on another host keeps a pid here: a job
+        // it started over ssh (#328), for itself, or as the root coordinator for another agent
+        let up = |s: &mut State, id: &str| {
+            s.agents.insert(
+                id.into(),
+                Agent {
+                    host: "x".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Idle,
+                    since: t0,
+                    worked: None,
+                    finished: None,
+                    usage: None,
+                },
+            );
+        };
+        for id in [
+            "agent:x/s/a",
+            "agent:x/s/b",
+            "agent:x/s/root",
+            "agent:x/s/peer",
+        ] {
+            up(&mut s, id);
+        }
+        s.roles.insert(
+            "agent:x/s/root".into(),
+            Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "agent:x/s/root".into(),
+                since: t0,
+            },
+        );
+        s.apply(&keep(44, "agent:x/s/a", "agent:x/s/a", None));
+        s.apply(&keep(45, "agent:x/s/b", "agent:x/s/root", None));
+        assert_eq!(s.kept["h:44"].agent, "agent:x/s/a");
+        assert_eq!(s.kept["h:45"].by, "agent:x/s/root");
+        // but a foreign actor with no standing over the owner, or for an owner not up, folds
+        // nothing: a host's token must not silence another host's processes
+        s.apply(&keep(49, "agent:x/s/b", "agent:x/s/peer", None));
+        s.apply(&keep(50, "agent:x/s/ghost", "agent:x/s/ghost", None));
+        assert!(!s.kept.contains_key("h:49") && !s.kept.contains_key("h:50"));
+        for id in [
+            "agent:x/s/a",
+            "agent:x/s/b",
+            "agent:x/s/root",
+            "agent:x/s/peer",
+        ] {
+            s.agents.remove(id);
+        }
         // a host actor is no keep writer either
         s.apply(
             &ev(
@@ -2483,7 +2545,14 @@ mod tests {
             .re(re)
             .into_event(),
         );
-        assert!(s.kept.is_empty(), "retire ended 42 and 43");
+        let mut left: Vec<&String> = s.kept.keys().collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["h:44", "h:45"],
+            "retire ended 42 and 43, not others' keeps"
+        );
+        s.kept.clear();
         // a refused or failed retire ends nothing
         s.apply(&keep(48, "agent:h/s/b", "agent:h/s/b", None));
         let req = ev(
