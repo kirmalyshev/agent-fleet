@@ -1069,14 +1069,12 @@ in the same report do not gate a Gemini agy spawn. Every agy spawn is launched w
 the host can watch only the log it assigns. The host reads that file for the program's own
 `Individual quota reached` line.
 
-Every codex spawn is launched with `-c projects={"<worktree>"={trust_level="trusted"}}`: codex asks
-"Trust this folder?" in each directory its config does not list, and a fresh worktree never is, so
-the brief would land on the dialog. The override holds for that run only and replaces codex's
-`projects` table for it, so the path is keyed both as given and with symlinks resolved (codex looks
-up its real cwd); `~/.codex/config.toml` is not written. herdr reports codex's fresh home screen as
-`done`, never `idle`, so a codex spawn sends its brief once the screen shows codex's input box (`Ask
-Codex to do anything`, 120 s at most) and every other kind once herdr says `idle`. When an agent
-never goes idle or never takes the brief, the failed `spawn.result` ends with the last non-blank
+Every codex spawn is launched with `-c projects={"<worktree>"={trust_level="trusted"}}`: codex
+asks "Trust this folder?" in each directory its config does not list, and a fresh worktree never
+is, so the brief would land on the dialog. The override holds for that run only and replaces
+codex's `projects` table for it, so the path is keyed both as given and with symlinks resolved
+(codex looks up its real cwd); `~/.codex/config.toml` is not written. When an agent never goes
+idle or done, or never takes the brief, the failed `spawn.result` ends with the last non-blank
 lines of the pane's visible screen.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
@@ -1184,9 +1182,10 @@ when a respawn under the same name already uses the dir. Best effort — a pane 
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. A final
 checked ctrl-c immediately precedes `agent.start`, which retries `agent_pane_busy` for 10 tries
 2 s apart. The brief goes out the way that
-works: `agent.wait` for `idle` (2 min),
-`agent.prompt` waiting for working|blocked|done (30 s), one Enter and another wait (15 s) on a
-stall, then one re-send — never twice to an agent that started working. On success the host
+works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as
+`done`, never `idle`), `agent.prompt` waiting for working|blocked|done (30 s), one Enter and a wait
+for working|blocked (15 s; `done` is where the agent rested before the brief) on a stall, then one
+re-send — never twice to an agent that started working. On success the host
 writes `agent.role` (level, lead from the request) and `task.assigned` for
 `task:<repo name>/<issue>` (a 409 is not a failure), answers `spawn.result`, and closes a
 `replaces` agent's pane and workspace — never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
