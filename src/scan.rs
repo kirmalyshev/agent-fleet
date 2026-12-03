@@ -1629,6 +1629,41 @@ fn strays_in(
     out
 }
 
+/// Whether directory name `dir` is agent `name`'s: the name itself, or the name followed by
+/// `-` or `.` (`dv-1`, `dv-1-check`, `dv-1.old`; never `dv-10` or `dv-1x`). The same rule as
+/// agent-named cache directories.
+pub fn named_for(dir: &str, name: &str) -> bool {
+    dir == name
+        || dir
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+}
+
+/// The one name among `names` that directory `dir` is named for. Two claimants (`dv-1` and
+/// `dv-1-shots` both claim `dv-1-shots-x`) make it nobody's: never guess whose it is.
+pub fn owner_name<'a>(dir: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut m = names.into_iter().filter(|n| named_for(dir, n));
+    let one = m.next()?;
+    m.next().is_none().then_some(one)
+}
+
+/// The linked worktrees under `root` whose directory is named for exactly one of `names` (the
+/// live agents on this host): a scratch tree an agent made itself, as `<name>-check`, is held
+/// by that agent, never kill ground, until the agent is gone (#317).
+pub fn named_worktrees(all: &[(String, bool)], root: &str, names: &[&str]) -> Vec<String> {
+    all.iter()
+        .filter(|(path, linked)| *linked && inside(path, root) && path != root)
+        .filter(|(path, _)| {
+            Path::new(path)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|dir| owner_name(dir, names.iter().copied()))
+                .is_some()
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 /// Strays in `trees` — the linked worktrees no live agent holds and no spawn claims — proved
 /// killable as `UNHELD_WHY`.
 pub fn unheld_strays(
@@ -1706,6 +1741,35 @@ pub fn bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scratch_worktree_is_named_for_one_live_agent_or_nobody() {
+        assert!(named_for("dv-1", "dv-1"));
+        assert!(named_for("dv-1-check", "dv-1"));
+        assert!(named_for("dv-1.old", "dv-1"));
+        assert!(!named_for("dv-10", "dv-1"));
+        assert!(!named_for("dv-1x", "dv-1"));
+        assert_eq!(
+            owner_name("dv-3976-check", ["dv-3976", "dv-39"]),
+            Some("dv-3976")
+        );
+        // Both `dv-1` and `dv-1-shots` claim it: nobody's.
+        assert_eq!(owner_name("dv-1-shots-x", ["dv-1", "dv-1-shots"]), None);
+        let all = vec![
+            ("/w/repo/dv-3976-check".to_string(), true),
+            ("/w/repo/dv-3976".to_string(), true),
+            ("/w/repo/dv-39761".to_string(), true),
+            ("/w/repo/dv-1-shots-x".to_string(), true),
+            ("/w/repo/s-9-check".to_string(), true),
+            ("/elsewhere/dv-3976-x".to_string(), true),
+            ("/w/repo/dv-3976.main".to_string(), false),
+        ];
+        assert_eq!(
+            named_worktrees(&all, "/w", &["dv-3976", "dv-1", "dv-1-shots"]),
+            ["/w/repo/dv-3976-check", "/w/repo/dv-3976"],
+            "a gone agent's (s-9), an ambiguous, an outside and a main checkout are not held"
+        );
+    }
 
     fn procs(list: &[(u32, u32, u32, &str)]) -> Procs {
         Procs(

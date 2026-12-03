@@ -659,7 +659,8 @@ struct Ground<'a> {
     owners: &'a HashMap<String, Vec<String>>,
     /// Worktrees a spawn still claims — the handoff gap: an unanswered spawn's request
     /// worktree, a marked tree whose agent has an unanswered spawn, and an answered spawn's
-    /// tree while its agent is not up yet. A failed spawn claims nothing.
+    /// tree while its agent is not up yet, and a tree named for a live agent here
+    /// (`scan::named_worktrees`). A failed spawn claims nothing.
     claimed: &'a HashSet<String>,
     /// Agents that are up.
     up: &'a HashSet<String>,
@@ -710,6 +711,23 @@ fn unheld_worktrees(g: &Ground, herdr_root: Option<&str>) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// The trees under `root` a live agent here made for itself, named for it (`scan::named_worktrees`).
+/// A tree the fleet made (a spawn record in `owners`, or its marker) has its owner on record:
+/// a name match never overrules that, so a retired `dv-12-review` stays a grave while `dv-12`
+/// lives.
+fn named_claims(
+    all: &[(String, bool)],
+    root: &str,
+    names: &[&str],
+    owners: &HashMap<String, Vec<String>>,
+    marked: &dyn Fn(&str, Option<&str>) -> bool,
+) -> Vec<String> {
+    crate::scan::named_worktrees(all, root, names)
+        .into_iter()
+        .filter(|p| !owners.contains_key(p) && !marked(p, None))
+        .collect()
 }
 
 /// The worktrees dead to the fleet, split from the live ones: `retired` — linked (`all`'s
@@ -1945,6 +1963,22 @@ impl Host {
         let herdr_root = herdr
             .as_ref()
             .map(|root| crate::scan::real(&root.to_string_lossy()));
+        // A scratch tree a live agent here made itself (`<name>-check`) is its own (#317).
+        if let Some(root) = &herdr_root {
+            let names: Vec<&str> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| a.host == self.cfg.host)
+                .map(|(id, _)| short(id))
+                .collect();
+            claimed.extend(named_claims(
+                &all,
+                root,
+                &names,
+                &owners,
+                &scan::fleet_marked,
+            ));
+        }
         let (retired, gone, live, unheld) = {
             let ground = Ground {
                 all: &all,
@@ -2547,6 +2581,8 @@ impl Host {
                     }
                     continue;
                 }
+                let devin =
+                    view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
                 let text = doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
                 // A queued ring is already `working`: there is no new turn to wait for.
                 let params = if queue {
@@ -2575,7 +2611,13 @@ impl Host {
                             QUEUE_CHECK.as_secs()
                         );
                     }
-                    Ok(_) if queue || self.saw_working(&pane, before).await => {
+                    // herdr may keep a Devin pane `working` throughout (#310): its doorbell in
+                    // the transcript is the delivery, never a second typing.
+                    Ok(_)
+                        if queue
+                            || self.saw_working(&pane, before).await
+                            || (devin && self.queued_visible(&pane, id).await == Some(true)) =>
+                    {
                         if queue {
                             // Typed: if `msg.delivered` fails to write, never type it again.
                             typed.insert(id.clone());
@@ -2782,6 +2824,93 @@ fn has_id(screen: &str, id: &str) -> bool {
 }
 
 impl Host {
+    /// herdr's status for a Devin pane does not follow its screen after a rate-limit notice: it
+    /// stays `working` (or turns `done`) while the pane waits at its input box (#310). Each pass
+    /// reads every Devin pane here and records what the screen shows: `blocked` while the notice
+    /// stands before its reset (with an `agent.signal` `rate_limit` naming the reset, once per
+    /// episode), `idle` at the box, `working` with a spinner. A pane with a dialog open is left
+    /// to herdr.
+    pub(crate) async fn devin_screens(&self, s: &State) {
+        let now = chrono::Utc::now();
+        let panes: Vec<(String, String, u64, AgentState)> = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, l)| {
+                s.agents.get(&l.agent).and_then(|a| a.kind.as_deref()) == Some("devin")
+            })
+            .map(|(p, l)| (p.clone(), l.agent.clone(), l.epoch, l.state))
+            .collect();
+        for (pane, agent, epoch, was) in panes {
+            let worked = s.agents.get(&agent).and_then(|a| a.worked);
+            // This episode's reset, fixed when first seen: a countdown re-read each pass would
+            // move with the clock and never lift.
+            let recorded = s
+                .signals
+                .get(&agent)
+                .filter(|g| g.signal == "rate_limit" && worked.is_none_or(|w| g.since >= w))
+                .map(|g| {
+                    g.since
+                        + g.detail
+                            .as_deref()
+                            .and_then(crate::stuck::retry_in)
+                            .unwrap_or(chrono::Duration::minutes(5))
+                });
+            let read = crate::stuck::screen_of(self, &pane)
+                .await
+                .filter(|t| !crate::stuck::dialog_open(t));
+            let Some((mut state, until, fixed)) = read
+                .as_deref()
+                .and_then(|t| crate::stuck::devin_screen(t, now))
+            else {
+                // Unreadable or unclassified: a block this loop set ends at its own reset.
+                if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
+                    eprintln!("agent-fleet host: {agent}: rate limit over, screen unread; idle");
+                    self.observe(&pane, epoch, AgentState::Idle).await;
+                }
+                continue;
+            };
+            if state == AgentState::Blocked
+                && let Some(until) = until
+            {
+                // The same limit as recorded keeps the recorded reset; only a clock time past it
+                // proves a new one.
+                let new =
+                    recorded.is_none_or(|r| fixed && until > r + chrono::Duration::minutes(1));
+                if new {
+                    let mins = ((until - now).num_seconds() + 59) / 60;
+                    let detail = format!(
+                        "rate limit resets in {mins} minutes (at {} UTC)",
+                        until.format("%H:%M")
+                    );
+                    let signal = AgentSignal {
+                        agent: agent.clone(),
+                        program: "devin".into(),
+                        signal: "rate_limit".into(),
+                        detail: Some(detail),
+                    };
+                    // Blocked without its signal would read as a permission prompt: next pass.
+                    if !self
+                        .publish(self.presence(Known::AgentSignal(signal)))
+                        .await
+                    {
+                        eprintln!(
+                            "agent-fleet host: {agent}: rate_limit signal not written; will retry"
+                        );
+                        continue;
+                    }
+                } else if recorded.is_some_and(|r| now >= r) {
+                    state = AgentState::Idle;
+                }
+            }
+            if state != was {
+                eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
+                self.observe(&pane, epoch, state).await;
+            }
+        }
+    }
+
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -3737,6 +3866,119 @@ mod tests {
         );
     }
 
+    /// A Devin screen with `above` over its input box holding `input`.
+    fn devin_screen(above: &str, input: &str) -> String {
+        let r = "─".repeat(60);
+        format!(
+            "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 1k / 262k tokens (1%)\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_devin_herdr_calls_working_is_blocked_at_a_rate_limit_then_rung_at_its_prompt() {
+        // #310: herdr keeps a Devin pane `working` after a rate-limit notice. The screen decides.
+        let dir = tempfile::tempdir().unwrap();
+        let reset = (chrono::Utc::now() + chrono::Duration::minutes(10)).format("%H:%M");
+        let limited = devin_screen(
+            &format!(
+                " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes (at {reset} UTC). Send a message to retry\n"
+            ),
+            "Ask Devin to build features",
+        );
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&limited, false)).await;
+        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
+        host.devin_screens(&host.view().unwrap().state).await;
+        assert_eq!(state(&host), AgentState::Blocked);
+        let v = host.view().unwrap();
+        let sig = &v.state.signals["agent:h/s/a"];
+        assert_eq!(sig.signal, "rate_limit");
+        assert!(
+            sig.detail
+                .as_deref()
+                .unwrap()
+                .contains(&format!("at {reset} UTC")),
+            "{sig:?}"
+        );
+        // Once per episode: the next pass adds no second signal.
+        host.devin_screens(&host.view().unwrap().state).await;
+        let n = |h: &Arc<Host>| types(h).iter().filter(|t| *t == "agent.signal").count();
+        assert_eq!(n(&host), 1);
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "not typed while limited"
+        );
+        // The limit lifted: the pane waits at its prompt, herdr still says working.
+        *fake.screen.lock().unwrap() = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
+        host.devin_screens(&host.view().unwrap().state).await;
+        assert_eq!(state(&host), AgentState::Idle);
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "rung at its prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_devin_countdown_without_a_clock_time_lifts_at_the_recorded_reset() {
+        // A countdown re-read each pass moves with the clock: the episode's signal fixes it.
+        let dir = tempfile::tempdir().unwrap();
+        let screen = devin_screen(
+            " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes. Send a message to retry\n",
+            "Ask Devin to build features",
+        );
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&screen, false)).await;
+        let mut s = host.view().unwrap().state.clone();
+        let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
+        s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
+        s.signals.insert(
+            "agent:h/s/a".into(),
+            crate::state::Signal {
+                signal: "rate_limit".into(),
+                detail: Some("rate limit resets in 10 minutes".into()),
+                program: "devin".into(),
+                since: ago(11),
+            },
+        );
+        host.devin_screens(&s).await;
+        let v = host.view().unwrap();
+        assert_eq!(v.state.agents["agent:h/s/a"].state, AgentState::Idle);
+        assert_eq!(
+            types(&host).iter().filter(|t| *t == "agent.signal").count(),
+            0 // the recorded one stands
+        );
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "rung at its prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_doorbell_in_a_devin_transcript_is_delivered_once_with_no_working_seen() {
+        // herdr stays `working`, so no state change ever proves the ring: the screen does.
+        let dir = tempfile::tempdir().unwrap();
+        let idle = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&idle, true)).await;
+        host.devin_screens(&host.view().unwrap().state).await;
+        host.wake.notify_one();
+        let delivered = || types(&host).contains(&"msg.delivered".to_string());
+        let mut ok = false;
+        for _ in 0..300 {
+            if delivered() {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ok, "delivered off the transcript");
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
+    }
+
     #[tokio::test]
     async fn a_busy_agent_is_not_rung() {
         let dir = tempfile::tempdir().unwrap();
@@ -4461,6 +4703,71 @@ mod tests {
             unheld_worktrees(&ground, None).is_empty(),
             "without herdr's root there is no unheld ground"
         );
+    }
+
+    #[test]
+    fn a_scratch_worktree_named_for_a_live_agent_is_held_until_it_is_gone() {
+        // #317: `<agent>-check`, made by the agent itself, not by spawn.
+        let now = Utc::now();
+        let stray = scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 10,
+            name: "cargo".into(),
+            cwd: Some("/herdr/repo/dv-3976-check/gen".into()),
+            deleted: false,
+            args: None,
+            started: Some(now - chrono::Duration::hours(1)),
+            pgid: Some(41),
+            zombie: false,
+        };
+        let procs = scan::Procs(HashMap::from([(41, stray.clone())]));
+        let before = scan::Procs(HashMap::from([(41, stray)]));
+        let all = vec![("/herdr/repo/dv-3976-check".to_string(), true)];
+        let proved = |names: &[&str]| {
+            let (owners, up, assigned, recorded) =
+                (HashMap::new(), HashSet::new(), Vec::new(), Vec::new());
+            let no_marker = |_: &str, _: Option<&str>| false;
+            let claimed: HashSet<String> = named_claims(&all, "/herdr", names, &owners, &no_marker)
+                .into_iter()
+                .collect();
+            let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+            let unanswered = HashSet::new();
+            let marked = |_: &str, _: Option<&str>| false;
+            let ground = Ground {
+                all: &all,
+                assigned: &assigned,
+                owners: &owners,
+                claimed: &claimed,
+                up: &up,
+                recorded: &recorded,
+                on_disk: &on_disk,
+                unanswered: &unanswered,
+                marked: &marked,
+            };
+            let unheld = unheld_worktrees(&ground, Some("/herdr"));
+            scan::unheld_strays(
+                &procs,
+                &before,
+                &unheld,
+                &HashSet::new(),
+                now,
+                scan::ORPHAN_MIN,
+            )
+        };
+        assert!(proved(&["dv-3976", "s-1"]).is_empty(), "held by dv-3976");
+        assert!(!proved(&["dv-39761"]).is_empty(), "dv-39761 is no claimant");
+        assert_eq!(
+            proved(&[]),
+            HashMap::from([(41, scan::UNHELD_WHY)]),
+            "its agent gone: an orphan"
+        );
+        // A tree the fleet spawned keeps its recorded owner: no name match claims it.
+        let owners = HashMap::from([(all[0].0.clone(), vec!["agent:h/s/gone".to_string()])]);
+        let no_marker = |_: &str, _: Option<&str>| false;
+        assert!(named_claims(&all, "/herdr", &["dv-3976"], &owners, &no_marker).is_empty());
+        let marker = |_: &str, _: Option<&str>| true;
+        assert!(named_claims(&all, "/herdr", &["dv-3976"], &HashMap::new(), &marker).is_empty());
     }
 
     #[test]

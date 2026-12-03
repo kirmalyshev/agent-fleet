@@ -409,6 +409,16 @@ retries with backoff instead of misreading events; replica sync and delivery kee
   Right after subscribing it reads the agent's current state, so a change made before the
   subscription existed is not missed. A dropped subscription is re-armed with backoff.
   Presence is push, not polling.
+- A Devin pane's screen overrides herdr's status, which stays `working` (or turns `done`) after a
+  rate-limit notice while the pane waits at its input box. Each pass of the host's 5 s loop reads
+  every Devin pane: the notice (`▲` … `rate limit` … `reset in N minutes (at HH:MM UTC)`) as the
+  last block above an idle box is `blocked` until the reset, with one `agent.signal` `rate_limit`
+  per episode whose `detail` names it; an idle box (`Ask Devin to build features` or empty, no
+  spinner), the reset past, is `idle`, so its pending tells are typed in; a spinner or `Guide Devin
+  while it works` is `working`. Text typed in the box, or a dialog, leaves herdr's status alone; a block
+  this loop set ends at its recorded reset even then. A countdown with no clock time counts from
+  the first sighting (the signal's time), never from each read. A doorbell typed into such a pane
+  that shows in its transcript is delivered even when no `working` is seen.
 
 If any of the host agent's loops stops (a panic, a poisoned lock), the process exits, so a
 supervisor restarts it rather than leaving a host that looks healthy and no longer delivers.
@@ -599,7 +609,9 @@ pass:
   is never a quota handoff —
   a `haiku` profile's kind is `claude`, it shares the Claude account's limits, so a Claude
   agent out of quota is never handed to it on the same host.
-- `rate_limit`: wait; `continue` once after `until`.
+- `rate_limit`: one `RATE_LIMIT` tell to the lead naming `until` while it is ahead; `continue`
+  once after `until`. A `blocked` agent with a `rate_limit` cause is rate limited, not at a
+  permission prompt; for Devin both act at once, without the `--stall-min` grace.
 - `question`: tell the lead, and list it on the board under "Waiting for the principal" —
   the principal's only channel is the board; nothing pushes.
 - `resource`: no action — the wait is legitimate — until it beats 2× the holder's stated
@@ -943,7 +955,10 @@ its repo is served, is an orphan too when no live agent is assigned the tree and
 flight claims it (`stray in an unheld worktree`); the fleet need not have made that tree,
 because the reparented process itself is the leak proof. A repository's main checkout, a live
 agent's own worktree, a linked worktree outside herdr's directory (the operator's own, or one
-a tool makes inside a checkout), a tree a spawn in flight claims and the fleet's own processes
+a tool makes inside a checkout), a tree a spawn in flight claims, a tree a live agent on this
+host made for itself (its directory named `<name>`, `<name>-…` or `<name>.…`, such as
+`dv-12-check`; a name two live agents both match is nobody's, and a tree a spawn made keeps
+the owner its record or marker names) and the fleet's own processes
 prove nothing this way, nor does a process still rooted in another live worktree. The device
 list is only read when a reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet kill` accepts them. The same proof inside
 a live agent's assigned worktree is reported too (`stray in a live worktree`) but the fleet
@@ -1087,9 +1102,11 @@ lines of the pane's visible screen.
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
 under it for the others; `AGENT_FLEET_CONFIG_DIR` names the directory outright. `agent-fleet init`
-writes both from `docs/fleet.example.toml` and `docs/brief.example.md`, with a profile for each
-agent program on `PATH` (`claude`, `codex`, `devin`, `agy`; all four when none is found) and a default
-rule on the first; it never overwrites a file. It also lists the user-level skills
+writes both from `docs/fleet.example.toml` and `docs/brief.example.md`, reduced to the agent
+programs on `PATH` (`claude`, `codex`, `devin`, `agy`; the template verbatim when none is found):
+a profile whose program is missing is dropped, and every mention of it — a `fallback`, a rule's
+`profile` — resolves down the fallback chain to the first program that is there, a mention with
+none dropping its rule; it never overwrites a file. It also lists the user-level skills
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)
 that name herdr, tmux or cmux, and warns that in a fleet agents message each other with `tell`
 and start agents with `spawn`; it changes nothing about them. A checkout with its own

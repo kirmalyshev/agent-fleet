@@ -3010,6 +3010,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
         crate::merge::serve(&host, &mut merge_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
+        host.devin_screens(state).await;
         handoffs(&host, state, events, &mut handed, &mut warned).await;
         stuck(&host, state, events, &mut stuck_seen, &handed).await;
         still_waiting(&host, state).await;
