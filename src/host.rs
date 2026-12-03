@@ -713,6 +713,23 @@ fn unheld_worktrees(g: &Ground, herdr_root: Option<&str>) -> Vec<String> {
     out
 }
 
+/// The trees under `root` a live agent here made for itself, named for it (`scan::named_worktrees`).
+/// A tree the fleet made (a spawn record in `owners`, or its marker) has its owner on record:
+/// a name match never overrules that, so a retired `dv-12-review` stays a grave while `dv-12`
+/// lives.
+fn named_claims(
+    all: &[(String, bool)],
+    root: &str,
+    names: &[&str],
+    owners: &HashMap<String, Vec<String>>,
+    marked: &dyn Fn(&str, Option<&str>) -> bool,
+) -> Vec<String> {
+    crate::scan::named_worktrees(all, root, names)
+        .into_iter()
+        .filter(|p| !owners.contains_key(p) && !marked(p, None))
+        .collect()
+}
+
 /// The worktrees dead to the fleet, split from the live ones: `retired` — linked (`all`'s
 /// flag) worktrees on disk — and `gone` — `recorded` worktrees no longer on disk. Either is a
 /// grave only when the fleet provably made it — a spawn record names it (`owners`), or the
@@ -1954,7 +1971,13 @@ impl Host {
                 .filter(|(_, a)| a.host == self.cfg.host)
                 .map(|(id, _)| short(id))
                 .collect();
-            claimed.extend(scan::named_worktrees(&all, root, &names));
+            claimed.extend(named_claims(
+                &all,
+                root,
+                &names,
+                &owners,
+                &scan::fleet_marked,
+            ));
         }
         let (retired, gone, live, unheld) = {
             let ground = Ground {
@@ -4494,11 +4517,12 @@ mod tests {
         let before = scan::Procs(HashMap::from([(41, stray)]));
         let all = vec![("/herdr/repo/dv-3976-check".to_string(), true)];
         let proved = |names: &[&str]| {
-            let claimed: HashSet<String> = scan::named_worktrees(&all, "/herdr", names)
-                .into_iter()
-                .collect();
             let (owners, up, assigned, recorded) =
                 (HashMap::new(), HashSet::new(), Vec::new(), Vec::new());
+            let no_marker = |_: &str, _: Option<&str>| false;
+            let claimed: HashSet<String> = named_claims(&all, "/herdr", names, &owners, &no_marker)
+                .into_iter()
+                .collect();
             let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
             let unanswered = HashSet::new();
             let marked = |_: &str, _: Option<&str>| false;
@@ -4530,6 +4554,12 @@ mod tests {
             HashMap::from([(41, scan::UNHELD_WHY)]),
             "its agent gone: an orphan"
         );
+        // A tree the fleet spawned keeps its recorded owner: no name match claims it.
+        let owners = HashMap::from([(all[0].0.clone(), vec!["agent:h/s/gone".to_string()])]);
+        let no_marker = |_: &str, _: Option<&str>| false;
+        assert!(named_claims(&all, "/herdr", &["dv-3976"], &owners, &no_marker).is_empty());
+        let marker = |_: &str, _: Option<&str>| true;
+        assert!(named_claims(&all, "/herdr", &["dv-3976"], &HashMap::new(), &marker).is_empty());
     }
 
     #[test]
