@@ -73,7 +73,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`.
+    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`, `target`.
     /// `orphan-pr`, `tmp`, `unknown-pane` and `path` are added by `main`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -246,6 +246,48 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
         }
     }
     out
+}
+
+/// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
+pub const TARGET_MAX: u64 = 5 << 30;
+
+/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
+/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
+/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
+pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
+    let mut trees: Vec<&str> = s
+        .worktrees
+        .values()
+        .filter(|w| w.state.host == host)
+        .map(|w| w.state.path.as_str())
+        .collect();
+    trees.sort();
+    trees.dedup();
+    trees
+        .into_iter()
+        .filter_map(|t| {
+            let wt = std::path::Path::new(t);
+            let b = crate::tmpdir::size(&wt.join("target"));
+            (b > max).then(|| {
+                let krate = std::fs::read_to_string(wt.join("Cargo.toml"))
+                    .ok()
+                    .and_then(|c| c.parse::<toml::Table>().ok())
+                    .and_then(|c| c.get("package")?.get("name")?.as_str().map(str::to_string));
+                let clean = match krate {
+                    Some(k) => format!("cargo clean -p {k}"),
+                    None => "cargo clean".into(),
+                };
+                finding(
+                    "target",
+                    format!("{host}:{t}"),
+                    format!(
+                        "{:.1} GB in {t}/target; run `{clean}` there",
+                        b as f64 / (1u64 << 30) as f64
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 /// `cache`: each cache directory directly under this machine's cache root whose name a
@@ -1312,6 +1354,35 @@ mod tests {
             },
             since,
         }
+    }
+
+    #[test]
+    fn a_big_target_dir_is_reported_with_the_crates_clean() {
+        let d = tempfile::tempdir().unwrap();
+        let wt = d.path().join("w");
+        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+        std::fs::write(wt.join("Cargo.toml"), "[package]\nname = \"crab\"\n").unwrap();
+        std::fs::write(wt.join("target/debug/x"), vec![0u8; 3000]).unwrap();
+        let p = wt.display().to_string();
+        let mut s = State::default();
+        s.worktrees
+            .insert(worktree_key("h", &p), tree(&p, &[], 0, 0, Utc::now()));
+        let f = target_findings(&s, "h", 2000);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].kind, f[0].subject.as_str()),
+            ("target", format!("h:{p}").as_str())
+        );
+        assert!(
+            f[0].detail.contains("`cargo clean -p crab`"),
+            "{}",
+            f[0].detail
+        );
+        assert!(target_findings(&s, "h", 4000).is_empty(), "under the limit");
+        assert!(
+            target_findings(&s, "other", 0).is_empty(),
+            "another host's tree"
+        );
     }
 
     #[test]
