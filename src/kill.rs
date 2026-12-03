@@ -12,6 +12,36 @@ use anyhow::{Context, Result, bail};
 pub struct Proc {
     pub ppid: u32,
     pub name: String,
+    /// Its argv, space-joined, where it was read: `table` reads it for `agent-fleet` processes
+    /// only, which `stray_host` needs.
+    pub args: Option<String>,
+}
+
+/// The subcommand of an `agent-fleet` argv (`agent-fleet --as X host …` → `host`): the first
+/// word after the binary that is no flag. Every global flag takes a value.
+pub fn fleet_subcommand(args: &str) -> Option<&str> {
+    let mut words = args.split_whitespace().skip(1);
+    loop {
+        match words.next() {
+            Some(f) if f.starts_with('-') => {
+                if !f.contains('=') {
+                    words.next();
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+/// An `agent-fleet host` inside an agent's process tree: a throwaway test host an agent
+/// started (`timeout 20m target/debug/agent-fleet host …`), never this machine's host, which
+/// its service manager starts outside every agent (#302). It may deliver real tells into live
+/// panes, so it is a stray `agent-fleet kill` accepts; every other `agent-fleet` process is
+/// protected.
+pub fn stray_host(t: &Table, pid: u32) -> bool {
+    t.get(&pid).is_some_and(|p| {
+        p.name == "agent-fleet" && p.args.as_deref().and_then(fleet_subcommand) == Some("host")
+    }) && agent_of(t, pid).is_some()
 }
 
 /// Every process on this machine: pid → parent and name.
@@ -32,7 +62,13 @@ pub fn table() -> Result<Table> {
     if !out.status.success() {
         bail!("ps failed: {}", String::from_utf8_lossy(&out.stderr));
     }
-    Ok(parse_ps(&String::from_utf8_lossy(&out.stdout)))
+    let mut t = parse_ps(&String::from_utf8_lossy(&out.stdout));
+    for (&pid, p) in t.iter_mut() {
+        if p.name == "agent-fleet" {
+            p.args = crate::scan::args_of(pid).ok().flatten();
+        }
+    }
+    Ok(t)
 }
 
 /// `cmd` run to the end, or its whole process group killed after `limit`: the direct child
@@ -99,7 +135,14 @@ pub fn parse_ps(s: &str) -> Table {
             let comm = f.collect::<Vec<_>>().join(" ");
             // macOS gives a path, and a login shell is `-zsh`.
             let name = comm.rsplit('/').next()?.trim_start_matches('-').to_string();
-            Some((pid, Proc { ppid, name }))
+            Some((
+                pid,
+                Proc {
+                    ppid,
+                    name,
+                    args: None,
+                },
+            ))
         })
         .collect()
 }
@@ -167,7 +210,7 @@ fn protected(t: &Table, me: u32, pid: u32) -> Option<String> {
             Some("a multiplexer pane's shell")
         } else if is_agent(t, p) {
             Some("an agent")
-        } else if name(t, p) == "agent-fleet" && p != me {
+        } else if name(t, p) == "agent-fleet" && p != me && !stray_host(t, p) {
             Some("an agent-fleet daemon")
         } else {
             None
@@ -1150,6 +1193,7 @@ mod tests {
                 Proc {
                     ppid: 0,
                     name: "launchd".into(),
+                    args: None,
                 },
             ),
             (
@@ -1157,6 +1201,7 @@ mod tests {
                 Proc {
                     ppid: 1,
                     name: "ssh".into(),
+                    args: None,
                 },
             ),
             (
@@ -1164,6 +1209,7 @@ mod tests {
                 Proc {
                     ppid: 45,
                     name: "nc".into(),
+                    args: None,
                 },
             ),
             (
@@ -1171,6 +1217,7 @@ mod tests {
                 Proc {
                     ppid: 1,
                     name: "ssh".into(),
+                    args: None,
                 },
             ),
         ]
@@ -1236,6 +1283,55 @@ mod tests {
     }
 
     #[test]
+    fn a_stray_host_in_an_agents_tree_is_killable_and_the_real_host_is_not() {
+        // #302: an agent's throwaway `timeout 20m target/debug/agent-fleet host …` (108 → 109).
+        let mut t = fleet();
+        for (pid, ppid, name) in [(108, 103, "timeout"), (109, 108, "agent-fleet")] {
+            t.insert(
+                pid,
+                Proc {
+                    ppid,
+                    name: name.into(),
+                    args: None,
+                },
+            );
+        }
+        let args =
+            |t: &mut Table, pid: u32, a: &str| t.get_mut(&pid).unwrap().args = Some(a.into());
+        args(
+            &mut t,
+            109,
+            "target/debug/agent-fleet --host-name proof host --repo o/r=/w",
+        );
+        args(&mut t, 301, "/u/.cargo/bin/agent-fleet host");
+        assert!(stray_host(&t, 109));
+        assert_eq!(never_killable(&t, 109), None);
+        assert_eq!(never_killable(&t, 108), None, "its timeout wrapper too");
+        // The supervised host, outside every agent, stays protected.
+        assert!(!stray_host(&t, 301));
+        assert!(
+            never_killable(&t, 301)
+                .unwrap()
+                .contains("agent-fleet daemon")
+        );
+        // Any other fleet command in an agent's tree is no stray host.
+        args(&mut t, 109, "agent-fleet merge o/r#7 abc");
+        assert!(!stray_host(&t, 109));
+        assert!(
+            never_killable(&t, 108)
+                .unwrap()
+                .contains("ancestor of an agent-fleet daemon")
+        );
+        // An unread argv proves nothing: protected.
+        t.get_mut(&109).unwrap().args = None;
+        assert!(never_killable(&t, 109).is_some());
+        assert_eq!(
+            fleet_subcommand("agent-fleet --as=a:b/c/d --hub x host"),
+            Some("host")
+        );
+    }
+
+    #[test]
     fn agents_panes_the_multiplexer_and_daemons_are_refused() {
         let t = fleet();
         for (pid, what) in [
@@ -1263,6 +1359,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "run-agent.sh".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1270,6 +1367,7 @@ mod tests {
             Proc {
                 ppid: 400,
                 name: "claude".into(),
+                args: None,
             },
         );
         let why = judge(&t, ME, 400, |_| true).unwrap_err();
@@ -1440,6 +1538,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "bun".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1447,6 +1546,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "bun".into(),
+                args: None,
             },
         );
         let cwd = |p: u32| match p {
@@ -1617,6 +1717,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "bun".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1624,6 +1725,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "bun".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1631,6 +1733,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "bun".into(),
+                args: None,
             },
         );
         let cwd = |p: u32| match p {
@@ -1668,6 +1771,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "bun".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1675,6 +1779,7 @@ mod tests {
             Proc {
                 ppid: 650,
                 name: "vite".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1682,6 +1787,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "systemd".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1689,6 +1795,7 @@ mod tests {
             Proc {
                 ppid: 600,
                 name: "esbuild".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1696,6 +1803,7 @@ mod tests {
             Proc {
                 ppid: 602,
                 name: "worker".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1703,6 +1811,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "bun".into(),
+                args: None,
             },
         );
         t.insert(
@@ -1710,6 +1819,7 @@ mod tests {
             Proc {
                 ppid: 603,
                 name: "worker".into(),
+                args: None,
             },
         );
         let cwd = |p: u32| match p {
@@ -1745,6 +1855,7 @@ mod tests {
             Proc {
                 ppid: 1,
                 name: "bun".into(),
+                args: None,
             },
         );
         let cwd2 = |_| Some("/w/mine-two".to_string());
