@@ -24,8 +24,8 @@ pub const WAIT_MAX: Duration = Duration::minutes(30);
 
 /// Readers at the end of a pipe: idle by design while their writer lives.
 const FILTERS: &[&str] = &[
-    "grep", "egrep", "fgrep", "rg", "awk", "gawk", "sed", "head", "tail", "cut", "tr", "tee", "jq",
-    "cat",
+    "grep", "egrep", "fgrep", "ugrep", "rg", "awk", "gawk", "sed", "head", "tail", "cut", "tr",
+    "tee", "jq", "cat",
 ];
 
 /// The shells an agent runs its commands in; their subtrees are what the agent started.
@@ -361,6 +361,22 @@ impl<'a> Tick<'a> {
             "journalctl" => words().any(|w| flag(w, "--follow", &['f'])),
             "less" => words().any(|w| w == "+F" || w == "--follow-name"),
             "DTServiceHub" | "launchd_sim" | "SimulatorTrampoline" => true,
+            // A fleet command that waits by design: a merge on pending checks, a spawn on its
+            // agent, a self-update on its build (#316). Every global flag takes a value.
+            "agent-fleet" => {
+                let mut w = words().skip(1);
+                let sub = loop {
+                    match w.next() {
+                        Some(f) if f.starts_with('-') => {
+                            if !f.contains('=') {
+                                w.next();
+                            }
+                        }
+                        other => break other,
+                    }
+                };
+                matches!(sub, Some("merge" | "spawn" | "self-update"))
+            }
             _ => false,
         }
     }
@@ -446,26 +462,28 @@ impl<'a> Tick<'a> {
                     .filter(|d| *d != q && members.contains(d))
                     .collect()
             };
-            let below = under(pid);
-            // The reader of a pipe whose producer is a follower (`tail -f X | grep …`): one
-            // process group, and the producer waits by design.
+            // The reader of a pipe whose producer is a follower (`tail -f X | grep …`) or a
+            // fleet command that waits (`agent-fleet merge … | grep`): one process group, and
+            // the producer waits by design.
             // ponytail: a non-job-control shell puts every sibling in one group, so only a known
             // filter counts as a reader; match the pipe's inode to cover any other reader.
-            let pgid = self.now.0[&pid].pgid;
-            let filter = FILTERS.contains(&self.now.0[&pid].name.as_str());
-            let piped = below.is_empty()
-                && filter
-                && pgid.is_some()
-                && members
-                    .iter()
-                    .any(|&q| q != pid && self.now.0[&q].pgid == pgid && by_design(q));
+            let piped = |r: u32| {
+                let pgid = self.now.0[&r].pgid;
+                under(r).is_empty()
+                    && FILTERS.contains(&self.now.0[&r].name.as_str())
+                    && pgid.is_some()
+                    && members
+                        .iter()
+                        .any(|&q| q != r && self.now.0[&q].pgid == pgid && by_design(q))
+            };
+            let below = under(pid);
             by_design(pid)
-                || piped
+                || piped(pid)
                 || (wrapper(pid)
                     && !below.is_empty()
                     && below.iter().all(|&q| {
                         if under(q).is_empty() {
-                            by_design(q)
+                            by_design(q) || piped(q)
                         } else {
                             wrapper(q)
                         }
@@ -1879,6 +1897,44 @@ mod tests {
             v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
             "{v:#?}"
         );
+    }
+
+    #[test]
+    fn a_pipeline_on_a_fleet_command_that_waits_by_design_is_not_hung() {
+        // `bash -c 'agent-fleet merge 7 abc | grep x | tail -3'`: the merge waits for a pending
+        // required check (#316). Its readers wait on it, not on a hang.
+        let run = |cmd: &'static str| {
+            let mut t = tree(&[
+                (50, SHELL, "bash", "bash -c go", 0, 20),
+                (51, 50, "agent-fleet", cmd, 0, 20),
+                (52, 50, "ugrep", "ugrep x", 0, 20),
+                (53, 50, "tail", "tail -3", 0, 20),
+            ]);
+            for pid in [51, 52, 53] {
+                t.0.get_mut(&pid).unwrap().pgid = Some(51);
+            }
+            t
+        };
+        let step = |cmd: &'static str| {
+            let mut w = Watch::default();
+            w.step(run(cmd), at(0), &seen());
+            w.step(run(cmd), at(2), &seen());
+            w.step(run(cmd), at(4), &seen())
+        };
+        for cmd in [
+            "agent-fleet merge 7 abc",
+            "/usr/local/bin/agent-fleet --as agent:h/s/l spawn dv-1",
+            "agent-fleet self-update",
+        ] {
+            let v = step(cmd);
+            assert!(
+                v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
+                "{cmd}: {v:#?}"
+            );
+        }
+        // Any other fleet command idle that long is judged as any process.
+        let v = step("agent-fleet watch");
+        assert!(matches!(verdict(&v, 51), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
     #[test]
