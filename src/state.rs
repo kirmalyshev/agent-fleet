@@ -1221,8 +1221,20 @@ impl State {
                     }
                 }
             }
-            // Only the log keeps a rename: the `agent.up` after it carries the new id.
-            Known::AgentRenamed(_) => {}
+            // The `agent.up` after a rename carries the new id; the role, and every role that
+            // names the old id as its lead, move with it (#268).
+            Known::AgentRenamed(d) => {
+                if let Some(from) = d.from.as_deref().filter(|f| *f != d.agent) {
+                    if let Some(r) = self.roles.remove(from) {
+                        self.roles.entry(d.agent.clone()).or_insert(r);
+                    }
+                    for r in self.roles.values_mut() {
+                        if r.lead.as_deref() == Some(from) {
+                            r.lead = Some(d.agent.clone());
+                        }
+                    }
+                }
+            }
             Known::AgentDown(d) => {
                 clear_asks(
                     &mut self.waiting,
@@ -5037,5 +5049,49 @@ mod tests {
             assert!(!msg(k, 23).expired(now), "{k} at 23h still rings");
             assert!(msg(k, 25).expired(now), "{k}");
         }
+    }
+    #[test]
+    fn a_rename_moves_the_role_and_the_leads_that_name_it() {
+        let role = |agent: &str, level, lead: Option<&str>| {
+            ev(
+                ActorKind::Agent,
+                Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/w1:p1", Level::RootCoordinator, None));
+        s.apply(&role(
+            "agent:h/s/lead",
+            Level::DomainLead,
+            Some("agent:h/s/w1:p1"),
+        ));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRenamed(AgentRenamed {
+                    agent: "agent:h/s/coordinator".into(),
+                    pane: "w1:p1".into(),
+                    from: Some("agent:h/s/w1:p1".into()),
+                    rule: "t".into(),
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.roles.contains_key("agent:h/s/w1:p1"));
+        assert_eq!(
+            s.roles["agent:h/s/coordinator"].level,
+            Level::RootCoordinator
+        );
+        assert_eq!(
+            s.roles["agent:h/s/lead"].lead.as_deref(),
+            Some("agent:h/s/coordinator"),
+            "#268"
+        );
     }
 }

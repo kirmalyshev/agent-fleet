@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::event::{Body, Event, Known, Level, MsgSent, ProcessHung};
+use crate::event::{Body, Event, Known, MsgSent, ProcessHung};
 use crate::host::Host;
 use crate::scan::{Proc, Procs};
 use crate::state::State;
@@ -598,17 +598,10 @@ pub fn verdict_of(
 /// The agent, its lead and the root coordinator, deduplicated: everyone a process notice can
 /// reach once it escalates.
 pub fn recipients(s: &State, agent: Option<&str>) -> Vec<String> {
-    let root = s.agents.keys().find(|a| {
-        s.roles
-            .get(*a)
-            .is_some_and(|r| r.level == Level::RootCoordinator)
-    });
+    let root = s.coordinator();
     let lead = agent.and_then(|a| crate::doctor::escalate(s, a));
     let mut out: Vec<String> = Vec::new();
-    for to in [agent, lead, root.map(String::as_str)]
-        .into_iter()
-        .flatten()
-    {
+    for to in [agent, lead, root].into_iter().flatten() {
         if !out.iter().any(|o| o == to) {
             out.push(to.to_string());
         }
@@ -1387,6 +1380,7 @@ fn same(a: &Proc, b: &Proc) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Level;
 
     const AGENT: u32 = 10;
     const SHELL: u32 = 20;

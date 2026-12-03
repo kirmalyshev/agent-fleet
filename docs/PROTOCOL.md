@@ -72,7 +72,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | presence | `agent.up` | agent, host, kind?, state, pane? | | host |
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`) | | host |
 | | `agent.down` | agent, reason? | | host |
-| | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` that carries it | | agent, host, human |
+| | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
 | | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
@@ -615,13 +615,18 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 ## Idle agents
 
 A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default false).
-An agent not `working` for `stale_min` gets its lead (else the up root coordinator) one
+An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. The ring repeats every `2 x stale_min` while
 the agent stays idle, except that a `HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
 gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over
 (`held_streak`). `ref` is the agent's full id and the host's ring is what the reducer
-remembers (`idle_rung`), so a restart rings once. With `auto_retire`, an agent that reported
+remembers (`idle_rung`), so a restart rings once. A ring is skipped while an earlier one of the
+same kind and `ref` to the same lead is still queued or unread (a `HELD` with new text still
+goes), so a lead that cannot read gets one copy, not one per gap. "Its lead" is the agent's
+`role` lead. When that lead went down (`agent.down`) or was retired, the lead's own lead is
+used, and so on up the chain; then the newest up root coordinator. Notices from the watch use
+the same lookup. A lead the log never saw up is still addressed. With `auto_retire`, an agent that reported
 `DONE`/`MERGED` after it last worked (or whose task ended) and has idled 10 min gets a host
 `retire.requested` (`rule: idle.auto_retire`), asked once per idle stretch: the same locked retire, which stops on
 uncommitted work and rings the lead. A tell from its lead after that `DONE` (new work; the reducer's

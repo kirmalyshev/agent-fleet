@@ -200,6 +200,21 @@ pub fn due(
                 )
             }
         };
+        // An earlier ring still queued or unread already says it: no identical copy that would
+        // expire into its own DEADLETTER (#269). A HELD with new text is news.
+        let pending = s
+            .msgs
+            .values()
+            .chain(s.unread.values().map(|u| &u.msg))
+            .any(|m| {
+                m.to == to
+                    && m.kind == kind
+                    && m.reference == *id
+                    && (kind == "IDLE" || m.text == text)
+            });
+        if pending {
+            continue;
+        }
         out.push((id.clone(), Act::Ring { to, kind, text }));
     }
     out
@@ -286,6 +301,75 @@ mod tests {
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(20));
         assert!(acts(&s, 59, Config::default()).is_empty());
         assert_eq!(acts(&s, 60, Config::default()).len(), 1);
+    }
+
+    #[test]
+    fn an_idle_still_queued_is_not_rung_again() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.idle_rung
+            .insert("agent:h/s/a".into(), t0() + Duration::minutes(20));
+        s.msgs.insert(
+            "m1".into(),
+            crate::state::Msg {
+                from: "host:h".into(),
+                to: "agent:h/s/lead".into(),
+                kind: "IDLE".into(),
+                reference: "agent:h/s/a".into(),
+                text: "a 20m: no report".into(),
+                since: t0() + Duration::minutes(20),
+            },
+        );
+        // Twelve hours of gaps, and still only the queued copy (#269).
+        assert!(acts(&s, 12 * 60, Config::default()).is_empty());
+        s.msgs.clear();
+        assert_eq!(acts(&s, 12 * 60, Config::default()).len(), 1);
+    }
+
+    #[test]
+    fn an_idle_about_an_agent_whose_lead_is_gone_goes_up_the_chain() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        let root = "agent:h/s/root";
+        let lead = s.agents["agent:h/s/lead"].clone();
+        s.agents.remove("agent:h/s/lead");
+        s.gone.insert("agent:h/s/lead".into(), t0());
+        let ring_to = |s: &State| match &acts(s, 30, Config::default())[..] {
+            [(_, Act::Ring { to, .. })] => Some(to.clone()),
+            [] => None,
+            got => panic!("{got:?}"),
+        };
+        assert_eq!(ring_to(&s), None, "a gone lead and no root: nobody to tell");
+        s.agents.insert(root.into(), lead);
+        s.roles.insert(
+            root.into(),
+            crate::state::Role {
+                level: Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        assert_eq!(
+            ring_to(&s).as_deref(),
+            Some(root),
+            "the root, not the dead lead"
+        );
+        // The dead lead's own live lead comes first (#268).
+        let mid = "agent:h/s/mid";
+        s.agents.insert(mid.into(), s.agents[root].clone());
+        s.roles.insert(
+            "agent:h/s/lead".into(),
+            crate::state::Role {
+                level: Level::DomainLead,
+                lead: Some(mid.into()),
+                domain: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        assert_eq!(ring_to(&s).as_deref(), Some(mid));
     }
 
     #[test]

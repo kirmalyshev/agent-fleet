@@ -421,21 +421,28 @@ pub fn hung(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<String
 /// Who a stuck agent's notice goes to: its declared lead, else an up root-coordinator, else
 /// nobody — and never the agent itself.
 pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
-    let to = s
-        .roles
-        .get(id)
-        .and_then(|r| r.lead.as_deref())
-        .or_else(|| {
-            s.agents
-                .keys()
-                .find(|a| {
-                    s.roles
-                        .get(*a)
-                        .is_some_and(|r| r.level == Level::RootCoordinator)
-                })
-                .map(String::as_str)
-        })?;
-    (to != id).then_some(to)
+    // A lead that went down or was retired passes the notice up its own chain (#268); one the
+    // log never saw up is still addressed, so its tells wait for it.
+    let dead = |l: &str| {
+        !s.agents.contains_key(l)
+            && (s.gone.contains_key(l)
+                || s.retires
+                    .values()
+                    .any(|r| r.request.agent == l && r.result.as_ref().is_some_and(|x| x.ok)))
+    };
+    let mut seen: Vec<&str> = vec![id];
+    let mut next = s.roles.get(id).and_then(|r| r.lead.as_deref());
+    while let Some(l) = next {
+        if !dead(l) {
+            return (l != id).then_some(l);
+        }
+        if seen.contains(&l) {
+            break;
+        }
+        seen.push(l);
+        next = s.roles.get(l).and_then(|r| r.lead.as_deref());
+    }
+    s.coordinator().filter(|r| *r != id)
 }
 
 /// "; <who> told" when a stuck agent has somebody, "; nobody to tell" when it does not.
