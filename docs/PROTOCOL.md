@@ -112,7 +112,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record | | host |
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal | | agent, host |
-| update | `update.requested` | host? — every host (or only `host`) pulls, rebuilds and restarts; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
+| update | `update.requested` | host? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
@@ -510,7 +510,7 @@ how many worktrees may hold any of a set of resources at once.
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 2 hours, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 75 min after it was asked (the wait for another update's lock, 35 min, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
-| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit `origin/main` has left; its self-update did not take), with how long |
+| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long |
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, ref the agent's name, the finding's own detail for text — to the agent's
@@ -1169,29 +1169,39 @@ A host runs the binary `cargo install --path <clone>` built from its own clone. 
 the clone's commit (`build.rs`, `git rev-parse HEAD`) and the clone's path (`CARGO_MANIFEST_DIR`);
 `host.health` reports the commit, `agent-fleet ps` shows it, `agent-fleet --version` prints it
 after the crate version, and `doctor` reports `build` when live hosts disagree, or agree on a
-commit that has been behind `origin/main` for 15 min.
+commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
 `agent-fleet self-update` writes `update.requested`. Each host that sees it within 15 min and
 has not answered it yet, in the clone its binary was built from: refuses a clone not on `main`
-or with uncommitted changes to tracked files, runs `git pull --ff-only`, and, unless the
-pulled head is the commit it already runs, runs `cargo install --locked --path <clone> --root
-<tmp>` (the `cargo` beside its own binary, else the one on `PATH`) with `<tmp>` in its binary's
-directory, runs the build's `--version` and refuses one that does not name the pulled head
-(the old binary stays, the answer is not ok), and renames the build over its binary — never overwriting it in place, which kills
-a running binary on macOS. It answers `update.result` (ok, the commit it will run, or on failure the commit it still runs, and the
+or with uncommitted changes to tracked files, fetches `origin/main` and merges it with
+`git merge --ff-only`. Unless the pulled head is the commit it already runs, it compares the
+commit its binary reports with that head. When every changed path is outside `src/`, is not a
+root `Cargo.*` file and is not `build.rs`, the update ends there: the clone has fast-forwarded, but the
+host does not build, replace its binary or restart, and its ok answer names the commit it still
+runs. Anything not proved to be outside those paths rebuilds. The comparison starts at the
+binary's own commit, not merely at the clone's `HEAD`, because a failed or skipped update can
+already have moved `HEAD`; a source change pulled once is never forgotten. Otherwise it runs
+`cargo install --locked --path <clone> --root <tmp>` (the `cargo` beside its own binary, else the
+one on `PATH`) with `<tmp>` in its binary's directory, runs the build's `--version` and refuses
+one that does not name the pulled head (the old binary stays, the answer is not ok), and renames
+the build over its binary — never overwriting it in place, which kills a running binary on
+macOS. A skipped update answers `update.result` and keeps running. Otherwise the host answers
+`update.result` (ok, the commit it will run, or on failure the commit it still runs, and the
 error), then exits with status 75 so its supervisor (systemd `Restart=on-failure` or launchd
 `KeepAlive`) starts the new binary. The CLI waits (20 min) until each host that sent
 `host.health` in the last 3 min has refused, or reports in `host.health` the commit it named,
-and prints each one's commit. `update.requested` makes every host rebuild and restart. Its writers list names `host` only, and
+and prints each one's commit. Its writers list names `host` only, and
 the CLI writes it as `host:<this machine>`, but that is a schema rule, **not access control**:
 the hub has one shared token and an actor names itself, so anyone holding the token can still
 write it, as any other event. Treat the token as the right to restart the fleet.
 
 **Automatic trigger.** Every 5 minutes a host fetches `origin/main` of its clone. When the commit
-its binary was built from is an ancestor of `origin/main` and not equal to it, it writes
-`update.requested` with `host` set to itself, so no other host runs it; it runs like any other
-request. It asks once per `origin/main` commit: a build that failed is not asked for again until
-`origin/main` moves. It asks nothing while a request for this host waits, while an update holds
+its binary was built from is an ancestor of `origin/main`, not equal to it, and the difference
+touches `src/`, a root `Cargo.*` file or `build.rs`, it writes `update.requested` with `host`
+set to itself, so no other host runs it; it runs like any other request. A target without such a
+change is not behind and does not start `behind_since`. It asks once per `origin/main` commit: a
+build that failed is not asked for again until `origin/main` moves. It asks nothing while a
+request for this host waits, while an update holds
 the clone's lock, or when its commit is not an ancestor of `origin/main` (a build from
 elsewhere) or unknown. From the first fetch that finds it behind until one finds it is not, its
 `host.health` carries `behind_since`; a failed fetch or a held lock leaves it as it was.
@@ -1206,12 +1216,12 @@ The update is hardened:
   still fresh for the new process), then tells the root coordinator what was cut off and exits
   anyway, so a hung one cannot keep the old binary running. If the answer could not be
   written, the host still restarts: the new process finds the request unanswered and answers it.
-- **Time limits.** `git pull` 2 min, other git 1 min, `cargo install` 30 min; the process group
+- **Time limits.** `git fetch` 2 min, other git 1 min, `cargo install` 30 min; the process group
   is killed on a timeout and the update answers with the error. No command reads stdin, and git
   never prompts (`GIT_TERMINAL_PROMPT=0` for every command it runs; ssh `BatchMode` for git, unless
   `GIT_SSH_COMMAND`, `GIT_SSH` or the clone's `core.sshCommand` is set).
 - **One at a time.** An `flock` in the clone's git dir, taken before the checks and held through
-  pull and build: a second update in the same clone (two hosts on one machine) waits for the
+  the pull and build: a second update in the same clone (two hosts on one machine) waits for the
   first (up to 35 minutes), then runs; it is never raced, and a wait that times out answers with
   an error. The timer's fetch does not wait: it skips its turn.
 - **Rollback.** The previous binary is kept as `<binary>.prev` (a hard link, else a copy, made
@@ -1257,8 +1267,8 @@ that adds a field still needs the hub on the new binary before the hosts that wr
 is, it refuses what they write.
 
 **Logs.** The host logs one line when its timer asks itself to update (both commits), and one
-when an update ends: built and installed (the new and old commit), already current, or failed
-with the cause.
+when an update ends: built and installed (the new and old commit), already current, skipped
+because the pulled commits do not change the binary, or failed with the cause.
 
 **Tools.** The watch tick finds `lsof` at `/usr/sbin/lsof` (where macOS keeps it) or
 `/usr/bin/lsof` before falling back to `PATH`: a supervisor's `PATH` (launchd's default) lacks

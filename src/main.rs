@@ -144,7 +144,8 @@ enum Cmd {
     /// What every agent is doing.
     Ps,
     /// Every host that is up pulls `main` in the clone its binary was built from, rebuilds and
-    /// restarts; prints the commit each one then runs. A dirty clone or one not on `main` refuses.
+    /// restarts when the pulled commits change the binary, and prints the commit each one then
+    /// runs. A dirty clone or one not on `main` refuses.
     SelfUpdate,
     /// The agent-fleet instances on this machine and the hub each one uses.
     Instances,
