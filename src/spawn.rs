@@ -3115,12 +3115,12 @@ profile = "devin"
         let ok = format!(
             "{CFG}
 [slow]
-k = [1.0, 2.0, 3.0]
+k = [1, 1.5, 2]
 default_expect = 30
 "
         );
         let parsed = cfg(&ok).unwrap().slow;
-        assert_eq!(parsed.k, [1.0, 2.0, 3.0]);
+        assert_eq!(parsed.k, [1.0, 1.5, 2.0]);
         assert_eq!(parsed.default_expect, 30);
 
         for slow in [
