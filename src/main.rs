@@ -229,6 +229,20 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         grace: u64,
     },
+    /// Declare a process on this host intentional: it gets no ORPHAN verdict or kill
+    /// suggestion while the keep holds — until `--until` passes, the pid is reused, or the
+    /// owning agent retires. Only the agent whose assigned worktree it runs in, or its
+    /// lead, may keep it. `proc`, `ps` and `doctor` show it kept, with `--why`.
+    Keep {
+        /// The process to keep.
+        pid: u32,
+        /// Why it runs on purpose, e.g. "serving the review build".
+        #[arg(long)]
+        why: String,
+        /// When the keep lapses: `HH:MM` today, local time, or an RFC 3339 timestamp.
+        #[arg(long, value_parser = parse_until)]
+        until: Option<DateTime<Utc>>,
+    },
     /// Hooks for agent harnesses.
     Hook {
         #[command(subcommand)]
@@ -1522,7 +1536,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Proc { pid } => {
             let (verdict, detail) = if scan::alive(*pid) {
-                watch::verdict_of(&ctx.state().await?, &ctx.host_name(), *pid, now)
+                let started = scan::Procs::read().0.get(pid).and_then(|p| p.started);
+                watch::verdict_of(&ctx.state().await?, &ctx.host_name(), *pid, started, now)
             } else {
                 ("gone", None)
             };
@@ -1962,6 +1977,73 @@ async fn main() -> Result<()> {
                     t.get(&pid).map_or("?", |p| &p.name)
                 );
             }
+        }
+        Cmd::Keep { pid, why, until } => {
+            if why.trim().is_empty() {
+                bail!("--why says what the process is for");
+            }
+            if until.is_some_and(|u| u <= now) {
+                bail!("--until is already past");
+            }
+            let host = ctx.host_name();
+            let procs = scan::Procs::read();
+            let Some(p) = procs.0.get(pid) else {
+                bail!("pid {pid}: {}", kill::GONE);
+            };
+            let Some(started) = p.started else {
+                bail!("pid {pid}: no start time; a keep cannot pin it against pid reuse");
+            };
+            let Some(cwd) = p
+                .cwd
+                .clone()
+                .or_else(|| scan::cwd_of(*pid))
+                .map(|c| scan::real(&c))
+            else {
+                bail!("pid {pid}: where it runs is unreadable — whose process is this?");
+            };
+            let state = ctx.state().await?;
+            let trees: Vec<String> = state
+                .worktrees
+                .values()
+                .filter(|w| w.state.host == host)
+                .map(|w| scan::real(&w.state.path))
+                .collect();
+            let assigned: Vec<(String, Option<String>)> = state
+                .assigned_worktrees(&host)
+                .into_iter()
+                .map(|(a, t)| (a, t.map(|t| scan::real(&t))))
+                .collect();
+            let Some(owner) = kill::tree_owner(&assigned, &trees, &cwd) else {
+                bail!("pid {pid} runs in {cwd}: no agent's assigned worktree holds it");
+            };
+            let me = ctx.me().await?;
+            if me
+                .id
+                .strip_prefix("agent:")
+                .and_then(|r| r.split('/').next())
+                != Some(host.as_str())
+            {
+                bail!(
+                    "a keep speaks only for this host: {} is not an agent of {host}",
+                    me.id
+                );
+            }
+            if me.id != owner && !state.chain(&owner).contains(&me.id.as_str()) {
+                bail!("pid {pid} belongs to {owner}; only it or its lead may keep it");
+            }
+            ctx.write(Envelope::new(
+                me,
+                &ctx.cli.project,
+                Known::ProcessKept(ProcessKept {
+                    host,
+                    pid: *pid,
+                    agent: owner,
+                    why: why.clone(),
+                    until: *until,
+                    started,
+                }),
+            ))
+            .await?;
         }
         Cmd::Resource { cmd } => {
             let (name, host, resources, max, until) = match cmd {

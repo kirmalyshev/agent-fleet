@@ -1794,10 +1794,11 @@ fn found(app: &App) -> View<'_> {
             ),
             Line::raw(f.detail.clone()),
         ];
-        // What `agent-fleet proc` says of each pid the finding names.
+        // What `agent-fleet proc` says of each pid the finding names; with no process
+        // table, `None` start fails a keep closed.
         let host = f.subject.split_once(':').map_or("", |(h, _)| h);
         for pid in pids_of(f) {
-            let (verdict, why) = crate::watch::verdict_of(&app.state, host, pid, Utc::now());
+            let (verdict, why) = crate::watch::verdict_of(&app.state, host, pid, None, Utc::now());
             l.push(Line::styled(
                 format!(
                     "proc {pid}: {verdict}{}",

@@ -2015,6 +2015,18 @@ impl Host {
         // A zombie has exited: nothing to prove orphaned or to kill.
         proved.retain(|p, _| procs.0.get(p).is_none_or(|x| !x.zombie));
         let now = chrono::Utc::now();
+        // What an agent declared kept is no orphan: it carries no proof, so the reports skip
+        // it, no hot-group stop can prove it killable, and a stale record clears below.
+        proved.retain(|pid, _| {
+            state
+                .keep_of(
+                    &self.cfg.host,
+                    *pid,
+                    procs.0.get(pid).and_then(|p| p.started),
+                    now,
+                )
+                .is_none()
+        });
         let mut seen_strays = HashSet::new();
         for (&pid, why) in &proved {
             let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());

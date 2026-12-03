@@ -1209,6 +1209,49 @@
           ],
           "type": "object"
         },
+        "ProcessKept": {
+          "additionalProperties": false,
+          "description": "An agent's declaration that a process on `host` it runs on purpose is not an orphan:\nthe watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid\nis reused (`started` no longer matches), or the owning `agent` retires. Written by the\nowning agent or its lead; a second keep for the same `<host>:<pid>` replaces the first.",
+          "properties": {
+            "agent": {
+              "description": "The agent the process belongs to; its retire ends the keep.",
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "description": "The process's start time: the keep dies with the process it named.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "until": {
+              "description": "When the keep lapses on its own; absent means until retire or pid reuse.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "description": "Why it runs on purpose, e.g. `\"serving the review build\"`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "agent",
+            "why",
+            "started"
+          ],
+          "type": "object"
+        },
         "ProcessOrphaned": {
           "additionalProperties": false,
           "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, a lock's recorded owner dead, or a reparented leftover of a retired,\ndeleted or unheld worktree. `why`/`cwd`/`since` absent clears it — the process is gone\nor somebody's parent chain claimed it.",
@@ -2576,6 +2619,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/ProcessKept"
+            },
+            "type": {
+              "const": "proc.kept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ProcessHog"
             },
             "type": {
@@ -3151,6 +3210,57 @@
             "disk_total",
             "agents",
             "ts"
+          ],
+          "type": "object"
+        },
+        "Kept": {
+          "description": "A `proc.kept` fold: the declaration, who wrote it (`by` is the envelope actor — the\nowning agent or its lead), and when it was written.",
+          "properties": {
+            "agent": {
+              "description": "The agent the process belongs to; its retire ends the keep.",
+              "type": "string"
+            },
+            "by": {
+              "description": "Who declared it (the event's actor id).",
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "since": {
+              "description": "When declared.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "started": {
+              "description": "The process's start time: `keep_of` matches on it so a reused pid is not covered.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "until": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "agent",
+            "by",
+            "why",
+            "started",
+            "since"
           ],
           "type": "object"
         },
@@ -4816,6 +4926,14 @@
           },
           "default": {},
           "description": "When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`\n(key: the id + `UNMANAGED_KEY`); gone once the agent works or goes down.",
+          "type": "object"
+        },
+        "kept": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Kept"
+          },
+          "default": {},
+          "description": "Processes an agent declared kept on purpose, keyed `<host>:<pid>`.",
           "type": "object"
         },
         "last": {

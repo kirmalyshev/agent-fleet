@@ -568,12 +568,15 @@ fn is_mcp(p: &Proc) -> bool {
 
 // ---------- the host's tick ----------
 
-/// What the log says of `pid`: `hung` (a `proc.hung` report), `orphan` (a `proc.orphaned`
-/// proof), `waiting` (in a lock's queue), else `no report`; with its evidence.
+/// What the log says of `pid`: `hung` (a `proc.hung` report), `kept` (a `proc.kept` still
+/// covering it — `started` is the process's own start and `None` fails closed), `orphan`
+/// (a `proc.orphaned` proof), `waiting` (in a lock's queue), else `no report`; with its
+/// evidence.
 pub fn verdict_of(
     s: &State,
     host: &str,
     pid: u32,
+    started: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> (&'static str, Option<String>) {
     if let Some(h) = s
@@ -582,6 +585,9 @@ pub fn verdict_of(
         .find(|h| h.host == host && (h.pid == pid || h.pids.contains(&pid)))
     {
         return ("hung", h.evidence.clone());
+    }
+    if let Some(k) = s.keep_of(host, pid, started, now) {
+        return ("kept", Some(format!("{} — {}", k.why, k.agent)));
     }
     if let Some(o) = s.orphans.get(&format!("{host}:{pid}")) {
         return ("orphan", Some(o.why.clone()));
@@ -1088,7 +1094,13 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             seen.waiting.insert(q.pid, (name.clone(), q.since));
         }
     }
+    let kept_at = Utc::now();
     for o in s.orphans.values().filter(|o| o.host == me) {
+        // A kept pid is no orphan: same process start, `until` not passed.
+        let started = procs.0.get(&o.pid).and_then(|p| p.started);
+        if s.keep_of(&me, o.pid, started, kept_at).is_some() {
+            continue;
+        }
         let cwd = o.cwd.clone().or_else(|| crate::scan::cwd_of(o.pid));
         let agent = cwd.and_then(|c| agent_in(s, &me, &c));
         seen.orphans.insert(o.pid, (o.why.clone(), agent));
@@ -2240,11 +2252,11 @@ mod tests {
             },
         );
         assert_eq!(
-            verdict_of(&s, "h", 31, t0()),
+            verdict_of(&s, "h", 31, None, t0()),
             ("hung", Some("0% CPU".into()))
         );
-        assert_eq!(verdict_of(&s, "other", 31, t0()).0, "no report");
-        assert_eq!(verdict_of(&s, "h", 99, t0()), ("no report", None));
+        assert_eq!(verdict_of(&s, "other", 31, None, t0()).0, "no report");
+        assert_eq!(verdict_of(&s, "h", 99, None, t0()), ("no report", None));
     }
 
     #[test]
@@ -2623,16 +2635,59 @@ mod tests {
             },
         );
         assert_eq!(
-            verdict_of(&s, "h", 70, at(0)),
+            verdict_of(&s, "h", 70, None, at(0)),
             ("orphan", Some("sim lock owner dead".into()))
         );
-        assert_eq!(verdict_of(&s, "h", 40, at(0)).0, "waiting");
+        assert_eq!(verdict_of(&s, "h", 40, None, at(0)).0, "waiting");
         assert!(
-            verdict_of(&s, "h", 40, at(0))
+            verdict_of(&s, "h", 40, None, at(0))
                 .1
                 .unwrap()
                 .starts_with("for sim since")
         );
+    }
+
+    #[test]
+    fn the_logged_keep_verdict_reads_back_and_beats_a_stale_orphan() {
+        let mut s = State::default();
+        s.kept.insert(
+            "h:55".into(),
+            crate::state::Kept {
+                host: "h".into(),
+                pid: 55,
+                agent: "agent:h/s/a".into(),
+                by: "agent:h/s/a".into(),
+                why: "serving the review build".into(),
+                until: None,
+                started: at(-5),
+                since: at(-5),
+            },
+        );
+        assert_eq!(
+            verdict_of(&s, "h", 55, Some(at(-5)), at(0)),
+            (
+                "kept",
+                Some("serving the review build — agent:h/s/a".into())
+            )
+        );
+        // the pid was reused: another process, no keep
+        assert_eq!(verdict_of(&s, "h", 55, Some(at(-1)), at(0)).0, "no report");
+        // a stale orphan record under a live keep reads kept, until the scan clears it
+        s.orphans.insert(
+            "h:55".into(),
+            crate::state::Orphan {
+                host: "h".into(),
+                pid: 55,
+                cwd: None,
+                why: "stray in a live worktree".into(),
+                since: at(-4),
+            },
+        );
+        assert_eq!(verdict_of(&s, "h", 55, Some(at(-5)), at(0)).0, "kept");
+        assert_eq!(verdict_of(&s, "h", 55, Some(at(-1)), at(0)).0, "orphan");
+        // past until it lapses
+        s.kept.get_mut("h:55").unwrap().until = Some(at(-1));
+        assert_eq!(verdict_of(&s, "h", 55, Some(at(-5)), at(0)).0, "orphan");
     }
 
     #[test]

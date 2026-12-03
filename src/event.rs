@@ -280,6 +280,8 @@ pub enum Known {
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
     ProcessOrphaned(ProcessOrphaned),
+    #[serde(rename = "proc.kept")]
+    ProcessKept(ProcessKept),
     #[serde(rename = "proc.hog")]
     ProcessHog(ProcessHog),
     #[serde(rename = "proc.hung")]
@@ -834,6 +836,26 @@ pub struct ProcessOrphaned {
     pub since: Option<DateTime<Utc>>,
 }
 
+/// An agent's declaration that a process on `host` it runs on purpose is not an orphan:
+/// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid
+/// is reused (`started` no longer matches), or the owning `agent` retires. Written by the
+/// owning agent or its lead; a second keep for the same `<host>:<pid>` replaces the first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessKept {
+    pub host: String,
+    pub pid: u32,
+    /// The agent the process belongs to; its retire ends the keep.
+    pub agent: String,
+    /// Why it runs on purpose, e.g. `"serving the review build"`.
+    pub why: String,
+    /// When the keep lapses on its own; absent means until retire or pid reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    /// The process's start time: the keep dies with the process it named.
+    pub started: DateTime<Utc>,
+}
+
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
 /// least 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both
 /// absent clears the report; `stopped` records what the host's kill path did to a group every
@@ -1140,6 +1162,7 @@ impl Known {
             Self::MergeDone(_) => "merge.done",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
+            Self::ProcessKept(_) => "proc.kept",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
             Self::AgentStuck(_) => "agent.stuck",
@@ -1178,7 +1201,9 @@ impl Known {
             | Self::MergeResult(_)
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_) => &[Host],
-            Self::AskRaised(_) | Self::Handoff(_) | Self::MsgRead(_) => &[Agent],
+            Self::AskRaised(_) | Self::Handoff(_) | Self::MsgRead(_) | Self::ProcessKept(_) => {
+                &[Agent]
+            }
             Self::AgentSignal(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
@@ -1357,6 +1382,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::SpawnResult(r) => vec![&r.agent],
         Known::AgentStuck(s) => vec![&s.agent],
         Known::ProcessHung(h) => h.agent.iter().collect(),
+        Known::ProcessKept(k) => vec![&k.agent],
         Known::AgentSignal(s) => vec![&s.agent],
         _ => vec![],
     };
@@ -1553,6 +1579,38 @@ mod tests {
             matches!(parse_strict(&v), Err(Reject::Forbidden(_))),
             "presence is host-only"
         );
+    }
+
+    #[test]
+    fn a_keep_is_an_agents_write_for_an_agent_id() {
+        let e = |actor: Actor| {
+            Envelope::new(
+                actor,
+                "p",
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid: 42,
+                    agent: "agent:h/s/a".into(),
+                    why: "review server".into(),
+                    until: None,
+                    started: Utc::now(),
+                }),
+            )
+        };
+        assert!(parse_strict(&serde_json::to_value(e(agent())).unwrap()).is_ok());
+        // a host may not write it: the declaration is the agent's
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        assert!(matches!(
+            parse_strict(&serde_json::to_value(e(host)).unwrap()),
+            Err(Reject::Forbidden(_))
+        ));
+        // the owner it names must be an agent id
+        let mut v = serde_json::to_value(e(agent())).unwrap();
+        v["data"]["agent"] = "w1:p2".into();
+        assert!(matches!(parse_strict(&v), Err(Reject::BadRequest(_))));
     }
 
     #[test]
