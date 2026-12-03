@@ -134,14 +134,14 @@ match = ["label:haiku"]
 profile = "haiku"
 
 [[rules]]
-# a design LABEL is implementation work, and this rule must precede the opus one: the plain
-# word "design" there matches labels too, so the other order would never let this one fire
+# a design label is implementation work, not opus thinking work
 match = ["label:design"]
 profile = "devin"
 
 [[rules]]
-# research, design, audit and review — the word in a title or the label — are thinking work
-match = ["research", "design", "audit", "review"]
+# research, audit and review LABELS are thinking work; never the bare words — "review" in a
+# title ("App Review rejected") is implementation work, and a keyword matches titles too
+match = ["label:research", "label:audit", "label:review"]
 profile = "opus"
 
 [[rules]]

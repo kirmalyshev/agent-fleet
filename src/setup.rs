@@ -688,8 +688,15 @@ mod tests {
                 "{label} → {p}"
             );
         }
-        // label:design is implementation and must precede the opus rule: a plain keyword
-        // matches labels too, so the other order would make the devin rule dead.
+        // No shipped rule matches a bare word: keywords pin labels, because a bare word in a
+        // title is not intent — "review" in "App Review rejected" is implementation work.
+        for (m, _) in rules.iter().filter(|(m, _)| !m.is_empty()) {
+            assert!(
+                m.iter().all(|k| k.starts_with("label:")),
+                "bare word in {m:?}"
+            );
+        }
+        // label:design is implementation; the research, audit and review labels are opus's.
         let design = rules
             .iter()
             .position(|(m, _)| words(m) == ["label:design"])
@@ -698,11 +705,10 @@ mod tests {
             .iter()
             .position(|(_, ps)| words(ps) == ["opus"])
             .unwrap();
-        assert!(design < opus);
         assert_eq!(words(&rules[design].1), ["devin"]);
         assert_eq!(
             words(&rules[opus].0),
-            ["research", "design", "audit", "review"]
+            ["label:research", "label:audit", "label:review"]
         );
         // The default rule, last: the least-loaded implementer with a seat and quota.
         let last = rules.last().unwrap();
