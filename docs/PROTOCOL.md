@@ -409,6 +409,16 @@ retries with backoff instead of misreading events; replica sync and delivery kee
   Right after subscribing it reads the agent's current state, so a change made before the
   subscription existed is not missed. A dropped subscription is re-armed with backoff.
   Presence is push, not polling.
+- A Devin pane's screen overrides herdr's status, which stays `working` (or turns `done`) after a
+  rate-limit notice while the pane waits at its input box. Each pass of the host's 5 s loop reads
+  every Devin pane: the notice (`▲` … `rate limit` … `reset in N minutes (at HH:MM UTC)`) as the
+  last block above an idle box is `blocked` until the reset, with one `agent.signal` `rate_limit`
+  per episode whose `detail` names it; an idle box (`Ask Devin to build features` or empty, no
+  spinner), the reset past, is `idle`, so its pending tells are typed in; a spinner or `Guide Devin
+  while it works` is `working`. Text typed in the box, or a dialog, leaves herdr's status alone; a block
+  this loop set ends at its recorded reset even then. A countdown with no clock time counts from
+  the first sighting (the signal's time), never from each read. A doorbell typed into such a pane
+  that shows in its transcript is delivered even when no `working` is seen.
 
 If any of the host agent's loops stops (a panic, a poisoned lock), the process exits, so a
 supervisor restarts it rather than leaving a host that looks healthy and no longer delivers.
@@ -599,7 +609,9 @@ pass:
   is never a quota handoff —
   a `haiku` profile's kind is `claude`, it shares the Claude account's limits, so a Claude
   agent out of quota is never handed to it on the same host.
-- `rate_limit`: wait; `continue` once after `until`.
+- `rate_limit`: one `RATE_LIMIT` tell to the lead naming `until` while it is ahead; `continue`
+  once after `until`. A `blocked` agent with a `rate_limit` cause is rate limited, not at a
+  permission prompt; for Devin both act at once, without the `--stall-min` grace.
 - `question`: tell the lead, and list it on the board under "Waiting for the principal" —
   the principal's only channel is the board; nothing pushes.
 - `resource`: no action — the wait is legitimate — until it beats 2× the holder's stated
