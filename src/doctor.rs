@@ -475,6 +475,43 @@ pub fn stalled(a: &Agent, now: DateTime<Utc>, min: Duration) -> Option<String> {
     .then(|| format!("idle for {}m since it worked", idle_for.num_minutes()))
 }
 
+/// `deaf`: not `working`, and a tell it was rung for again sits unread `min` after its send
+/// (`State::unheeded`). The stretch starts at that send, so the `working` blip each ring
+/// draws (codex, #348) neither resets it nor makes a `done` agent look parked; for a pane that
+/// queues input it starts no earlier than the current state: `(start, text)`.
+pub fn deaf(
+    s: &State,
+    id: &str,
+    a: &Agent,
+    now: DateTime<Utc>,
+    min: Duration,
+) -> Option<(DateTime<Utc>, String)> {
+    if a.state == AgentState::Working {
+        return None;
+    }
+    let m = s.unheeded(id, now, min)?;
+    // A pane that queues input (claude) is rung mid-turn: those rings prove nothing until it
+    // has itself sat stopped `min`.
+    let start = if crate::state::queues_input(a.kind.as_deref()) {
+        m.since.max(a.since)
+    } else {
+        m.since
+    };
+    if now - start < min {
+        return None;
+    }
+    Some((
+        start,
+        format!(
+            "{} {} from {} unread for {}m",
+            m.kind,
+            m.reference,
+            crate::host::short(&m.from),
+            (now - m.since).num_minutes()
+        ),
+    ))
+}
+
 /// `hung`: `working` and under HUNG_CPU_PCT, its worktree unchanged, for HUNG when the host's watch
 /// proved a process of the agent hung (`proc.hung`), else for HUNG_UNPROVEN. A pane tree that
 /// samples 0% CPU while a command waits under load proves nothing alone (s-c844, 18 Nov: 38 min,

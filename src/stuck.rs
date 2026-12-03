@@ -850,7 +850,8 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
 
 // ---------- the action, once per episode ----------
 
-/// Per-agent episode state: the stretch since the agent's current state began, reset when
+/// Per-agent episode state: the stretch since the agent's current state began (a deaf agent's:
+/// since its unread tell), reset when
 /// the state or the cause changes. Each flag makes one action once-per-episode.
 #[derive(Debug, Default)]
 pub struct Episode {
@@ -1324,7 +1325,12 @@ pub async fn check(
     a: &Agent,
     now: DateTime<Utc>,
 ) -> Option<(Cause, String)> {
+    let stall = Duration::minutes(host.cfg.stall_min as i64);
+    let deaf = crate::doctor::deaf(s, id, a, now, stall);
+    // The stretch's start: the unread tell's send for a deaf agent, else its state's own.
+    let start = deaf.as_ref().map_or(a.since, |(t, _)| *t);
     let eligible = matches!(a.state, AgentState::Idle | AgentState::Blocked)
+        || deaf.is_some()
         || (a.state == AgentState::Working && crate::doctor::hung(s, id, a, now).is_some());
     if !eligible {
         if s.stuck.contains_key(id) {
@@ -1348,6 +1354,11 @@ pub async fn check(
     // decide the cause or drive an action.
     let hint = stuck_cause(a.kind.as_deref(), &screen, quota, now);
     let mut cause = cause_of(s, id, a, signal_cause(s, id, a, now));
+    if let Some((_, d)) = &deaf
+        && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
+    {
+        cause.detail = d.clone();
+    }
     // A quota cause takes `until` from the spent window's `resets_at` when there is one: the
     // account row is absolute, while a signal detail is only the countdown as first read.
     if cause.kind == StuckCause::Quota
@@ -1395,10 +1406,7 @@ pub async fn check(
         // Devin's rate limit is read off its own notice and lasts minutes: the grace would
         // outlast it.
         || (cause.kind == StuckCause::RateLimit && a.kind.as_deref() == Some("devin"));
-    if closed
-        || busy
-        || (!immediate && now - a.since < Duration::minutes(host.cfg.stall_min as i64))
-    {
+    if closed || busy || (!immediate && now - start < stall) {
         return Some((cause, tail));
     }
     let handoff = (cause.kind == StuckCause::Quota)
@@ -1407,7 +1415,7 @@ pub async fn check(
     let ep = eps
         .entry(id.to_string())
         .or_default()
-        .for_cause(a.since, cause.kind);
+        .for_cause(start, cause.kind);
     let screen_hint = match &hint {
         Some(h) if h.kind != cause.kind => format!(" · screen hints {}", h.detail),
         _ => String::new(),
