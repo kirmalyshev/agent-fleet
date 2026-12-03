@@ -148,11 +148,17 @@ const VIEW_EVENTS_MAX: usize = if cfg!(test) { 64 } else { 32_768 };
 /// (`unsent`, `stuck`'s escalation index), `agent.renamed` (`adopt::serve`), and `agent.up` /
 /// `agent.state` sightings of `working` (`reached_working`). The rest — health, usage,
 /// signals — is the bulk of the log and none of the scans'.
+/// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
+/// hub and the replica follows it.
+const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
 fn dedupe_worthy(e: &Event) -> bool {
     match &e.body {
         Body::Known(Known::MsgSent(_) | Known::MsgDelivered(_) | Known::AgentRenamed(_)) => true,
         Body::Known(Known::AgentState(d)) => d.state == AgentState::Working,
         Body::Known(Known::AgentUp(u)) => u.state == AgentState::Working,
+        // A program's own `prompt` proves a ring started its turn (#349).
+        Body::Known(Known::AgentSignal(d)) => d.signal == "prompt",
         _ => false,
     }
 }
@@ -2717,9 +2723,23 @@ impl Host {
                         if let Some(r) = cycle {
                             retyped.insert(id.clone(), r);
                         }
+                        // herdr's `working` after a ring may be only the typing's redraw: a
+                        // wedged codex pane flips back to `done` with no turn (#349). Recorded as
+                        // seen; still acked, so it stays unread and is retransmitted.
+                        let observed = if queue || self.took_turn(to, rung).await {
+                            AgentState::Working
+                        } else {
+                            bump(&self.n.ring_failures);
+                            eprintln!(
+                                "agent-fleet host: {id} to {}: `working` seen but no `prompt` from its program in {}s; recorded as done",
+                                msg.to,
+                                PROMPT_WAIT.as_secs()
+                            );
+                            AgentState::Done
+                        };
                         let delivered = MsgDelivered {
                             to: to.to_string(),
-                            observed: AgentState::Working,
+                            observed,
                             rung: Some(rung),
                             attempts: Some(attempt),
                             ack: true,
@@ -3021,6 +3041,37 @@ impl Host {
                 eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
                 self.observe(&pane, epoch, state).await;
             }
+        }
+    }
+
+    /// After a ring at `rung`: whether `to`'s program reported the turn it started (`prompt`),
+    /// waiting up to `PROMPT_WAIT`. Only an agent whose hook has reported a `prompt` before is
+    /// asked; for any other, herdr's `working` stays the proof.
+    async fn took_turn(&self, to: &str, rung: DateTime<Utc>) -> bool {
+        let prompt = |e: &Event| {
+            matches!(&e.body, Body::Known(Known::AgentSignal(d))
+                if d.agent == to && d.signal == "prompt")
+        };
+        let seen = |after: bool| {
+            self.view().is_ok_and(|v| {
+                v.events
+                    .iter()
+                    .rev()
+                    .any(|e| prompt(e) && (e.ts >= rung) == after)
+            })
+        };
+        if !seen(false) {
+            return true;
+        }
+        let deadline = Instant::now() + PROMPT_WAIT;
+        loop {
+            if seen(true) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -3966,6 +4017,98 @@ mod tests {
         // A replay of the same hand-over is the same event: the hub keeps one.
         let orig = got[0].re.clone().unwrap();
         assert_eq!(dead_letter_id(&[orig]), got[0].id);
+    }
+
+    /// `a`'s codex hook reporting `signal`, `ago` before now.
+    fn codex_signal(signal: &str, ago: chrono::Duration) -> Event {
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            },
+            "p",
+            Known::AgentSignal(AgentSignal {
+                agent: "agent:h/s/a".into(),
+                program: "codex".into(),
+                signal: signal.into(),
+                detail: None,
+            }),
+        )
+        .into_event();
+        e.ts -= ago;
+        e
+    }
+
+    fn observed(host: &Host) -> Vec<AgentState> {
+        host.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgDelivered(d)) => Some(d.observed),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Rings a `done` codex pane whose hook has reported a prompt before; the ring draws a
+    /// `working` blip, then `prompted` says whether codex reports the turn. The recorded
+    /// `observed` state of the delivery.
+    async fn ring_codex(dir: &Path, prompted: bool) -> (Arc<Host>, Vec<AgentState>) {
+        let (host, fake, _) = fake_host(dir, "done", "codex", ("> ", false)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&codex_signal("prompt", chrono::Duration::hours(1)))
+            .unwrap();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        for _ in 0..200 {
+            if !fake.prompts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        fake.set("working").await;
+        if prompted {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&codex_signal("prompt", chrono::Duration::zero()))
+                .unwrap();
+        }
+        fake.set("done").await;
+        for _ in 0..200 {
+            if delivered_count(&host) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let got = observed(&host);
+        (host, got)
+    }
+
+    #[tokio::test]
+    async fn a_codex_ring_without_its_prompt_signal_is_recorded_as_seen_done() {
+        // #349: a wedged codex pane flips `working` for a second at each ring and takes no
+        // turn. Its hook's `prompt` is the proof; without it the record says what was seen.
+        let dir = tempfile::tempdir().unwrap();
+        let (host, got) = ring_codex(dir.path(), false).await;
+        assert_eq!(got, vec![AgentState::Done]);
+        assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 1);
+        // Still an acked delivery: unread, retransmitted on the usual backoff.
+        assert_eq!(host.view().unwrap().state.unread.len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let (host, got) = ring_codex(dir.path(), true).await;
+        assert_eq!(got, vec![AgentState::Working]);
+        assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
