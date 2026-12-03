@@ -2307,8 +2307,8 @@ async fn main() -> Result<()> {
                     spawn::title_slug(&issue.title, 32usize.saturating_sub(prof.prefix.len()))
                 ),
             });
-            if name.is_empty() || name.contains(['/', ':', ' ']) {
-                bail!("agent name {:?} is not usable in an agent id", name);
+            if let Some(why) = spawn::name_problem(&name) {
+                bail!("{why}");
             }
             let branch = branch.clone().unwrap_or_else(|| name.clone());
             let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);

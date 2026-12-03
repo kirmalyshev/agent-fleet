@@ -1217,7 +1217,11 @@ LEVEL, LEAD (`coordinator` when the lead is the root coordinator, else the lead'
 HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a value is
 never re-expanded and a placeholder with no value refuses the spawn. `--dry-run` prints the
 decision and the brief and writes nothing; otherwise `spawn.requested` is written and the CLI
-follows the hub until `spawn.result` arrives (10 min, `--no-wait` skips the wait).
+follows the hub until `spawn.result` arrives (10 min, `--no-wait` skips the wait). Before
+anything is written, the agent name (`--name`, or the one derived from the profile prefix) must
+pass herdr's rule — a lowercase letter first, then only lowercase letters, digits, `-` or `_`,
+1-32 characters — or the spawn is refused with the rule and an example (`r-1154, not r-1.1.54`)
+instead of failing at the host's `agent.start` (#338).
 
 `spawn --expect 30m` (also `s`, `h` or `d`) fixes how long the task is expected to stay open. The
 request stores it as `expect: {seconds, source}`; without the flag the CLI reads the profile's p90

@@ -588,6 +588,34 @@ pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
     Ok((repo.to_string(), n))
 }
 
+/// Why herdr would refuse `name` as an agent name (`invalid_agent_name`): it starts with a
+/// lowercase letter and holds only lowercase letters, digits, `-` and `_`, 1-32 characters.
+/// Checked before `spawn.requested`, which would otherwise fail at the host (#338).
+pub fn name_problem(name: &str) -> Option<String> {
+    let ok = name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    let fix: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let example = if fix.starts_with(|c: char| c.is_ascii_lowercase()) {
+        format!("{fix}, not {name}")
+    } else {
+        format!("r-1154, not {name}")
+    };
+    (!ok).then(|| {
+        format!(
+            "agent name {name:?}: herdr wants a lowercase letter first, then only lowercase \
+             letters, digits, '-' or '_', 1-32 characters (e.g. {example})"
+        )
+    })
+}
+
 /// An agent-name tail from a title: lowercase words joined by `-`, at most `max` characters.
 pub fn title_slug(title: &str, max: usize) -> String {
     let mut out = String::new();
@@ -3091,6 +3119,18 @@ pub async fn spawn_loop(host: Arc<Host>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_name_herdr_would_refuse_is_refused_with_the_rule_and_an_example() {
+        for ok in ["r-1154", "s-294", "a", "dv_303", &"x".repeat(32)] {
+            assert_eq!(super::name_problem(ok), None, "{ok}");
+        }
+        let why = super::name_problem("r-1.1.54").unwrap();
+        assert!(why.contains("r-1154, not r-1.1.54"), "{why}");
+        for bad in ["", "R-1", "1-r", "-r", "r 1", "r/1", &"x".repeat(33)] {
+            assert!(super::name_problem(bad).is_some(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn a_rust_worktree_on_macos_gets_packed_debuginfo_unless_the_repo_sets_it() {
         let d = tempfile::tempdir().unwrap();
