@@ -95,7 +95,7 @@ pub fn github_slug(url: &str, repo: &str) -> Option<String> {
     }
 }
 
-/// What `gh pr checks --required --json name,bucket` says: Ok(None) all passed (`skipping`
+/// What `gh pr checks --required --json name,bucket,link` says: Ok(None) all passed (`skipping`
 /// counts, but at least one must `pass`), Ok(Some) still running (their names), Err the ones
 /// that did not pass: `fail`, `cancel`, or any bucket this does not know. Err(empty): nothing
 /// passed at all.
@@ -120,6 +120,22 @@ pub fn checks(v: &serde_json::Value) -> Result<Option<Vec<String>>, Vec<String>>
         return Err(vec![]);
     }
     Ok(None)
+}
+
+/// The job id a check's `link` names (`…/actions/runs/<run>/job/<job>`).
+pub fn job_of(link: &str) -> Option<&str> {
+    let (_, job) = link.split_once("/actions/runs/")?.1.split_once("/job/")?;
+    Some(job).filter(|j| !j.is_empty() && j.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) was cancelled before any step of its
+/// own finished: in the runner queue, or while the runner set up (#320). It proved nothing.
+pub fn never_ran(job: &Value) -> bool {
+    job["conclusion"] == "cancelled"
+        && job["steps"].as_array().into_iter().flatten().all(|st| {
+            st["name"] == "Set up job"
+                || !matches!(st["conclusion"].as_str(), Some("success" | "failure"))
+        })
 }
 
 /// The approved `sha` (7 to 40 hex digits) against the PR's head.
@@ -889,7 +905,7 @@ async fn run_gate(
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// The required checks, waited on while they run.
-async fn required_checks(a: &Ask<'_>) -> Result<()> {
+async fn required_checks(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let n = a.pr.to_string();
     let args = [
         "pr",
@@ -899,8 +915,10 @@ async fn required_checks(a: &Ask<'_>) -> Result<()> {
         a.repo,
         "--required",
         "--json",
-        "name,bucket",
+        "name,bucket,link",
     ];
+    // Required checks whose job was re-run because it was cancelled before any step ran: once.
+    let mut rerun = std::collections::HashSet::new();
     for _ in 0..27 {
         let out = gh(a.gh, &args, &[1, 8]).await.map_err(|e| {
             anyhow!(
@@ -916,10 +934,80 @@ async fn required_checks(a: &Ask<'_>) -> Result<()> {
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
                 a.pr
             ),
-            Err(f) => bail!("#{}: REQUIRED CHECK FAILED: {}", a.pr, f.join(", ")),
+            Err(f) => {
+                if rerun_unrun(a, &v, &f, &mut rerun, say).await? {
+                    tokio::time::sleep(a.tick * 20).await;
+                    continue;
+                }
+                bail!("#{}: REQUIRED CHECK FAILED: {}", a.pr, f.join(", "))
+            }
         }
     }
     bail!("#{}: required checks still running after 9 min", a.pr)
+}
+
+/// When every failed required check (`failed`) was cancelled before any step of its job ran
+/// and none was re-run yet, re-runs each job once and says so: true. A check that ran and
+/// failed, one already re-run, or one whose job cannot be read keeps the refusal: false.
+/// Branch protection counts a cancelled check as failed, so a re-run is the only way it can
+/// stop blocking without `--admin` (#320).
+async fn rerun_unrun(
+    a: &Ask<'_>,
+    v: &Value,
+    failed: &[String],
+    rerun: &mut std::collections::HashSet<String>,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<bool> {
+    let all = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut jobs = Vec::new();
+    for name in failed {
+        let Some(c) = all
+            .iter()
+            .find(|c| c["name"] == name.as_str() && c["bucket"] == "cancel")
+        else {
+            return Ok(false);
+        };
+        let Some(job) = c["link"].as_str().and_then(job_of) else {
+            return Ok(false);
+        };
+        if rerun.contains(name) {
+            return Ok(false);
+        }
+        let read = gh(
+            a.gh,
+            &["api", &format!("repos/{}/actions/jobs/{job}", a.repo)],
+            &[],
+        )
+        .await;
+        let ran = read
+            .ok()
+            .and_then(|o| serde_json::from_str::<Value>(&o).ok())
+            .is_none_or(|j| !never_ran(&j));
+        if ran {
+            return Ok(false);
+        }
+        jobs.push((name.clone(), job.to_string()));
+    }
+    for (name, job) in jobs {
+        gh(
+            a.gh,
+            &[
+                "api",
+                "-X",
+                "POST",
+                &format!("repos/{}/actions/jobs/{job}/rerun", a.repo),
+            ],
+            &[],
+        )
+        .await
+        .with_context(|| format!("#{}: re-run the job of {name}", a.pr))?;
+        say(format!(
+            "#{}: required check {name} was cancelled before any step ran: re-running its job once",
+            a.pr
+        ));
+        rerun.insert(name);
+    }
+    Ok(true)
 }
 
 /// Every check, then `gh pr merge`. Err is the refusal, as `agent-fleet merge` prints it.
@@ -955,7 +1043,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     }
     match &cfg.gate {
         Some(g) => run_gate(a, g, &pr.base, &head, say).await?,
-        None => required_checks(a).await?,
+        None => required_checks(a, say).await?,
     }
     // Again right before the merge: the gate takes minutes, and a push or a BLOCK posted
     // meanwhile must still stop it.
@@ -1261,7 +1349,9 @@ case "$*" in
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
   "api repos/o/r/contents/sub?ref="*) cat $d/sub ;;
   "api repos/o/sub/compare/"*) [ -f $d/compare ] && cat $d/compare || {{ echo "gh: No commit found (HTTP 404)" >&2; exit 1; }} ;;
-  "pr checks 7 -R o/r --required --json name,bucket") cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
+  "pr checks 7 -R o/r --required --json name,bucket,link") cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
+  "api repos/o/r/actions/jobs/9") cat $d/job ;;
+  "api -X POST repos/o/r/actions/jobs/9/rerun") [ -f $d/checks2 ] && cp $d/checks2 $d/checks; echo '{{}}' ;;
   "pr merge 7"*) touch $d/merged; echo merged ;;
   *) echo "fake gh: unexpected $*" >&2; exit 3 ;;
 esac
@@ -1438,6 +1528,73 @@ esac
         f.put("checks", "");
         f.put("checks_rc", "1");
         refused(f, H, "unreadable").await;
+    }
+
+    #[tokio::test]
+    async fn a_required_check_cancelled_before_any_step_ran_is_rerun_once() {
+        let cancelled = r#"[{"name":"build","bucket":"cancel","link":"https://github.com/o/r/actions/runs/8/job/9"}]"#;
+        let queued = r#"{"conclusion":"cancelled","steps":[]}"#;
+        // Cancelled in the queue (#320): its job is re-run once, and its pass merges.
+        let f = Fake::new();
+        f.put("checks", cancelled);
+        f.put("checks_rc", "1");
+        f.put("job", queued);
+        f.put("checks2", r#"[{"name":"build","bucket":"pass"}]"#);
+        let (r, said) = f.run(H, None).await;
+        r.unwrap();
+        assert!(
+            f.calls()
+                .contains("api -X POST repos/o/r/actions/jobs/9/rerun")
+        );
+        assert!(
+            said.iter()
+                .any(|l| l.contains("build was cancelled before any step ran")),
+            "{said:?}"
+        );
+        // Only once: cancelled again after the re-run, it blocks.
+        let f = Fake::new();
+        f.put("checks", cancelled);
+        f.put("checks_rc", "1");
+        f.put("job", queued);
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("REQUIRED CHECK FAILED: build"), "{e}");
+        assert_eq!(f.calls().matches("/rerun").count(), 1, "{}", f.calls());
+        // A job whose own steps ran and was then cancelled is a real signal: no re-run.
+        let f = Fake::new();
+        f.put("checks", cancelled);
+        f.put("checks_rc", "1");
+        f.put(
+            "job",
+            r#"{"conclusion":"cancelled","steps":[{"name":"Set up job","conclusion":"success"},{"name":"cargo test","conclusion":"cancelled"},{"name":"checkout","conclusion":"success"}]}"#,
+        );
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("REQUIRED CHECK FAILED: build"), "{e}");
+        assert!(!f.calls().contains("/rerun"), "{}", f.calls());
+    }
+
+    #[test]
+    fn a_job_never_ran_when_no_step_of_its_own_finished() {
+        let job = |steps: &str| -> Value {
+            serde_json::from_str(&format!(r#"{{"conclusion":"cancelled","steps":{steps}}}"#))
+                .unwrap()
+        };
+        assert!(never_ran(&job("[]")));
+        assert!(never_ran(&job(
+            r#"[{"name":"Set up job","conclusion":"success"},{"name":"checkout","conclusion":null}]"#
+        )));
+        assert!(!never_ran(&job(
+            r#"[{"name":"checkout","conclusion":"success"}]"#
+        )));
+        assert!(!never_ran(&job(
+            r#"[{"name":"test","conclusion":"failure"}]"#
+        )));
+        let failed: Value = serde_json::from_str(r#"{"conclusion":"failure","steps":[]}"#).unwrap();
+        assert!(!never_ran(&failed), "only a cancelled job");
+        assert_eq!(
+            job_of("https://github.com/o/r/actions/runs/8/job/9"),
+            Some("9")
+        );
+        assert_eq!(job_of("https://example.com/status/1"), None);
     }
 
     /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.

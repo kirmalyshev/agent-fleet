@@ -394,7 +394,8 @@ enum Cmd {
     /// Merge an approved PR: only when the PR's last comment ends `VERDICT: READY <full head
     /// sha>` (a READY at an ancestor sha carries across clean merges of the base), its head is
     /// still `sha`, no submodule pin moves backwards, and the repository's gate
-    /// (`[merge] gate` in the base branch's fleet.toml) or else its required checks pass; then
+    /// (`[merge] gate` in the base branch's fleet.toml) or else its required checks pass (a
+    /// required check cancelled before any step of its job ran is re-run once); then
     /// `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host` names the host
     /// it runs on, asked through the hub.
     Merge {
