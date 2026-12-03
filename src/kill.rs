@@ -277,6 +277,59 @@ pub struct Homes {
     pub mine: Option<String>,
     /// Worktrees recorded for other agents.
     pub others: Vec<String>,
+    /// Trees on this host the caller holds besides `mine` (`held_trees`): a process whose
+    /// cwd is in one is the caller's own, whatever its ancestry (a job it started over ssh).
+    pub held: Vec<String>,
+}
+
+/// The trees among `trees` (this host's linked worktrees) that `me` holds: one whose spawn
+/// record or marker names `me` (`recorded`), or, with no record or marker, one under herdr's
+/// worktree dir `herdr_root` named for `me`'s short name and for no other of the `live`
+/// agents, on any host (`scan::owner_name`, as #317 decided for orphans).
+pub fn held_trees(
+    me: &str,
+    trees: &[String],
+    recorded: &dyn Fn(&str) -> Option<String>,
+    herdr_root: Option<&str>,
+    live: &[&str],
+) -> Vec<String> {
+    let short = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+    let names: Vec<String> = live.iter().map(|id| short(id)).collect();
+    let mine = short(me);
+    trees
+        .iter()
+        .filter(|t| match recorded(t) {
+            Some(owner) => owner == me,
+            None => {
+                live.contains(&me)
+                    && herdr_root.is_some_and(|r| inside(t, r) && t.as_str() != r)
+                    && std::path::Path::new(t.as_str())
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .and_then(|dir| {
+                            crate::scan::owner_name(dir, names.iter().map(String::as_str))
+                        })
+                        == Some(mine.as_str())
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// The held tree (`Homes::held`) a cwd lies in, the deepest; None when it lies in none, or
+/// when another agent's recorded tree nested deeper holds it.
+pub fn held_in(homes: &Homes, at: Option<&str>) -> Option<String> {
+    let at = at?;
+    let tree = homes
+        .held
+        .iter()
+        .filter(|h| inside(at, h))
+        .max_by_key(|h| h.len())?;
+    (!homes
+        .others
+        .iter()
+        .any(|o| inside(at, o) && o.len() > tree.len()))
+    .then(|| tree.clone())
 }
 
 /// The worktree a recorded agent cwd lies in: the longest of `worktrees` containing it.
@@ -299,6 +352,7 @@ pub fn homes(
 ) -> Homes {
     let home = |cwd: &Option<String>| cwd.as_deref().and_then(|c| home_in(c, worktrees)).cloned();
     Homes {
+        held: Vec::new(),
         mine: agents
             .iter()
             .find(|(id, _)| id == me)
@@ -470,6 +524,7 @@ pub fn judge_in(
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
         None if proved(false) => Ok(()),
+        None if held_in(homes, cwd(pid).as_deref()).is_some() => Ok(()),
         None => {
             let orphan = std::iter::once(pid)
                 .chain(ancestors(t, pid))
@@ -1212,6 +1267,7 @@ mod tests {
         Homes {
             mine: Some("/w/mine".into()),
             others: vec!["/w/other".into()],
+            held: vec![],
         }
     }
 
@@ -1228,7 +1284,8 @@ mod tests {
             homes("a:me", &agents, &wts, &[]),
             Homes {
                 mine: Some("/w/mine".into()),
-                others: vec!["/w/other".into()]
+                others: vec!["/w/other".into()],
+                held: vec![],
             },
             "the longest recorded worktree holds the cwd"
         );
@@ -1338,6 +1395,103 @@ mod tests {
         assert!(main.contains("records no worktree for you"), "{main}");
         assert!(go(700, "a:hand").is_err(), "not in the caller's worktree");
         assert_eq!(go(701, "a:hand"), Ok(()), "a linked worktree still works");
+    }
+
+    #[test]
+    fn a_remote_job_started_over_ssh_is_yours_when_its_cwd_is_in_a_tree_you_hold() {
+        // On another host: kill runs in one ssh session, the agent's job in an earlier one.
+        let t = parse_ps(
+            "1 0 /sbin/init
+             10 1 sshd
+             20 10 sshd
+             21 20 bash
+             22 21 agent-fleet
+             30 10 sshd
+             31 30 bash
+             32 31 cargo
+             40 10 sshd
+             41 40 bash
+             42 41 cargo",
+        );
+        let cwd = |p: u32| match p {
+            32 => Some("/wt/repo/dv-1-check/sub".to_string()),
+            42 => Some("/wt/repo/dv-2-check".to_string()),
+            _ => None,
+        };
+        let homes = Homes {
+            mine: None,
+            others: vec![],
+            held: vec!["/wt/repo/dv-1-check".into()],
+        };
+        assert_eq!(judge_in(&t, 22, 32, |_| false, &homes, &cwd), Ok(()));
+        assert_eq!(
+            held_in(&homes, Some("/wt/repo/dv-1-check/sub")).as_deref(),
+            Some("/wt/repo/dv-1-check")
+        );
+        let other = judge_in(&t, 22, 42, |_| false, &homes, &cwd).unwrap_err();
+        assert!(other.contains("is not yours"), "{other}");
+        // Another agent's recorded tree nested inside still wins.
+        let nested = Homes {
+            others: vec!["/wt/repo/dv-1-check/sub".into()],
+            ..homes
+        };
+        assert!(judge_in(&t, 22, 32, |_| false, &nested, &cwd).is_err());
+        // A fleet daemon stays refused wherever it runs.
+        assert!(
+            judge_in(&t, 22, 10, |_| false, &nested, &|_| Some(
+                "/wt/repo/dv-1-check".into()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_trees_you_hold_come_from_records_markers_or_your_name_alone() {
+        let trees: Vec<String> = [
+            "/wt/r/dv-1",
+            "/wt/r/dv-1-check",
+            "/wt/r/dv-1-shots-x",
+            "/wt/r/dv-10",
+            "/wt/r/handed",
+            "/elsewhere/dv-1-x",
+        ]
+        .map(String::from)
+        .into();
+        let recorded = |t: &str| match t {
+            "/wt/r/dv-1" => Some("agent:h/s/dv-1".to_string()),
+            "/wt/r/handed" => Some("agent:h/s/dv-9".to_string()),
+            _ => None,
+        };
+        let live = [
+            "agent:mac/s/dv-1",
+            "agent:h/s/dv-1-shots",
+            "agent:h/s/dv-10",
+        ];
+        let got = held_trees("agent:mac/s/dv-1", &trees, &recorded, Some("/wt"), &live);
+        assert_eq!(
+            got,
+            vec!["/wt/r/dv-1-check".to_string()],
+            "named for dv-1 alone"
+        );
+        assert_eq!(
+            held_trees(
+                "agent:h/s/dv-1",
+                &trees,
+                &recorded,
+                Some("/wt"),
+                &["agent:h/s/dv-1"]
+            ),
+            vec![
+                "/wt/r/dv-1".to_string(),
+                "/wt/r/dv-1-check".to_string(),
+                "/wt/r/dv-1-shots-x".to_string()
+            ],
+            "a record names it; a name alone, when only dv-1 is live"
+        );
+        assert!(
+            held_trees("agent:h/s/dv-9", &trees, &recorded, None, &[])
+                .contains(&"/wt/r/handed".to_string())
+        );
     }
 
     #[test]
