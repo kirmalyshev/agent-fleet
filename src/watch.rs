@@ -617,7 +617,8 @@ pub fn recipients(s: &State, agent: Option<&str>) -> Vec<String> {
 
 /// Who hears about a process at this tick. A live owner is asked alone first; after it has had
 /// one sweep to act, the notice escalates to its lead and the root coordinator. An owner down or
-/// unknown cannot act, so the escalation hears immediately.
+/// unknown cannot act, so the escalation hears immediately. With `about`, only a tell whose
+/// text holds it is this notice (`untold`): a new proof gives the owner its sweep again.
 #[allow(clippy::too_many_arguments)]
 pub fn notice_recipients(
     s: &State,
@@ -627,6 +628,7 @@ pub fn notice_recipients(
     key: &str,
     since: DateTime<Utc>,
     now: DateTime<Utc>,
+    about: Option<&str>,
 ) -> Vec<String> {
     let live = agent.filter(|a| s.agents.contains_key(*a));
     let all: Vec<String> = recipients(s, agent)
@@ -639,7 +641,8 @@ pub fn notice_recipients(
         .filter(|e| {
             e.ts >= since
                 && matches!(&e.body, Body::Known(Known::MsgSent(m))
-                    if m.kind == kind && m.reference == key && m.to == agent)
+                    if m.kind == kind && m.reference == key && m.to == agent
+                        && about.is_none_or(|a| m.text.contains(a)))
         })
         .map(|e| e.ts)
         .min();
@@ -1342,7 +1345,7 @@ async fn tell(
 ) {
     for to in untold(
         events,
-        notice_recipients(s, events, agent, kind, key, since, now),
+        notice_recipients(s, events, agent, kind, key, since, now, about),
         kind,
         key,
         since,
@@ -2572,7 +2575,7 @@ mod tests {
     }
 
     fn notice_routing(s: &State, log: &[Event], agent: Option<&str>, kind: &str) -> Vec<String> {
-        notice_recipients(s, log, agent, kind, "h:30", at(-3), at(0))
+        notice_recipients(s, log, agent, kind, "h:30", at(-3), at(0), None)
     }
 
     #[test]
@@ -2585,6 +2588,39 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn a_new_orphan_proof_rings_its_owner_alone_first() {
+        let s = notice_state();
+        // Told an hour ago about the same process under another proof.
+        let mut old = notice_sent(at(-60), "agent:h/s/worker", "ORPHAN");
+        if let Body::Known(Known::MsgSent(m)) = &mut old.body {
+            m.text =
+                "sleep (pid 30) is an orphan: launcher dead — kill: agent-fleet kill 30".into();
+        }
+        let log = [old];
+        let route = |about| {
+            notice_recipients(
+                &s,
+                &log,
+                Some("agent:h/s/worker"),
+                "ORPHAN",
+                "h:30",
+                at(-90),
+                at(0),
+                about,
+            )
+        };
+        assert_eq!(
+            route(Some(" is an orphan: group leader dead —")),
+            vec!["agent:h/s/worker"],
+            "the new proof's first tell is the owner's alone"
+        );
+        assert!(
+            route(Some(" is an orphan: launcher dead —")).len() > 1,
+            "the old one escalates"
+        );
     }
 
     #[test]

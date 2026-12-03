@@ -2073,6 +2073,7 @@ mod tests {
                 "h:30",
                 now - Duration::minutes(1),
                 now,
+                None,
             )
         };
         assert_eq!(r(&s, Some("agent:h/s/a")), vec!["agent:h/s/a"]);
