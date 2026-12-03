@@ -702,8 +702,12 @@ mod tests {
             .unwrap();
         let mark = |f: &std::path::Path| {
             for _ in 0..100 {
-                if let Ok(s) = std::fs::read_to_string(f) {
-                    return s.trim().parse::<u32>().unwrap();
+                // The shell creates the file before it writes the pid: an empty read is a retry.
+                if let Some(pid) = std::fs::read_to_string(f)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    return pid;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
