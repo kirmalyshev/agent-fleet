@@ -850,7 +850,8 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
 
 // ---------- the action, once per episode ----------
 
-/// Per-agent episode state: the stretch since the agent's current state began, reset when
+/// Per-agent episode state: the stretch since the agent's current state began (a deaf agent's:
+/// since its unread tell), reset when
 /// the state or the cause changes. Each flag makes one action once-per-episode.
 #[derive(Debug, Default)]
 pub struct Episode {

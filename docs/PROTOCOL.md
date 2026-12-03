@@ -585,15 +585,17 @@ how many worktrees may hold any of a set of resources at once.
 — `HUNG` or `STALLED`, ref the agent's name, the finding's own detail for text — to the agent's
 declared lead, else to an up `root-coordinator` (from `state.roles`), else nobody; it never
 messages an agent about itself. A hand-started agent has no role and no lead, so its notices go
-to the root coordinator. An episode is the stretch since the agent's current state began,
+to the root coordinator. An episode is the stretch since the agent's current state began (for a
+deaf agent, below: since the unread tell),
 deduped against `msg.sent` already in the log — a restart does not re-report — and each
 finding's detail says who was told, or that nobody was.
 
 A deaf agent is `STALLED` too, whatever its state's age: not `working`, with a tell (not a status
-report, an informational tell or the fleet's own letter) rung at least twice and still unread
-15 min (`--stall-min`) after its send. Its episode starts at that send, so the `working` blip a
-ring draws from a `done` pane (codex) neither restarts the stall nor reads as a parked agent; the
-text names the tell (`ASK 4045 from lead unread for 20m`).
+report, an informational tell, a `DEADLETTER`/`UNREAD` or its own) rung at least twice and still
+unread 15 min (`--stall-min`) after its send. Its episode starts at that send, so the `working`
+blip a ring draws from a `done` pane (codex) neither restarts the stall nor reads as a parked
+agent; a pane that queues input (claude) is rung mid-turn, so its episode starts no earlier than
+its current state. The text names the tell (`ASK 4045 from lead unread for 20m`).
 
 ## Stuck causes
 

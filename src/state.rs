@@ -888,7 +888,7 @@ impl State {
 
     /// The oldest tell to `id` rung at least twice and still unread `min` after its send: the
     /// agent had a ring and the retransmit wait to read it and did not (#348). Status reports,
-    /// informational tells and the fleet's own letters never count.
+    /// informational tells, `DEADLETTER`/`UNREAD` and its own tells never count.
     pub fn unheeded(&self, id: &str, now: DateTime<Utc>, min: chrono::Duration) -> Option<&Msg> {
         self.unread
             .values()

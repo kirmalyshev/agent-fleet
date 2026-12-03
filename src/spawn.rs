@@ -2925,7 +2925,8 @@ fn select(
 
 /// One `msg.sent` per episode — `HUNG` or `STALLED`, the doctor predicates themselves — to
 /// whoever a stuck agent on this host reports to: its lead, else an up root-coordinator, else
-/// nobody. An episode is the stretch since the agent's current state began; the log itself is
+/// nobody. An episode is the stretch since the agent's current state began (a deaf agent's: since
+/// its unread tell, `doctor::deaf`); the log itself is
 /// the dedupe, so a restart does not re-report. `reported` keys episodes (`agent:ts`) already
 /// told this run.
 async fn stuck(
@@ -2978,6 +2979,10 @@ async fn stuck(
         let Some((kind, mut text)) = crate::doctor::hung(state, id, a, now)
             .map(|d| ("HUNG", d))
             .or_else(|| crate::doctor::stalled(a, now, min).map(|d| ("STALLED", d)))
+            .map(|(k, d)| match &deaf {
+                Some((_, t)) => (k, format!("{d}; {t}")),
+                None => (k, d),
+            })
             .or_else(|| deaf.map(|(_, d)| ("STALLED", d)))
         else {
             continue;
@@ -6739,6 +6744,49 @@ profile = "devin"
                 rings: 3,
             },
         );
+        // A claude pane takes rings mid-turn (queued input): rings piled up while it worked
+        // prove nothing until it has sat stopped `stall_min` itself.
+        let min = chrono::Duration::minutes(15);
+        let mut claude = s.agents["agent:h/s/a"].clone();
+        claude.kind = Some("claude".into());
+        assert!(crate::doctor::deaf(&s, "agent:h/s/a", &claude, now, min).is_none());
+        claude.since = now - min;
+        assert!(crate::doctor::deaf(&s, "agent:h/s/a", &claude, now, min).is_some());
+        // Pass 1: `done` was never stall-eligible; deaf, it is classified (no push yet).
+        s.stuck.clear();
+        stuck(
+            &host,
+            &s,
+            &[],
+            &mut crate::stuck::Seen::default(),
+            &HashSet::new(),
+        )
+        .await;
+        assert!(msgs(&host).is_empty(), "first seen this pass: no push");
+        let recorded = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::AgentStuck(st)) if st.agent == "agent:h/s/a" => Some(st.clone()),
+                _ => None,
+            });
+        let recorded = recorded.expect("agent.stuck recorded");
+        assert_eq!(recorded.cause, Some(crate::event::StuckCause::Waiting));
+        assert!(recorded.detail.contains("ASK 4045"), "{}", recorded.detail);
+        s.stuck.insert(
+            "agent:h/s/a".into(),
+            crate::state::Stuck {
+                cause: crate::event::StuckCause::Waiting,
+                detail: recorded.detail,
+                until: None,
+                since: now,
+            },
+        );
+        // Pass 2: the lead is told.
         stuck(
             &host,
             &s,
