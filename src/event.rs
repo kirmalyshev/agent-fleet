@@ -1027,8 +1027,9 @@ pub struct MergeDone {
     pub commit: Option<String>,
 }
 
-/// `agent-fleet self-update` asks every host to pull its clone's `main`, rebuild and restart;
-/// a host's own timer asks only itself, with `host`.
+/// `agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and
+/// restart when the pulled commits change the binary; a host's own timer asks only itself, with
+/// `host`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateRequested {
