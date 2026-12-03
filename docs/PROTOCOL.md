@@ -133,12 +133,13 @@ level it holds, and a failed or refused retire releases nothing. This release is
 fold, not a synthetic event appended behind anyone's back.
 
 `agent-fleet task rm --orphaned` is the coded backlog sweep for logs written before that rule:
-for every open task with no live owner it writes the existing events —
-`task.unassigned` with reason `retired`, `task.state` (`canceled`), and a `blocker.resolved`
-for each blocker open on the task. Tasks of live domain leads and the live root are outside the
-sweep by definition; tasks of leads retired long ago are not exempt. The sweep reads the hub
-itself and refuses rather than choose a bulk cancel from a stale replica or spool it for later.
-Running it again is a no-op.
+for every open task whose owner is gone, and every ownerless open task past `submitted`, it
+writes the existing events — `task.unassigned` with reason `retired`, `task.state` (`canceled`),
+and a `blocker.resolved` for each blocker open on the task. A `submitted` task with no owner is
+queued work that no agent has started, not a corpse, and survives the sweep. Tasks of live
+domain leads and the live root are outside the sweep by definition; tasks of leads retired long
+ago are not exempt. The sweep reads the hub itself and refuses rather than choose a bulk cancel
+from a stale replica or spool it for later. Running it again is a no-op.
 
 `agent.role` declares an agent's level of responsibility — `root-coordinator`, then `domain-lead`,
 `implementation-lead`, `implementer` — and the lead it reports to, with `domain` naming what a

@@ -1947,21 +1947,22 @@ impl State {
         open.chain(answered).collect()
     }
 
-    /// Open tasks with no live owner. A lead that is merely down keeps its task across the
-    /// restart, but once no live agent owns it the backlog sweep may close it.
+    /// Open tasks with no live owner, leaving out a `submitted` task that has no owner: that
+    /// shape is work queued before any agent exists, not a corpse. A lead that is merely down
+    /// keeps its task across the restart, but once no live agent owns it the backlog sweep may
+    /// close it.
     pub fn orphaned_tasks(&self) -> Vec<&str> {
         self.tasks
             .iter()
             .filter_map(|(id, t)| {
-                let live = t
-                    .owner
-                    .as_deref()
-                    .is_some_and(|owner| self.agents.contains_key(owner));
-                if t.state.is_terminal() || live {
-                    None
-                } else {
-                    Some(id.as_str())
+                if t.state.is_terminal() {
+                    return None;
                 }
+                let orphaned = match t.owner.as_deref() {
+                    Some(owner) => !self.agents.contains_key(owner),
+                    None => t.state != TaskState::Submitted,
+                };
+                if orphaned { Some(id.as_str()) } else { None }
             })
             .collect()
     }
@@ -4139,6 +4140,22 @@ mod tests {
             .into_event(),
         );
         assert!(s.orphaned_tasks().is_empty());
+    }
+
+    #[test]
+    fn a_never_assigned_submitted_task_is_queued_work_not_orphaned() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskCreated(TaskCreated {
+                title: "queued".into(),
+                url: None,
+            }))
+            .into_event(),
+        );
+        assert!(
+            s.orphaned_tasks().is_empty(),
+            "a submitted task that never had an owner is queued work, not orphaned"
+        );
     }
 
     #[test]

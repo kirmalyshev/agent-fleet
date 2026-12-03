@@ -621,7 +621,7 @@ enum TaskCmd {
         failed: bool,
     },
     /// Cancel a task, with --release only give it up, or with --orphaned cancel every open
-    /// task with no live owner.
+    /// task whose owner is gone or which is ownerless past submitted.
     Rm {
         #[arg(required_unless_present = "orphaned", conflicts_with = "orphaned")]
         task: Option<String>,
@@ -966,7 +966,7 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
         let project = ctx.project_of(task);
         // Resolve first: a crash before the cancel leaves the task in the next sweep's list.
         // Releasing before the cancel gives the close its retired reason, and is retry-safe
-        // because an ownerless open task is still orphaned.
+        // because a swept task is past `submitted` or its owner was already gone.
         let blockers: Vec<String> = state
             .blockers
             .iter()
@@ -2974,6 +2974,19 @@ mod tests {
         seed.write_exclusive(&assign("task:p/3", "agent:h/s/live"))
             .await
             .unwrap();
+        seed.write(
+            &Envelope::new(
+                actor("agent:h/s/dead", ActorKind::Agent),
+                "p",
+                Known::TaskCreated(TaskCreated {
+                    title: "queued".into(),
+                    url: None,
+                }),
+            )
+            .task("task:p/4"),
+        )
+        .await
+        .unwrap();
 
         let args = vec![
             "agent-fleet".into(),
@@ -3000,6 +3013,11 @@ mod tests {
         assert_eq!(s.tasks["task:p/1"].owner, None);
         assert_eq!(s.tasks["task:p/2"].state, TaskState::Canceled);
         assert_eq!(s.tasks["task:p/3"].state, TaskState::Working);
+        assert_eq!(
+            s.tasks["task:p/4"].state,
+            TaskState::Submitted,
+            "a submitted task that never had an owner is queued work: the sweep leaves it"
+        );
         assert!(s.blockers.is_empty());
         server.abort();
     }
