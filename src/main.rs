@@ -235,7 +235,9 @@ enum Cmd {
     /// owning agent retires. Only the agent whose assigned worktree it runs in, or its
     /// lead, may keep it. A process no worktree owns is kept for `--for` — default: the
     /// caller — and only the named agent itself, a domain-lead or the root-coordinator may
-    /// write that keep. `proc`, `ps` and `doctor` show it kept, with `--why`.
+    /// write that keep. The keeper may be an agent of another host (a job it started here
+    /// over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it
+    /// kept, with `--why`.
     Keep {
         /// The process to keep.
         pid: u32,
