@@ -104,10 +104,32 @@ fn direct_dirs(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// A removed cache dir: its bytes, and the user's processes the probe could not look into
+/// (`scan::Probe::unseen`), which a caller names in its note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Freed {
+    pub bytes: u64,
+    pub unseen: Vec<u32>,
+}
+
+impl Freed {
+    /// The note a removal leaves when some process could not be looked into, else None.
+    pub fn note(&self, dir: &Path) -> Option<String> {
+        (!self.unseen.is_empty()).then(|| {
+            let pids: Vec<String> = self.unseen.iter().map(u32::to_string).collect();
+            format!(
+                "{} removed; pids {} unreadable, not checked",
+                dir.display(),
+                pids.join(" ")
+            )
+        })
+    }
+}
+
 /// Remove one cache directory when no live process has it or anything under it open.
-/// `Ok(Some(bytes))` is a removal (0 for one already gone), `Ok(None)` a busy directory left
+/// `Ok(Some(_))` is a removal (0 bytes for one already gone), `Ok(None)` a busy directory left
 /// alone. A symlink is never removed: attribution only ever names real direct directories.
-pub async fn remove_unused(dir: &Path) -> Result<Option<u64>, String> {
+pub async fn remove_unused(dir: &Path) -> Result<Option<Freed>, String> {
     remove_unused_with(dir, crate::scan::open_in).await
 }
 
@@ -117,11 +139,16 @@ pub async fn remove_unused(dir: &Path) -> Result<Option<u64>, String> {
 /// follow the rename. Busy or unproven then, it is moved back and left.
 async fn remove_unused_with(
     dir: &Path,
-    probe: impl AsyncFn(&Path) -> Result<Vec<u32>, String>,
-) -> Result<Option<u64>, String> {
+    probe: impl AsyncFn(&Path) -> Result<crate::scan::Probe, String>,
+) -> Result<Option<Freed>, String> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some(Freed {
+                bytes: 0,
+                unseen: Vec::new(),
+            }));
+        }
         Err(e) => return Err(format!("stat {}: {e}", dir.display())),
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -136,7 +163,8 @@ async fn remove_unused_with(
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
     let bytes = crate::tmpdir::size(dir);
-    if !probe(dir).await?.is_empty() {
+    let first = probe(dir).await?;
+    if !first.holders.is_empty() {
         return Ok(None);
     }
     // ponytail: a crash between the move and the removal leaves the dot-dir; nothing names it.
@@ -152,9 +180,15 @@ async fn remove_unused_with(
         })
     };
     match probe(&aside).await {
-        Ok(pids) if pids.is_empty() => std::fs::remove_dir_all(&aside)
-            .map(|()| Some(bytes))
-            .map_err(|e| format!("remove {}: {e}", aside.display())),
+        Ok(second) if second.holders.is_empty() => {
+            let mut unseen = first.unseen;
+            unseen.extend(second.unseen);
+            unseen.sort_unstable();
+            unseen.dedup();
+            std::fs::remove_dir_all(&aside)
+                .map(|()| Some(Freed { bytes, unseen }))
+                .map_err(|e| format!("remove {}: {e}", aside.display()))
+        }
         Ok(_) => back().map(|()| None),
         Err(e) => {
             back()?;
@@ -439,10 +473,13 @@ mod tests {
         let cache = d.path().join("dv-1-shots");
         std::fs::create_dir_all(cache.join("deep")).unwrap();
         std::fs::write(cache.join("deep/x"), vec![0u8; 17]).unwrap();
-        assert_eq!(remove_unused(&cache).await, Ok(Some(17)));
+        assert_eq!(
+            remove_unused(&cache).await.map(|f| f.map(|f| f.bytes)),
+            Ok(Some(17))
+        );
         assert!(!cache.exists());
         assert_eq!(
-            remove_unused(&cache).await,
+            remove_unused(&cache).await.map(|f| f.map(|f| f.bytes)),
             Ok(Some(0)),
             "already gone is fine"
         );
@@ -626,6 +663,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_process_the_probe_could_not_look_into_is_named_not_obeyed() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path().join("dv-1-shots");
+        std::fs::create_dir(&cache).unwrap();
+        let got = remove_unused_with(&cache, async |_: &Path| {
+            Ok(crate::scan::Probe {
+                holders: vec![],
+                unseen: vec![41],
+            })
+        })
+        .await
+        .unwrap()
+        .expect("removed");
+        assert!(!cache.exists());
+        let note = got.note(&cache).unwrap();
+        assert!(note.contains("pids 41 unreadable"), "{note}");
+        let busy = d.path().join("dv-1-book");
+        std::fs::create_dir(&busy).unwrap();
+        // The process that names the dir in its argv is a holder (scan's job): left alone.
+        let got = remove_unused_with(&busy, async |_: &Path| {
+            Ok(crate::scan::Probe {
+                holders: vec![41],
+                unseen: vec![],
+            })
+        })
+        .await;
+        assert_eq!(got, Ok(None));
+        assert!(busy.exists());
+    }
+
+    #[tokio::test]
     async fn a_cache_busy_once_moved_aside_is_put_back_and_left() {
         let d = tempfile::tempdir().unwrap();
         let cache = d.path().join("dv-1-shots");
@@ -635,7 +703,10 @@ mod tests {
         let got = remove_unused_with(&cache, async |p: &Path| {
             let mut v = seen.lock().unwrap();
             v.push(p.to_path_buf());
-            Ok(if v.len() == 1 { vec![] } else { vec![7] })
+            Ok(crate::scan::Probe {
+                holders: if v.len() == 1 { vec![] } else { vec![7] },
+                unseen: vec![],
+            })
         })
         .await;
         assert_eq!(got, Ok(None));
@@ -673,7 +744,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cache = d.path().join("dv-1-sh\u{e9}ts");
         std::fs::create_dir(&cache).unwrap();
-        let err = remove_unused_with(&cache, async |_: &Path| Ok(Vec::new()))
+        let err = remove_unused_with(&cache, async |_: &Path| Ok(crate::scan::Probe::default()))
             .await
             .expect_err("lsof escapes non-ASCII bytes: a match could never be proven");
         assert!(err.contains("not plain ASCII"), "{err}");
@@ -692,7 +763,7 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         for p in [&link, &file] {
             assert!(
-                remove_unused_with(p, async |_: &Path| Ok(Vec::new()))
+                remove_unused_with(p, async |_: &Path| Ok(crate::scan::Probe::default()))
                     .await
                     .is_err()
             );

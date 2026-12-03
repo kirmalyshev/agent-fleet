@@ -1055,12 +1055,24 @@ pub fn rooted_in(dir: &Path) -> Vec<u32> {
     pids
 }
 
+/// What an open-file probe saw: `holders` have their cwd or an open file under the dir;
+/// `unseen` are this user's processes whose cwd and fds could not be read (non-dumpable: an
+/// ssh-agent, a browser sandbox helper) and whose command line and environment do not name
+/// the dir either. A caller reports them; they do not stop a removal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Probe {
+    pub holders: Vec<u32>,
+    pub unseen: Vec<u32>,
+}
+
 /// Processes on this machine, other than this one, with their cwd or any open file under
 /// `dir`. Linux reads `/proc`'s fd links; macOS reads one global `lsof` table. Fails closed:
-/// a path that does not resolve, a table that could not be read whole, or a same-user process
-/// whose fds cannot be read is an Err, never "unused". Other users' processes are skipped —
-/// these dirs are the user's own agents'. Memory maps of closed files are not seen.
-pub async fn open_in(dir: &Path) -> Result<Vec<u32>, String> {
+/// a path that does not resolve or a table that could not be read whole is an Err, never
+/// "unused". Other users' processes are skipped: these dirs are the user's own agents'. A
+/// same-user process whose fds cannot be read is a holder when its argv or environment names
+/// the dir (Chrome's `--user-data-dir=`), else `unseen`. Memory maps of closed files are not
+/// seen.
+pub async fn open_in(dir: &Path) -> Result<Probe, String> {
     let dir = std::fs::canonicalize(dir)
         .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?;
     if cfg!(target_os = "linux") {
@@ -1089,6 +1101,10 @@ pub async fn open_in(dir: &Path) -> Result<Vec<u32>, String> {
         &dir.to_string_lossy(),
         std::process::id(),
     )
+    .map(|holders| Probe {
+        holders,
+        unseen: Vec::new(),
+    })
     .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))
 }
 
@@ -1104,34 +1120,37 @@ fn open_in_lsof(out: &str, dir: &str, me: u32) -> Result<Vec<u32>, String> {
     Ok(pids)
 }
 
+/// Whether a NUL-separated argv or environment blob names `dir` or a path under it
+/// (`--user-data-dir=<dir>/profile`, `HOME=<dir>`); never a sibling such as `<dir>-2`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn blob_names_dir(blob: &[u8], dir: &str) -> bool {
+    blob.split(|&b| b == 0).any(|arg| {
+        let arg = String::from_utf8_lossy(arg);
+        arg.match_indices(dir)
+            .any(|(i, _)| arg[i + dir.len()..].chars().next().is_none_or(|c| c == '/'))
+    })
+}
+
 #[cfg(target_os = "linux")]
-fn linux_open_in(dir: &Path) -> Result<Vec<u32>, String> {
+fn linux_open_in(dir: &Path) -> Result<Probe, String> {
     use std::io::ErrorKind;
     let dir = dir.to_string_lossy();
     let me = std::process::id();
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() }.to_string();
-    // An unreadable fd table of the user's own process (a non-dumpable browser helper) could
-    // hold the dir: refuse. Another user's, or one that exited meanwhile, cannot.
-    let uids = |pid: u32| {
+    // Real and effective uid both this user's: a process that may hold this user's dirs.
+    // A setuid one runs as its owner.
+    let mine = |pid: u32| {
         std::fs::read_to_string(format!("/proc/{pid}/status"))
             .ok()
             .and_then(|st| {
                 st.lines()
                     .find_map(|l| l.strip_prefix("Uid:"))
-                    .map(|u| u.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+                    .map(|u| u.split_whitespace().take(2).all(|x| x == uid))
             })
+            .unwrap_or(true)
     };
-    // Unreadable is a holder we cannot rule out when the process is ours: real and effective
-    // uid both this user's (a non-dumpable browser helper). A setuid one runs as its owner.
-    let blocks = |pid: u32, e: &std::io::Error| match e.kind() {
-        ErrorKind::NotFound => false,
-        ErrorKind::PermissionDenied => {
-            uids(pid).is_none_or(|u| u.first() == Some(&uid) && u.get(1) == Some(&uid))
-        }
-        _ => true,
-    };
-    let mut out = Vec::new();
+    let mut probe = Probe::default();
     let mut saw_me = false;
     for e in std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))? {
         let e = e.map_err(|e| format!("/proc: {e}"))?;
@@ -1142,42 +1161,57 @@ fn linux_open_in(dir: &Path) -> Result<Vec<u32>, String> {
             saw_me = true;
             continue;
         }
-        let mut hit = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
-            Ok(p) => inside(&p.to_string_lossy(), &dir),
-            Err(e) if blocks(pid, &e) => {
-                return Err(format!("pid {pid} (uids {:?}) cwd: {e}", uids(pid)));
+        let mut hit = false;
+        let mut unreadable = false;
+        let mut look = |r: std::io::Result<bool>, what: &str| -> Result<(), String> {
+            match r {
+                Ok(h) => hit |= h,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => unreadable |= mine(pid),
+                Err(e) => return Err(format!("pid {pid} {what}: {e}")),
             }
-            Err(_) => false,
+            Ok(())
         };
-        match std::fs::read_dir(format!("/proc/{pid}/fd")) {
-            Ok(fds) => {
-                // A fd closed between listing and reading is gone, not a holder.
-                hit = hit
-                    || fds.flatten().any(|fd| {
-                        std::fs::read_link(fd.path())
-                            .is_ok_and(|p| inside(&p.to_string_lossy(), &dir))
-                    });
+        look(
+            std::fs::read_link(format!("/proc/{pid}/cwd"))
+                .map(|p| inside(&p.to_string_lossy(), &dir)),
+            "cwd",
+        )?;
+        // A fd closed between listing and reading is gone, not a holder.
+        look(
+            std::fs::read_dir(format!("/proc/{pid}/fd")).map(|fds| {
+                fds.flatten().any(|fd| {
+                    std::fs::read_link(fd.path()).is_ok_and(|p| inside(&p.to_string_lossy(), &dir))
+                })
+            }),
+            "fds",
+        )?;
+        if !hit && unreadable {
+            let named = ["cmdline", "environ"].iter().any(|f| {
+                std::fs::read(format!("/proc/{pid}/{f}")).is_ok_and(|b| blob_names_dir(&b, &dir))
+            });
+            if named {
+                hit = true;
+            } else {
+                probe.unseen.push(pid);
             }
-            Err(e) if blocks(pid, &e) => {
-                return Err(format!("pid {pid} (uids {:?}) fds: {e}", uids(pid)));
-            }
-            Err(_) => {}
         }
         if hit {
-            out.push(pid);
+            probe.holders.push(pid);
         }
     }
     // An empty or foreign /proc (not mounted, another pid namespace) lists nobody: no proof.
     if !saw_me {
         return Err("/proc does not list this process: no process table".into());
     }
-    out.sort_unstable();
-    Ok(out)
+    probe.holders.sort_unstable();
+    probe.unseen.sort_unstable();
+    Ok(probe)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn linux_open_in(_dir: &Path) -> Result<Vec<u32>, String> {
-    Ok(Vec::new())
+fn linux_open_in(_dir: &Path) -> Result<Probe, String> {
+    Ok(Probe::default())
 }
 
 /// Waits up to `max` for every process rooted in `dir` to leave; what is still there after.
@@ -2613,6 +2647,19 @@ mod tests {
         let infra: HashSet<u32> = [1].into_iter().collect();
         assert!(t.under_any(3, &infra));
         assert!(!t.under_any(3, &HashSet::new()));
+    }
+
+    #[test]
+    fn an_unreadable_process_holds_a_dir_its_argv_or_environment_names() {
+        let dir = "/h/.cache/dv-1-shots";
+        let chrome = b"chrome\0--type=renderer\0--user-data-dir=/h/.cache/dv-1-shots/p\0";
+        assert!(blob_names_dir(chrome, dir));
+        assert!(blob_names_dir(b"HOME=/x\0XDG=/h/.cache/dv-1-shots\0", dir));
+        assert!(!blob_names_dir(b"ssh-agent\0-D\0", dir));
+        assert!(
+            !blob_names_dir(b"x\0--dir=/h/.cache/dv-1-shots-2\0", dir),
+            "a sibling is not the dir"
+        );
     }
 
     #[test]

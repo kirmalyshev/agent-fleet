@@ -760,7 +760,10 @@ pub async fn finish(
     run_hook(plan.checkout, wt, plan.script, &extra, b).await?;
     for dir in plan.cache {
         match crate::cache::remove_unused(dir).await {
-            Ok(Some(bytes)) => clean.cache_freed += bytes,
+            Ok(Some(f)) => {
+                clean.cache_freed += f.bytes;
+                clean.cache_notes.extend(f.note(dir));
+            }
             Ok(None) => clean.cache_notes.push(format!("{} in use", dir.display())),
             Err(e) => clean.cache_notes.push(e),
         }

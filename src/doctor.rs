@@ -281,7 +281,14 @@ pub async fn cache_apply(s: &State, host: &str, root: &std::path::Path) -> Vec<F
             continue;
         }
         let suffix = match crate::cache::remove_unused(&e.path).await {
-            Ok(Some(_)) => "; removed".to_string(),
+            Ok(Some(f)) if f.unseen.is_empty() => "; removed".to_string(),
+            Ok(Some(f)) => {
+                let pids: Vec<String> = f.unseen.iter().map(u32::to_string).collect();
+                format!(
+                    "; removed (pids {} unreadable, not checked)",
+                    pids.join(" ")
+                )
+            }
             Ok(None) => "; left in use".to_string(),
             Err(err) => format!("; not removed: {err}"),
         };
