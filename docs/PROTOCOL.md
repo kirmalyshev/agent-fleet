@@ -864,14 +864,14 @@ agents are all down and that nothing claims — not assigned, not a spawn in fli
 request or the marker's agent name), not a landing agent's — or a recorded worktree like it
 gone from disk while its repo still answers `worktree list` — is an orphan once it
 used no CPU between the scan's two samples or it is two minutes old. The same reparented,
-idle-or-old proof inside a linked worktree of a served repo, or one found under herdr's
-worktree directory even when its repo is not served, is an orphan too when no live agent is
-assigned the tree and no spawn in flight claims it (`stray in an unheld worktree`); the fleet
-need not have made that tree, because the reparented process itself is the leak proof. A
-repository's main checkout, a live agent's own worktree, a tree a spawn in flight claims and
-the fleet's own processes prove nothing this way, nor does a process still rooted in another
-live worktree. The device list is only read when a reparented tool exists to check. Doctor
-shows them as `orphan` findings and `agent-fleet kill` accepts them. The same proof inside
+idle-or-old proof inside a linked worktree under herdr's worktree directory, whether or not
+its repo is served, is an orphan too when no live agent is assigned the tree and no spawn in
+flight claims it (`stray in an unheld worktree`); the fleet need not have made that tree,
+because the reparented process itself is the leak proof. A repository's main checkout, a live
+agent's own worktree, a linked worktree outside herdr's directory (the operator's own, or one
+a tool makes inside a checkout), a tree a spawn in flight claims and the fleet's own processes
+prove nothing this way, nor does a process still rooted in another live worktree. The device
+list is only read when a reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet kill` accepts them. The same proof inside
 a live agent's assigned worktree is reported too (`stray in a live worktree`) but the fleet
 never proves it killable — the tree's own agent can still `kill` the stray itself.
 

@@ -682,11 +682,16 @@ fn worktree_ground(w: &WorktreeState) -> (String, bool) {
     (path, linked)
 }
 
-/// The linked worktrees no live agent holds and no spawn claims. `assigned` containment runs
-/// both ways, as it does for a grave: a pane first seen in a subdirectory still holds its tree,
-/// and a held nested tree protects the root around it. A main checkout never appears here —
-/// `all` marks it unlinked — because its processes may be the operator's own.
-fn unheld_worktrees(g: &Ground) -> Vec<String> {
+/// The linked worktrees under herdr's worktree directory that no live agent holds and no
+/// spawn claims. `assigned` containment runs both ways, as it does for a grave: a pane first
+/// seen in a subdirectory still holds its tree, and a held nested tree protects the root
+/// around it. A main checkout never appears here — `all` marks it unlinked — because its
+/// processes may be the operator's own. Without herdr's root there is no unheld ground at
+/// all: a person's own linked tree, wherever it sits, is never kill ground this way.
+fn unheld_worktrees(g: &Ground, herdr_root: Option<&str>) -> Vec<String> {
+    let Some(root) = herdr_root.map(crate::scan::real) else {
+        return Vec::new();
+    };
     let held = |path: &str| {
         g.assigned
             .iter()
@@ -700,7 +705,7 @@ fn unheld_worktrees(g: &Ground) -> Vec<String> {
         .iter()
         .filter(|(_, linked)| *linked)
         .map(|(path, _)| path.clone())
-        .filter(|path| !held(path))
+        .filter(|path| crate::scan::inside(path, &root) && !held(path))
         .collect();
     out.sort();
     out.dedup();
@@ -1937,6 +1942,9 @@ impl Host {
             .map(|w| (crate::scan::real(&w.path), w.repo.clone()))
             .collect();
         let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+        let herdr_root = herdr
+            .as_ref()
+            .map(|root| crate::scan::real(&root.to_string_lossy()));
         let (retired, gone, live, unheld) = {
             let ground = Ground {
                 all: &all,
@@ -1950,7 +1958,12 @@ impl Host {
                 marked: &crate::scan::fleet_marked,
             };
             let (retired, gone, live) = dead_worktrees(&ground);
-            (retired, gone, live, unheld_worktrees(&ground))
+            (
+                retired,
+                gone,
+                live,
+                unheld_worktrees(&ground, herdr_root.as_deref()),
+            )
         };
         let in_deleted: HashSet<u32> = groups
             .values()
@@ -1974,8 +1987,8 @@ impl Host {
         ) {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
-        // A linked worktree nothing holds — no live agent assigned, no spawn in flight — can no
-        // longer clean up after itself. The same reparented, idle-or-old proof there is killable.
+        // A linked worktree under herdr's root that nothing holds — no live agent assigned, no
+        // spawn in flight — can no longer clean up after itself. The same proof there is killable.
         for (pid, why) in scan::unheld_strays(
             &procs,
             &before,
@@ -4378,6 +4391,66 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_tree_outside_herdr_worktrees_is_never_unheld_kill_ground() {
+        let now = Utc::now();
+        let stray = scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 10,
+            name: "node".into(),
+            cwd: Some("/repo/main/.claude/worktrees/x/x".into()),
+            deleted: false,
+            args: None,
+            started: Some(now - chrono::Duration::hours(1)),
+            pgid: Some(41),
+            zombie: false,
+        };
+        let procs = scan::Procs(HashMap::from([(41, stray.clone())]));
+        let before = scan::Procs(HashMap::from([(41, stray)]));
+        let all = vec![
+            ("/herdr/repo/free".to_string(), true),
+            ("/repo/main/.claude/worktrees/x".to_string(), true),
+        ];
+        let owners = HashMap::new();
+        let claimed = HashSet::new();
+        let up = HashSet::new();
+        let assigned = Vec::new();
+        let recorded = Vec::new();
+        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+        let unanswered = HashSet::new();
+        let marked = |_: &str, _: Option<&str>| false;
+        let ground = Ground {
+            all: &all,
+            assigned: &assigned,
+            owners: &owners,
+            claimed: &claimed,
+            up: &up,
+            recorded: &recorded,
+            on_disk: &on_disk,
+            unanswered: &unanswered,
+            marked: &marked,
+        };
+        let unheld = unheld_worktrees(&ground, Some("/herdr"));
+        assert_eq!(unheld, vec!["/herdr/repo/free"]);
+        assert!(
+            scan::unheld_strays(
+                &procs,
+                &before,
+                &unheld,
+                &HashSet::new(),
+                now,
+                scan::ORPHAN_MIN
+            )
+            .is_empty(),
+            "a person's own tree outside herdr's root is never kill ground"
+        );
+        assert!(
+            unheld_worktrees(&ground, None).is_empty(),
+            "without herdr's root there is no unheld ground"
+        );
+    }
+
+    #[test]
     fn an_unheld_worktree_stray_is_proved_until_a_live_agent_holds_it() {
         let now = Utc::now();
         let stray = scan::Proc {
@@ -4396,7 +4469,7 @@ mod tests {
         let before = scan::Procs(HashMap::from([(40, stray.clone())]));
         let all = vec![
             ("/wt/free".to_string(), true),
-            ("/repo/main".to_string(), false),
+            ("/wt/main".to_string(), false),
         ];
         let owners = HashMap::new();
         let claimed = HashSet::new();
@@ -4422,7 +4495,7 @@ mod tests {
             unanswered: &unanswered,
             marked: &marked,
         };
-        let unheld = unheld_worktrees(&ground);
+        let unheld = unheld_worktrees(&ground, Some("/wt"));
         assert_eq!(unheld, vec!["/wt/free"], "a main checkout is never unheld");
         let claimed_one: HashSet<String> = ["/wt/free".to_string()].into_iter().collect();
         let ground = Ground {
@@ -4430,7 +4503,7 @@ mod tests {
             ..ground
         };
         assert!(
-            unheld_worktrees(&ground).is_empty(),
+            unheld_worktrees(&ground, Some("/wt")).is_empty(),
             "a spawn in flight claims the tree"
         );
         let exclude = HashSet::new();
@@ -4505,7 +4578,7 @@ mod tests {
             unanswered: &unanswered,
             marked: &marked,
         };
-        assert!(unheld_worktrees(&ground).is_empty());
+        assert!(unheld_worktrees(&ground, Some("/wt")).is_empty());
         assert_eq!(
             scan::live_strays(&procs, &before, &assigned, &exclude, now, scan::ORPHAN_MIN),
             HashMap::from([(40, scan::LIVE_WHY)])
