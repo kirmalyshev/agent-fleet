@@ -1365,7 +1365,12 @@ macOS. A skipped update answers `update.result` and keeps running. Otherwise the
 error), then exits with status 75 so its supervisor (systemd `Restart=on-failure` or launchd
 `KeepAlive`) starts the new binary. The CLI waits (20 min) until each host that sent
 `host.health` in the last 3 min has refused, or reports in `host.health` the commit it named,
-and prints each one's commit. Its writers list names `host` only, and
+and prints each one's commit. Then it walks its own `PATH` (as the shell that ran it sees it)
+for every `agent-fleet` file: when the first one is not the build this host now runs but a later
+one is, it prints a WARNING naming both paths and what each one's `--version` says, since every
+call through `PATH` runs the earlier copy (#332). `agent-fleet doctor` reports the same as a `path`
+finding. Neither ever moves or deletes a file. With no file on `PATH` that is the host's build
+(the host has not restarted onto it yet), nothing is claimed. Its writers list names `host` only, and
 the CLI writes it as `host:<this machine>`, but that is a schema rule, **not access control**:
 the hub has one shared token and an actor names itself, so anyone holding the token can still
 write it, as any other event. Treat the token as the right to restart the fleet.

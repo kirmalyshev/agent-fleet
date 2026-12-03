@@ -921,8 +921,107 @@ where
     Ok(())
 }
 
+/// Every `agent-fleet` file on `path`, in PATH order, each once (a directory listed twice, or a
+/// link to a file already seen, is one).
+pub fn on_path(path: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    std::env::split_paths(path)
+        .map(|d| d.join("agent-fleet"))
+        .filter(|p| p.is_file())
+        .filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+        .collect()
+}
+
+/// The warning when the first `agent-fleet` on PATH is not the installed build `commit`, the one
+/// this host runs (#332): an earlier copy shadows it, and every call through PATH runs the copy.
+/// `hits` are each file on PATH, in order, with what its `--version` says. Names both; nothing
+/// is ever removed for the caller. With no file on PATH that is the build, nothing is claimed.
+pub fn shadowed(hits: &[(PathBuf, String)], commit: &str) -> Option<String> {
+    let runs = |says: &str| says.split_whitespace().any(|w| w == commit);
+    let (first, says) = hits.first()?;
+    if runs(says) {
+        return None;
+    }
+    // Only a later file that is the build proves a shadow: with none, the host may simply not
+    // have restarted onto what PATH holds yet (an update in flight).
+    let (installed, is) = hits.iter().find(|(_, s)| runs(s))?;
+    Some(format!(
+        "{} ({says}) comes first on PATH and shadows the installed build {} ({is}); every \
+         agent-fleet call here runs the first one. Move or remove it by hand (agent-fleet never \
+         deletes it)",
+        first.display(),
+        installed.display()
+    ))
+}
+
+/// `shadowed` for this process's PATH, as the shell that ran it sees PATH.
+pub async fn path_check(commit: &str) -> Option<String> {
+    let mut hits = Vec::new();
+    for p in on_path(&std::env::var_os("PATH").unwrap_or_default()) {
+        let says = binary_says(&p)
+            .await
+            .unwrap_or_else(|e| format!("does not run: {e:#}"));
+        hits.push((p, says));
+    }
+    shadowed(&hits, commit)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stale_copy_first_on_path_is_named_with_the_installed_one() {
+        let new = "98c63c8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hit = |p: &str, c: &str| (PathBuf::from(p), format!("agent-fleet 0.1.0 {c}"));
+        assert_eq!(shadowed(&[hit("/c/agent-fleet", new)], new), None);
+        assert_eq!(shadowed(&[], new), None, "none on PATH: nothing shadows");
+        let w = shadowed(
+            &[
+                hit("/l/agent-fleet", "b38bb50bbbb"),
+                hit("/c/agent-fleet", new),
+            ],
+            new,
+        )
+        .unwrap();
+        assert!(
+            w.starts_with("/l/agent-fleet (agent-fleet 0.1.0 b38bb50bbbb) comes first"),
+            "{w}"
+        );
+        assert!(
+            w.contains("shadows the installed build /c/agent-fleet"),
+            "{w}"
+        );
+        assert!(w.contains("never deletes"), "{w}");
+        // Nothing on PATH is the build yet (the host has not restarted onto it): no claim.
+        let old = "b38bb50bbbb";
+        assert_eq!(
+            shadowed(
+                &[hit("/l/agent-fleet", old), hit("/c/agent-fleet", old)],
+                new
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn on_path_lists_each_file_once_in_path_order() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b, none) = (
+            t.path().join("a"),
+            t.path().join("b"),
+            t.path().join("none"),
+        );
+        for d in [&a, &b, &none] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(a.join("agent-fleet"), "").unwrap();
+        std::fs::write(b.join("agent-fleet"), "").unwrap();
+        let path = std::env::join_paths([&none, &b, &a, &b]).unwrap();
+        assert_eq!(
+            on_path(&path),
+            vec![b.join("agent-fleet"), a.join("agent-fleet")]
+        );
+    }
     use super::*;
     use std::process::Command;
 

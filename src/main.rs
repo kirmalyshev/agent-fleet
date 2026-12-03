@@ -1510,6 +1510,16 @@ async fn main() -> Result<()> {
             };
             let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
             update::wait(&ctx.client()?, &id, &hosts).await?;
+            // The build this host now runs must be the one this shell's PATH finds (#332).
+            let s = ctx.client()?.state().await?;
+            if let Some(commit) = s
+                .hosts
+                .get(&ctx.host_name())
+                .and_then(|h| h.commit.as_deref())
+                && let Some(w) = update::path_check(commit).await
+            {
+                eprintln!("\nWARNING: {}: {w}", ctx.host_name());
+            }
         }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
@@ -1633,6 +1643,18 @@ async fn main() -> Result<()> {
                     &session,
                     &panes,
                 ));
+            }
+            if let Some(commit) = state
+                .hosts
+                .get(&ctx.host_name())
+                .and_then(|h| h.commit.as_deref())
+                && let Some(w) = update::path_check(commit).await
+            {
+                f.push(doctor::Finding {
+                    kind: "path",
+                    subject: format!("{}:PATH", ctx.host_name()),
+                    detail: w,
+                });
             }
             let (cfg, cfg_err) =
                 match orphanpr::config(std::path::Path::new("."), &ctx.cli.instance) {
