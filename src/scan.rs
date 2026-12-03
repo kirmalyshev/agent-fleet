@@ -789,6 +789,27 @@ pub fn stray(
     (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
 }
 
+/// An ssh ControlMaster that ControlPersist backgrounded: ssh retitles it `ssh: <ControlPath>
+/// [mux]`, and init is its parent while it serves every later ssh/git call that rides its socket.
+pub fn ssh_master(args: Option<&str>) -> bool {
+    args.is_some_and(|a| a.starts_with("ssh: ") && a.trim_end().ends_with("[mux]"))
+}
+
+/// Drop every ssh ControlMaster from `proved`: killing one cuts every session on its socket.
+pub fn spare_ssh_masters(procs: &Procs, proved: &mut HashMap<u32, String>) {
+    proved.retain(|p, _| !ssh_master(procs.0.get(p).and_then(|x| x.args.as_deref())));
+}
+
+/// `pid`'s argv as `ps` shows it (a retitled process shows its title); `None` when it is gone.
+pub fn args_of(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 /// Every process still parented into a proved orphan joins the proof, inheriting its
 /// ancestor's `why` — except the fleet's own pids and everything under one.
 pub fn descendants(procs: &Procs, proved: &mut HashMap<u32, String>) {
@@ -1983,6 +2004,29 @@ mod tests {
         assert!(t[&5].zombie && !t[&6].zombie);
         assert!(stat_zombie("73288 (bun test) Z 60953 1 1 0"));
         assert!(!stat_zombie("7 (a) b) S 1 1 1 0") && !stat_zombie("garbage"));
+    }
+
+    #[test]
+    fn an_ssh_control_master_is_never_proved_orphaned() {
+        // ControlPersist forks the master under init and retitles it `ssh: <path> [mux]`.
+        let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
+                 \x20 500      1    500   2048   0:01.00 Sat Nov 15 18:00:01 2025 Ss ssh: /tmp/cm/a1b2c3 [mux]\n\
+                 \x20 501      1    501   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /usr/bin/ssh host true\n\
+                 \x20 502    500    500   1024   0:00.10 Sat Nov 15 18:00:02 2025 S /bin/sleep 9\n";
+        let procs = Procs(parse_ps(s));
+        let mut proved: HashMap<u32, String> = [
+            (500, "dead".into()),
+            (501, "dead".into()),
+            (502, "dead".into()),
+        ]
+        .into();
+        spare_ssh_masters(&procs, &mut proved);
+        let mut left: Vec<u32> = proved.into_keys().collect();
+        left.sort_unstable();
+        assert_eq!(left, [501, 502], "only the [mux] master is spared");
+        assert!(!ssh_master(Some("/usr/bin/ssh -M -S /tmp/cm/x host")));
+        assert!(!ssh_master(Some("vim notes [mux]")));
+        assert!(!ssh_master(None));
     }
 
     #[test]

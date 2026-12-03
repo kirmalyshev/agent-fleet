@@ -223,6 +223,14 @@ fn judge(
     judge_in(t, me, pid, proved, &Homes::default(), &|_| None)
 }
 
+/// Why `pid` (its argv `args`) is never signalled: an ssh ControlMaster serves every session
+/// that rides its socket, a remote bridge included, though init is its parent.
+pub fn ssh_master_refusal(pid: u32, args: Option<&str>) -> Option<String> {
+    crate::scan::ssh_master(args).then(|| {
+        format!("pid {pid} is an ssh ControlMaster: killing it cuts every session on its socket")
+    })
+}
+
 /// An orphan: its parent is init, or a user's service manager.
 fn is_orphan(t: &Table, pid: u32) -> bool {
     t.get(&pid).is_some_and(|p| {
@@ -991,6 +999,17 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_ssh_control_master_is_never_killable() {
+        let why = ssh_master_refusal(45, Some("ssh: /tmp/cm/a1b2c3 [mux]")).unwrap();
+        assert!(
+            why.contains("pid 45") && why.contains("ControlMaster"),
+            "{why}"
+        );
+        assert_eq!(ssh_master_refusal(46, Some("/usr/bin/ssh host true")), None);
+        assert_eq!(ssh_master_refusal(47, None), None);
+    }
 
     /// herdr → pane shell → claude → Bash tool shell → script → agent-fleet kill, a second agent
     /// in another pane, and an unrelated daemon.

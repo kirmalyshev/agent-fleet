@@ -502,7 +502,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   databases, test suites. Processes whose working directory is in a worktree, outside every
   agent's tree, are grouped per worktree (`worktree.procs`). A process still running in a
   *deleted* directory beside the worktrees is an orphan: nothing that could stop it knows it is
-  there. Git calls run with `GIT_OPTIONAL_LOCKS=0`, so a scan never takes an agent's index lock.
+  there. An ssh ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
+  ControlPersist backgrounds it) is never an orphan: every later ssh/git call rides its socket.
+  Git calls run with `GIT_OPTIONAL_LOCKS=0`, so a scan never takes an agent's index lock.
 
 - **Resources.** Every 5 seconds, each lock given as `--lock <name>=<dir>`. A lock is a
   directory, held while it exists. The holder's pid is in its `owner` file, else in `pid`; it
@@ -804,6 +806,7 @@ refuses, killing nothing, when any pid is:
 - a terminal multiplexer (`herdr`), a pane's shell, an agent (`claude`, `devin`, `codex`, `agy`, or what
   a pane's shell runs), an `agent-fleet` daemon, or an ancestor of any of them;
 - the caller's own ancestor (its shell, its script's parent, its agent);
+- an ssh ControlMaster (`ssh: <ControlPath> [mux]`): it serves every session on its socket;
 - inside another agent's process tree, unless a `proc.hung` report names it and `kill`'s own
   look at the process agrees (below).
 
