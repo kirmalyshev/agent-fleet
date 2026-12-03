@@ -955,7 +955,10 @@ its repo is served, is an orphan too when no live agent is assigned the tree and
 flight claims it (`stray in an unheld worktree`); the fleet need not have made that tree,
 because the reparented process itself is the leak proof. A repository's main checkout, a live
 agent's own worktree, a linked worktree outside herdr's directory (the operator's own, or one
-a tool makes inside a checkout), a tree a spawn in flight claims and the fleet's own processes
+a tool makes inside a checkout), a tree a spawn in flight claims, a tree a live agent on this
+host made for itself (its directory named `<name>`, `<name>-…` or `<name>.…`, such as
+`dv-12-check`; a name two live agents both match is nobody's, and a tree a spawn made keeps
+the owner its record or marker names) and the fleet's own processes
 prove nothing this way, nor does a process still rooted in another live worktree. The device
 list is only read when a reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet kill` accepts them. The same proof inside
 a live agent's assigned worktree is reported too (`stray in a live worktree`) but the fleet
@@ -1093,8 +1096,8 @@ asks "Trust this folder?" in each directory its config does not list, and a fres
 is, so the brief would land on the dialog. The override holds for that run only and replaces
 codex's `projects` table for it, so the path is keyed both as given and with symlinks resolved
 (codex looks up its real cwd); `~/.codex/config.toml` is not written. When an agent never goes
-idle or never takes the brief, the failed `spawn.result` ends with the last non-blank lines of the
-pane's visible screen.
+idle or done, or never takes the brief, the failed `spawn.result` ends with the last non-blank
+lines of the pane's visible screen.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
@@ -1201,9 +1204,10 @@ when a respawn under the same name already uses the dir. Best effort — a pane 
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. A final
 checked ctrl-c immediately precedes `agent.start`, which retries `agent_pane_busy` for 10 tries
 2 s apart. The brief goes out the way that
-works: `agent.wait` for `idle` (2 min),
-`agent.prompt` waiting for working|blocked|done (30 s), one Enter and another wait (15 s) on a
-stall, then one re-send — never twice to an agent that started working. On success the host
+works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as
+`done`, never `idle`), `agent.prompt` waiting for working|blocked|done (30 s), one Enter and a wait
+for working|blocked (15 s; `done` is where the agent rested before the brief) on a stall, then one
+re-send — never twice to an agent that started working. On success the host
 writes `agent.role` (level, lead from the request) and `task.assigned` for
 `task:<repo name>/<issue>` (a 409 is not a failure), answers `spawn.result`, and closes a
 `replaces` agent's pane and workspace — never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and

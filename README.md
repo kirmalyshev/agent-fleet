@@ -173,6 +173,8 @@ agent-fleet dev clean --execute
 agent-fleet dev prune                     # free the slots of deleted worktrees
 ```
 
+![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](docs/images/cleanup.gif)
+
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
@@ -466,6 +468,8 @@ agent-fleet is one event log. Every fact (an agent came up, a task was claimed, 
 raised, a message was delivered) is a typed event. The state is computed from the events in order
 (a fold), and every view (`ps`, `tui`, `ui`) is read off that state.
 
+![The hub keeps the event log; a host on each machine sends events up and keeps a replica of the log, and watches the agents' herdr panes](docs/images/hub-and-hosts.gif)
+
 ```
    agents ── fleet CLI ──┐                       ┌── agent-fleet host (machine A) ── herdr ── agent panes
                          ▼                       │
@@ -493,11 +497,17 @@ raised, a message was delivered) is a typed event. The state is computed from th
 6. **Every machine has a copy.** The host agent copies the whole log locally. When the hub is
    down, reads still work from that copy.
 
+![A tell as a doorbell: msg.sent reaches the hub, the recipient's host types it into the pane, sees the agent start working and writes msg.delivered; the agent marks it read](docs/images/doorbell.gif)
+
+![Two agents claim the same task at once: the hub gives it to the first and answers the second with 409](docs/images/claim.gif)
+
 ## How a task is routed
 
 `agent-fleet spawn owner/repo#123` picks the profile and host from the rules in `fleet.toml`
 (the machine's file, or the repository's own `.agent-fleet/fleet.toml`, read from the base
 branch, so a PR cannot change the rules that route it).
+
+![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](docs/images/routing.gif)
 
 ```
  issue ──▶ rules, first match wins ──▶ profile (+ host) ──▶ agent in its own worktree
@@ -522,6 +532,8 @@ branch, so a PR cannot change the rules that route it).
   each profile has done, from the events the hub already logs: speed, quality, predictability.
 
 ## The life of a task
+
+![The six steps of a task: issue, spawn, work, PR with verdict, gate and merge, retire; a red gate sends the agent back to work](docs/images/task-life.gif)
 
 1. **Issue.** One issue, one branch, one pull request.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
@@ -557,6 +569,8 @@ working ──▶ idle or blocked ──cause read from the screen──▶ agen
 ```
 
 (Simplified: `stuck` is a record on an idle or blocked agent, not a state of its own.)
+
+![Agent states: working, idle or blocked, agent.stuck with its cause, back to working when the lead answers; done once the PR is merged, then retired](docs/images/agent-states.gif)
 
 A process that is alive but not progressing is reported `HUNG`; a process whose agent is gone
 is `ORPHAN`. The messages carry the `agent-fleet kill` command that stops the process safely:
