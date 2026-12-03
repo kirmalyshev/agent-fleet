@@ -415,27 +415,13 @@ impl<'a> Tick<'a> {
                     })
                     .and_then(secs)
             }
-            // Every global flag takes a value.
-            "agent-fleet" => {
-                words.next();
-                let sub = loop {
-                    match words.next() {
-                        Some(f) if f.starts_with('-') => {
-                            if !f.contains('=') {
-                                words.next();
-                            }
-                        }
-                        other => break other,
-                    }
-                };
-                match sub {
-                    Some("merge") => Some(crate::merge::WAIT + crate::merge::GATE_MAX),
-                    Some("spawn") => Some(crate::spawn::WAIT),
-                    Some("self-update") => Some(crate::update::WAIT + crate::update::LOCK_WAIT),
-                    _ => None,
-                }
-                .map(|d| d.as_secs_f64())
+            "agent-fleet" => match p.args.as_deref().and_then(crate::kill::fleet_subcommand) {
+                Some("merge") => Some(crate::merge::WAIT + crate::merge::GATE_MAX),
+                Some("spawn") => Some(crate::spawn::WAIT),
+                Some("self-update") => Some(crate::update::WAIT + crate::update::LOCK_WAIT),
+                _ => None,
             }
+            .map(|d| d.as_secs_f64()),
             _ => None,
         };
         total.is_some_and(|t| {
@@ -690,6 +676,7 @@ fn killable_pids(procs: &Procs, top: u32, pids: &[u32]) -> Result<Vec<u32>, Stri
             let proc = crate::kill::Proc {
                 ppid: x.ppid,
                 name: x.name.clone(),
+                args: x.args.clone(),
             };
             (p, proc)
         })
@@ -700,6 +687,19 @@ fn killable_pids(procs: &Procs, top: u32, pids: &[u32]) -> Result<Vec<u32>, Stri
         None => Ok(pids.iter().copied().filter(|&p| ok(p)).collect()),
     }
 }
+/// An orphan notice's last words: a kill line only `agent-fleet kill` accepts, by the same
+/// protection rule (#302); else why it will not.
+fn orphan_kill(procs: &Procs, top: u32, pids: &[u32]) -> String {
+    match killable_pids(procs, top, pids) {
+        Ok(ok) if !ok.is_empty() => {
+            let list: Vec<String> = ok.iter().map(u32::to_string).collect();
+            format!("kill: agent-fleet kill {}", list.join(" "))
+        }
+        Ok(_) => "agent-fleet kill accepts none of its pids".to_string(),
+        Err(why) => format!("agent-fleet kill refuses it: {why}"),
+    }
+}
+
 /// Each process matching `is` whose parent does not, with it and the matching ones under it.
 /// Tops of one agent in one process group (a pipeline) are one: the lowest pid's.
 pub fn tops(
@@ -1292,11 +1292,8 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             continue;
         };
         let (cmd, age) = up(top);
-        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-        let mut text = format!(
-            "{cmd} (pid {top}{age}) is an orphan: {why} — kill: agent-fleet kill {}",
-            list.join(" ")
-        );
+        let kill = orphan_kill(procs, top, &pids);
+        let mut text = format!("{cmd} (pid {top}{age}) is an orphan: {why} — {kill}");
         if why.contains("lock owner dead") && !devices.is_empty() {
             let d = devices.join(" ");
             text += &format!(
@@ -1931,6 +1928,49 @@ mod tests {
             v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
             "{v:#?}"
         );
+    }
+
+    #[test]
+    fn an_orphan_kill_line_names_only_what_kill_accepts() {
+        // #302: an agent's throwaway host under `timeout`, reparented to init once the agent's
+        // shell exited (what makes it an orphan), is killable as a stray host.
+        let stray = tree(&[
+            (
+                60,
+                1,
+                "timeout",
+                "timeout 20m target/debug/agent-fleet host",
+                0,
+                20,
+            ),
+            (
+                61,
+                60,
+                "agent-fleet",
+                "target/debug/agent-fleet host --repo o/r=/w",
+                0,
+                20,
+            ),
+        ]);
+        assert_eq!(
+            orphan_kill(&stray, 60, &[60, 61]),
+            "kill: agent-fleet kill 60 61"
+        );
+        // Above any other fleet command, kill refuses: no kill line that will be refused.
+        let merge = tree(&[
+            (
+                60,
+                1,
+                "timeout",
+                "timeout 20m agent-fleet merge o/r#7 abc",
+                0,
+                20,
+            ),
+            (61, 60, "agent-fleet", "agent-fleet merge o/r#7 abc", 0, 20),
+        ]);
+        let said = orphan_kill(&merge, 60, &[60, 61]);
+        assert!(said.starts_with("agent-fleet kill refuses it: "), "{said}");
+        assert!(!said.contains("kill: agent-fleet kill"), "{said}");
     }
 
     #[test]

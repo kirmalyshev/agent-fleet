@@ -847,7 +847,12 @@ sits in a herdr pane, and passes the input on to the command it wraps.
 refuses, killing nothing, when any pid is:
 
 - a terminal multiplexer (`herdr`), a pane's shell, an agent (`claude`, `devin`, `codex`, `agy`, or what
-  a pane's shell runs), an `agent-fleet` daemon, or an ancestor of any of them;
+  a pane's shell runs), an `agent-fleet` daemon, or an ancestor of any of them. An `agent-fleet
+  host` run from a cargo build (`…/target/debug/` or `…/target/release/`), or inside an agent's
+  process tree, is no daemon but a stray (an agent's throwaway test host, e.g. under a `timeout`
+  that outlived the agent's shell): this machine's host is the installed binary, started outside
+  every agent. `kill` accepts a stray and says so in its `killed` line (#302). An `agent-fleet` whose argv `kill` cannot read stays
+  protected;
 - the caller's own ancestor (its shell, its script's parent, its agent);
 - an ssh ControlMaster (`ssh: <ControlPath> [mux]`, or an `ssh` started with `-M` or a
   ControlMaster option other than `no`) or what runs under one (its ProxyCommand): they serve
@@ -1088,7 +1093,9 @@ and the root coordinator. When the agent is down or unknown, that escalation is 
 Each recipient is told once per episode, and a hung tell waits until its report is in the log.
 An orphan's episode is the process itself and its proof: it dates from the process's start, not
 from its `proc.orphaned` record, so a proof that drops out for one scan and comes back is not
-told again; only a new `why` for the same process is (#307).
+told again; only a new `why` for the same process is (#307). Its `kill:` line names only the
+pids `agent-fleet kill` accepts, by the same rule; when it would refuse the top, the tell says why
+instead of giving a line that fails (#302).
 An orphan proved by a
 dead lock owner also lists the simulators booted on the host, which may keep its holder alive,
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings

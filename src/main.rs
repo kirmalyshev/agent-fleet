@@ -2078,8 +2078,13 @@ async fn main() -> Result<()> {
                     "TERM".into()
                 };
                 let held = held.get(&pid).map_or("", String::as_str);
+                let stray = if kill::stray_host(&t, pid) {
+                    "; a stray agent-fleet host in an agent's tree"
+                } else {
+                    ""
+                };
                 println!(
-                    "killed {pid} ({}): {how}{held}",
+                    "killed {pid} ({}): {how}{held}{stray}",
                     t.get(&pid).map_or("?", |p| &p.name)
                 );
             }
