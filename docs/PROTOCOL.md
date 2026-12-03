@@ -526,7 +526,11 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   *deleted* directory beside the worktrees is an orphan: nothing that could stop it knows it is
   there. An ssh ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
   ControlPersist backgrounds it; or an `ssh -M`) and what runs under it are never orphans:
-  every later ssh/git call rides its socket.
+  every later ssh/git call rides its socket. Nor is a Chrome `chrome_crashpad_handler`, which
+  detaches to init on purpose, while its `--database=` lies in the profile of a live Chrome or
+  Chromium process (that process's `--user-data-dir=`, or the default profile dir when it has
+  none); once no live Chrome uses that profile it is an ordinary orphan again. One table holds
+  what detaches to init by design and through what it is owned.
   Git calls run with `GIT_OPTIONAL_LOCKS=0`, so a scan never takes an agent's index lock.
 
 - **Resources.** Every 5 seconds, each lock given as `--lock <name>=<dir>`. A lock is a
@@ -1079,7 +1083,7 @@ leader, plus a descendant still inside one's own process group; a process that i
 an agent program, under the multiplexer, a session multiplexer's server (a `tmux` or `screen`
 daemon keeps the tree as its cwd but is never a leftover, and the panes it holds are never
 swept), an ssh ControlMaster or its ProxyCommand (a `git push` in the tree can leave one
-there), under a live parent the fleet cannot name (an ssh shell, an editor), in another
+there), a live Chrome's crashpad handler, under a live parent the fleet cannot name (an ssh shell, an editor), in another
 agent's tree or the caller's own is never stopped, and a descendant that left the leftover's
 group — a setsid'd daemon — is a tree of its own. With no `retire` hook to judge it a tree
 still held by one of these is refused as before.

@@ -820,17 +820,80 @@ pub fn ssh_master(args: Option<&str>) -> bool {
         })
 }
 
-/// Drop every ssh ControlMaster, and what runs under one (its ProxyCommand), from `proved`:
-/// killing either cuts every session on its socket. Proofs that skip `fleet_pids` already
-/// skip them; this covers the ones that do not (device and lock proofs).
-pub fn spare_ssh_masters(procs: &Procs, proved: &mut HashMap<u32, String>) {
-    let masters: HashSet<u32> = procs
+/// Processes that detach to init by design, each owned through something still live: an ssh
+/// ControlMaster (`ssh_master`: every session on its socket rides it, #300) and a Chrome crashpad
+/// handler whose `--database=` lies in the profile of a live Chrome (`crashpad_held`, #324).
+/// Neither is ever an orphan while that holds; a crashpad whose Chrome is gone is one again.
+pub fn detached_by_design(procs: &Procs) -> HashSet<u32> {
+    let profiles: Vec<Option<String>> = procs
+        .0
+        .values()
+        .filter_map(|p| chrome_profile(p.args.as_deref()?))
+        .collect();
+    procs
         .0
         .iter()
-        .filter(|(_, p)| ssh_master(p.args.as_deref()))
+        .filter(|(_, p)| {
+            ssh_master(p.args.as_deref())
+                || p.args
+                    .as_deref()
+                    .and_then(crashpad_db)
+                    .is_some_and(|db| crashpad_held(&db, &profiles))
+        })
         .map(|(&pid, _)| pid)
-        .collect();
-    proved.retain(|&p, _| !masters.contains(&p) && !procs.under_any(p, &masters));
+        .collect()
+}
+
+/// The value of `--flag=` in a one-line argv: up to the next ` --`, so a path with spaces
+/// (`Application Support`) survives.
+fn flag_value(args: &str, flag: &str) -> Option<String> {
+    let rest = &args[args.find(&format!(" {flag}="))? + flag.len() + 2..];
+    Some(rest.split(" --").next()?.trim_end().to_string())
+}
+
+/// argv[0]'s file name, lowercased: the part before the first ` -` (a path may hold spaces).
+fn argv0_name(args: &str) -> String {
+    let argv0 = args.split(" -").next().unwrap_or(args);
+    argv0.rsplit('/').next().unwrap_or(argv0).to_lowercase()
+}
+
+/// A Chrome or Chromium process (helpers included): `Some(Some(dir))` for its
+/// `--user-data-dir`, `Some(None)` for the default profile; `None` for anything else.
+fn chrome_profile(args: &str) -> Option<Option<String>> {
+    let n = argv0_name(args);
+    ((n.contains("chrome") || n.contains("chromium")) && !n.contains("crashpad"))
+        .then(|| flag_value(args, "--user-data-dir"))
+}
+
+/// A crashpad handler's database dir.
+fn crashpad_db(args: &str) -> Option<String> {
+    argv0_name(args)
+        .contains("crashpad_handler")
+        .then(|| flag_value(args, "--database"))?
+}
+
+/// Where Chrome and Chromium keep their default profile, macOS and Linux.
+const CHROME_DEFAULT_PROFILES: &[&str] = &[
+    "/Library/Application Support/Google/Chrome/",
+    "/Library/Application Support/Chromium/",
+    "/.config/google-chrome/",
+    "/.config/chromium/",
+];
+
+/// Whether a crashpad database lies in one of the live Chrome `profiles`.
+fn crashpad_held(db: &str, profiles: &[Option<String>]) -> bool {
+    profiles.iter().any(|p| match p {
+        Some(dir) => inside(db, dir),
+        None => CHROME_DEFAULT_PROFILES.iter().any(|d| db.contains(d)),
+    })
+}
+
+/// Drop every process detached by design (`detached_by_design`), and what runs under one (an
+/// ssh master's ProxyCommand), from `proved`: killing one cuts what it serves. Proofs that skip
+/// `fleet_pids` already skip them; this covers the ones that do not (device and lock proofs).
+pub fn spare_detached(procs: &Procs, proved: &mut HashMap<u32, String>) {
+    let held = detached_by_design(procs);
+    proved.retain(|&p, _| !held.contains(&p) && !procs.under_any(p, &held));
 }
 
 /// `pid`'s full argv as `ps` shows it (a retitled process shows its title): `Ok(None)` when the
@@ -1589,11 +1652,11 @@ fn mux_named(p: &Proc) -> bool {
 
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`) and an ssh ControlMaster
-/// (`ssh_master`), whose socket other sessions ride. Anything under
+/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`) and what detaches to init
+/// by design (`detached_by_design`: an ssh ControlMaster, a live Chrome's crashpad handler). Anything under
 /// one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
-    procs
+    let mut out: HashSet<u32> = procs
         .0
         .iter()
         .filter(|(_, p)| {
@@ -1601,10 +1664,11 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
                 || p.name == "agent-fleet"
                 || crate::kill::AGENTS.contains(&p.name.as_str())
                 || mux_named(p)
-                || ssh_master(p.args.as_deref())
         })
         .map(|(&pid, _)| pid)
-        .collect()
+        .collect();
+    out.extend(detached_by_design(procs));
+    out
 }
 
 /// The processes still rooted in `dir`, split by who can still claim them. `own` must be
@@ -2270,6 +2334,42 @@ mod tests {
     }
 
     #[test]
+    fn a_crashpad_handler_is_held_by_the_live_chrome_whose_profile_holds_its_database() {
+        let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
+                 \x20 600      1    600   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /opt/chrome/chrome_crashpad_handler --monitor-self --database=/h/.cache/dv-1-shots/profile/Crashpad --url=x\n\
+                 \x20 601      1    601   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /opt/chrome/chrome_crashpad_handler --database=/h/gone/Crashpad\n\
+                 \x20 602      1    602   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /Applications/Google Chrome.app/Contents/Frameworks/x/chrome_crashpad_handler --database=/Users/u/Library/Application Support/Google/Chrome/Crashpad --url=y\n\
+                 \x20 700     50    700   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /opt/chrome/chrome --headless --user-data-dir=/h/.cache/dv-1-shots/profile --no-first-run\n";
+        let procs = Procs(parse_ps(s));
+        let proved =
+            || -> HashMap<u32, String> { [600, 601, 602].map(|p| (p, "dead".to_string())).into() };
+        let left = |mut p: HashMap<u32, String>, procs: &Procs| {
+            spare_detached(procs, &mut p);
+            let mut v: Vec<u32> = p.into_keys().collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(
+            left(proved(), &procs),
+            [601, 602],
+            "held by the headless Chrome; no Chrome on the default profile"
+        );
+        // Chrome on its default profile (no --user-data-dir) holds the default database.
+        let with_default = format!(
+            "{s}\x20 701     50    701   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n"
+        );
+        assert_eq!(left(proved(), &Procs(parse_ps(&with_default))), [601]);
+        // Its Chrome gone, the handler is an ordinary orphan again.
+        let gone: String = s
+            .lines()
+            .filter(|l| !l.contains(" 700 "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(left(proved(), &Procs(parse_ps(&gone))), [600, 601, 602]);
+        assert!(fleet_pids(&procs).contains(&600) && !fleet_pids(&procs).contains(&601));
+    }
+
+    #[test]
     fn an_ssh_control_master_is_never_proved_orphaned() {
         // ControlPersist forks the master under init and retitles it `ssh: <path> [mux]`.
         let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
@@ -2283,7 +2383,7 @@ mod tests {
             (502, "dead".into()),
         ]
         .into();
-        spare_ssh_masters(&procs, &mut proved);
+        spare_detached(&procs, &mut proved);
         let mut left: Vec<u32> = proved.into_keys().collect();
         left.sort_unstable();
         assert_eq!(
