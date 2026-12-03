@@ -620,11 +620,15 @@ enum TaskCmd {
         #[arg(long)]
         failed: bool,
     },
-    /// Cancel a task, or with --release only give it up.
+    /// Cancel a task, with --release only give it up, or with --orphaned cancel every open
+    /// task whose owner is gone or which is ownerless past submitted.
     Rm {
-        task: String,
+        #[arg(required_unless_present = "orphaned", conflicts_with = "orphaned")]
+        task: Option<String>,
         #[arg(long)]
         release: bool,
+        #[arg(long, conflicts_with = "release")]
+        orphaned: bool,
     },
     Ls {
         /// Include completed, failed and canceled tasks.
@@ -926,6 +930,85 @@ impl Ctx {
         self.write(Envelope::new(self.me().await?, self.project_of(&task), body).task(task))
             .await
     }
+}
+
+/// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
+/// blockers open on those tasks, through the existing event types.
+async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
+    // A bulk cancel must not be chosen from a stale replica and then spooled.
+    let client = ctx.client()?;
+    let flushed = client.flush_spool().await?;
+    if flushed.left > 0 {
+        bail!(
+            "{} earlier writes are still spooled ({}); not sweeping from a state they have not reached",
+            flushed.left,
+            flushed
+                .stuck
+                .unwrap_or_else(|| "another process is replaying".into())
+        );
+    }
+    let state = client
+        .state()
+        .await
+        .context("read the hub's state for the orphan sweep")?;
+    let tasks: Vec<String> = state
+        .orphaned_tasks()
+        .iter()
+        .map(|t| (*t).to_string())
+        .collect();
+    if tasks.is_empty() {
+        println!("no orphaned open tasks");
+        return Ok(());
+    }
+    let me = ctx.me().await?;
+    let mut resolved = 0usize;
+    for task in &tasks {
+        let project = ctx.project_of(task);
+        // Resolve first: a crash before the cancel leaves the task in the next sweep's list.
+        // Releasing before the cancel gives the close its retired reason, and is retry-safe
+        // because a swept task is past `submitted` or its owner was already gone.
+        let blockers: Vec<String> = state
+            .blockers
+            .iter()
+            .filter(|(_, b)| b.task.as_deref() == Some(task))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for blocker in blockers {
+            let resolve = Envelope::new(
+                me.clone(),
+                project.clone(),
+                Known::BlockerResolved(BlockerResolved {
+                    note: Some("orphaned task canceled".into()),
+                }),
+            )
+            .re(blocker);
+            client.write_unspooled(&resolve).await?;
+            resolved += 1;
+        }
+        let release = Envelope::new(
+            me.clone(),
+            project.clone(),
+            Known::TaskUnassigned(TaskUnassigned {
+                reason: Some("retired".into()),
+            }),
+        )
+        .task(task.clone());
+        client.write_unspooled(&release).await?;
+        let cancel = Envelope::new(
+            me.clone(),
+            project.clone(),
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task(task.clone());
+        client.write_unspooled(&cancel).await?;
+    }
+    println!(
+        "canceled {} orphaned open tasks, resolved {resolved} open blockers",
+        tasks.len()
+    );
+    Ok(())
 }
 
 /// `tui --all` refuses what pins one hub, token, data or config dir (`pinned`: the env vars for
@@ -1545,16 +1628,21 @@ async fn main() -> Result<()> {
                 client.write_exclusive(&assigned.task(&task)).await?;
                 println!("task.assigned {id}: {task} → {agent}");
             }
+            TaskCmd::Rm { orphaned: true, .. } => {
+                sweep_orphaned_tasks(&ctx).await?;
+            }
             TaskCmd::Rm {
-                task,
+                task: Some(task),
                 release: true,
+                ..
             } => {
                 ctx.task_event(task, Known::TaskUnassigned(TaskUnassigned { reason: None }))
                     .await?;
             }
             TaskCmd::Rm {
-                task,
+                task: Some(task),
                 release: false,
+                ..
             } => {
                 ctx.task_event(
                     task,
@@ -1563,6 +1651,9 @@ async fn main() -> Result<()> {
                     }),
                 )
                 .await?;
+            }
+            TaskCmd::Rm { task: None, .. } => {
+                unreachable!("clap requires a task without --orphaned")
             }
             TaskCmd::Done { task, failed } => {
                 let state = if *failed {
@@ -2779,6 +2870,156 @@ mod tests {
         ]);
         assert!(force && text == ["all", "done"]);
         assert!(!f(&["agent-fleet", "tell", "lead", "DONE", "r", "t"]).0);
+    }
+
+    #[test]
+    fn task_rm_orphaned_is_a_mode_not_a_single_task() {
+        let orphaned = Cli::try_parse_from(["agent-fleet", "task", "rm", "--orphaned"]).unwrap();
+        let Cmd::Task {
+            cmd:
+                TaskCmd::Rm {
+                    task,
+                    release,
+                    orphaned,
+                },
+        } = orphaned.cmd
+        else {
+            panic!("not task rm")
+        };
+        assert!(orphaned && !release && task.is_none());
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "task", "rm", "task:p/1", "--orphaned"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "task", "rm", "--orphaned", "--release"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["agent-fleet", "task", "rm"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn task_rm_orphaned_cancels_dead_and_ownerless_tasks_and_resolves_blockers() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let seed = Client::new(&base, "tok".into(), data.join("spool"));
+        let actor = |id: &str, kind: ActorKind| Actor {
+            kind,
+            id: id.into(),
+        };
+        let assign = |task: &str, owner: &str| {
+            Envelope::new(
+                actor(owner, ActorKind::Agent),
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    agent: owner.into(),
+                    lead: None,
+                }),
+            )
+            .task(task)
+        };
+        seed.write_exclusive(&assign("task:p/1", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/2", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write(
+            &Envelope::new(
+                actor("agent:h/s/dead", ActorKind::Agent),
+                "p",
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            )
+            .task("task:p/2"),
+        )
+        .await
+        .unwrap();
+        seed.write(
+            &Envelope::new(
+                actor("agent:h/s/dead", ActorKind::Agent),
+                "p",
+                Known::BlockerRaised(BlockerRaised {
+                    what: "wait".into(),
+                    owner: None,
+                    unblocks_when: None,
+                    pid: None,
+                    started: None,
+                }),
+            )
+            .task("task:p/1"),
+        )
+        .await
+        .unwrap();
+        seed.write(&Envelope::new(
+            actor("host:h", ActorKind::Host),
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/live".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        seed.write_exclusive(&assign("task:p/3", "agent:h/s/live"))
+            .await
+            .unwrap();
+        seed.write(
+            &Envelope::new(
+                actor("agent:h/s/dead", ActorKind::Agent),
+                "p",
+                Known::TaskCreated(TaskCreated {
+                    title: "queued".into(),
+                    url: None,
+                }),
+            )
+            .task("task:p/4"),
+        )
+        .await
+        .unwrap();
+
+        let args = vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base.clone(),
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            "agent:h/s/sweeper".into(),
+            "--project".into(),
+            "p".into(),
+            "task".into(),
+            "rm".into(),
+            "--orphaned".into(),
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        sweep_orphaned_tasks(&ctx).await.unwrap();
+        let s = seed.state().await.unwrap();
+        assert_eq!(s.tasks["task:p/1"].state, TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/1"].owner, None);
+        assert_eq!(s.tasks["task:p/2"].state, TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/3"].state, TaskState::Working);
+        assert_eq!(
+            s.tasks["task:p/4"].state,
+            TaskState::Submitted,
+            "a submitted task that never had an owner is queued work: the sweep leaves it"
+        );
+        assert!(s.blockers.is_empty());
+        server.abort();
     }
 
     #[test]

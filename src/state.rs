@@ -1244,6 +1244,7 @@ impl State {
                 self.first_cwd.remove(&d.agent);
                 self.stuck.remove(&d.agent);
                 self.signals.remove(&d.agent);
+                self.release_tasks_of_gone(&d.agent);
             }
             Known::AgentSignal(d) => {
                 // `prompt`/`turn_end` open a new episode: the stored signal is cleared, and
@@ -1744,12 +1745,18 @@ impl State {
             }
             // Only the host it names may answer, and only once.
             Known::RetireResult(d) => {
-                if let Some(re) = &e.re
+                let answered = if let Some(re) = &e.re
                     && let Some(r) = self.retires.get_mut(re)
                     && r.result.is_none()
                     && e.actor.id == format!("host:{}", r.request.host)
                 {
                     r.result = Some(d.clone());
+                    true
+                } else {
+                    false
+                };
+                if answered && d.ok {
+                    self.release_tasks_of(&d.agent);
                 }
             }
             Known::MergeRequested(d) => {
@@ -1943,6 +1950,64 @@ impl State {
             })
         });
         open.chain(answered).collect()
+    }
+
+    /// Open tasks with no live owner, leaving out a `submitted` task that has no owner: that
+    /// shape is work queued before any agent exists, not a corpse. A lead that is merely down
+    /// keeps its task across the restart, but once no live agent owns it the backlog sweep may
+    /// close it.
+    pub fn orphaned_tasks(&self) -> Vec<&str> {
+        self.tasks
+            .iter()
+            .filter_map(|(id, t)| {
+                if t.state.is_terminal() {
+                    return None;
+                }
+                let orphaned = match t.owner.as_deref() {
+                    Some(owner) => !self.agents.contains_key(owner),
+                    None => t.state != TaskState::Submitted,
+                };
+                if orphaned { Some(id.as_str()) } else { None }
+            })
+            .collect()
+    }
+
+    /// Whether `agent` holds a level whose tasks survive one incarnation of the agent.
+    fn lead_task_owner(&self, agent: &str) -> bool {
+        matches!(
+            self.roles.get(agent).map(|r| r.level),
+            Some(Level::DomainLead | Level::RootCoordinator)
+        )
+    }
+
+    /// Release on `agent.down`. Domain-lead and root-coordinator tasks survive it: the role
+    /// survives the pane, and the lead comes back under the same id.
+    fn release_tasks_of_gone(&mut self, agent: &str) {
+        if !self.lead_task_owner(agent) {
+            self.release_tasks_of(agent);
+        }
+    }
+
+    /// Release every open task `agent` owns and resolve the blockers open on those tasks.
+    fn release_tasks_of(&mut self, agent: &str) {
+        let released: BTreeSet<String> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| !t.state.is_terminal() && t.owner.as_deref() == Some(agent))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &released {
+            if let Some(t) = self.tasks.get_mut(id) {
+                t.owner = None;
+            }
+        }
+        if !released.is_empty() {
+            self.blockers.retain(|_, b| {
+                b.task
+                    .as_deref()
+                    .is_none_or(|task| !released.contains(task))
+            });
+        }
     }
 
     fn task_for(&mut self, e: &Event) -> Option<&mut Task> {
@@ -3865,6 +3930,294 @@ mod tests {
         );
         s.apply(&agent_ev(Known::TaskUnassigned(TaskUnassigned { reason: None })).into_event());
         assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    #[test]
+    fn a_gone_owner_releases_open_tasks_and_resolves_their_blockers() {
+        let owner = "agent:h/s/a";
+        let blocker = |task: &str| {
+            agent_ev(Known::BlockerRaised(BlockerRaised {
+                what: "wait".into(),
+                owner: None,
+                unblocks_when: None,
+                pid: None,
+                started: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        let events: Vec<Event> = [
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: owner.into(),
+                lead: None,
+            }))
+            .into_event(),
+            blocker("task:p/1"),
+            blocker("task:p/2"),
+            ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: owner.into(),
+                    reason: None,
+                }),
+            )
+            .into_event(),
+        ]
+        .into();
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), None);
+        assert_eq!(
+            s.blockers.len(),
+            1,
+            "only the blocker on the released task resolves"
+        );
+        assert_eq!(
+            s.blockers.values().next().and_then(|b| b.task.as_deref()),
+            Some("task:p/2")
+        );
+    }
+
+    #[test]
+    fn a_retired_owner_releases_open_tasks_but_a_refused_retire_does_not() {
+        let owner = "agent:h/s/a";
+        let retire = |ok: bool| {
+            let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: owner.into(),
+                lead: None,
+            }))
+            .into_event();
+            let blocker = agent_ev(Known::BlockerRaised(BlockerRaised {
+                what: "wait".into(),
+                owner: None,
+                unblocks_when: None,
+                pid: None,
+                started: None,
+            }))
+            .into_event();
+            let req = by(
+                "agent:h/s/lead",
+                Known::RetireRequested(RetireRequested {
+                    agent: owner.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                }),
+            );
+            let id = req.id.clone();
+            let result = by(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: owner.into(),
+                    ok,
+                    text: "retired".into(),
+                }),
+            )
+            .re(&id)
+            .into_event();
+            let events: Vec<Event> = [assigned, blocker, req.into_event(), result].into();
+            State::fold(&events)
+        };
+        let refused = retire(false);
+        assert_eq!(refused.owner_of("task:p/1"), Some(owner));
+        assert_eq!(refused.blockers.len(), 1);
+        let retired = retire(true);
+        assert_eq!(retired.owner_of("task:p/1"), None);
+        assert!(retired.blockers.is_empty());
+    }
+
+    #[test]
+    fn an_implementation_leads_task_is_released_on_down() {
+        let owner = "agent:h/s/lead";
+        let events: Vec<Event> = [
+            role(owner, Level::ImplementationLead),
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: owner.into(),
+                lead: None,
+            }))
+            .into_event(),
+            ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: owner.into(),
+                    reason: None,
+                }),
+            )
+            .into_event(),
+        ]
+        .into();
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    #[test]
+    fn a_domain_or_root_leads_task_survives_down_but_not_an_explicit_retire() {
+        for level in [Level::DomainLead, Level::RootCoordinator] {
+            let owner = "agent:h/s/lead";
+            let down = |s: &mut State| {
+                s.apply(
+                    &ev(
+                        ActorKind::Host,
+                        Known::AgentDown(AgentDown {
+                            agent: owner.into(),
+                            reason: None,
+                        }),
+                    )
+                    .into_event(),
+                );
+            };
+            let assign = |s: &mut State| {
+                s.apply(&role(owner, level));
+                s.apply(
+                    &agent_ev(Known::TaskAssigned(TaskAssigned {
+                        agent: owner.into(),
+                        lead: None,
+                    }))
+                    .into_event(),
+                );
+            };
+
+            let mut restarted = State::default();
+            assign(&mut restarted);
+            down(&mut restarted);
+            assert_eq!(
+                restarted.owner_of("task:p/1"),
+                Some(owner),
+                "{level} comes back under the same id"
+            );
+            restarted.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentUp(AgentUp {
+                        agent: owner.into(),
+                        host: "h".into(),
+                        kind: None,
+                        state: AgentState::Idle,
+                        pane: None,
+                    }),
+                )
+                .into_event(),
+            );
+            assert_eq!(restarted.owner_of("task:p/1"), Some(owner));
+
+            let mut retired = State::default();
+            assign(&mut retired);
+            let req = by(
+                "agent:h/s/root",
+                Known::RetireRequested(RetireRequested {
+                    agent: owner.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                }),
+            );
+            let id = req.id.clone();
+            retired.apply(&req.into_event());
+            retired.apply(
+                &by(
+                    "host:h",
+                    Known::RetireResult(RetireResult {
+                        agent: owner.into(),
+                        ok: true,
+                        text: "retired".into(),
+                    }),
+                )
+                .re(&id)
+                .into_event(),
+            );
+            assert_eq!(
+                retired.owner_of("task:p/1"),
+                None,
+                "an explicit retire releases even a {level}'s task"
+            );
+        }
+    }
+
+    #[test]
+    fn orphaned_open_tasks_are_open_tasks_whose_owner_is_not_a_live_agent() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: "agent:h/s/gone".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        s.apply(&agent_ev(Known::TaskUnassigned(TaskUnassigned { reason: None })).into_event());
+        assert_eq!(
+            s.orphaned_tasks(),
+            vec!["task:p/1"],
+            "ownerless is orphaned too: the fold itself may have released a dead owner"
+        );
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: "agent:h/s/gone".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        assert_eq!(s.orphaned_tasks(), vec!["task:p/1"]);
+        s.apply(&role("agent:h/s/lead", Level::DomainLead));
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: "agent:h/s/lead".into(),
+                lead: None,
+            }))
+            .task("task:p/2")
+            .into_event(),
+        );
+        assert_eq!(
+            s.orphaned_tasks(),
+            vec!["task:p/1", "task:p/2"],
+            "a lead with no live agent is part of the backlog sweep"
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/gone".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(
+            s.orphaned_tasks(),
+            vec!["task:p/2"],
+            "a live owner is not orphaned"
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/lead".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.orphaned_tasks().is_empty());
+    }
+
+    #[test]
+    fn a_never_assigned_submitted_task_is_queued_work_not_orphaned() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskCreated(TaskCreated {
+                title: "queued".into(),
+                url: None,
+            }))
+            .into_event(),
+        );
+        assert!(
+            s.orphaned_tasks().is_empty(),
+            "a submitted task that never had an owner is queued work, not orphaned"
+        );
     }
 
     #[test]
