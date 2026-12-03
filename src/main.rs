@@ -1,5 +1,6 @@
 mod adopt;
 mod bench;
+mod cache;
 mod chores;
 mod client;
 mod dev;
@@ -1592,6 +1593,20 @@ async fn main() -> Result<()> {
             let mut f = doctor::findings(&state, now);
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
+            }
+            if let Some(root) = cache::root() {
+                if *apply {
+                    f.extend(doctor::cache_apply(&state, &ctx.host_name(), &root).await);
+                } else {
+                    f.extend(
+                        doctor::cache_findings(&state, &ctx.host_name(), &root)
+                            .into_iter()
+                            .map(|mut x| {
+                                x.detail += "; --apply removes it when unused";
+                                x
+                            }),
+                    );
+                }
             }
             // Only from inside a herdr pane: that session's herdr is the one to compare with.
             if let (Some(sock), Ok(session)) = (

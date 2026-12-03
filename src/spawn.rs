@@ -1495,6 +1495,7 @@ pub(crate) async fn run_retire(
     agent: &str,
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
+    let cache_root = crate::cache::root();
     let cmd = format!("agent-fleet retire {}", short(agent));
     let plan = crate::retire::Plan {
         checkout,
@@ -1502,6 +1503,9 @@ pub(crate) async fn run_retire(
         base,
         patches: &patches,
         decide_cmd: &cmd,
+        cache: cache_root
+            .as_deref()
+            .map(|root| crate::retire::CachePlan { agent, root }),
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
@@ -2096,7 +2100,7 @@ async fn run_spawn(
             }
         }
         None => eprintln!(
-            "agent-fleet host: spawn {}: no scratch dir for {} (no home directory?); TMPDIR left as is",
+            "agent-fleet host: spawn {}: no scratch dir for {} (no home directory?); TMPDIR and XDG_CACHE_HOME left as is",
             r.name, r.agent
         ),
     }
@@ -3346,6 +3350,7 @@ default_expect = 30
                     root: "home".into(),
                     path: "/u/big".into(),
                     bytes: 8_000_000_000,
+                    agent: None,
                 }],
             }),
             repos: vec!["o/r".into()],
@@ -5966,7 +5971,7 @@ profile = "devin"
             "{}",
             texts[0]
         );
-        for v in ["TMPDIR", "TMP", "TEMP"] {
+        for v in ["TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME"] {
             assert!(
                 texts[1].contains(&format!("{v}='"))
                     && texts[1].contains(&format!(

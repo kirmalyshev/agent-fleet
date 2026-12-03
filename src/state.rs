@@ -98,6 +98,10 @@ pub struct State {
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
+    /// Every agent a spawn answered `ok`, kept after the request itself prunes: the compact,
+    /// indefinite proof cache attribution uses without retaining briefs and worktree details.
+    #[serde(default)]
+    pub spawned: BTreeSet<String>,
     /// Retire requests by their `retire.requested` id, kept for 24 h.
     #[serde(default)]
     pub retires: BTreeMap<String, Retire>,
@@ -751,7 +755,7 @@ const INFORMATIONAL_KINDS: [&str; 3] = ["ACK", "INFO", "FYI"];
 pub const GONE_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 
 /// The host part of `agent:<host>/<session>/<name>`.
-fn agent_host(id: &str) -> Option<&str> {
+pub(crate) fn agent_host(id: &str) -> Option<&str> {
     id.strip_prefix("agent:")?.split('/').next()
 }
 
@@ -1812,6 +1816,9 @@ impl State {
                     && let Some(s) = self.spawns.get_mut(re)
                     && s.result.is_none()
                 {
+                    if d.ok {
+                        self.spawned.insert(s.request.agent.clone());
+                    }
                     s.result = Some(d.clone());
                     s.answered = Some(ts);
                 }
@@ -2156,6 +2163,49 @@ mod tests {
 
     fn agent_ev(body: Known) -> Envelope<Known> {
         ev(ActorKind::Agent, body).task("task:p/1")
+    }
+
+    #[test]
+    fn a_successful_spawns_cache_proof_outlives_the_spawn_records_prune() {
+        let now = Utc::now();
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let mut req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request)));
+        req.ts = now - chrono::Duration::hours(48);
+        let id = req.id.clone();
+        let mut res = ev(
+            ActorKind::Host,
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: true,
+                pane: None,
+                worktree: Some("/w".into()),
+                error: None,
+            }),
+        )
+        .re(&id);
+        res.ts = now - chrono::Duration::hours(47);
+        let mut later = ev(
+            ActorKind::Host,
+            Known::AgentState(AgentStateChanged {
+                agent: "agent:h/s/other".into(),
+                state: AgentState::Idle,
+            }),
+        );
+        later.ts = now;
+        let events: Vec<Event> = [req.into_event(), res.into_event(), later.into_event()].into();
+        let s = State::fold(&events);
+        assert!(
+            s.spawns.is_empty(),
+            "the 24 h spawn record itself is pruned"
+        );
+        assert!(
+            s.spawned.contains("agent:h/s/dv-1"),
+            "its compact proof stays"
+        );
     }
 
     #[test]
@@ -5338,6 +5388,7 @@ mod tests {
                     root: "home".into(),
                     path: "/u/big".into(),
                     bytes: 9,
+                    agent: None,
                 }],
             }),
             repos: vec!["o/r".into()],

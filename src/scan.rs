@@ -1055,6 +1055,73 @@ pub fn rooted_in(dir: &Path) -> Vec<u32> {
     pids
 }
 
+/// Processes on this machine, other than this one, with their cwd or any open file under
+/// `dir`. Linux reads `/proc`'s fd links; macOS reads one global `lsof` table. Best effort
+/// across users —
+/// the same user's agent processes, which are what these dirs hold, are always visible.
+pub async fn open_in(dir: &Path) -> Result<Vec<u32>, String> {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if cfg!(target_os = "linux") {
+        let probe = dir.clone();
+        return tokio::task::spawn_blocking(move || linux_open_in(&probe))
+            .await
+            .map_err(|e| format!("open-file probe of {}: {e}", dir.display()));
+    }
+    let mut cmd = tokio::process::Command::new(lsof_path());
+    cmd.args(["-w", "-Fpn"]);
+    let out = crate::kill::limited(cmd, BLOCK_MAX)
+        .await
+        .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?;
+    // lsof exits 1 for no matches; anything worse is a partial table, never a proof of unused.
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(format!(
+            "open-file probe of {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut pids = rooted_in_lsof(
+        &String::from_utf8_lossy(&out.stdout),
+        &dir.to_string_lossy(),
+    );
+    pids.retain(|&p| p != std::process::id());
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_open_in(dir: &Path) -> Vec<u32> {
+    let dir = dir.to_string_lossy();
+    let me = std::process::id();
+    let mut out: Vec<u32> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != me)
+        .filter(|pid| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|fd| {
+                    std::fs::read_link(fd.path())
+                        .ok()
+                        .is_some_and(|p| inside(&p.to_string_lossy(), &dir))
+                })
+                || std::fs::read_link(format!("/proc/{pid}/cwd"))
+                    .ok()
+                    .is_some_and(|p| inside(&p.to_string_lossy(), &dir))
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_open_in(_dir: &Path) -> Vec<u32> {
+    Vec::new()
+}
+
 /// Waits up to `max` for every process rooted in `dir` to leave; what is still there after.
 /// A pane's own hooks (a statusline script) outlive the pane by a second or so: a retire hook
 /// that refuses a tree with processes in it would refuse a tree that is about to be free.

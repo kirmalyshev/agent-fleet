@@ -1,6 +1,6 @@
 //! Per-agent scratch dir, outside any checkout: `<cache dir>/agent-fleet/tmp/<session>/<name>`,
-//! exported as TMPDIR/TMP/TEMP into the agent's pane at spawn. The host removes it when the pane
-//! closes or the spawn fails; doctor sizes it.
+//! exported as TMPDIR/TMP/TEMP and XDG_CACHE_HOME into the agent's pane at spawn. The host
+//! removes it when the pane closes or the spawn fails; doctor sizes it.
 //! Outside the worktree so a tool that walks the repository never meets the agent's mktemps.
 
 use std::path::{Path, PathBuf};
@@ -38,10 +38,10 @@ pub fn dir(agent: &str) -> Option<PathBuf> {
     dir_in(&base()?, agent)
 }
 
-/// Shell line for the agent's pane: make `dir` and point TMPDIR/TMP/TEMP at it.
+/// Shell line for the agent's pane: make `dir` and point TMPDIR/TMP/TEMP and the XDG cache at it.
 pub fn export_line(dir: &Path) -> String {
     let q = format!("'{}'", dir.display().to_string().replace('\'', r"'\''"));
-    format!("mkdir -p {q} && export TMPDIR={q} TMP={q} TEMP={q}")
+    format!("mkdir -p {q} && export TMPDIR={q} TMP={q} TEMP={q} XDG_CACHE_HOME={q}")
 }
 
 /// Removes `dir` and everything in it; a missing one is already removed.
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn export_line_points_all_three_vars_at_the_dir_and_quotes() {
         let l = export_line(Path::new("/c/it's/o-1"));
-        for v in ["TMPDIR", "TMP", "TEMP"] {
+        for v in ["TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME"] {
             assert!(l.contains(&format!("{v}='/c/it'\\''s/o-1'")), "{l}");
         }
     }

@@ -503,6 +503,13 @@
           "additionalProperties": false,
           "description": "One large directory in a host's cached disk-use breakdown.",
           "properties": {
+            "agent": {
+              "description": "The fleet-spawned agent a cache path is attributed to through its spawn record.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "bytes": {
               "format": "uint64",
               "minimum": 0,
@@ -2998,6 +3005,13 @@
           "additionalProperties": false,
           "description": "One large directory in a host's cached disk-use breakdown.",
           "properties": {
+            "agent": {
+              "description": "The fleet-spawned agent a cache path is attributed to through its spawn record.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "bytes": {
               "format": "uint64",
               "minimum": 0,
@@ -5063,6 +5077,15 @@
           "default": {},
           "description": "The latest `agent.signal` per agent, keyed by agent id; cleared when a `prompt` or\n`turn_end` signal opens a new episode, and when the agent turns `working` or goes down.",
           "type": "object"
+        },
+        "spawned": {
+          "default": [],
+          "description": "Every agent a spawn answered `ok`, kept after the request itself prunes: the compact,\nindefinite proof cache attribution uses without retaining briefs and worktree details.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "spawns": {
           "additionalProperties": {

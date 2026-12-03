@@ -248,6 +248,48 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
     out
 }
 
+/// `cache`: each cache directory directly under this machine's cache root whose name a
+/// successful spawn record proves is an agent's (`<name>`, `<name>-…` or `<name>.…`), whose
+/// agent is down, with its size. Live agents' caches are their own business; ambiguous short
+/// names are attributed to nobody (`cache::owned_in`).
+pub fn cache_finding(e: &crate::cache::Entry, suffix: &str) -> Finding {
+    finding(
+        "cache",
+        &e.agent,
+        format!(
+            "{} in {}; agent down{suffix}",
+            mb(e.bytes / 1024),
+            e.path.display()
+        ),
+    )
+}
+
+pub fn cache_findings(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
+    crate::cache::entries_in(s, host, root)
+        .iter()
+        .filter(|e| !s.agents.contains_key(&e.agent))
+        .map(|e| cache_finding(e, ""))
+        .collect()
+}
+
+/// `doctor --apply`'s cache step: remove each down agent's attributed cache directory only
+/// after the process probe proves nothing has it open; report what happened in the finding.
+pub async fn cache_apply(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for e in crate::cache::entries_in(s, host, root) {
+        if s.agents.contains_key(&e.agent) {
+            continue;
+        }
+        let suffix = match crate::cache::remove_unused(&e.path).await {
+            Ok(Some(_)) => "; removed".to_string(),
+            Ok(None) => "; left in use".to_string(),
+            Err(err) => format!("; not removed: {err}"),
+        };
+        out.push(cache_finding(&e, &suffix));
+    }
+    out
+}
+
 fn files(v: &[&String]) -> String {
     let shown: Vec<&str> = v.iter().take(3).map(|f| f.as_str()).collect();
     match v.len() {
@@ -1294,6 +1336,97 @@ mod tests {
         assert!(f[0].detail.ends_with("s/a"), "{}", f[0].detail);
         assert!(f[1].detail.contains("no agent up"), "{}", f[1].detail);
         assert!(!f[0].detail.contains("no agent up"), "{}", f[0].detail);
+    }
+
+    fn successful_cache_spawn(id: &str, now: DateTime<Utc>) -> crate::state::Spawn {
+        crate::state::Spawn {
+            request: serde_json::from_value(serde_json::json!({
+                "name": id.rsplit('/').next().unwrap(), "agent": id, "host": "h", "session": "s",
+                "repo": "owner/repo", "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap(),
+            by: "x".into(),
+            project: "p".into(),
+            result: Some(crate::event::SpawnResult {
+                agent: id.into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+            since: now,
+            answered: Some(now),
+        }
+    }
+
+    #[test]
+    fn cache_reports_a_down_agents_named_cache_dirs_with_their_sizes() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        for (dir, bytes) in [
+            ("dv-1-shots", 2usize << 20),
+            ("dv-1.old", 1usize << 20),
+            ("dv-2-book", 1usize << 20),
+        ] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("x"), vec![0u8; bytes]).unwrap();
+        }
+        let mut s = State::default();
+        s.spawns
+            .insert("a".into(), successful_cache_spawn("agent:h/s/dv-1", now));
+        s.spawns
+            .insert("b".into(), successful_cache_spawn("agent:h/s/dv-2", now));
+        s.agents.insert(
+            "agent:h/s/dv-2".into(),
+            agent(AgentState::Working, now, "/w/dv-2", 0, 0),
+        );
+
+        let f = cache_findings(&s, "h", root);
+        assert_eq!(
+            kinds(&f),
+            [("cache", "agent:h/s/dv-1"), ("cache", "agent:h/s/dv-1")],
+            "only the down agent's dirs"
+        );
+        assert!(
+            f.iter().any(|x| x.detail.starts_with("2 MB in ")
+                && x.detail.ends_with("dv-1-shots; agent down")),
+            "{f:#?}"
+        );
+        assert!(
+            f.iter()
+                .any(|x| x.detail.starts_with("1 MB in ")
+                    && x.detail.ends_with("dv-1.old; agent down")),
+            "{f:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_apply_removes_a_down_agents_dirs_and_leaves_a_live_agents() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        for dir in ["dv-1-shots", "dv-2-book"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("x"), vec![0u8; 1024]).unwrap();
+        }
+        let mut s = State::default();
+        s.spawns
+            .insert("a".into(), successful_cache_spawn("agent:h/s/dv-1", now));
+        s.spawns
+            .insert("b".into(), successful_cache_spawn("agent:h/s/dv-2", now));
+        s.agents.insert(
+            "agent:h/s/dv-2".into(),
+            agent(AgentState::Working, now, "/w/dv-2", 0, 0),
+        );
+
+        let f = cache_apply(&s, "h", root).await;
+        assert!(
+            !root.join("dv-1-shots").exists(),
+            "down agent's cache removed"
+        );
+        assert!(root.join("dv-2-book").exists(), "live agent's cache stays");
+        assert!(f.iter().any(|x| x.detail.ends_with("; removed")), "{f:#?}");
     }
 
     fn kinds(f: &[Finding]) -> Vec<(&str, &str)> {
@@ -2829,6 +2962,7 @@ mod tests {
                         root: "home".into(),
                         path: "/u/big".into(),
                         bytes: 8_000_000_000,
+                        agent: None,
                     }],
                 }),
                 repos: Vec::new(),

@@ -398,6 +398,9 @@ pub struct DiskEntry {
     pub root: String,
     pub path: String,
     pub bytes: u64,
+    /// The fleet-spawned agent a cache path is attributed to through its spawn record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// The disk sample `disk_free`/`disk_total` came from. Free space is statvfs, never a traversal;

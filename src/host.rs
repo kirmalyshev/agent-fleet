@@ -447,44 +447,70 @@ fn parse_mounts(table: &str) -> HashSet<PathBuf> {
         .collect()
 }
 
-/// The `dust` argv for one scan: a JSON byte report of each root's own size, capped at `lines`
+/// The `dust` argv for one scan: a JSON byte report of each root at `depth`, capped at `lines`
 /// entries. No path ever appears in a filter — only `disk_roots`' do.
 /// Roots go as `OsString`s: a non-UTF-8 name survives to dust unmangled.
-fn dust_args(roots: &[PathBuf], lines: usize) -> Vec<std::ffi::OsString> {
+fn dust_args(roots: &[PathBuf], lines: usize, depth: usize) -> Vec<std::ffi::OsString> {
     // `-x`: a mount nested deeper inside a root is never descended (#240).
-    let mut args: Vec<std::ffi::OsString> = ["-j", "-x", "-o", "b", "-P", "-d", "0", "-n"]
+    let mut args: Vec<std::ffi::OsString> = ["-j", "-x", "-o", "b", "-P", "-d"]
         .map(std::ffi::OsString::from)
         .into();
+    args.push(depth.to_string().into());
+    args.push("-n".into());
     args.push(lines.to_string().into());
     args.extend(roots.iter().map(|r| r.as_os_str().to_os_string()));
     args
 }
 
-/// Each root's own size (`dust -d 0`), niced, labelled `label`; nothing past `limit`.
+/// One `dust` run's stdout, niced and bounded at `limit`; `None` when it cannot run or fails.
+async fn dust_output(
+    roots: &[PathBuf],
+    lines: usize,
+    depth: usize,
+    limit: Duration,
+) -> Option<String> {
+    if roots.is_empty() {
+        return None;
+    }
+    let mut run = tokio::process::Command::new("nice");
+    run.args(["-n", "10", "dust"])
+        .args(dust_args(roots, lines, depth));
+    let out = crate::kill::limited(run, limit).await.ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 async fn dust_scan(
     roots: &[PathBuf],
     label: &str,
     lines: usize,
     limit: Duration,
 ) -> Vec<DiskEntry> {
-    if roots.is_empty() {
-        return Vec::new();
-    }
-    let mut run = tokio::process::Command::new("nice");
-    run.args(["-n", "10", "dust"]).args(dust_args(roots, lines));
-    let Ok(out) = crate::kill::limited(run, limit).await else {
+    let Some(s) = dust_output(roots, lines, 0, limit).await else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let s = String::from_utf8_lossy(&out.stdout);
     let mut entries = crate::stats::parse_dust_json(label, &s);
     if entries.is_empty() && roots.len() == 1 {
         // One root at depth 0: dust drops the "(total)" wrapper; the top node is the root.
         entries = crate::stats::parse_dust_self(label, &s);
     }
     entries
+}
+
+/// A cache root measured one directory deep, split into provably agent-owned directories and
+/// the rest. Direct children only: attribution is by the directory's name, never by guessing at
+/// what a nested path belongs to.
+async fn cache_dust_scan(
+    root: &Path,
+    agents: &BTreeMap<String, String>,
+    limit: Duration,
+) -> Vec<DiskEntry> {
+    let roots = [root.to_path_buf()];
+    let Some(s) = dust_output(&roots, 4096, 1, limit).await else {
+        return Vec::new();
+    };
+    split_cache_dust(root, &s, agents)
 }
 
 /// `measured` plus the swap files' size and `other`: whatever of `used` nothing measured
@@ -498,18 +524,54 @@ fn with_swap_and_other(mut measured: Vec<DiskEntry>, swap: u64, used: u64) -> Ve
                 root: name.into(),
                 path: name.into(),
                 bytes,
+                agent: None,
             });
         }
     }
     measured
 }
 
+/// Split one `.cache` depth-1 dust report into the agent-owned direct children it can prove
+/// through spawn records, plus the unowned remainder as the root's entry. Attributed bytes are
+/// subtracted once, so the breakdown never double-counts them.
+fn split_cache_dust(root: &Path, json: &str, agents: &BTreeMap<String, String>) -> Vec<DiskEntry> {
+    let Some(total) = crate::stats::parse_dust_self("cache", json).pop() else {
+        return Vec::new();
+    };
+    let mut owned = Vec::new();
+    let mut owned_bytes = 0u64;
+    for mut e in crate::stats::parse_dust_json("cache", json) {
+        let Some(dir) = Path::new(&e.path).file_name().map(|n| n.to_string_lossy()) else {
+            continue;
+        };
+        let Some(name) = crate::cache::owner_name(&dir, agents.keys().map(String::as_str)) else {
+            continue;
+        };
+        let agent = &agents[name];
+        owned_bytes = owned_bytes.saturating_add(e.bytes);
+        e.agent = Some(agent.clone());
+        owned.push(e);
+    }
+    let mut out = Vec::new();
+    let rest = total.bytes.saturating_sub(owned_bytes);
+    if rest > 0 {
+        out.push(DiskEntry {
+            root: "cache".into(),
+            path: root.to_string_lossy().into_owned(),
+            bytes: rest,
+            agent: None,
+        });
+    }
+    out.extend(owned);
+    out
+}
+
 /// What the breakdown knows of one root, kept between breakdowns so a root this one's budget
 /// did not reach still reports the size it last measured.
 #[derive(Default)]
 struct RootSize {
-    entry: Option<DiskEntry>,
-    /// When `entry` was measured.
+    entries: Vec<DiskEntry>,
+    /// When `entries` was measured.
     at: Option<Instant>,
     /// It ran out of time with the whole budget to itself: too big to measure in one.
     gave_up: bool,
@@ -537,6 +599,7 @@ async fn dust_breakdown(
     volume: PathBuf,
     checkouts: Vec<PathBuf>,
     ios: bool,
+    cache_agents: &BTreeMap<String, String>,
     sizes: &mut Sizes,
 ) -> Vec<DiskEntry> {
     if !on_path("dust") {
@@ -561,23 +624,24 @@ async fn dust_breakdown(
         if left.is_zero() {
             break;
         }
-        let got = dust_scan(std::slice::from_ref(&root), label, 1, left)
-            .await
-            .pop();
+        let got = if label == "cache" && root.file_name().is_some_and(|n| n == ".cache") {
+            cache_dust_scan(&root, cache_agents, left).await
+        } else {
+            dust_scan(std::slice::from_ref(&root), label, 1, left).await
+        };
         let known = sizes.entry(root).or_default();
-        match got {
-            Some(e) => {
-                *known = RootSize {
-                    entry: Some(e),
-                    at: Some(Instant::now()),
-                    gave_up: false,
-                }
-            }
+        if got.is_empty() {
             // The first root had the whole budget.
-            None => known.gave_up |= i == 0,
+            known.gave_up |= i == 0;
+        } else {
+            *known = RootSize {
+                entries: got,
+                at: Some(Instant::now()),
+                gave_up: false,
+            }
         }
     }
-    let out: Vec<DiskEntry> = sizes.values().filter_map(|k| k.entry.clone()).collect();
+    let out: Vec<DiskEntry> = sizes.values().flat_map(|k| k.entries.clone()).collect();
     if out.is_empty() {
         return Vec::new();
     }
@@ -1478,9 +1542,15 @@ impl Host {
                     .unwrap_or_default();
                 let ios = self.cfg.ios();
                 let sizes = sizes.clone();
+                let host = self.clone();
                 tokio::spawn(async move {
+                    let cache_agents = host
+                        .view()
+                        .map(|v| crate::cache::spawn_names(&v.state, &host.cfg.host))
+                        .unwrap_or_default();
                     let mut known = std::mem::take(&mut *sizes.lock().unwrap());
-                    let entries = dust_breakdown(volume, checkouts, ios, &mut known).await;
+                    let entries =
+                        dust_breakdown(volume, checkouts, ios, &cache_agents, &mut known).await;
                     *sizes.lock().unwrap() = known;
                     if !entries.is_empty() {
                         *cache.lock().unwrap() = Some((Utc::now(), entries));
@@ -3046,7 +3116,7 @@ mod tests {
             (vec![], vec![])
         );
         // dust never crosses into a mount nested deeper in a root, and takes no path filter.
-        let args = dust_args(&trees, 12);
+        let args = dust_args(&trees, 12, 0);
         assert!(args.contains(&"-x".into()));
         assert!(!args.contains(&"-X".into()));
 
@@ -3074,8 +3144,14 @@ mod tests {
         let mut sizes = Sizes::new();
         for run in 1..=3 {
             let t = Instant::now();
-            let entries =
-                dust_breakdown(std::env::temp_dir(), checkouts.clone(), true, &mut sizes).await;
+            let entries = dust_breakdown(
+                std::env::temp_dir(),
+                checkouts.clone(),
+                true,
+                &BTreeMap::new(),
+                &mut sizes,
+            )
+            .await;
             let took = t.elapsed();
             if run == 3 {
                 for e in &entries {
@@ -3114,11 +3190,36 @@ mod tests {
     }
 
     #[test]
+    fn cache_dust_is_split_into_agent_owned_dirs_and_the_unowned_remainder() {
+        let agents = BTreeMap::from([("dv-1".to_string(), "agent:h/s/dv-1".to_string())]);
+        let json = r#"{"size":"100B","name":"/h/.cache","children":[
+            {"size":"40B","name":"/h/.cache/dv-1-shots","children":[]},
+            {"size":"30B","name":"/h/.cache/other","children":[]},
+            {"size":"10B","name":"/h/.cache/dv-10","children":[]}
+        ]}"#;
+        let got = split_cache_dust(Path::new("/h/.cache"), json, &agents);
+        let owned = got
+            .iter()
+            .find(|e| e.path == "/h/.cache/dv-1-shots")
+            .expect("attributed dir");
+        assert_eq!(owned.bytes, 40);
+        assert_eq!(owned.agent.as_deref(), Some("agent:h/s/dv-1"));
+        let rest = got
+            .iter()
+            .find(|e| e.path == "/h/.cache")
+            .expect("unowned remainder");
+        assert_eq!(rest.bytes, 60, "the owned child leaves the total");
+        assert_eq!(rest.agent, None);
+        assert!(!got.iter().any(|e| e.path == "/h/.cache/dv-10"));
+    }
+
+    #[test]
     fn swap_and_other_complete_the_breakdown() {
         let e = |root: &str, path: &str, bytes| DiskEntry {
             root: root.into(),
             path: path.into(),
             bytes,
+            agent: None,
         };
         let measured = vec![e("worktrees", "/w/a", 100), e("cache", "/c", 50)];
         assert_eq!(
