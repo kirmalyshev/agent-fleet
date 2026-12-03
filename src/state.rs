@@ -886,6 +886,26 @@ impl State {
             .collect()
     }
 
+    /// The oldest tell to `id` rung at least twice and still unread `min` after its send: the
+    /// agent had a ring and the retransmit wait to read it and did not (#348). Status reports,
+    /// informational tells and the fleet's own letters never count.
+    pub fn unheeded(&self, id: &str, now: DateTime<Utc>, min: chrono::Duration) -> Option<&Msg> {
+        self.unread
+            .values()
+            .filter(|u| {
+                u.rings >= 2
+                    && now - u.msg.since >= min
+                    && self.recipient(&u.msg.to) == Some(id)
+                    && u.msg.from != id
+                    && ![DEADLETTER, UNREAD].contains(&u.msg.kind.as_str())
+                    && !STATUS_KINDS.contains(&u.msg.kind.as_str())
+                    && !INFORMATIONAL_KINDS.contains(&u.msg.kind.as_str())
+                    && !u.msg.expired(now)
+            })
+            .map(|u| &u.msg)
+            .min_by_key(|m| m.since)
+    }
+
     /// Whether the agent holding the coordinator role is up on `host`.
     fn coordinator_on(&self, host: &str) -> bool {
         self.coordinator()
@@ -4074,6 +4094,49 @@ mod tests {
         ];
         let s = State::fold(&events);
         assert_eq!(s.escalations("h", now).len(), 1, "TASK");
+    }
+
+    #[test]
+    fn unheeded_is_the_oldest_tell_rung_again_and_unread_past_the_stall() {
+        let now = Utc::now();
+        let min = chrono::Duration::minutes(15);
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "h", "state": "done", "since": now
+            }))
+            .unwrap(),
+        );
+        let put = |s: &mut State, id: &str, from: &str, kind: &str, mins: i64, rings: u32| {
+            s.unread.insert(
+                id.into(),
+                Unread {
+                    msg: Msg {
+                        from: from.into(),
+                        to: "agent:h/s/a".into(),
+                        kind: kind.into(),
+                        reference: "x#1".into(),
+                        text: "t".into(),
+                        since: now - chrono::Duration::minutes(mins),
+                    },
+                    delivered: now,
+                    rings,
+                },
+            );
+        };
+        // Rung once (no retransmit wait yet), too fresh, a status report, an FYI, its own: none.
+        put(&mut s, "once", "agent:h/s/lead", "ASK", 40, 1);
+        put(&mut s, "fresh", "agent:h/s/lead", "ASK", 10, 3);
+        put(&mut s, "fix", "agent:h/s/lead", "FIX", 40, 3);
+        put(&mut s, "fyi", "agent:h/s/lead", "FYI", 40, 3);
+        put(&mut s, "own", "agent:h/s/a", "NOTE", 40, 3);
+        assert!(s.unheeded("agent:h/s/a", now, min).is_none());
+        put(&mut s, "go", "agent:h/s/lead", "GO", 20, 2);
+        put(&mut s, "ask", "agent:h/s/lead", "ASK", 30, 4);
+        let m = s.unheeded("agent:h/s/a", now, min).expect("unheeded");
+        assert_eq!(m.kind, "ASK");
+        assert!(s.unheeded("agent:h/s/other", now, min).is_none());
     }
 
     #[test]

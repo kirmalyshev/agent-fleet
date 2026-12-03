@@ -2971,9 +2971,14 @@ async fn stuck(
         {
             continue;
         }
+        // A deaf agent's episode starts at the unread tell's send: a ring's `working` blip
+        // restarts `a.since`, never the stall (#348).
+        let deaf = crate::doctor::deaf(state, id, a, now, min);
+        let start = deaf.as_ref().map_or(a.since, |(t, _)| *t);
         let Some((kind, mut text)) = crate::doctor::hung(state, id, a, now)
             .map(|d| ("HUNG", d))
             .or_else(|| crate::doctor::stalled(a, now, min).map(|d| ("STALLED", d)))
+            .or_else(|| deaf.map(|(_, d)| ("STALLED", d)))
         else {
             continue;
         };
@@ -2987,11 +2992,11 @@ async fn stuck(
                 _ => format!("{text}; {}", c.kind.name()),
             };
         }
-        if let Some(to) = next_escalation(state, &sends, &deliveries, id, a, min, now) {
+        if let Some(to) = next_escalation(state, &sends, &deliveries, id, start, min, now) {
             let esctext = format!("{text}; its lead did not react");
             // One escalation per (episode, lead): the log is the dedupe across restarts.
             if !events.iter().any(|e| {
-                e.ts > a.since
+                e.ts > start
                     && matches!(&e.body,
                         Body::Known(Known::MsgSent(m))
                             if m.kind == "ESCALATED" && m.reference == short(id) && m.to == to)
@@ -3009,12 +3014,12 @@ async fn stuck(
         let Some(to) = crate::doctor::escalate(state, id) else {
             continue;
         };
-        let key = format!("{id}:{}", a.since.timestamp());
+        let key = format!("{id}:{}", start.timestamp());
         if seen.reported.contains(&key) {
             continue;
         }
         if events.iter().any(|e| {
-            e.ts > a.since
+            e.ts > start
                 && matches!(&e.body,
                     Body::Known(Known::MsgSent(m))
                         if m.kind == kind && m.reference == short(id) && m.to == to)
@@ -3045,14 +3050,14 @@ fn next_escalation(
     sends: &HashMap<&str, &Event>,
     deliveries: &[&Event],
     id: &str,
-    a: &crate::state::Agent,
+    since: DateTime<Utc>,
     min: chrono::Duration,
     now: DateTime<Utc>,
 ) -> Option<String> {
     let chain = state.chain(id);
     for link in chain.iter().rev() {
         let pending = deliveries.iter().any(|d| {
-            if d.ts <= a.since || now - d.ts < min {
+            if d.ts <= since || now - d.ts < min {
                 return false;
             }
             let Some(send) = d.re.as_deref().and_then(|re| sends.get(re)) else {
@@ -6704,6 +6709,78 @@ profile = "devin"
     }
 
     #[tokio::test]
+    async fn a_done_agent_deaf_to_a_rung_tell_is_stalled_once_through_its_flips() {
+        // #348 x-4042 (codex): each ring flipped it `working` for a second, then `done`, so its
+        // state clock restarted every few minutes and `done` was never stall-eligible. A tell
+        // rung again and still unread `stall_min` after its send is the stall, whatever the flips.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let now = Utc::now();
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.kind = Some("codex".into());
+        a.state = AgentState::Done;
+        a.since = now - chrono::Duration::minutes(1);
+        a.finished = Some(now - chrono::Duration::minutes(1));
+        a.worked = Some(now - chrono::Duration::minutes(1));
+        s.unread.insert(
+            "ask".into(),
+            crate::state::Unread {
+                msg: crate::state::Msg {
+                    from: "agent:h/s/lead".into(),
+                    to: "agent:h/s/a".into(),
+                    kind: "ASK".into(),
+                    reference: "4045".into(),
+                    text: "status?".into(),
+                    since: now - chrono::Duration::minutes(20),
+                },
+                delivered: now - chrono::Duration::minutes(1),
+                rings: 3,
+            },
+        );
+        stuck(
+            &host,
+            &s,
+            &[],
+            &mut crate::stuck::Seen::default(),
+            &HashSet::new(),
+        )
+        .await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, "STALLED");
+        assert_eq!(got[0].to, "agent:h/s/lead");
+        assert!(got[0].text.contains("ASK 4045"), "{}", got[0].text);
+        // Another ring flips it again: same episode, no second push.
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.since = now;
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        stuck(
+            &host,
+            &s,
+            &events,
+            &mut crate::stuck::Seen::default(),
+            &HashSet::new(),
+        )
+        .await;
+        assert_eq!(msgs(&host).len(), 1, "one push per unread episode");
+        // Read: not stalled any more (a `done` agent with nothing unread is parked).
+        s.unread.clear();
+        s.agents.get_mut("agent:h/s/a").unwrap().since = now - chrono::Duration::minutes(30);
+        assert!(
+            crate::doctor::deaf(
+                &s,
+                "agent:h/s/a",
+                &s.agents["agent:h/s/a"],
+                now,
+                chrono::Duration::minutes(15)
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn a_first_classification_earns_no_push() {
         // A hold or queue record can land between the verdict and the event fold: only a
         // cause `agent.stuck` already shows — one a previous pass classified — may page.
@@ -7473,7 +7550,7 @@ profile = "devin"
         let (sends, dels) = esc_idx(&evs);
         // l1's delivery turn predates the delivery event; nothing since — escalate to l2
         assert_eq!(
-            next_escalation(&s, &sends, &dels, "agent:h/s/a", &a, min, now),
+            next_escalation(&s, &sends, &dels, "agent:h/s/a", a.since, min, now),
             Some("agent:h/s/l2".to_string())
         );
         // inside the stall window, nobody is escalated to
@@ -7483,7 +7560,7 @@ profile = "devin"
                 &sends,
                 &dels,
                 "agent:h/s/a",
-                &a,
+                a.since,
                 min,
                 del_ts + min - chrono::Duration::seconds(1)
             ),
@@ -7497,10 +7574,7 @@ profile = "devin"
                 &sends,
                 &dels,
                 "agent:h/s/a",
-                &crate::state::Agent {
-                    since: now - chrono::Duration::seconds(30),
-                    ..a.clone()
-                },
+                now - chrono::Duration::seconds(30),
                 min,
                 now
             ),
@@ -7510,14 +7584,14 @@ profile = "devin"
         // a lead that worked after the delivery reacted: no escalation
         s.agents.get_mut("agent:h/s/l1").unwrap().worked = Some(now);
         assert_eq!(
-            next_escalation(&s, &sends, &dels, "agent:h/s/a", &a, min, now),
+            next_escalation(&s, &sends, &dels, "agent:h/s/a", a.since, min, now),
             None
         );
         // the next hop must be up: l2 down ends it
         s.agents.remove("agent:h/s/l2");
         s.agents.get_mut("agent:h/s/l1").unwrap().worked = None;
         assert_eq!(
-            next_escalation(&s, &sends, &dels, "agent:h/s/a", &a, min, now),
+            next_escalation(&s, &sends, &dels, "agent:h/s/a", a.since, min, now),
             None,
             "l2 is down"
         );

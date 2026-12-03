@@ -589,6 +589,12 @@ to the root coordinator. An episode is the stretch since the agent's current sta
 deduped against `msg.sent` already in the log — a restart does not re-report — and each
 finding's detail says who was told, or that nobody was.
 
+A deaf agent is `STALLED` too, whatever its state's age: not `working`, with a tell (not a status
+report, an informational tell or the fleet's own letter) rung at least twice and still unread
+15 min (`--stall-min`) after its send. Its episode starts at that send, so the `working` blip a
+ring draws from a `done` pane (codex) neither restarts the stall nor reads as a parked agent; the
+text names the tell (`ASK 4045 from lead unread for 20m`).
+
 ## Stuck causes
 
 Every 5 seconds the host looks at each of its `idle` or `blocked` agents — and at a
