@@ -1932,11 +1932,12 @@ mod tests {
 
     #[test]
     fn an_orphan_kill_line_names_only_what_kill_accepts() {
-        // #302: an agent's throwaway host under `timeout` is killable as a stray host.
+        // #302: an agent's throwaway host under `timeout`, reparented to init once the agent's
+        // shell exited (what makes it an orphan), is killable as a stray host.
         let stray = tree(&[
             (
                 60,
-                SHELL,
+                1,
                 "timeout",
                 "timeout 20m target/debug/agent-fleet host",
                 0,
@@ -1959,7 +1960,7 @@ mod tests {
         let merge = tree(&[
             (
                 60,
-                SHELL,
+                1,
                 "timeout",
                 "timeout 20m agent-fleet merge o/r#7 abc",
                 0,

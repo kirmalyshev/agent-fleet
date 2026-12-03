@@ -848,9 +848,10 @@ refuses, killing nothing, when any pid is:
 
 - a terminal multiplexer (`herdr`), a pane's shell, an agent (`claude`, `devin`, `codex`, `agy`, or what
   a pane's shell runs), an `agent-fleet` daemon, or an ancestor of any of them. An `agent-fleet
-  host` inside an agent's process tree (a throwaway test host, e.g. under `timeout`) is no daemon:
-  this machine's host runs outside every agent, so that one is a stray, and `kill` accepts it and
-  says so in its `killed` line (#302). An `agent-fleet` whose argv `kill` cannot read stays
+  host` run from a cargo build (`…/target/debug/` or `…/target/release/`), or inside an agent's
+  process tree, is no daemon but a stray (an agent's throwaway test host, e.g. under a `timeout`
+  that outlived the agent's shell): this machine's host is the installed binary, started outside
+  every agent. `kill` accepts a stray and says so in its `killed` line (#302). An `agent-fleet` whose argv `kill` cannot read stays
   protected;
 - the caller's own ancestor (its shell, its script's parent, its agent);
 - an ssh ControlMaster (`ssh: <ControlPath> [mux]`, or an `ssh` started with `-M` or a

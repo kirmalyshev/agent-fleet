@@ -33,15 +33,26 @@ pub fn fleet_subcommand(args: &str) -> Option<&str> {
     }
 }
 
-/// An `agent-fleet host` inside an agent's process tree: a throwaway test host an agent
-/// started (`timeout 20m target/debug/agent-fleet host …`), never this machine's host, which
-/// its service manager starts outside every agent (#302). It may deliver real tells into live
-/// panes, so it is a stray `agent-fleet kill` accepts; every other `agent-fleet` process is
-/// protected.
+/// An `agent-fleet host` that is not this machine's host: one run from a cargo `target/` build
+/// (`target/debug/agent-fleet host …`, an agent's throwaway test host), or one inside an agent's
+/// process tree. This machine's host is the installed binary, started by its service manager
+/// outside every agent; a test host's `timeout` wrapper is reparented to init once the agent's
+/// shell exits, so the build path is what still tells them apart (#302). It may deliver real
+/// tells into live panes, so it is a stray `agent-fleet kill` accepts; every other
+/// `agent-fleet` process, and one whose argv is unread, is protected.
 pub fn stray_host(t: &Table, pid: u32) -> bool {
-    t.get(&pid).is_some_and(|p| {
-        p.name == "agent-fleet" && p.args.as_deref().and_then(fleet_subcommand) == Some("host")
-    }) && agent_of(t, pid).is_some()
+    let Some(args) = t
+        .get(&pid)
+        .filter(|p| p.name == "agent-fleet")
+        .and_then(|p| p.args.as_deref())
+    else {
+        return false;
+    };
+    let built = args
+        .split_whitespace()
+        .next()
+        .is_some_and(|bin| bin.contains("target/debug/") || bin.contains("target/release/"));
+    fleet_subcommand(args) == Some("host") && (built || agent_of(t, pid).is_some())
 }
 
 /// Every process on this machine: pid → parent and name.
@@ -1322,6 +1333,17 @@ mod tests {
                 .unwrap()
                 .contains("ancestor of an agent-fleet daemon")
         );
+        // Once the agent's shell exits, `timeout` is reparented to init: the build path still
+        // marks the stray; the installed binary there stays protected.
+        args(&mut t, 109, "target/debug/agent-fleet host --repo o/r=/w");
+        t.get_mut(&108).unwrap().ppid = 1;
+        assert!(stray_host(&t, 109));
+        assert_eq!(never_killable(&t, 108), None);
+        args(&mut t, 109, "/u/.cargo/bin/agent-fleet host");
+        assert!(!stray_host(&t, 109), "no agent above it, not a build");
+        // Inside an agent's tree, even the installed binary is a stray.
+        t.get_mut(&108).unwrap().ppid = 103;
+        assert!(stray_host(&t, 109));
         // An unread argv proves nothing: protected.
         t.get_mut(&109).unwrap().args = None;
         assert!(never_killable(&t, 109).is_some());
