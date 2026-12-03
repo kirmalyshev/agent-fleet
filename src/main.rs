@@ -971,6 +971,33 @@ impl Ctx {
 
 /// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
 /// blockers open on those tasks, through the existing event types.
+/// `task add --after`: one `task.dep.added` per task not already recorded, written only once
+/// the task is the writer's to shape (assigned to it, or queued with no owner).
+async fn add_deps(
+    ctx: &Ctx,
+    client: &Client,
+    me: &Actor,
+    project: &str,
+    task: &str,
+    known: &State,
+    after: &[String],
+) -> Result<()> {
+    for on in after {
+        let on = ctx.task_id(on);
+        if known
+            .tasks
+            .get(task)
+            .is_some_and(|t| t.blocked_by.contains(&on))
+        {
+            continue;
+        }
+        let dep = Envelope::new(me.clone(), project, Known::DepAdded(Dep { on: on.clone() }));
+        client.write(&dep.task(task)).await?;
+        println!("{task} waits on {on}");
+    }
+    Ok(())
+}
+
 async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
     // A bulk cancel must not be chosen from a stale replica and then spooled.
     let client = ctx.client()?;
@@ -1460,7 +1487,9 @@ async fn main() -> Result<()> {
             let state = ctx.client()?.state().await?;
             println!(
                 "{}",
-                crate::slow::digest(&state, chrono::Utc::now(), &crate::slow::Config::default())
+                crate::slow::digest(&state, chrono::Utc::now(), &|_| {
+                    crate::slow::Config::default()
+                })
             );
         }
         Cmd::Stats {
@@ -1658,33 +1687,23 @@ async fn main() -> Result<()> {
                     );
                     client.write_exclusive(&created.task(&task)).await?;
                 }
-                for on in after {
-                    let on = ctx.task_id(on);
-                    if known
-                        .tasks
-                        .get(&task)
-                        .is_some_and(|t| t.blocked_by.contains(&on))
-                    {
-                        continue;
-                    }
-                    let dep = Envelope::new(
-                        me.clone(),
-                        &project,
-                        Known::DepAdded(Dep { on: on.clone() }),
-                    );
-                    client.write(&dep.task(&task)).await?;
-                    println!("{task} waits on {on}");
-                }
                 if *queued {
+                    if let Some(owner) = known.owner_of(&task) {
+                        bail!(
+                            "{task} is held by {owner}; --queued records only a task nobody owns"
+                        );
+                    }
+                    add_deps(&ctx, &client, &me, &project, &task, &known, after).await?;
                     println!("{task} queued, no owner");
                     return Ok(());
                 }
                 if known.owner_of(&task) == Some(agent.as_str()) {
                     println!("{task} is already assigned to {agent}");
+                    add_deps(&ctx, &client, &me, &project, &task, &known, after).await?;
                     return Ok(());
                 }
                 let assigned = Envelope::new(
-                    me,
+                    me.clone(),
                     &project,
                     Known::TaskAssigned(TaskAssigned {
                         expect: None,
@@ -1695,6 +1714,7 @@ async fn main() -> Result<()> {
                 let id = assigned.id.clone();
                 client.write_exclusive(&assigned.task(&task)).await?;
                 println!("task.assigned {id}: {task} → {agent}");
+                add_deps(&ctx, &client, &me, &project, &task, &known, after).await?;
             }
             TaskCmd::Rm { orphaned: true, .. } => {
                 sweep_orphaned_tasks(&ctx).await?;

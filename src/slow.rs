@@ -180,11 +180,7 @@ pub fn due(
                 .map(|(i, _)| i);
         let Some(rung) = rung else { continue };
         // A role lead goes through `escalate`, which passes a dead one up its chain.
-        let lead = if s.roles.get(owner).is_some_and(|r| r.lead.is_some()) {
-            crate::doctor::escalate(s, owner)
-        } else {
-            t.lead.as_deref()
-        };
+        let lead = lead_of(s, owner, t);
         let recipients = [Some(owner), lead, s.coordinator()];
         let text = text(s, owner, assigned_at, expect, now);
         let mut seen = std::collections::BTreeSet::new();
@@ -219,6 +215,16 @@ pub fn due(
     out
 }
 
+/// A task owner's lead: a role lead goes through `escalate`, which passes a dead one up its
+/// chain; else the lead the task was assigned with.
+fn lead_of<'a>(s: &'a State, owner: &str, t: &'a crate::state::Task) -> Option<&'a str> {
+    if s.roles.get(owner).is_some_and(|r| r.lead.is_some()) {
+        crate::doctor::escalate(s, owner)
+    } else {
+        t.lead.as_deref()
+    }
+}
+
 /// The root, when it runs on `host`: the fleet-wide notices are sent once, from its host.
 fn root_here<'a>(s: &'a State, host: &str) -> Option<&'a str> {
     s.coordinator()
@@ -234,18 +240,23 @@ fn open(s: &State, id: &str) -> bool {
 }
 
 /// Open tasks that wait, directly or through others, on `head`.
-fn behind<'a>(s: &'a State, head: &str) -> Vec<&'a str> {
+fn behind<'a>(s: &'a State, head: &'a str) -> Vec<&'a str> {
+    let mut waits: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (id, t) in &s.tasks {
+        if !t.state.is_terminal() {
+            for on in &t.blocked_by {
+                waits.entry(on.as_str()).or_default().push(id);
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeSet::from([head]);
     let mut out: Vec<&str> = Vec::new();
-    let mut todo = vec![head.to_string()];
+    let mut todo = vec![head];
     while let Some(x) = todo.pop() {
-        for (id, t) in &s.tasks {
-            if !t.state.is_terminal()
-                && t.blocked_by.contains(&x)
-                && id != head
-                && !out.contains(&id.as_str())
-            {
+        for id in waits.get(x).into_iter().flatten() {
+            if seen.insert(*id) {
                 out.push(id);
-                todo.push(id.clone());
+                todo.push(id);
             }
         }
     }
@@ -395,7 +406,7 @@ pub fn asks(
 
 /// The slow-work digest: per lead, the five open tasks furthest past their expected time;
 /// then the blocked chains and the open asks, oldest first.
-pub fn digest(s: &State, now: DateTime<Utc>, cfg: &Config) -> String {
+pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> String {
     use std::fmt::Write;
     let mut per: std::collections::BTreeMap<String, Vec<(f64, String)>> = Default::default();
     for (id, t) in &s.tasks {
@@ -413,14 +424,14 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &Config) -> String {
         }
         let expect = t
             .expect
-            .map_or(cfg.default_expect.saturating_mul(60), |e| e.seconds)
+            .map_or(cfg(&t.project).default_expect.saturating_mul(60), |e| {
+                e.seconds
+            })
             .max(1);
         let age = (now - at).num_seconds().max(0);
-        let lead = crate::doctor::escalate(s, owner)
-            .or(t.lead.as_deref())
-            .map_or("(no lead)".to_string(), |l| {
-                crate::spawn::short(l).to_string()
-            });
+        let lead = lead_of(s, owner, t).map_or("(no lead)".to_string(), |l| {
+            crate::spawn::short(l).to_string()
+        });
         per.entry(lead).or_default().push((
             age as f64 / expect as f64,
             format!(
@@ -448,8 +459,8 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &Config) -> String {
     let chains = chain_lines(s, now, Duration::zero());
     let _ = writeln!(
         o,
-        "Blocked chains: {}",
-        if chains.is_empty() { "none" } else { "" }
+        "Blocked chains:{}",
+        if chains.is_empty() { " none" } else { "" }
     );
     for (_, _, line) in chains {
         let _ = writeln!(o, "  {line}");
@@ -458,15 +469,16 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &Config) -> String {
     open_asks.sort_by_key(|(_, a)| a.since);
     let _ = writeln!(
         o,
-        "Open asks: {}",
-        if open_asks.is_empty() { "none" } else { "" }
+        "Open asks:{}",
+        if open_asks.is_empty() { " none" } else { "" }
     );
     for (id, a) in open_asks {
         let _ = writeln!(o, "  {}", ask_line(s, id, a, now));
     }
-    o.trim_end().replace(": \n", ":\n")
+    o.trim_end().to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 /// `DIGEST` to the root once a day, at or after `digest_at` in the host's local time.
 pub fn digest_due(
     s: &State,
@@ -476,6 +488,7 @@ pub fn digest_due(
     today: NaiveDate,
     local: NaiveTime,
     cfg: &Config,
+    project: &dyn Fn(&str) -> Config,
 ) -> Option<Notice> {
     let root = root_here(s, host)?;
     if local < cfg.digest_time()? {
@@ -497,7 +510,7 @@ pub fn digest_due(
         to: root.to_string(),
         kind: "DIGEST",
         reference,
-        text: digest(s, now, cfg),
+        text: digest(s, now, project),
     })
 }
 
@@ -1111,8 +1124,16 @@ mod tests {
         let day: NaiveDate = "2026-12-03".parse().unwrap();
         let t = |hm: &str| NaiveTime::parse_from_str(hm, "%H:%M").unwrap();
         let c = Config::default();
-        assert!(digest_due(&s, &log, "h", at(90), day, t("07:59"), &c).is_none());
-        let n = digest_due(&s, &log, "h", at(90), day, t("08:00"), &c).unwrap();
+        assert!(
+            digest_due(&s, &log, "h", at(90), day, t("07:59"), &c, &|_| {
+                Config::default()
+            })
+            .is_none()
+        );
+        let n = digest_due(&s, &log, "h", at(90), day, t("08:00"), &c, &|_| {
+            Config::default()
+        })
+        .unwrap();
         assert_eq!(
             (n.to.as_str(), n.kind, n.reference.as_str()),
             (ROOT, "DIGEST", "digest:2026-12-03")
@@ -1141,7 +1162,10 @@ mod tests {
             }),
         ));
         assert!(
-            digest_due(&s, &sent, "h", at(600), day, t("18:00"), &c).is_none(),
+            digest_due(&s, &sent, "h", at(600), day, t("18:00"), &c, &|_| {
+                Config::default()
+            })
+            .is_none(),
             "once a day"
         );
         assert!(
@@ -1152,7 +1176,8 @@ mod tests {
                 at(600),
                 day.succ_opt().unwrap(),
                 t("08:00"),
-                &c
+                &c,
+                &|_| Config::default()
             )
             .is_some()
         );

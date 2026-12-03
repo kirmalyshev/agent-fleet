@@ -2666,16 +2666,16 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
         })
         .collect();
     // The fleet-wide checks take the most sensitive value any repository sets.
-    let fleet = cfgs
-        .values()
-        .fold(crate::slow::Config::default(), |mut f, c| {
-            f.chain_min = f.chain_min.min(c.chain_min);
-            f.ask_min = f.ask_min.min(c.ask_min);
-            if c.digest_time() < f.digest_time() {
-                f.digest_at = c.digest_at.clone();
-            }
-            f
-        });
+    let mut each = cfgs.values();
+    let first = each.next().cloned().unwrap_or_default();
+    let fleet = each.fold(first, |mut f, c| {
+        f.chain_min = f.chain_min.min(c.chain_min);
+        f.ask_min = f.ask_min.min(c.ask_min);
+        if c.digest_time() < f.digest_time() {
+            f.digest_at = c.digest_at.clone();
+        }
+        f
+    });
     let cfg = |project: &str| cfgs.get(project).cloned().unwrap_or_default();
     let now = Utc::now();
     let local = chrono::Local::now();
@@ -2702,6 +2702,7 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
         local.date_naive(),
         local.time(),
         &fleet,
+        &cfg,
     ));
     for n in due {
         host.publish(host.presence(Known::MsgSent(MsgSent {
