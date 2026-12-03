@@ -917,8 +917,9 @@ async fn required_checks(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<(
         "--json",
         "name,bucket,link",
     ];
-    // Required checks whose job was re-run because it was cancelled before any step ran: once.
-    let mut rerun = std::collections::HashSet::new();
+    // Checks re-run because they were cancelled before any step ran (once each per merge), and
+    // the jobs re-run: a poll still showing one of those jobs is the old attempt, not news.
+    let mut rerun = Rerun::default();
     for _ in 0..27 {
         let out = gh(a.gh, &args, &[1, 8]).await.map_err(|e| {
             anyhow!(
@@ -929,50 +930,91 @@ async fn required_checks(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<(
         let v: Value = serde_json::from_str(&out).context("gh pr checks: bad JSON")?;
         match checks(&v) {
             Ok(None) => return Ok(()),
-            Ok(Some(_)) => tokio::time::sleep(a.tick * 20).await,
+            Ok(Some(_)) => {}
             Err(f) if f.is_empty() => bail!(
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
                 a.pr
             ),
-            Err(f) => {
-                if rerun_unrun(a, &v, &f, &mut rerun, say).await? {
-                    tokio::time::sleep(a.tick * 20).await;
-                    continue;
+            Err(f) => match rerun.plan(&v) {
+                Plan::Refuse => bail!("#{}: REQUIRED CHECK FAILED: {}", a.pr, f.join(", ")),
+                Plan::Wait => {}
+                Plan::Rerun(jobs) => {
+                    if !rerun_unrun(a, jobs, &mut rerun, say).await? {
+                        bail!("#{}: REQUIRED CHECK FAILED: {}", a.pr, f.join(", "))
+                    }
                 }
-                bail!("#{}: REQUIRED CHECK FAILED: {}", a.pr, f.join(", "))
-            }
+            },
         }
+        tokio::time::sleep(a.tick * 20).await;
     }
     bail!("#{}: required checks still running after 9 min", a.pr)
 }
 
-/// When every failed required check (`failed`) was cancelled before any step of its job ran
-/// and none was re-run yet, re-runs each job once and says so: true. A check that ran and
-/// failed, one already re-run, or one whose job cannot be read keeps the refusal: false.
+/// What `required_checks` re-ran, per merge (#320).
+#[derive(Default)]
+struct Rerun {
+    names: std::collections::HashSet<String>,
+    jobs: std::collections::HashSet<String>,
+}
+
+/// What to do about required checks that did not pass.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    Refuse,
+    /// A re-run is not visible yet, or other checks still run (a job cannot be re-run while
+    /// its run goes on): poll again.
+    Wait,
+    /// Each `(check, job)` was cancelled and not re-run yet: read its job, then maybe re-run.
+    Rerun(Vec<(String, String)>),
+}
+
+impl Rerun {
+    /// Judged per failing entry, not per name: two checks may share one.
+    fn plan(&self, v: &Value) -> Plan {
+        let all = v.as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut fresh = Vec::new();
+        let mut stale = false;
+        for c in all {
+            let bucket = c["bucket"].as_str().unwrap_or_default();
+            if matches!(bucket, "pass" | "skipping" | "pending") {
+                continue;
+            }
+            let name = c["name"].as_str().unwrap_or("?").to_string();
+            let Some(job) = c["link"].as_str().and_then(job_of).map(str::to_string) else {
+                return Plan::Refuse;
+            };
+            if bucket != "cancel" {
+                return Plan::Refuse;
+            }
+            if self.jobs.contains(&job) {
+                stale = true;
+            } else if self.names.contains(&name) {
+                // Cancelled again after its re-run.
+                return Plan::Refuse;
+            } else {
+                fresh.push((name, job));
+            }
+        }
+        let pending = all.iter().any(|c| c["bucket"] == "pending");
+        if stale || pending || fresh.is_empty() {
+            Plan::Wait
+        } else {
+            Plan::Rerun(fresh)
+        }
+    }
+}
+
+/// When every job in `jobs` was cancelled before any step of its own ran, re-runs each once
+/// and says so: true. One that ran, or whose job cannot be read, keeps the refusal: false.
 /// Branch protection counts a cancelled check as failed, so a re-run is the only way it can
 /// stop blocking without `--admin` (#320).
 async fn rerun_unrun(
     a: &Ask<'_>,
-    v: &Value,
-    failed: &[String],
-    rerun: &mut std::collections::HashSet<String>,
+    jobs: Vec<(String, String)>,
+    rerun: &mut Rerun,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<bool> {
-    let all = v.as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut jobs = Vec::new();
-    for name in failed {
-        let Some(c) = all
-            .iter()
-            .find(|c| c["name"] == name.as_str() && c["bucket"] == "cancel")
-        else {
-            return Ok(false);
-        };
-        let Some(job) = c["link"].as_str().and_then(job_of) else {
-            return Ok(false);
-        };
-        if rerun.contains(name) {
-            return Ok(false);
-        }
+    for (_, job) in &jobs {
         let read = gh(
             a.gh,
             &["api", &format!("repos/{}/actions/jobs/{job}", a.repo)],
@@ -986,7 +1028,6 @@ async fn rerun_unrun(
         if ran {
             return Ok(false);
         }
-        jobs.push((name.clone(), job.to_string()));
     }
     for (name, job) in jobs {
         gh(
@@ -1005,7 +1046,8 @@ async fn rerun_unrun(
             "#{}: required check {name} was cancelled before any step ran: re-running its job once",
             a.pr
         ));
-        rerun.insert(name);
+        rerun.names.insert(name);
+        rerun.jobs.insert(job);
     }
     Ok(true)
 }
@@ -1349,9 +1391,14 @@ case "$*" in
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
   "api repos/o/r/contents/sub?ref="*) cat $d/sub ;;
   "api repos/o/sub/compare/"*) [ -f $d/compare ] && cat $d/compare || {{ echo "gh: No commit found (HTTP 404)" >&2; exit 1; }} ;;
-  "pr checks 7 -R o/r --required --json name,bucket,link") cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
-  "api repos/o/r/actions/jobs/9") cat $d/job ;;
-  "api -X POST repos/o/r/actions/jobs/9/rerun") [ -f $d/checks2 ] && cp $d/checks2 $d/checks; echo '{{}}' ;;
+  "pr checks 7 -R o/r --required --json name,bucket,link")
+    if [ -f $d/rerun ] && [ -f $d/checks2 ]; then
+      n=$(($(cat $d/polls 2>/dev/null || echo 0) + 1)); echo $n > $d/polls
+      [ $n -ge 2 ] && mv $d/checks2 $d/checks
+    fi
+    cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
+  "api repos/o/r/actions/jobs/"*) cat $d/job ;;
+  "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
   "pr merge 7"*) touch $d/merged; echo merged ;;
   *) echo "fake gh: unexpected $*" >&2; exit 3 ;;
 esac
@@ -1551,14 +1598,37 @@ esac
                 .any(|l| l.contains("build was cancelled before any step ran")),
             "{said:?}"
         );
-        // Only once: cancelled again after the re-run, it blocks.
+        // Only once: its new attempt (job 10) cancelled again, it blocks.
         let f = Fake::new();
         f.put("checks", cancelled);
         f.put("checks_rc", "1");
         f.put("job", queued);
+        f.put("checks2", &cancelled.replace("job/9", "job/10"));
         let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
         assert!(e.contains("REQUIRED CHECK FAILED: build"), "{e}");
         assert_eq!(f.calls().matches("/rerun").count(), 1, "{}", f.calls());
+        // No re-run while another required check still runs (GitHub refuses one mid-run).
+        let f = Fake::new();
+        f.put(
+            "checks",
+            r#"[{"name":"build","bucket":"cancel","link":"https://github.com/o/r/actions/runs/8/job/9"},{"name":"test","bucket":"pending","link":"https://github.com/o/r/actions/runs/8/job/11"}]"#,
+        );
+        f.put("checks_rc", "1");
+        f.put("job", queued);
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("still running"), "{e}");
+        assert!(!f.calls().contains("/rerun"), "{}", f.calls());
+        // Two checks named alike, one failed for real: refused, nothing re-run.
+        let f = Fake::new();
+        f.put(
+            "checks",
+            r#"[{"name":"build","bucket":"cancel","link":"https://github.com/o/r/actions/runs/8/job/9"},{"name":"build","bucket":"fail","link":"https://github.com/o/r/actions/runs/7/job/5"}]"#,
+        );
+        f.put("checks_rc", "1");
+        f.put("job", queued);
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("REQUIRED CHECK FAILED"), "{e}");
+        assert!(!f.calls().contains("/rerun"), "{}", f.calls());
         // A job whose own steps ran and was then cancelled is a real signal: no re-run.
         let f = Fake::new();
         f.put("checks", cancelled);
