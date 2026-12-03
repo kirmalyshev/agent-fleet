@@ -820,17 +820,69 @@ pub fn ssh_master(args: Option<&str>) -> bool {
         })
 }
 
-/// Drop every ssh ControlMaster, and what runs under one (its ProxyCommand), from `proved`:
-/// killing either cuts every session on its socket. Proofs that skip `fleet_pids` already
-/// skip them; this covers the ones that do not (device and lock proofs).
-pub fn spare_ssh_masters(procs: &Procs, proved: &mut HashMap<u32, String>) {
-    let masters: HashSet<u32> = procs
+/// Processes that detach to init by design, each owned through something still live: an ssh
+/// ControlMaster (`ssh_master`: every session on its socket rides it, #300) and a crashpad
+/// handler while the browser it was started for lives (`crashpad_held`, #324). Neither is ever
+/// an orphan while that holds; a crashpad whose browser is gone is one again.
+pub fn detached_by_design(procs: &Procs) -> HashSet<u32> {
+    procs
         .0
         .iter()
-        .filter(|(_, p)| ssh_master(p.args.as_deref()))
+        .filter(|(_, p)| ssh_master(p.args.as_deref()) || crashpad_held(p, procs))
         .map(|(&pid, _)| pid)
-        .collect();
-    proved.retain(|&p, _| !masters.contains(&p) && !procs.under_any(p, &masters));
+        .collect()
+}
+
+/// argv[0] of a one-line argv: up to the first ` --` (a path may hold spaces).
+fn argv0(args: &str) -> &str {
+    args.split(" --").next().unwrap_or(args).trim_end()
+}
+
+/// The install a crashpad handler belongs to: its `.app` bundle on macOS
+/// (`/Applications/Google Chrome.app/`), else its binary's directory (`/opt/google/chrome/`).
+fn crashpad_install(args: &str) -> Option<&str> {
+    let a = argv0(args);
+    if !a.rsplit('/').next()?.contains("crashpad_handler") {
+        return None;
+    }
+    Some(match a.find(".app/") {
+        Some(i) => &a[..i + 5],
+        None => &a[..a.rfind('/')? + 1],
+    })
+}
+
+/// How long after its browser starts Chrome (or an Electron app) starts its crashpad handler.
+const CRASHPAD_START: i64 = 30;
+
+/// Whether `p` is a crashpad handler whose browser lives: a main process (no `--type=`) of the
+/// same install that started at most `CRASHPAD_START` s before it. The crashpad database is no
+/// tie (Chrome keeps the default one whatever `--user-data-dir` says), and another Chrome of
+/// the same install, started later, does not hold a dead one's handler.
+fn crashpad_held(p: &Proc, procs: &Procs) -> bool {
+    let (Some(args), Some(at)) = (p.args.as_deref(), p.started) else {
+        return false;
+    };
+    let Some(install) = crashpad_install(args) else {
+        return false;
+    };
+    procs.0.values().any(|b| {
+        b.args.as_deref().is_some_and(|ba| {
+            argv0(ba).starts_with(install)
+                && crashpad_install(ba).is_none()
+                && !ba.contains(" --type=")
+        }) && b.started.is_some_and(|bs| {
+            let d = (at - bs).num_seconds();
+            (0..=CRASHPAD_START).contains(&d)
+        })
+    })
+}
+
+/// Drop every process detached by design (`detached_by_design`), and what runs under one (an
+/// ssh master's ProxyCommand), from `proved`: killing one cuts what it serves. Proofs that skip
+/// `fleet_pids` already skip them; this covers the ones that do not (device and lock proofs).
+pub fn spare_detached(procs: &Procs, proved: &mut HashMap<u32, String>) {
+    let held = detached_by_design(procs);
+    proved.retain(|&p, _| !held.contains(&p) && !procs.under_any(p, &held));
 }
 
 /// `pid`'s full argv as `ps` shows it (a retitled process shows its title): `Ok(None)` when the
@@ -1589,11 +1641,11 @@ fn mux_named(p: &Proc) -> bool {
 
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`) and an ssh ControlMaster
-/// (`ssh_master`), whose socket other sessions ride. Anything under
+/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`) and what detaches to init
+/// by design (`detached_by_design`: an ssh ControlMaster, a live Chrome's crashpad handler). Anything under
 /// one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
-    procs
+    let mut out: HashSet<u32> = procs
         .0
         .iter()
         .filter(|(_, p)| {
@@ -1601,10 +1653,11 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
                 || p.name == "agent-fleet"
                 || crate::kill::AGENTS.contains(&p.name.as_str())
                 || mux_named(p)
-                || ssh_master(p.args.as_deref())
         })
         .map(|(&pid, _)| pid)
-        .collect()
+        .collect();
+    out.extend(detached_by_design(procs));
+    out
 }
 
 /// The processes still rooted in `dir`, split by who can still claim them. `own` must be
@@ -2270,6 +2323,45 @@ mod tests {
     }
 
     #[test]
+    fn a_crashpad_handler_is_held_while_the_browser_it_was_started_for_lives() {
+        let app = "/Applications/Google Chrome.app/Contents";
+        let pad = format!(
+            "{app}/Frameworks/G.framework/Helpers/chrome_crashpad_handler --monitor-self --database=/Users/u/Library/Application Support/Google/Chrome/Crashpad"
+        );
+        let s = format!(
+            "    1      0      1  12345   0:05.50 Sat Nov 15 10:00:01 2025 S /sbin/launchd\n\
+             \x20 600      1    600   2048   0:01.00 Sat Nov 15 18:00:02 2025 S {pad}\n\
+             \x20 601      1    601   2048   0:01.00 Sat Nov 15 12:00:02 2025 S {pad}\n\
+             \x20 602      1    602   2048   0:01.00 Sat Nov 15 18:00:03 2025 S /opt/google/chrome/chrome_crashpad_handler --database=/h/.config/google-chrome/Crash Reports\n\
+             \x20 700     50    700   2048   0:01.00 Sat Nov 15 18:00:01 2025 S {app}/MacOS/Google Chrome --user-data-dir=/h/.cache/dv-1-shots/profile --headless\n\
+             \x20 701    700    700   2048   0:01.00 Sat Nov 15 18:00:02 2025 S {app}/Frameworks/G.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer) --type=renderer\n\
+             \x20 800     50    800   2048   0:01.00 Sat Nov 15 18:00:01 2025 S node /x/chrome-devtools-mcp/build/index.js\n"
+        );
+        let left = |procs: &Procs| {
+            let mut p: HashMap<u32, String> =
+                [600, 601, 602].map(|p| (p, "dead".to_string())).into();
+            spare_detached(procs, &mut p);
+            let mut v: Vec<u32> = p.into_keys().collect();
+            v.sort_unstable();
+            v
+        };
+        let procs = Procs(parse_ps(&s));
+        assert_eq!(
+            left(&procs),
+            [601, 602],
+            "600 is the live Chrome's; 601 outlived an earlier Chrome; no Linux Chrome runs"
+        );
+        assert!(fleet_pids(&procs).contains(&600) && !fleet_pids(&procs).contains(&601));
+        // Its Chrome gone, the handler is an ordinary orphan again (helpers do not hold it).
+        let gone: String = s
+            .lines()
+            .filter(|l| !l.contains(" 700 "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(left(&Procs(parse_ps(&gone))), [600, 601, 602]);
+    }
+
+    #[test]
     fn an_ssh_control_master_is_never_proved_orphaned() {
         // ControlPersist forks the master under init and retitles it `ssh: <path> [mux]`.
         let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
@@ -2283,7 +2375,7 @@ mod tests {
             (502, "dead".into()),
         ]
         .into();
-        spare_ssh_masters(&procs, &mut proved);
+        spare_detached(&procs, &mut proved);
         let mut left: Vec<u32> = proved.into_keys().collect();
         left.sort_unstable();
         assert_eq!(
