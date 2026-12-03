@@ -339,6 +339,33 @@ impl Client {
         }
     }
 
+    /// A write whose decision depends on the hub's current state: sent or refused, never spooled.
+    /// It still waits for earlier spooled writes, so it cannot overtake them.
+    pub async fn write_unspooled(&self, e: &Envelope<Known>) -> Result<()> {
+        let raw = self.check(e)?;
+        if let Known::TaskAssigned(_) = e.body {
+            bail!("task.assigned is exclusive: use write_exclusive, it is never spooled");
+        }
+        let f = self.flush_spool().await?;
+        if f.left > 0 {
+            bail!(
+                "{} earlier writes are still spooled ({}); {} waits for them",
+                f.left,
+                f.stuck
+                    .unwrap_or_else(|| "another process is replaying".into()),
+                e.body.type_name()
+            );
+        }
+        match self.post(&raw).await {
+            Post::Ok { .. } => Ok(()),
+            Post::Refused(r) => Err(r.into()),
+            Post::Transient(why) => bail!(
+                "hub unreachable ({why}); {} is refused, not spooled",
+                e.body.type_name()
+            ),
+        }
+    }
+
     /// Puts `e` in the spool without sending anything: for a writer on a budget — the event
     /// is safe before any network wait, and `flush_spool` sends it when the hub answers.
     pub fn queue(&self, e: &Envelope<Known>) -> Result<()> {
@@ -824,6 +851,10 @@ mod tests {
         // Hub down: a port nothing listens on (binding it needs root), not a freed ephemeral
         // port that another test could take before the hub binds it again.
         let c = Client::new("http://127.0.0.1:1", "tok".into(), spool.clone());
+
+        let err = c.write_unspooled(&block(0)).await.unwrap_err();
+        assert!(err.to_string().contains("refused, not spooled"), "{err}");
+        assert!(!spool.exists(), "nothing goes into the spool");
 
         let (b1, b2) = (block(1), block(2));
         assert!(matches!(c.write(&b1).await.unwrap(), Sent::Spooled(_)));
