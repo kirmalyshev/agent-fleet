@@ -1,5 +1,7 @@
 # docs
 
+- [GUIDE.md](GUIDE.md): the whole manual. Setup, services, wiring the agents, the TUI,
+  configuration, how the fleet works, roles, the glossary and every command.
 - [PROTOCOL.md](PROTOCOL.md): the fleet protocol, v1. The events, the rules the hub enforces,
   the HTTP API, and how presence, doorbells, spawning, self-update and `kill` work.
 - [DEV.md](DEV.md): `agent-fleet dev` and the `.agent-fleet/dev.toml` reference.

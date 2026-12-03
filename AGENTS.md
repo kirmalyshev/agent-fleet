@@ -10,4 +10,4 @@
 - This repo is public. No hostnames, user or home paths, tokens, or private project names in
   code, docs, tests or commit messages.
 - [CONTRIBUTING.md](CONTRIBUTING.md) has the code map, the conventions, what a PR body states
-  and how CI runs. The README's command table comes from `agent-fleet --help`.
+  and how CI runs. The command table in docs/GUIDE.md comes from `agent-fleet --help`.

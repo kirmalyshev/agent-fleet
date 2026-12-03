@@ -45,7 +45,7 @@ violations and missing required behaviour; verify line numbers at the head; make
 
 3. Merge their output yourself. Drop duplicates, verify every Critical and Important finding
 against the code, and sort by severity then file. Required gate evidence missing from the PR body
-is a finding. The gates for this repo are: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. The README command table is regenerated from `agent-fleet --help` when help changes.
+is a finding. The gates for this repo are: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. The command table in docs/GUIDE.md (`## Commands`) is regenerated from `agent-fleet --help` when help changes.
 
 4. Return exactly one report in this shape:
 

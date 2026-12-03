@@ -5,8 +5,8 @@ the shape before you write it.
 
 ## Set up
 
-You need stable Rust. To run the fleet itself you also need the tools in the README's
-[Prerequisites](README.md#prerequisites); the tests do not need herdr, `gh` or a running hub.
+You need stable Rust. To run the fleet itself you also need the tools in the guide's
+[Prerequisites](docs/GUIDE.md#prerequisites); the tests do not need herdr, `gh` or a running hub.
 
 ```sh
 git clone https://github.com/kirmalyshev/agent-fleet
@@ -42,7 +42,7 @@ needs a time limit (`timeout 30m agent-fleet hub …`), or only a human can stop
 ## Worktrees
 
 `./dev <cmd>` is `agent-fleet dev <cmd>`, built from your checkout, with `ls` and `clean` limited
-to this repository (see the README's [Clean up worktrees](README.md#clean-up-worktrees);
+to this repository (see the guide's [Clean up worktrees](docs/GUIDE.md#clean-up-worktrees);
 `agent-fleet dev ls|clean` covers every connected repository). `./dev ls` lists its worktrees:
 branch, PR, commits not in `origin/main`, uncommitted files, and what `clean` would do.
 `./dev agents` and `./dev prs` show the agents in this repository and your open PRs with their
@@ -105,7 +105,8 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
   built binary go in `tests/`. Use temp directories, never a real data or config directory.
 - **Docs change in the same commit as the code.** `docs/PROTOCOL.md` describes what the code
   does; a behaviour change without its PROTOCOL.md change is not done. If a command's `--help`
-  changes, update the README's command table from `agent-fleet --help`.
+  changes, update the command table in
+  [docs/GUIDE.md](docs/GUIDE.md#commands) from `agent-fleet --help`.
 - **This repo is public.** No hostnames, user names, home paths, tokens, or private project names
   in code, docs, tests, commit messages or PR text. Use `owner/repo`, `/path/to/checkout`,
   `laptop`, `/Users/you`.
