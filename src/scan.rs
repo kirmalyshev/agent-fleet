@@ -789,6 +789,65 @@ pub fn stray(
     (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
 }
 
+/// An ssh ControlMaster: one ControlPersist backgrounded (ssh retitles it `ssh: <ControlPath>
+/// [mux]`, init is its parent), or one started by hand (`-M`, alone or in a flag cluster, or a
+/// ControlMaster option other than `no`). Every later ssh/git call rides its socket.
+pub fn ssh_master(args: Option<&str>) -> bool {
+    let Some(a) = args else { return false };
+    if a.starts_with("ssh: ") && a.trim_end().ends_with("[mux]") {
+        return true;
+    }
+    let mut w = a.split_whitespace();
+    if w.next()
+        .is_none_or(|argv0| argv0.rsplit('/').next() != Some("ssh"))
+    {
+        return false;
+    }
+    let w: Vec<&str> = w.collect();
+    let master_opt = |o: &str| {
+        o.strip_prefix("ControlMaster=")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("no"))
+    };
+    w.iter()
+        .enumerate()
+        .any(|(i, f)| match f.strip_prefix('-') {
+            Some("o") => w.get(i + 1).is_some_and(|o| master_opt(o)),
+            Some(o) if o.starts_with('o') => master_opt(&o[1..]),
+            Some(c) => {
+                !c.is_empty() && c.chars().all(|x| x.is_ascii_alphabetic()) && c.contains('M')
+            }
+            None => false,
+        })
+}
+
+/// Drop every ssh ControlMaster, and what runs under one (its ProxyCommand), from `proved`:
+/// killing either cuts every session on its socket. Proofs that skip `fleet_pids` already
+/// skip them; this covers the ones that do not (device and lock proofs).
+pub fn spare_ssh_masters(procs: &Procs, proved: &mut HashMap<u32, String>) {
+    let masters: HashSet<u32> = procs
+        .0
+        .iter()
+        .filter(|(_, p)| ssh_master(p.args.as_deref()))
+        .map(|(&pid, _)| pid)
+        .collect();
+    proved.retain(|&p, _| !masters.contains(&p) && !procs.under_any(p, &masters));
+}
+
+/// `pid`'s full argv as `ps` shows it (a retitled process shows its title): `Ok(None)` when the
+/// process is gone, `Err` when it is alive and `ps` could not say.
+pub fn args_of(pid: u32) -> Result<Option<String>, String> {
+    let out = std::process::Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| format!("ps: {e}"))?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match (out.status.success() && !s.is_empty(), alive(pid)) {
+        (true, _) => Ok(Some(s)),
+        (false, false) => Ok(None),
+        (false, true) => Err(format!("ps exited {} with no argv", out.status)),
+    }
+}
+
 /// Every process still parented into a proved orphan joins the proof, inheriting its
 /// ancestor's `why` — except the fleet's own pids and everything under one.
 pub fn descendants(procs: &Procs, proved: &mut HashMap<u32, String>) {
@@ -1371,7 +1430,8 @@ fn mux_named(p: &Proc) -> bool {
 
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::AGENTS`), and a session multiplexer's server (`MUXES`). Anything under
+/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`) and an ssh ControlMaster
+/// (`ssh_master`), whose socket other sessions ride. Anything under
 /// one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
     procs
@@ -1382,6 +1442,7 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
                 || p.name == "agent-fleet"
                 || crate::kill::AGENTS.contains(&p.name.as_str())
                 || mux_named(p)
+                || ssh_master(p.args.as_deref())
         })
         .map(|(&pid, _)| pid)
         .collect()
@@ -1986,6 +2047,52 @@ mod tests {
     }
 
     #[test]
+    fn an_ssh_control_master_is_never_proved_orphaned() {
+        // ControlPersist forks the master under init and retitles it `ssh: <path> [mux]`.
+        let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
+                 \x20 500      1    500   2048   0:01.00 Sat Nov 15 18:00:01 2025 Ss ssh: /tmp/cm/a1b2c3 [mux]\n\
+                 \x20 501      1    501   2048   0:01.00 Sat Nov 15 18:00:01 2025 S /usr/bin/ssh host true\n\
+                 \x20 502    500    500   1024   0:00.10 Sat Nov 15 18:00:02 2025 S /bin/sleep 9\n";
+        let procs = Procs(parse_ps(s));
+        let mut proved: HashMap<u32, String> = [
+            (500, "dead".into()),
+            (501, "dead".into()),
+            (502, "dead".into()),
+        ]
+        .into();
+        spare_ssh_masters(&procs, &mut proved);
+        let mut left: Vec<u32> = proved.into_keys().collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [501],
+            "the [mux] master and its ProxyCommand are spared"
+        );
+        // A master started by hand keeps its argv: -M (alone or in a flag cluster) or a
+        // ControlMaster option other than `no`.
+        for master in [
+            "/usr/bin/ssh -M -S /tmp/cm/x host",
+            "ssh -fNM -S /tmp/cm/x host",
+            "ssh -MM host",
+            "ssh -o ControlMaster=auto host",
+            "ssh -oControlMaster=yes host",
+        ] {
+            assert!(ssh_master(Some(master)), "{master}");
+        }
+        for not in [
+            "ssh -o ControlMaster=no host",
+            "ssh -i /k/Mine host",
+            "/usr/bin/ssh -fN host",
+            "vim notes [mux]",
+            "vim -M notes",
+        ] {
+            assert!(!ssh_master(Some(not)), "{not}");
+        }
+        assert!(!ssh_master(None));
+        assert!(fleet_pids(&procs).contains(&500));
+    }
+
+    #[test]
     fn ps_output_parses_every_time_shape() {
         let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
                  \x20  42      1      1  20480  12:34:56 Sat Nov 15 08:00:01 2025 S /opt/bin/herdr\n\
@@ -2400,6 +2507,14 @@ mod tests {
             // A screen daemon reports itself as SCREEN.
             (24, at(1, "SCREEN")),
             (25, at(24, "sh")),
+            // An ssh ControlMaster a `git push` in the tree backgrounded keeps the tree as cwd;
+            // it and its ProxyCommand serve other sessions: never a leftover.
+            (26, {
+                let mut p = at(1, "ssh");
+                p.args = Some("ssh: /tmp/cm/a1b2c3 [mux]".into());
+                p
+            }),
+            (27, at(26, "nc")),
         ]));
         let me: HashSet<u32> = [15].into_iter().collect();
         let (own, foreign) = occupants(&t, "/w/dv-9", &me);
@@ -2411,8 +2526,10 @@ mod tests {
                 "agent-fleet",
                 "bash",
                 "claude",
+                "nc",
                 "node",
                 "sh",
+                "ssh",
                 "tmux: server",
                 "zsh"
             ]

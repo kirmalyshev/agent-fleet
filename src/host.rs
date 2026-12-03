@@ -2012,6 +2012,7 @@ impl Host {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
         scan::descendants(&procs, &mut proved);
+        scan::spare_ssh_masters(&procs, &mut proved);
         // A zombie has exited: nothing to prove orphaned or to kill.
         proved.retain(|p, _| procs.0.get(p).is_none_or(|x| !x.zombie));
         let now = chrono::Utc::now();
