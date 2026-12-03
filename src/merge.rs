@@ -886,7 +886,7 @@ async fn run_gate(
 }
 
 /// How long a gate may run, and wait for another gate on this machine.
-const GATE_MAX: Duration = Duration::from_secs(60 * 60);
+pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// The required checks, waited on while they run.
 async fn required_checks(a: &Ask<'_>) -> Result<()> {
@@ -1031,7 +1031,7 @@ pub fn done(repo: &str, pr: u64, m: Merged) -> crate::event::MergeDone {
 }
 
 /// How long a `merge.requested` waits for its host: a gate takes minutes.
-const WAIT: Duration = Duration::from_secs(75 * 60);
+pub(crate) const WAIT: Duration = Duration::from_secs(75 * 60);
 
 /// Follows the hub until the request's `merge.result` arrives.
 pub async fn wait_result(

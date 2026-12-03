@@ -1047,8 +1047,10 @@ shell) has a subtree that is not hung (a writer that is too young to judge, or w
 writer is judged instead. If the writer is hung too, the pipeline is one report. A `sleep N` or
 `timeout N` inside its own duration plus one watch interval waits on its clock and is never
 `hung`; past that slack it is overdue and judged as any other process. A fleet command that
-waits by design (`agent-fleet merge` on pending checks, `spawn`, `self-update`) is never `hung`
-while it lives, nor are the filters reading its pipe or the shell that only wraps them (#316).
+waits by design (`agent-fleet merge` on pending checks, `spawn`, `self-update`) is timed the same
+way, by its own deadline (merge: its 75 min hub wait plus a 60 min gate; spawn: 10 min;
+self-update: 20 min plus its 35 min lock wait), and so are the filters reading its pipe and the
+shell that only wraps them (#316).
 
 The topmost hung process of a chain is reported as `proc.hung` with every hung pid under it
 (tops of one agent in one process group, the members of a pipeline, are one report: the

@@ -361,22 +361,6 @@ impl<'a> Tick<'a> {
             "journalctl" => words().any(|w| flag(w, "--follow", &['f'])),
             "less" => words().any(|w| w == "+F" || w == "--follow-name"),
             "DTServiceHub" | "launchd_sim" | "SimulatorTrampoline" => true,
-            // A fleet command that waits by design: a merge on pending checks, a spawn on its
-            // agent, a self-update on its build (#316). Every global flag takes a value.
-            "agent-fleet" => {
-                let mut w = words().skip(1);
-                let sub = loop {
-                    match w.next() {
-                        Some(f) if f.starts_with('-') => {
-                            if !f.contains('=') {
-                                w.next();
-                            }
-                        }
-                        other => break other,
-                    }
-                };
-                matches!(sub, Some("merge" | "spawn" | "self-update"))
-            }
             _ => false,
         }
     }
@@ -384,7 +368,9 @@ impl<'a> Tick<'a> {
     /// `sleep 270` / `timeout 270 cmd`, still inside its own duration plus one watch interval:
     /// it waits for its clock, not for anything that can hang. Past that slack the process is
     /// overdue and judged as any other. `sleep infinity` has no end to be past, so it waits by
-    /// design.
+    /// design. A fleet command that waits by design (#316) is timed the same way by its own
+    /// deadline: a merge on pending checks (its hub wait plus a gate), a spawn on its agent, a
+    /// self-update on its build and lock.
     fn timed_wait(&self, p: &Proc) -> bool {
         let Some(started) = p.started else {
             return false;
@@ -428,6 +414,27 @@ impl<'a> Tick<'a> {
                         !skip
                     })
                     .and_then(secs)
+            }
+            // Every global flag takes a value.
+            "agent-fleet" => {
+                words.next();
+                let sub = loop {
+                    match words.next() {
+                        Some(f) if f.starts_with('-') => {
+                            if !f.contains('=') {
+                                words.next();
+                            }
+                        }
+                        other => break other,
+                    }
+                };
+                match sub {
+                    Some("merge") => Some(crate::merge::WAIT + crate::merge::GATE_MAX),
+                    Some("spawn") => Some(crate::spawn::WAIT),
+                    Some("self-update") => Some(crate::update::WAIT + crate::update::LOCK_WAIT),
+                    _ => None,
+                }
+                .map(|d| d.as_secs_f64())
             }
             _ => None,
         };
@@ -1903,37 +1910,40 @@ mod tests {
     fn a_pipeline_on_a_fleet_command_that_waits_by_design_is_not_hung() {
         // `bash -c 'agent-fleet merge 7 abc | grep x | tail -3'`: the merge waits for a pending
         // required check (#316). Its readers wait on it, not on a hang.
-        let run = |cmd: &'static str| {
+        let run = |cmd: &'static str, age: i64| {
             let mut t = tree(&[
-                (50, SHELL, "bash", "bash -c go", 0, 20),
-                (51, 50, "agent-fleet", cmd, 0, 20),
-                (52, 50, "ugrep", "ugrep x", 0, 20),
-                (53, 50, "tail", "tail -3", 0, 20),
+                (50, SHELL, "bash", "bash -c go", 0, age),
+                (51, 50, "agent-fleet", cmd, 0, age),
+                (52, 50, "ugrep", "ugrep x", 0, age),
+                (53, 50, "tail", "tail -3", 0, age),
             ]);
             for pid in [51, 52, 53] {
                 t.0.get_mut(&pid).unwrap().pgid = Some(51);
             }
             t
         };
-        let step = |cmd: &'static str| {
+        let step = |cmd: &'static str, age: i64| {
             let mut w = Watch::default();
-            w.step(run(cmd), at(0), &seen());
-            w.step(run(cmd), at(2), &seen());
-            w.step(run(cmd), at(4), &seen())
+            w.step(run(cmd, age), at(0), &seen());
+            w.step(run(cmd, age), at(2), &seen());
+            w.step(run(cmd, age), at(4), &seen())
         };
         for cmd in [
             "agent-fleet merge 7 abc",
             "/usr/local/bin/agent-fleet --as agent:h/s/l spawn dv-1",
-            "agent-fleet self-update",
+            "agent-fleet --hub=http://hub self-update",
         ] {
-            let v = step(cmd);
+            let v = step(cmd, 5);
             assert!(
                 v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
                 "{cmd}: {v:#?}"
             );
         }
         // Any other fleet command idle that long is judged as any process.
-        let v = step("agent-fleet watch");
+        let v = step("agent-fleet watch", 5);
+        assert!(matches!(verdict(&v, 51), Some(Verdict::Hung(_))), "{v:#?}");
+        // Past its own deadline (spawn: 10 min) a wedged command is overdue and reported.
+        let v = step("agent-fleet spawn dv-1", 20);
         assert!(matches!(verdict(&v, 51), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
