@@ -854,7 +854,11 @@ is in a linked worktree there that the caller holds, whatever its ancestry (a jo
 over ssh has `sshd` for an ancestor): a tree whose latest ok spawn record on that host, or else its
 spawn marker, names the caller; or, with neither, a tree under herdr's worktree directory named
 for the caller's short name (`<name>`, `<name>-…`, `<name>.…`) and for no other live agent on
-any host. A deeper worktree recorded for another agent still wins. The kill's line says so
+any host. A worktree recorded for another agent at the same depth or deeper still wins (paths
+compared resolved), and a person's session is never held ground: a process that is, or runs
+under, a login shell (argv[0] `-bash`, `-zsh`: what sshd or a terminal starts for someone
+logging in) or a `tmux`/`screen` server stays refused. Without the login-shell list, no tree is
+held. The rule trusts the caller's declared identity (`--as`), as the orphan rule does. The kill's line says so
 (`killed N (cargo): TERM; cwd in your worktree <tree>`). It also kills the pids of a `proc.hung` report on the caller's
 host, also inside another agent's tree, when the live process started before the report's
 `since` (a later one with that pid is not the one that hung) and the report was `checked` in

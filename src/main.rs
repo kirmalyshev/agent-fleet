@@ -1924,6 +1924,9 @@ async fn main() -> Result<()> {
                         .map(|w| w.state.path.clone())
                         .collect();
                     let mut h = kill::homes(&a.id, &s.assigned_worktrees(&host), &trees, &mains);
+                    // Held trees and process cwds are resolved paths: so are the others, or a
+                    // symlinked path would never let another agent's tree win.
+                    h.others = h.others.iter().map(|o| scan::real(o)).collect();
                     // A tree the caller holds here by record, marker or name: its job started
                     // over ssh has sshd for an ancestor, yet it is the caller's (#325).
                     let linked: Vec<String> = here
@@ -1950,6 +1953,16 @@ async fn main() -> Result<()> {
                     let root = scan::herdr_worktrees().map(|r| scan::real(&r.to_string_lossy()));
                     let live: Vec<&str> = s.agents.keys().map(String::as_str).collect();
                     h.held = kill::held_trees(&a.id, &linked, &recorded, root.as_deref(), &live);
+                    // No list of logins: no held ground at all, rather than a person's shell.
+                    match kill::login_shells() {
+                        Ok(l) => h.sessions = l,
+                        Err(e) => {
+                            eprintln!(
+                                "agent-fleet kill: no login-shell list, so no held trees: {e:#}"
+                            );
+                            h.held.clear();
+                        }
+                    }
                     h
                 }
                 _ => Default::default(),

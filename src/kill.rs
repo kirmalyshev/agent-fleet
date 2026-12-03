@@ -271,7 +271,7 @@ fn inside(dir: &str, root: &str) -> bool {
 /// Where the fleet assigned agents to work (their spawn worktrees, or where their host first saw a
 /// hand-started one), never where the caller or its pane stands now: a caller that `cd`s
 /// into another agent's worktree gains nothing.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Homes {
     /// The caller's recorded worktree; `None` fails closed.
     pub mine: Option<String>,
@@ -280,6 +280,31 @@ pub struct Homes {
     /// Trees on this host the caller holds besides `mine` (`held_trees`): a process whose
     /// cwd is in one is the caller's own, whatever its ancestry (a job it started over ssh).
     pub held: Vec<String>,
+    /// Login shells on this host (`login_shells`): a person's session, never held ground.
+    pub sessions: Vec<u32>,
+}
+
+/// Every login shell here: argv[0] starts with `-` (`-bash`, `-zsh`), as sshd and terminals
+/// start one for a person. `ps`'s `comm` drops the dash on Linux, so argv is read.
+pub fn login_shells() -> Result<Vec<u32>> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=", "-o", "args="])
+        .output()
+        .context("run ps")?;
+    if !out.status.success() {
+        bail!("ps failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(parse_logins(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_logins(s: &str) -> Vec<u32> {
+    s.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let pid = f.next()?.parse().ok()?;
+            f.next()?.starts_with('-').then_some(pid)
+        })
+        .collect()
 }
 
 /// The trees among `trees` (this host's linked worktrees) that `me` holds: one whose spawn
@@ -316,8 +341,18 @@ pub fn held_trees(
         .collect()
 }
 
+/// Whether `pid` is, or runs under, a person's session: a login shell (`-bash`, `-zsh`: what
+/// sshd or a terminal starts for someone who logs in) or a `tmux`/`screen` server. An agent's
+/// remote job is `ssh host cmd`, a non-login shell; a held tree never makes a person's shell,
+/// or what they run in it, the agent's.
+fn interactive(t: &Table, pid: u32, sessions: &[u32]) -> bool {
+    std::iter::once(pid)
+        .chain(ancestors(t, pid))
+        .any(|p| sessions.contains(&p) || matches!(name(t, p), "tmux" | "screen"))
+}
+
 /// The held tree (`Homes::held`) a cwd lies in, the deepest; None when it lies in none, or
-/// when another agent's recorded tree nested deeper holds it.
+/// when another agent's recorded tree holds it at the same depth or deeper.
 pub fn held_in(homes: &Homes, at: Option<&str>) -> Option<String> {
     let at = at?;
     let tree = homes
@@ -328,7 +363,7 @@ pub fn held_in(homes: &Homes, at: Option<&str>) -> Option<String> {
     (!homes
         .others
         .iter()
-        .any(|o| inside(at, o) && o.len() > tree.len()))
+        .any(|o| inside(at, o) && o.len() >= tree.len()))
     .then(|| tree.clone())
 }
 
@@ -353,6 +388,7 @@ pub fn homes(
     let home = |cwd: &Option<String>| cwd.as_deref().and_then(|c| home_in(c, worktrees)).cloned();
     Homes {
         held: Vec::new(),
+        sessions: Vec::new(),
         mine: agents
             .iter()
             .find(|(id, _)| id == me)
@@ -524,7 +560,11 @@ pub fn judge_in(
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
         None if proved(false) => Ok(()),
-        None if held_in(homes, cwd(pid).as_deref()).is_some() => Ok(()),
+        None if !interactive(t, pid, &homes.sessions)
+            && held_in(homes, cwd(pid).as_deref()).is_some() =>
+        {
+            Ok(())
+        }
         None => {
             let orphan = std::iter::once(pid)
                 .chain(ancestors(t, pid))
@@ -1268,6 +1308,7 @@ mod tests {
             mine: Some("/w/mine".into()),
             others: vec!["/w/other".into()],
             held: vec![],
+            sessions: vec![],
         }
     }
 
@@ -1286,6 +1327,7 @@ mod tests {
                 mine: Some("/w/mine".into()),
                 others: vec!["/w/other".into()],
                 held: vec![],
+                sessions: vec![],
             },
             "the longest recorded worktree holds the cwd"
         );
@@ -1422,6 +1464,7 @@ mod tests {
             mine: None,
             others: vec![],
             held: vec!["/wt/repo/dv-1-check".into()],
+            sessions: vec![51],
         };
         assert_eq!(judge_in(&t, 22, 32, |_| false, &homes, &cwd), Ok(()));
         assert_eq!(
@@ -1433,15 +1476,49 @@ mod tests {
         // Another agent's recorded tree nested inside still wins.
         let nested = Homes {
             others: vec!["/wt/repo/dv-1-check/sub".into()],
-            ..homes
+            ..homes.clone()
         };
         assert!(judge_in(&t, 22, 32, |_| false, &nested, &cwd).is_err());
+        // Another agent recorded at the very same tree wins too.
+        let same = Homes {
+            others: vec!["/wt/repo/dv-1-check".into()],
+            ..nested.clone()
+        };
+        assert!(judge_in(&t, 22, 32, |_| false, &same, &cwd).is_err());
+        // A person's session in the tree (a login shell, a tmux server) is never held ground.
+        let human = parse_ps(
+            "1 0 /sbin/init
+             10 1 sshd
+             20 10 sshd
+             21 20 bash
+             22 21 agent-fleet
+             50 10 sshd
+             51 50 -bash
+             52 51 vim
+             60 1 tmux
+             61 60 zsh",
+        );
+        let at = |_: u32| Some("/wt/repo/dv-1-check".to_string());
+        for pid in [51, 52, 60, 61] {
+            assert!(
+                judge_in(&human, 22, pid, |_| false, &homes, &at).is_err(),
+                "{pid}"
+            );
+        }
         // A fleet daemon stays refused wherever it runs.
         assert!(
             judge_in(&t, 22, 10, |_| false, &nested, &|_| Some(
                 "/wt/repo/dv-1-check".into()
             ))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn login_shells_are_read_from_argv() {
+        assert_eq!(
+            parse_logins(" 51 -bash\n 52 bash -c cargo build\n 53 -zsh -l\n 54 /usr/bin/vim -x\n"),
+            vec![51, 53]
         );
     }
 
