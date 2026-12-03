@@ -42,15 +42,25 @@ fn each_diagram_is_a_small_gif_under_its_heading() {
             .unwrap_or_else(|| panic!("{gif} is not linked under {heading:?}"));
         let alt_start = body[..at].rfind("![").expect("an image link");
         let alt = &body[alt_start + 2..at];
+        assert!(
+            !alt.contains(']') && !alt.contains('\n'),
+            "{gif} is not linked as an image"
+        );
         assert!(alt.len() > 20, "{gif} needs English alt text, got {alt:?}");
 
-        let bytes = std::fs::read(root.join("docs/images").join(gif)).unwrap();
+        let bytes = std::fs::read(root.join("docs/images").join(gif))
+            .unwrap_or_else(|e| panic!("{gif}: {e}"));
         assert!(bytes.starts_with(b"GIF89a"), "{gif} is not a GIF");
         assert!(
             bytes.len() <= 1 << 20,
             "{gif} is {} bytes, over 1 MiB",
             bytes.len()
         );
+        let ext = bytes
+            .windows(11)
+            .position(|w| w == b"NETSCAPE2.0")
+            .unwrap_or_else(|| panic!("{gif} has no loop extension"));
+        assert_eq!(bytes[ext + 13..ext + 15], [0, 0], "{gif} must loop forever");
     }
 }
 
@@ -62,9 +72,10 @@ fn the_diagrams_can_be_rendered_again() {
     for (_, gif) in DIAGRAMS {
         let id = gif.trim_end_matches(".gif");
         assert!(
-            src.contains(&format!("id=\"{id}\"")),
+            src.contains(&format!("id=\"{id}\" data-cycle=")),
             "diagrams.html has no figure {id}"
         );
     }
+    assert!(src.contains("function seek("));
     assert!(script.contains("diagrams.html"));
 }

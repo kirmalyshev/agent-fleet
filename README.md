@@ -173,7 +173,7 @@ agent-fleet dev clean --execute
 agent-fleet dev prune                     # free the slots of deleted worktrees
 ```
 
-![What piles up (worktrees, dev services, simulators, orphan processes, merged branches), the three cleaners (retire, the host's watch, dev clean) and the disk floor below which a host takes no spawns](docs/images/cleanup.gif)
+![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](docs/images/cleanup.gif)
 
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
@@ -507,7 +507,7 @@ raised, a message was delivered) is a typed event. The state is computed from th
 (the machine's file, or the repository's own `.agent-fleet/fleet.toml`, read from the base
 branch, so a PR cannot change the rules that route it).
 
-![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, review to Opus, the rest to Devin; a profile at its cap hands the spawn to its fallback](docs/images/routing.gif)
+![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](docs/images/routing.gif)
 
 ```
  issue ──▶ rules, first match wins ──▶ profile (+ host) ──▶ agent in its own worktree
