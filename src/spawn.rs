@@ -1828,6 +1828,56 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
         .context("the agent never took the brief")
 }
 
+/// The last non-blank lines of the pane's visible screen: a brief that never lands names its own
+/// cause (a dialog, a login, a crash) in `spawn.result`.
+/// At most `LINES` lines and `BYTES` bytes (its end kept), so the failure's 4 KiB `tail` still
+/// holds the cause in front of it: a 200-column rule of `─` is 600 bytes.
+async fn screen_tail(sock: &Path, pane: &str) -> String {
+    const LINES: usize = 15;
+    const BYTES: usize = 2048;
+    match herdr_call(
+        sock,
+        "pane.read",
+        json!({ "pane_id": pane, "source": "visible", "strip_ansi": true }),
+    )
+    .await
+    {
+        Ok(v) => {
+            let Some(text) = v["read"]["text"].as_str() else {
+                return "(unreadable: no read.text in herdr's reply)".into();
+            };
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.is_empty() {
+                return "(the screen is blank)".into();
+            }
+            let screen = lines[lines.len().saturating_sub(LINES)..].join("\n");
+            if screen.len() <= BYTES {
+                return screen;
+            }
+            format!("…{}", tail_bytes(&screen, BYTES))
+        }
+        Err(e) => format!("(unreadable: {e:#})"),
+    }
+}
+
+/// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
+/// worktree never is: the brief would land on the dialog. Trust the worktree for this run only;
+/// an inline table keys the path whole, where a dotted `-c` key splits it at its dots. The table
+/// replaces codex's own `projects` for the run, so the path is keyed as given and as resolved:
+/// codex looks up its cwd, which is the real path when the given one runs through a symlink.
+fn codex_trust_args(worktree: &str) -> [String; 2] {
+    let keys: BTreeSet<String> = [worktree.to_string(), crate::scan::real(worktree)].into();
+    let table: Vec<String> = keys
+        .into_iter()
+        .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
+        .collect();
+    ["-c".into(), format!("projects={{{}}}", table.join(","))]
+}
+
 /// Wire fields that reach git or a shell must not look like flags; `branch` must be a ref.
 async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
     for (what, v) in [("name", &r.name), ("branch", &r.branch)] {
@@ -2054,6 +2104,9 @@ async fn run_spawn(
     )
     .await
     .context("ctrl-c before agent.start")?;
+    if prof.kind == "codex" {
+        prof.args.extend(codex_trust_args(&wt));
+    }
     agent_start(
         host,
         &r.name,
@@ -2061,7 +2114,11 @@ async fn run_spawn(
         made.pane.as_deref().unwrap_or_default(),
     )
     .await?;
-    brief_send(host, r).await?;
+    if let Err(e) = brief_send(host, r).await {
+        let pane = made.pane.as_deref().unwrap_or_default();
+        let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
+        bail!("{e:#}; the screen:\n{screen}");
+    }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
         worktree: wt,
@@ -2175,7 +2232,12 @@ async fn close_replaced(host: &Host, old: &str) {
 
 /// The last 4 KiB of `s`, on a char boundary: herdr or script spew stays a one-line finding.
 pub(crate) fn tail(s: &str) -> String {
-    let mut i = s.len().saturating_sub(4096);
+    tail_bytes(s, 4096)
+}
+
+/// The last `n` bytes of `s`, on a char boundary.
+fn tail_bytes(s: &str, n: usize) -> String {
+    let mut i = s.len().saturating_sub(n);
     while i < s.len() && !s.is_char_boundary(i) {
         i += 1;
     }
@@ -4873,6 +4935,171 @@ profile = "devin"
             .clone();
         assert_eq!(keys["keys"], json!(["enter"]));
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_brief_that_never_lands_names_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let screen = "  Folder access\n\n  Trust this folder?\n\n> 1. Trust and continue\n\n\n";
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                (
+                    "pane.read",
+                    vec![json!({"result": {"type": "pane_read", "read": {"text": screen}}})],
+                ),
+            ],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        let r = result(&host).unwrap();
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.contains("agent_prompt_stalled"), "{e}");
+        assert!(
+            e.ends_with("  Folder access\n  Trust this folder?\n> 1. Trust and continue"),
+            "{e}"
+        );
+        let read = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "pane.read")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(read["pane_id"], "w:1");
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_never_goes_idle_names_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.wait", vec![err("timeout")]),
+                (
+                    "pane.read",
+                    vec![json!({"result": {"read": {"text": "Update now?\n"}}})],
+                ),
+            ],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        let e = result(&host).unwrap().error.unwrap();
+        assert!(
+            e.contains("never went idle") && e.ends_with("Update now?"),
+            "{e}"
+        );
+    }
+
+    /// The spawn's error when `agent.prompt` stalls and `pane.read` answers `read`.
+    async fn stalled_with_screen(read: Value) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                ("pane.read", vec![read]),
+            ],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        result(&host).unwrap().error.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_wide_screen_never_pushes_the_cause_out_and_a_blank_one_says_so() {
+        let rule = "\u{2500}".repeat(200);
+        let wide = format!("{}last\n", format!("{rule}\n").repeat(15));
+        let e = stalled_with_screen(json!({"result": {"read": {"text": wide}}})).await;
+        assert!(
+            e.contains("agent_prompt_stalled") && e.ends_with("last"),
+            "{e}"
+        );
+        let e = stalled_with_screen(json!({"result": {"read": {"text": "\n \n"}}})).await;
+        assert!(e.ends_with("(the screen is blank)"), "{e}");
+        let e = stalled_with_screen(json!({"result": {"other": 1}})).await;
+        assert!(
+            e.ends_with("(unreadable: no read.text in herdr's reply)"),
+            "{e}"
+        );
+        let e = stalled_with_screen(err("pane_not_found")).await;
+        assert!(
+            e.contains("agent_prompt_stalled") && e.contains("(unreadable: herdr pane.read"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_codex_start_trusts_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        std::fs::write(
+            &toml_path,
+            format!(
+                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--x\"]\nprefix = \"cx-\"\n"
+            ),
+        )
+        .unwrap();
+        // A dot and a quote in the path: the key must survive TOML quoting whole.
+        let real_dir = co.join("w.t\"q");
+        std::fs::create_dir(&real_dir).unwrap();
+        // Reached through a symlink, as a checkout registered by a linked path is.
+        let wt = co.join("link");
+        std::os::unix::fs::symlink(&real_dir, &wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "codex".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        assert!(result(&host).unwrap().ok);
+        let start = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "agent.start")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(start["kind"], "codex");
+        let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
+        assert_eq!(args[..2], ["--x", "-c"]);
+        let v: toml::Table = toml::from_str(&args[2]).unwrap();
+        // As given and as codex's cwd sees it: a symlinked path (macOS /var, /tmp) is keyed by both.
+        let real = std::fs::canonicalize(&real_dir).unwrap();
+        for key in [wt.to_str().unwrap(), real.to_str().unwrap()] {
+            assert_eq!(
+                v["projects"][key]["trust_level"].as_str(),
+                Some("trusted"),
+                "{key}: {}",
+                args[2]
+            );
+        }
     }
 
     #[tokio::test]
