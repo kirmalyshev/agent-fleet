@@ -1221,7 +1221,9 @@ follows the hub until `spawn.result` arrives (10 min, `--no-wait` skips the wait
 anything is written, the agent name (`--name`, or the one derived from the profile prefix) must
 pass herdr's rule — a lowercase letter first, then only lowercase letters, digits, `-` or `_`,
 1-32 characters — or the spawn is refused with the rule and an example (`r-1154, not r-1.1.54`)
-instead of failing at the host's `agent.start` (#338).
+instead of failing at the host's `agent.start` (#338). A handoff (CLI, quota or stuck) checks
+its new name the same way; without an issue that name is the new profile's prefix plus the old
+name less the old profile's prefix (`dv-x` to `s-` is `s-x`).
 
 `spawn --expect 30m` (also `s`, `h` or `d`) fixes how long the task is expected to stay open. The
 request stores it as `expect: {seconds, source}`; without the flag the CLI reads the profile's p90

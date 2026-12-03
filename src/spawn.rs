@@ -1193,10 +1193,27 @@ pub fn handoff_request(
             old.host
         );
     }
-    let suffix = old
-        .issue
-        .map_or_else(|| old.name.clone(), |i| i.to_string());
+    // Without an issue the old name is the suffix, less its own profile's prefix: a handoff
+    // from `dv-` to `s-` names `s-<slug>`, not `s-dv-<slug>`, which herdr's 32 may not fit.
+    let old_prefix = cfg
+        .profiles
+        .get(&old.profile)
+        .map_or("", |q| q.prefix.as_str());
+    let suffix = old.issue.map_or_else(
+        || {
+            old.name
+                .strip_prefix(old_prefix)
+                .unwrap_or(&old.name)
+                .to_string()
+        },
+        |i| i.to_string(),
+    );
     let name = format!("{}{}", p.prefix, suffix);
+    // Every handoff (CLI, quota, stuck) comes through here: a name herdr would refuse fails
+    // now, not at the host after `spawn.requested` (#338).
+    if let Some(why) = name_problem(&name) {
+        bail!("handoff of {}: {why}", old.name);
+    }
     let level = old.level.unwrap_or(Level::Implementer);
     let lead = old
         .lead
@@ -5802,6 +5819,41 @@ profile = "devin"
             .insert("agent:h/s/me".into(), role(Level::RootCoordinator));
         assert_eq!(lead_name(&s, "agent:h/s/me"), COORDINATOR);
         assert_eq!(brief(&s), "lead: coordinator");
+    }
+
+    #[test]
+    fn a_handoff_without_an_issue_swaps_the_prefix_and_refuses_a_name_herdr_would() {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "@@NAME@@").unwrap();
+        let mut r = req(None);
+        r.issue = None;
+        // 32 characters: the longest name a titled spawn derives.
+        r.name = "dv-directory-sort-new-options-an".into();
+        let mut sp = spawn_of(r);
+        sp.result = Some(SpawnResult {
+            agent: sp.request.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: Some("/w".into()),
+            error: None,
+        });
+        let to = |sp: &Spawn| {
+            handoff_request(
+                &State::default(),
+                &c,
+                dir.path(),
+                sp,
+                "sonnet",
+                "",
+                "",
+                None,
+            )
+        };
+        assert_eq!(to(&sp).unwrap().name, "s-directory-sort-new-options-an");
+        sp.request.name = "dv-1.2".into();
+        let e = to(&sp).unwrap_err().to_string();
+        assert!(e.contains("herdr wants a lowercase letter first"), "{e}");
     }
 
     #[test]
