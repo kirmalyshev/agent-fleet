@@ -2900,70 +2900,100 @@ fn has_id(screen: &str, id: &str) -> bool {
 }
 
 impl Host {
-    /// herdr's status for a Devin pane does not follow its screen after a rate-limit notice: it
-    /// stays `working` (or turns `done`) while the pane waits at its input box (#310). Each pass
-    /// reads every Devin pane here and records what the screen shows: `blocked` while the notice
-    /// stands before its reset (with an `agent.signal` `rate_limit` naming the reset, once per
-    /// episode), `idle` at the box, `working` with a spinner. A pane with a dialog open is left
-    /// to herdr.
-    pub(crate) async fn devin_screens(&self, s: &State) {
+    /// herdr's status for some programs does not follow their screen: a Devin pane stays
+    /// `working` (or turns `done`) after a rate-limit notice (#310), a Codex pane turns `done` at
+    /// its usage-limit notice (#335). Each pass reads every pane whose program has a screen
+    /// classifier (`stuck::screen_reader`) and records what the screen shows: `blocked` while
+    /// the notice stands before its reset (with the `agent.signal` it stands for, `rate_limit`
+    /// or `quota`, naming the reset, once per episode), `idle` at the box, `working` while it
+    /// works. A pane with a dialog open is left to herdr.
+    pub(crate) async fn program_screens(&self, s: &State) {
         let now = chrono::Utc::now();
-        let panes: Vec<(String, String, u64, AgentState)> = self
+        let tz = *chrono::Local::now().offset();
+        let panes: Vec<(String, String, u64, AgentState, String)> = self
             .panes
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, l)| {
-                s.agents.get(&l.agent).and_then(|a| a.kind.as_deref()) == Some("devin")
+            .filter_map(|(p, l)| {
+                let kind = s.agents.get(&l.agent)?.kind.clone()?;
+                crate::stuck::screen_reader(&kind)?;
+                Some((p.clone(), l.agent.clone(), l.epoch, l.state, kind))
             })
-            .map(|(p, l)| (p.clone(), l.agent.clone(), l.epoch, l.state))
             .collect();
-        for (pane, agent, epoch, was) in panes {
+        for (pane, agent, epoch, was, kind) in panes {
+            let Some(reader) = crate::stuck::screen_reader(&kind) else {
+                continue;
+            };
             let worked = s.agents.get(&agent).and_then(|a| a.worked);
-            // This episode's reset, fixed when first seen: a countdown re-read each pass would
-            // move with the clock and never lift.
-            let recorded = s
-                .signals
-                .get(&agent)
-                .filter(|g| g.signal == "rate_limit" && worked.is_none_or(|w| g.since >= w))
-                .map(|g| {
-                    g.since
-                        + g.detail
-                            .as_deref()
-                            .and_then(crate::stuck::retry_in)
-                            .unwrap_or(chrono::Duration::minutes(5))
-                });
             let read = crate::stuck::screen_of(self, &pane)
                 .await
                 .filter(|t| !crate::stuck::dialog_open(t));
-            let Some((mut state, until, fixed)) = read
-                .as_deref()
-                .and_then(|t| crate::stuck::devin_screen(t, now))
+            let screen = read.as_deref().and_then(|t| reader(t, now, tz));
+            // This episode's signal and reset, fixed when first seen: a countdown re-read each
+            // pass would move with the clock and never lift.
+            let episode = |signal: &str| {
+                s.signals
+                    .get(&agent)
+                    .filter(|g| g.signal == signal && worked.is_none_or(|w| g.since >= w))
+            };
+            let reset = |g: &crate::state::Signal| {
+                let wait = g.detail.as_deref().and_then(crate::stuck::retry_in);
+                let wait = if g.signal == "rate_limit" {
+                    Some(wait.unwrap_or(chrono::Duration::minutes(5)))
+                } else {
+                    wait
+                };
+                wait.map(|w| g.since + w)
+            };
+            let Some(crate::stuck::Screen {
+                mut state,
+                until,
+                fixed,
+                signal,
+            }) = screen
             else {
                 // Unreadable or unclassified: a block this loop set ends at its own reset.
+                let recorded = ["rate_limit", "quota"]
+                    .iter()
+                    .find_map(|g| episode(g))
+                    .and_then(reset);
                 if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
-                    eprintln!("agent-fleet host: {agent}: rate limit over, screen unread; idle");
+                    eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
                     self.observe(&pane, epoch, AgentState::Idle).await;
                 }
                 continue;
             };
-            if state == AgentState::Blocked
-                && let Some(until) = until
-            {
-                // The same limit as recorded keeps the recorded reset; only a clock time past it
-                // proves a new one.
-                let new =
-                    recorded.is_none_or(|r| fixed && until > r + chrono::Duration::minutes(1));
+            if state == AgentState::Blocked {
+                let mine = episode(signal);
+                let recorded = mine.and_then(reset);
+                // The same limit as recorded keeps the recorded reset; only a clock time past
+                // it proves a new one.
+                let new = mine.is_none()
+                    || (fixed
+                        && until
+                            .zip(recorded)
+                            .is_some_and(|(u, r)| u > r + chrono::Duration::minutes(1)));
                 if new {
-                    let mins = ((until - now).num_seconds() + 59) / 60;
-                    let detail = format!(
-                        "rate limit resets in {mins} minutes (at {} UTC)",
-                        until.format("%H:%M")
-                    );
+                    let what = if signal == "quota" {
+                        "usage limit"
+                    } else {
+                        "rate limit"
+                    };
+                    let detail = match until {
+                        Some(until) => {
+                            let mins = ((until - now).num_seconds() + 59) / 60;
+                            format!(
+                                "{what} resets in {mins} minutes (at {} UTC)",
+                                until.format("%H:%M")
+                            )
+                        }
+                        None => format!("{what} reached; no reset time on screen"),
+                    };
                     let signal = AgentSignal {
                         agent: agent.clone(),
-                        program: "devin".into(),
-                        signal: "rate_limit".into(),
+                        program: kind.clone(),
+                        signal: signal.into(),
                         detail: Some(detail),
                     };
                     // Blocked without its signal would read as a permission prompt: next pass.
@@ -2972,7 +3002,7 @@ impl Host {
                         .await
                     {
                         eprintln!(
-                            "agent-fleet host: {agent}: rate_limit signal not written; will retry"
+                            "agent-fleet host: {agent}: {what} signal not written; will retry"
                         );
                         continue;
                     }
@@ -3995,7 +4025,7 @@ mod tests {
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&limited, false)).await;
         let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
-        host.devin_screens(&host.view().unwrap().state).await;
+        host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
         let v = host.view().unwrap();
         let sig = &v.state.signals["agent:h/s/a"];
@@ -4008,7 +4038,7 @@ mod tests {
             "{sig:?}"
         );
         // Once per episode: the next pass adds no second signal.
-        host.devin_screens(&host.view().unwrap().state).await;
+        host.program_screens(&host.view().unwrap().state).await;
         let n = |h: &Arc<Host>| types(h).iter().filter(|t| *t == "agent.signal").count();
         assert_eq!(n(&host), 1);
         host.wake.notify_one();
@@ -4019,12 +4049,56 @@ mod tests {
         );
         // The limit lifted: the pane waits at its prompt, herdr still says working.
         *fake.screen.lock().unwrap() = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
-        host.devin_screens(&host.view().unwrap().state).await;
+        host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Idle);
         host.wake.notify_one();
         assert!(
             until(|| !fake.prompts.lock().unwrap().is_empty()).await,
             "rung at its prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_codex_herdr_calls_done_is_blocked_on_quota_at_its_usage_limit() {
+        // #335: herdr calls a Codex pane at its usage-limit notice `done`. The screen decides.
+        let dir = tempfile::tempdir().unwrap();
+        let at = (chrono::Local::now() + chrono::Duration::hours(2)).format("%-I:%M %p");
+        let limited = format!(
+            "› TASK 7: go\n\n\n■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at {at}.\n\n\n› Ask Codex to do anything\n\n  gpt medium · ~/w/x-1 · Ready · 5h 0% left\n  ← for agents · ? for shortcuts\n"
+        );
+        let (host, fake, _) = fake_host(dir.path(), "done", "codex", (&limited, false)).await;
+        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
+        host.program_screens(&host.view().unwrap().state).await;
+        assert_eq!(state(&host), AgentState::Blocked);
+        let v = host.view().unwrap();
+        let sig = &v.state.signals["agent:h/s/a"];
+        assert_eq!(
+            (sig.signal.as_str(), sig.program.as_str()),
+            ("quota", "codex")
+        );
+        let detail = sig.detail.as_deref().unwrap();
+        assert!(detail.starts_with("usage limit resets in 12"), "{detail}");
+        assert_eq!(
+            crate::stuck::retry_in(detail).map(|d| d.num_minutes() / 10),
+            Some(12),
+            "the quota cause reads its reset back: {detail}"
+        );
+        // Once per episode.
+        host.program_screens(&host.view().unwrap().state).await;
+        let n = types(&host).iter().filter(|t| *t == "agent.signal").count();
+        assert_eq!(n, 1);
+        // A tell that arrives now waits: the pane is blocked, not idle.
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("TASK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "not typed at its limit"
         );
     }
 
@@ -4050,7 +4124,7 @@ mod tests {
                 since: ago(11),
             },
         );
-        host.devin_screens(&s).await;
+        host.program_screens(&s).await;
         let v = host.view().unwrap();
         assert_eq!(v.state.agents["agent:h/s/a"].state, AgentState::Idle);
         assert_eq!(
@@ -4071,7 +4145,7 @@ mod tests {
         let idle = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&idle, true)).await;
-        host.devin_screens(&host.view().unwrap().state).await;
+        host.program_screens(&host.view().unwrap().state).await;
         host.wake.notify_one();
         let delivered = || types(&host).contains(&"msg.delivered".to_string());
         let mut ok = false;

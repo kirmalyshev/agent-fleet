@@ -643,6 +643,130 @@ fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     })
 }
 
+/// What a program's screen says when herdr's status does not follow its notices: the state,
+/// the reset, whether that reset is a clock time off the screen, and the `agent.signal` its
+/// notice stands for (#310, #335).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Screen {
+    pub state: AgentState,
+    pub until: Option<DateTime<Utc>>,
+    pub fixed: bool,
+    pub signal: &'static str,
+}
+
+/// A program's screen classifier, for the programs herdr calls `done`/`working` while their own
+/// notice holds them: Devin at a rate limit, Codex at its usage limit. `tz` is the host's
+/// local offset, the zone a screen's wall-clock times are in.
+pub(crate) type ScreenReader = fn(&str, DateTime<Utc>, chrono::FixedOffset) -> Option<Screen>;
+
+/// The classifier for `kind`, if it has one.
+pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
+    match kind {
+        "devin" => Some(|t, now, _| {
+            devin_screen(t, now).map(|(state, until, fixed)| Screen {
+                state,
+                until,
+                fixed,
+                signal: "rate_limit",
+            })
+        }),
+        "codex" => Some(codex_screen),
+        _ => None,
+    }
+}
+
+/// A Codex screen: its usage-limit notice (`■ You've hit your usage limit. … try again at
+/// 9:26 PM.`) as the last block above an empty input box is `Blocked` on quota until the
+/// local clock time it names; past it, or with anything else above the box, `Idle`; the
+/// working line (`esc to interrupt`) is `Working`. `None`: no box found, or text typed in it.
+pub(crate) fn codex_screen(
+    screen: &str,
+    now: DateTime<Utc>,
+    tz: chrono::FixedOffset,
+) -> Option<Screen> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let boxed = |l: &str| l.starts_with("› ") || l == "›";
+    let top = (0..lines.len()).rev().find(|&i| boxed(lines[i]))?;
+    // Only the footer may follow the box: a prompt line further up is the transcript.
+    if lines[top + 1..]
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+        > 3
+    {
+        return None;
+    }
+    let input = lines[top].trim_start_matches('›').trim();
+    let screen = |state, until, fixed| Screen {
+        state,
+        until,
+        fixed,
+        signal: "quota",
+    };
+    let above: Vec<&str> = lines[..top]
+        .iter()
+        .rev()
+        .skip_while(|l| l.trim().is_empty())
+        .take_while(|l| !l.trim().is_empty())
+        .copied()
+        .collect();
+    if above.iter().any(|l| l.contains("esc to interrupt")) {
+        return Some(screen(AgentState::Working, None, false));
+    }
+    if !(input.is_empty() || input.starts_with("Ask Codex to do anything")) {
+        return None;
+    }
+    // The notice is one wrapped paragraph opened by the program's `■`.
+    let notice = above.iter().rev().copied().collect::<Vec<_>>().join(" ");
+    if !(notice.starts_with('■') && notice.to_lowercase().contains("usage limit")) {
+        return Some(screen(AgentState::Idle, None, false));
+    }
+    let until = try_again_at(&notice, now, tz);
+    let state = if until.is_none_or(|u| now < u) {
+        AgentState::Blocked
+    } else {
+        AgentState::Idle
+    };
+    Some(screen(state, until, until.is_some()))
+}
+
+/// Codex's `try again at 9:26 PM`: a local wall-clock time, the next one within 6 h before
+/// `now` to 18 h after (a 5 h window resets hours ahead; an older one is a stale notice).
+fn try_again_at(
+    notice: &str,
+    now: DateTime<Utc>,
+    tz: chrono::FixedOffset,
+) -> Option<DateTime<Utc>> {
+    let low = notice.to_lowercase();
+    let rest = &low[low.find("try again at ")? + 13..];
+    let mut w = rest.split_whitespace();
+    let hm = w.next()?;
+    let ampm = w.next()?.trim_end_matches(['.', ',']);
+    let (h, m) = hm.split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    let h = match (ampm, h) {
+        ("am", 12) => 0,
+        ("am", h) if h < 12 => h,
+        ("pm", 12) => 12,
+        ("pm", h) if h < 12 => h + 12,
+        _ => return None,
+    };
+    let local = now.with_timezone(&tz);
+    let at = local
+        .date_naive()
+        .and_time(chrono::NaiveTime::from_hms_opt(h, m, 0)?)
+        .and_local_timezone(tz)
+        .single()?
+        .with_timezone(&Utc);
+    Some(if at < now - Duration::hours(6) {
+        at + Duration::days(1)
+    } else if at > now + Duration::hours(18) {
+        at - Duration::days(1)
+    } else {
+        at
+    })
+}
+
 /// The cause for a stopped agent: an intentional hold first, then herdr's `blocked` (a
 /// permission or trust prompt) and a legitimate resource wait, then the program's own
 /// signal, and `waiting` once the agent has worked, `unknown` before that.
@@ -654,11 +778,12 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
             until: None,
         };
     }
-    // A rate limit blocks too: Devin's notice makes its host record `blocked` (#310).
+    // A limit blocks too: Devin's rate-limit notice and Codex's usage-limit notice make their
+    // host record `blocked` (#310, #335).
     if a.state == AgentState::Blocked
         && detected
             .as_ref()
-            .is_none_or(|c| c.kind != StuckCause::RateLimit)
+            .is_none_or(|c| !matches!(c.kind, StuckCause::RateLimit | StuckCause::Quota))
     {
         return Cause::simple(StuckCause::Permission, "a permission or trust prompt waits");
     }
@@ -1214,10 +1339,11 @@ pub async fn check(
         || (cause.kind == StuckCause::Quota && crate::spawn::replacement_open(s, id));
     // A grace stretch: the cause is classified and recorded from the first pass, but the
     // host acts or tells only once the agent has sat in this state for --stall-min.
-    // agy's quota line is the program's own final answer for the turn: unlike a screen hint,
-    // waiting out the usual stall grace only leaves the issue parked.
+    // agy's quota line and Codex's usage-limit notice (#335) are the program's own final
+    // answer for the turn: unlike a screen hint, waiting out the usual stall grace only leaves
+    // the issue parked.
     let immediate = cause.kind == StuckCause::Quota
-        && a.kind.as_deref() == Some("agy")
+        && matches!(a.kind.as_deref(), Some("agy" | "codex"))
         && s.signals
             .get(id)
             .is_some_and(|sig| sig.signal == "quota" && a.worked.is_none_or(|w| sig.since >= w))
@@ -1363,6 +1489,70 @@ mod tests {
             .and_hms_opt(h, m, 0)
             .unwrap()
             .and_utc()
+    }
+
+    /// A Codex pane as it shows its usage limit (layout from a live pane; text made generic).
+    fn codex(above: &str, input: &str) -> String {
+        format!(
+            "› [agent-fleet lead→x-1] TASK 7: do the thing (event 01ABC; ack:\n  agent-fleet read)\n\n\n{above}\n\n\n› {input}\n\n  gpt medium · ~/w/x-1 · x-1 · Ready · Context 22% left · 5h 0% left · Main [default]\n  ← for agents · ? for shortcuts      ⚠ 6 warnings · f2 to view\n"
+        )
+    }
+
+    const CODEX_LIMIT: &str = "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 9:26 PM.";
+
+    #[test]
+    fn a_codex_usage_limit_screen_is_blocked_on_quota_until_its_local_reset() {
+        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
+        let s = codex(CODEX_LIMIT, "Ask Codex to do anything");
+        // 9:26 PM CET is 20:26 UTC.
+        let reset = Some(utc(20, 26));
+        let at = |now| codex_screen(&s, now, cet).unwrap();
+        assert_eq!(
+            at(utc(17, 15)),
+            Screen {
+                state: AgentState::Blocked,
+                until: reset,
+                fixed: true,
+                signal: "quota"
+            }
+        );
+        assert_eq!(at(utc(20, 27)).state, AgentState::Idle, "past its reset");
+        // An empty box and a wrapped notice read the same.
+        let wrapped = CODEX_LIMIT.replacen(" visit", "\nvisit", 1);
+        assert_eq!(
+            codex_screen(&codex(&wrapped, ""), utc(17, 15), cet)
+                .unwrap()
+                .until,
+            reset
+        );
+        // Early morning, the time names this evening... and just after midnight, last night's.
+        assert_eq!(at(utc(4, 0)).until, reset);
+        assert_eq!(at(utc(23, 30)).state, AgentState::Idle);
+        // Working, idle at the box, and text typed into it.
+        let busy = codex(
+            "• Working (12s • esc to interrupt)",
+            "Ask Codex to do anything",
+        );
+        assert_eq!(
+            codex_screen(&busy, utc(17, 0), cet).unwrap().state,
+            AgentState::Working
+        );
+        let idle = codex("• Done: the PR is open.", "Ask Codex to do anything");
+        assert_eq!(
+            codex_screen(&idle, utc(17, 0), cet).unwrap().state,
+            AgentState::Idle
+        );
+        assert_eq!(
+            codex_screen(&codex(CODEX_LIMIT, "half a reply"), utc(17, 0), cet),
+            None
+        );
+        // A reply that mentions the phrase is not the notice.
+        let prose = codex("• the usage limit is per user", "");
+        assert_eq!(
+            codex_screen(&prose, utc(17, 0), cet).unwrap().state,
+            AgentState::Idle
+        );
+        assert!(screen_reader("codex").is_some() && screen_reader("claude").is_none());
     }
 
     #[test]
@@ -1660,6 +1850,16 @@ mod tests {
             .kind,
             StuckCause::Permission
         );
+        // A screen that set `blocked` on its own notice keeps its cause (#310, #335).
+        for kind in [StuckCause::RateLimit, StuckCause::Quota] {
+            let c = cause_of(
+                &State::default(),
+                "agent:h/s/a",
+                &agent(AgentState::Blocked, true),
+                Some(Cause::simple(kind, "the notice")),
+            );
+            assert_eq!(c.kind, kind);
+        }
         assert_eq!(
             cause_of(
                 &State::default(),

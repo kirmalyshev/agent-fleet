@@ -3024,7 +3024,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
         crate::merge::serve(&host, &mut merge_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
-        host.devin_screens(state).await;
+        host.program_screens(state).await;
         handoffs(&host, state, events, &mut handed, &mut warned).await;
         stuck(&host, state, events, &mut stuck_seen, &handed).await;
         still_waiting(&host, state).await;
@@ -6303,11 +6303,31 @@ profile = "devin"
 
     #[tokio::test]
     async fn an_agy_quota_signal_hands_off_without_the_stall_grace() {
+        quota_hands_off(
+            "agy",
+            AgentState::Idle,
+            "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h2m29s.",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_codex_at_its_usage_limit_hands_off_without_the_stall_grace() {
+        // #335: the host blocks the pane on its notice and writes this signal.
+        quota_hands_off(
+            "codex",
+            AgentState::Blocked,
+            "usage limit resets in 183 minutes (at 20:26 UTC)",
+        )
+        .await;
+    }
+
+    async fn quota_hands_off(kind: &str, state: AgentState, detail: &str) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         std::fs::write(
             co.join(".agent-fleet/fleet.toml"),
-            "session = \"s\"\nbrief = \"b.md\"\n[profiles.ag]\nkind = \"agy\"\non_quota = \"dv\"\nprefix = \"ag-\"\n[profiles.dv]\nkind = \"devin\"\nprefix = \"dv-\"\n[[rules]]\nprofile = \"ag\"\n",
+            format!("session = \"s\"\nbrief = \"b.md\"\n[profiles.ag]\nkind = \"{kind}\"\non_quota = \"dv\"\nprefix = \"ag-\"\n[profiles.dv]\nkind = \"devin\"\nprefix = \"dv-\"\n[[rules]]\nprofile = \"ag\"\n"),
         )
         .unwrap();
         std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
@@ -6315,8 +6335,9 @@ profile = "devin"
         let mut s = stalled_state(Some("agent:h/s/lead"));
         {
             let a = s.agents.get_mut("agent:h/s/a").unwrap();
-            a.kind = Some("agy".into());
-            // Freshly idle: without the agy exception the stall grace would defer every action.
+            a.kind = Some(kind.into());
+            a.state = state;
+            // Freshly stopped: without the exception the stall grace would defer every action.
             a.since = Utc::now() - chrono::Duration::minutes(1);
         }
         s.stuck.clear();
@@ -6324,10 +6345,8 @@ profile = "devin"
             "agent:h/s/a".into(),
             crate::state::Signal {
                 signal: "quota".into(),
-                detail: Some(
-                    "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h2m29s.".into(),
-                ),
-                program: "agy".into(),
+                detail: Some(detail.into()),
+                program: kind.into(),
                 since: Utc::now(),
             },
         );
@@ -6357,7 +6376,10 @@ profile = "devin"
                 |e| matches!(&e.body, Body::Known(Known::SpawnRequested(sp)) if sp.profile == "dv"),
             )
             .count();
-        assert_eq!(handoffs, 1, "a far agy quota reset hands off immediately");
+        assert_eq!(
+            handoffs, 1,
+            "a far {kind} quota reset hands off immediately"
+        );
     }
 
     #[tokio::test]
