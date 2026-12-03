@@ -952,6 +952,9 @@ process's directory is known on Linux only), re-sent without `program` once the 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
 the directory's size in MB, and `no agent up` when that agent is not up; an empty one gets none.
+A worktree on this host whose `target/` holds over 5 GB (apparent bytes) gets a `target` finding,
+subject `<host>:<path>`, with `cargo clean -p <crate>` (the `[package]` name of its `Cargo.toml`)
+as the hint: it drops the crate's own build products, the part that grows, and keeps its deps.
 
 `doctor` reads `~/.cache` for `cache` findings: each direct directory whose name successful spawn
 proofs attribute to exactly one agent on this machine (exactly the short name, or that name plus
@@ -1270,7 +1273,15 @@ even if a terminal reply's semicolon split the typed command. On timeout the who
 the agent only leaves its pane, nor when a pane it left closes later), so `agent-fleet retire`,
 which closes the pane, removes it too; and when its spawn fails. A retire itself never touches it: it may end minutes after the close,
 when a respawn under the same name already uses the dir. Best effort — a pane that
-refuses the line, or a machine with no home directory, is logged, the spawn goes on. A final
+refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
+host, in a worktree with a `Cargo.toml` whose `Cargo.toml` and `.cargo/config(.toml)` do not set
+`split-debuginfo`, a second confirmed best-effort line exports
+`CARGO_PROFILE_DEV_SPLIT_DEBUGINFO` and `CARGO_PROFILE_TEST_SPLIT_DEBUGINFO` as `packed`, keeping a
+value already in the environment (#303). macOS defaults those profiles to `unpacked`, and each
+incremental build then leaves its codegen units' `.o` files in `target/debug/deps` and never removes
+the old ones (measured: 512 more per build; one worktree's `target/` reached 20.6 GB, ~90% stale
+objects). With `packed` the count stays flat; a rebuild after a one-line edit took 12–16 s instead
+of 3 s. A final
 checked ctrl-c immediately precedes `agent.start`, which retries `agent_pane_busy` for 10 tries
 2 s apart. The brief goes out the way that
 works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as

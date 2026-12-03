@@ -1609,6 +1609,11 @@ async fn main() -> Result<()> {
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
+            f.extend(doctor::target_findings(
+                &state,
+                &ctx.host_name(),
+                doctor::TARGET_MAX,
+            ));
             if let Some(root) = cache::root() {
                 if *apply {
                     f.extend(doctor::cache_apply(&state, &ctx.host_name(), &root).await);
