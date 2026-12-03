@@ -1274,8 +1274,9 @@ the agent only leaves its pane, nor when a pane it left closes later), so `agent
 which closes the pane, removes it too; and when its spawn fails. A retire itself never touches it: it may end minutes after the close,
 when a respawn under the same name already uses the dir. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
-host, in a worktree with a `Cargo.toml` whose `Cargo.toml` and `.cargo/config(.toml)` do not set
-`split-debuginfo`, a second confirmed best-effort line exports
+host, in a worktree with a `Cargo.toml`, when no config cargo reads sets `split-debuginfo` (the
+worktree's `Cargo.toml`, each `.cargo/config(.toml)` from the worktree up to `/`, and
+`$CARGO_HOME`'s, default `~/.cargo`: the env var would override them), a second confirmed best-effort line exports
 `CARGO_PROFILE_DEV_SPLIT_DEBUGINFO` and `CARGO_PROFILE_TEST_SPLIT_DEBUGINFO` as `packed`, keeping a
 value already in the environment (#303). macOS defaults those profiles to `unpacked`, and each
 incremental build then leaves its codegen units' `.o` files in `target/debug/deps` and never removes

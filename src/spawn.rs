@@ -1273,14 +1273,24 @@ pub(crate) const WAIT: Duration = Duration::from_secs(600);
 /// test profiles default to `split-debuginfo=unpacked`: each incremental build leaves its
 /// codegen units' `.o` files in `target/debug/deps` and never removes the old ones (#303:
 /// 20 GB in one worktree, ~90% stale objects). `packed` stops the growth. `None` off macOS,
-/// without a `Cargo.toml`, or when the repo sets `split-debuginfo` itself; a value already in
-/// the environment is kept.
-pub fn cargo_debuginfo_line(wt: &std::path::Path, macos: bool) -> Option<String> {
-    let read = |p: &str| std::fs::read_to_string(wt.join(p)).unwrap_or_default();
-    let set_by_repo = ["Cargo.toml", ".cargo/config.toml", ".cargo/config"]
-        .iter()
-        .any(|p| read(p).contains("split-debuginfo"));
-    (macos && wt.join("Cargo.toml").is_file() && !set_by_repo).then(|| {
+/// without a `Cargo.toml`, or when any config cargo reads sets `split-debuginfo` itself (the
+/// env var would override it): the worktree's `Cargo.toml`, each `.cargo/config{,.toml}` from
+/// the worktree up to `/`, and `cargo_home`'s. A value already in the environment is kept.
+pub fn cargo_debuginfo_line(
+    wt: &std::path::Path,
+    macos: bool,
+    cargo_home: Option<&std::path::Path>,
+) -> Option<String> {
+    let sets = |p: &std::path::Path| {
+        std::fs::read_to_string(p).is_ok_and(|c| c.contains("split-debuginfo"))
+    };
+    let configs = wt
+        .ancestors()
+        .map(|d| d.join(".cargo"))
+        .chain(cargo_home.map(std::path::Path::to_path_buf))
+        .flat_map(|d| [d.join("config.toml"), d.join("config")]);
+    let set_by_config = sets(&wt.join("Cargo.toml")) || configs.into_iter().any(|p| sets(&p));
+    (macos && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
         ["DEV", "TEST"]
             .iter()
             .map(|p| {
@@ -2137,16 +2147,22 @@ async fn run_spawn(
         ),
     }
     // Best effort as TMPDIR: a pane that refuses it costs disk, not the spawn.
-    if let Some(line) = cargo_debuginfo_line(std::path::Path::new(&wt), cfg!(target_os = "macos"))
-        && let Err(e) = pane_run_confirmed(
-            &host.cfg.herdr_socket,
-            made.pane.as_deref().unwrap_or_default(),
-            &r.name,
-            "cargo split-debuginfo export",
-            &line,
-            "",
-        )
-        .await
+    if let Some(line) = cargo_debuginfo_line(
+        std::path::Path::new(&wt),
+        cfg!(target_os = "macos"),
+        std::env::var_os("CARGO_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".cargo")))
+            .as_deref(),
+    ) && let Err(e) = pane_run_confirmed(
+        &host.cfg.herdr_socket,
+        made.pane.as_deref().unwrap_or_default(),
+        &r.name,
+        "cargo split-debuginfo export",
+        &line,
+        "",
+    )
+    .await
     {
         eprintln!(
             "agent-fleet host: spawn {}: cargo split-debuginfo export: {e:#}",
@@ -3079,18 +3095,35 @@ mod tests {
     fn a_rust_worktree_on_macos_gets_packed_debuginfo_unless_the_repo_sets_it() {
         let d = tempfile::tempdir().unwrap();
         let wt = d.path();
-        assert_eq!(super::cargo_debuginfo_line(wt, true), None, "no Cargo.toml");
+        assert_eq!(
+            super::cargo_debuginfo_line(wt, true, None),
+            None,
+            "no Cargo.toml"
+        );
         std::fs::write(wt.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         assert_eq!(
-            super::cargo_debuginfo_line(wt, true).as_deref(),
+            super::cargo_debuginfo_line(wt, true, None).as_deref(),
             Some(
                 "export CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=\"${CARGO_PROFILE_DEV_SPLIT_DEBUGINFO:-packed}\" CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=\"${CARGO_PROFILE_TEST_SPLIT_DEBUGINFO:-packed}\""
             )
         );
         assert_eq!(
-            super::cargo_debuginfo_line(wt, false),
+            super::cargo_debuginfo_line(wt, false, None),
             None,
             "Linux has no leak"
+        );
+        // A cargo home that sets it wins too: the env var would override it.
+        let home = d.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[profile.dev]\nsplit-debuginfo = \"off\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::cargo_debuginfo_line(wt, true, Some(&home)),
+            None,
+            "the user decides"
         );
         std::fs::create_dir(wt.join(".cargo")).unwrap();
         std::fs::write(
@@ -3099,7 +3132,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            super::cargo_debuginfo_line(wt, true),
+            super::cargo_debuginfo_line(wt, true, None),
             None,
             "the repo decides"
         );
