@@ -1850,7 +1850,7 @@ mod tests {
     }
 
     #[test]
-    fn a_watch_notice_goes_to_the_agent_its_lead_and_the_root_once_each() {
+    fn a_watch_notice_initially_goes_to_a_live_agent_alone() {
         let now = Utc::now();
         let role = |level: Level, lead: Option<&str>| crate::state::Role {
             level,
@@ -1870,17 +1870,20 @@ mod tests {
             "agent:h/s/a".into(),
             role(Level::Implementer, Some("agent:h/s/lead")),
         );
-        let r = crate::watch::recipients;
-        assert_eq!(
-            r(&s, Some("agent:h/s/a")),
-            vec!["agent:h/s/a", "agent:h/s/lead", "agent:h/s/root"]
-        );
+        let r = |s: &State, agent: Option<&str>| {
+            crate::watch::notice_recipients(
+                s,
+                &[],
+                agent,
+                "ORPHAN",
+                "h:30",
+                now - Duration::minutes(1),
+                now,
+            )
+        };
+        assert_eq!(r(&s, Some("agent:h/s/a")), vec!["agent:h/s/a"]);
         s.roles.get_mut("agent:h/s/a").unwrap().lead = None;
-        assert_eq!(
-            r(&s, Some("agent:h/s/a")),
-            vec!["agent:h/s/a", "agent:h/s/root"],
-            "no lead: the root once"
-        );
+        assert_eq!(r(&s, Some("agent:h/s/a")), vec!["agent:h/s/a"]);
         assert_eq!(
             r(&s, None),
             vec!["agent:h/s/root"],
