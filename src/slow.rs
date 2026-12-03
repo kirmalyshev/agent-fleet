@@ -1,7 +1,9 @@
-//! Slow open tasks are rung owner-first: `[slow]` in fleet.toml. The decisions are pure
-//! (`due`); the host runs them against the log.
+//! Slow work is rung, not just listed: `[slow]` in fleet.toml. A task past its expected time
+//! rings owner-first (`due`). A blocked task others wait behind (`chains`) and an ask left
+//! open (`asks`) ring the root. Once a day the root gets a digest (`digest`). The decisions
+//! are pure; the host runs them against the log.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use serde::Deserialize;
 
 use crate::state::State;
@@ -14,6 +16,12 @@ pub struct Config {
     pub k: [f64; 3],
     /// Minutes a task is expected to take when neither a flag nor the profile's history says.
     pub default_expect: u64,
+    /// Minutes a blocker may hold a task that others wait behind before the root hears.
+    pub chain_min: u64,
+    /// Minutes an ask may stay open before the root hears.
+    pub ask_min: u64,
+    /// Local time (`HH:MM`) of the root's daily digest.
+    pub digest_at: String,
 }
 
 impl Default for Config {
@@ -21,16 +29,26 @@ impl Default for Config {
         Self {
             k: [1.0, 1.5, 2.0],
             default_expect: 60,
+            chain_min: 60,
+            ask_min: 120,
+            digest_at: "08:00".into(),
         }
     }
 }
 
-/// A `SLOW` tell due now: `ref` is the task id.
+impl Config {
+    pub fn digest_time(&self) -> Option<NaiveTime> {
+        NaiveTime::parse_from_str(&self.digest_at, "%H:%M").ok()
+    }
+}
+
+/// A tell due now: `SLOW` (ref: the task), `CHAIN` (the blocker), `DECISION` (the ask) or
+/// `DIGEST` (`digest:<date>`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
-    pub task: String,
-    pub owner: String,
     pub to: String,
+    pub kind: &'static str,
+    pub reference: String,
     pub text: String,
 }
 
@@ -76,17 +94,6 @@ fn source(source: crate::event::ExpectSource) -> &'static str {
         crate::event::ExpectSource::ProfileP90 => "profile p90",
         crate::event::ExpectSource::Default => "default",
     }
-}
-
-fn root(s: &State) -> Option<&str> {
-    s.agents
-        .keys()
-        .find(|a| {
-            s.roles
-                .get(*a)
-                .is_some_and(|r| r.level == crate::event::Level::RootCoordinator)
-        })
-        .map(String::as_str)
 }
 
 fn text(
@@ -172,12 +179,13 @@ pub fn due(
                 .find(|(_, k)| over > **k)
                 .map(|(i, _)| i);
         let Some(rung) = rung else { continue };
-        let lead = s
-            .roles
-            .get(owner)
-            .and_then(|r| r.lead.as_deref())
-            .or(t.lead.as_deref());
-        let recipients = [Some(owner), lead, root(s)];
+        // A role lead goes through `escalate`, which passes a dead one up its chain.
+        let lead = if s.roles.get(owner).is_some_and(|r| r.lead.is_some()) {
+            crate::doctor::escalate(s, owner)
+        } else {
+            t.lead.as_deref()
+        };
+        let recipients = [Some(owner), lead, s.coordinator()];
         let text = text(s, owner, assigned_at, expect, now);
         let mut seen = std::collections::BTreeSet::new();
         for to in recipients
@@ -201,14 +209,296 @@ pub fn due(
                 continue;
             }
             out.push(Notice {
-                task: task_id.clone(),
-                owner: owner.to_string(),
                 to,
+                kind: "SLOW",
+                reference: task_id.clone(),
                 text: text.clone(),
             });
         }
     }
     out
+}
+
+/// The root, when it runs on `host`: the fleet-wide notices are sent once, from its host.
+fn root_here<'a>(s: &'a State, host: &str) -> Option<&'a str> {
+    s.coordinator()
+        .filter(|r| s.agents.get(*r).is_some_and(|a| a.host == host))
+}
+
+fn task_name(id: &str) -> &str {
+    id.strip_prefix("task:").unwrap_or(id)
+}
+
+fn open(s: &State, id: &str) -> bool {
+    s.tasks.get(id).is_some_and(|t| !t.state.is_terminal())
+}
+
+/// Open tasks that wait, directly or through others, on `head`.
+fn behind<'a>(s: &'a State, head: &str) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    let mut todo = vec![head.to_string()];
+    while let Some(x) = todo.pop() {
+        for (id, t) in &s.tasks {
+            if !t.state.is_terminal()
+                && t.blocked_by.contains(&x)
+                && id != head
+                && !out.contains(&id.as_str())
+            {
+                out.push(id);
+                todo.push(id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// One line per blocker that holds an open task others wait behind: the chain.
+fn chain_lines(
+    s: &State,
+    now: DateTime<Utc>,
+    min: Duration,
+) -> Vec<(String, DateTime<Utc>, String)> {
+    let mut out = Vec::new();
+    for (id, b) in &s.blockers {
+        let Some(head) = b.task.as_deref().filter(|h| open(s, h)) else {
+            continue;
+        };
+        if now - b.since < min {
+            continue;
+        }
+        let waiting = behind(s, head);
+        if waiting.is_empty() {
+            continue;
+        }
+        let owner = b
+            .owner
+            .as_deref()
+            .map_or(String::new(), |o| format!(" (owner {o})"));
+        let waiting: Vec<&str> = waiting.into_iter().map(task_name).collect();
+        out.push((
+            id.clone(),
+            b.since,
+            format!(
+                "{} blocked {}: {}{owner}; waiting behind it: {}",
+                task_name(head),
+                crate::ui::ago(now, b.since),
+                b.what,
+                waiting.join(", ")
+            ),
+        ));
+    }
+    out.sort_by_key(|(_, since, _)| *since);
+    out
+}
+
+/// `CHAIN` to the root, once per blocker: a blocker older than `chain_min` holds a task that
+/// other open tasks wait behind (`task.dep.added`).
+pub fn chains(
+    s: &State,
+    events: &[crate::event::Event],
+    host: &str,
+    now: DateTime<Utc>,
+    cfg: &Config,
+) -> Vec<Notice> {
+    let Some(root) = root_here(s, host) else {
+        return Vec::new();
+    };
+    chain_lines(s, now, Duration::minutes(cfg.chain_min as i64))
+        .into_iter()
+        .filter(|(id, _, _)| {
+            !crate::watch::unsent(
+                events,
+                vec![root.to_string()],
+                "CHAIN",
+                id,
+                DateTime::<Utc>::MIN_UTC,
+            )
+            .is_empty()
+        })
+        .map(|(id, _, text)| Notice {
+            to: root.to_string(),
+            kind: "CHAIN",
+            reference: id,
+            text,
+        })
+        .collect()
+}
+
+/// An ask still worth a decision: its asker is up, or its task is still open. An ask left by
+/// an agent long gone, about nothing open, is not news.
+fn live_ask(s: &State, a: &crate::state::Ask) -> bool {
+    s.agents.contains_key(&a.by) || a.task.as_deref().is_some_and(|t| open(s, t))
+}
+
+/// What an ask holds: its own task and every open task with a blocker it owns.
+fn ask_line(s: &State, id: &str, a: &crate::state::Ask, now: DateTime<Utc>) -> String {
+    let mut holds: Vec<&str> = a
+        .task
+        .as_deref()
+        .filter(|t| open(s, t))
+        .into_iter()
+        .collect();
+    for b in s.blockers.values() {
+        if b.owner.as_deref() == Some(id)
+            && let Some(t) = b.task.as_deref().filter(|t| open(s, t))
+            && !holds.contains(&t)
+        {
+            holds.push(t);
+        }
+    }
+    let holds = if holds.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = holds.into_iter().map(task_name).collect();
+        format!("; holds {}", names.join(", "))
+    };
+    format!(
+        "open {}: {} (asked by {}){holds}",
+        crate::ui::ago(now, a.since),
+        a.question,
+        crate::spawn::short(&a.by)
+    )
+}
+
+/// `DECISION` to the root, once per ask open longer than `ask_min`.
+pub fn asks(
+    s: &State,
+    events: &[crate::event::Event],
+    host: &str,
+    now: DateTime<Utc>,
+    cfg: &Config,
+) -> Vec<Notice> {
+    let Some(root) = root_here(s, host) else {
+        return Vec::new();
+    };
+    s.asks
+        .iter()
+        .filter(|(_, a)| live_ask(s, a) && now - a.since >= Duration::minutes(cfg.ask_min as i64))
+        .filter(|(id, _)| {
+            !crate::watch::unsent(
+                events,
+                vec![root.to_string()],
+                "DECISION",
+                id,
+                DateTime::<Utc>::MIN_UTC,
+            )
+            .is_empty()
+        })
+        .map(|(id, a)| Notice {
+            to: root.to_string(),
+            kind: "DECISION",
+            reference: id.clone(),
+            text: ask_line(s, id, a, now),
+        })
+        .collect()
+}
+
+/// The slow-work digest: per lead, the five open tasks furthest past their expected time;
+/// then the blocked chains and the open asks, oldest first.
+pub fn digest(s: &State, now: DateTime<Utc>, cfg: &Config) -> String {
+    use std::fmt::Write;
+    let mut per: std::collections::BTreeMap<String, Vec<(f64, String)>> = Default::default();
+    for (id, t) in &s.tasks {
+        let (Some(owner), Some(at)) = (t.owner.as_deref(), t.assigned_at) else {
+            continue;
+        };
+        if t.state.is_terminal() || !s.agents.contains_key(owner) {
+            continue;
+        }
+        if matches!(
+            s.roles.get(owner).map(|r| r.level),
+            Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
+        ) {
+            continue;
+        }
+        let expect = t
+            .expect
+            .map_or(cfg.default_expect.saturating_mul(60), |e| e.seconds)
+            .max(1);
+        let age = (now - at).num_seconds().max(0);
+        let lead = crate::doctor::escalate(s, owner)
+            .or(t.lead.as_deref())
+            .map_or("(no lead)".to_string(), |l| {
+                crate::spawn::short(l).to_string()
+            });
+        per.entry(lead).or_default().push((
+            age as f64 / expect as f64,
+            format!(
+                "{} {} of {} expected ({}): {}",
+                task_name(id),
+                crate::ui::ago(now, at),
+                crate::ui::ago(now, now - Duration::seconds(expect as i64)),
+                crate::spawn::short(owner),
+                t.title
+            ),
+        ));
+    }
+    let mut o = String::new();
+    let _ = writeln!(o, "Slow work, by lead (top 5 by age / expected):");
+    if per.is_empty() {
+        let _ = writeln!(o, "  none open");
+    }
+    for (lead, mut rows) in per {
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let _ = writeln!(o, "  {lead}:");
+        for (ratio, line) in rows.into_iter().take(5) {
+            let _ = writeln!(o, "    {ratio:.1}x {line}");
+        }
+    }
+    let chains = chain_lines(s, now, Duration::zero());
+    let _ = writeln!(
+        o,
+        "Blocked chains: {}",
+        if chains.is_empty() { "none" } else { "" }
+    );
+    for (_, _, line) in chains {
+        let _ = writeln!(o, "  {line}");
+    }
+    let mut open_asks: Vec<_> = s.asks.iter().filter(|(_, a)| live_ask(s, a)).collect();
+    open_asks.sort_by_key(|(_, a)| a.since);
+    let _ = writeln!(
+        o,
+        "Open asks: {}",
+        if open_asks.is_empty() { "none" } else { "" }
+    );
+    for (id, a) in open_asks {
+        let _ = writeln!(o, "  {}", ask_line(s, id, a, now));
+    }
+    o.trim_end().replace(": \n", ":\n")
+}
+
+/// `DIGEST` to the root once a day, at or after `digest_at` in the host's local time.
+pub fn digest_due(
+    s: &State,
+    events: &[crate::event::Event],
+    host: &str,
+    now: DateTime<Utc>,
+    today: NaiveDate,
+    local: NaiveTime,
+    cfg: &Config,
+) -> Option<Notice> {
+    let root = root_here(s, host)?;
+    if local < cfg.digest_time()? {
+        return None;
+    }
+    let reference = format!("digest:{today}");
+    if crate::watch::unsent(
+        events,
+        vec![root.to_string()],
+        "DIGEST",
+        &reference,
+        DateTime::<Utc>::MIN_UTC,
+    )
+    .is_empty()
+    {
+        return None;
+    }
+    Some(Notice {
+        to: root.to_string(),
+        kind: "DIGEST",
+        reference,
+        text: digest(s, now, cfg),
+    })
 }
 
 #[cfg(test)]
@@ -484,6 +774,7 @@ mod tests {
         let cfg = |_: &str| Config {
             k: [1.0, 2.0, 3.0],
             default_expect: 30,
+            ..Config::default()
         };
         let due_at = |mins| due(&s, &events, "h", at(mins), &cfg);
         assert_eq!(due_at(31)[0].to, WORKER);
@@ -578,7 +869,7 @@ mod tests {
             got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
             vec![WORKER]
         );
-        assert_eq!(got[0].task, TASK);
+        assert_eq!(got[0].reference, TASK);
     }
 
     fn json_ev(id: &str, mins: i64, actor: &str, ty: &str, data: serde_json::Value) -> Event {
@@ -665,6 +956,205 @@ mod tests {
                 seconds: 60 * 60,
                 source: ExpectSource::Default
             }
+        );
+    }
+
+    fn task(id: &str, mins: i64, body: Known) -> Event {
+        let mut e = event(id, mins, "r", body);
+        e.task = Some(TASK.into());
+        e
+    }
+
+    fn other_task(id: &str, mins: i64, t: &str, body: Known) -> Event {
+        let mut e = event(id, mins, "r", body);
+        e.task = Some(t.into());
+        e
+    }
+
+    fn blocker(mins: i64) -> Event {
+        task(
+            "blk",
+            mins,
+            Known::BlockerRaised(BlockerRaised {
+                what: "device unlock".into(),
+                owner: Some("human".into()),
+                unblocks_when: None,
+                pid: None,
+                started: None,
+            }),
+        )
+    }
+
+    fn queued_behind(id: &str, t: &str, on: &str) -> [Event; 2] {
+        [
+            other_task(
+                &format!("{id}-c"),
+                0,
+                t,
+                Known::TaskCreated(TaskCreated {
+                    title: t.into(),
+                    url: None,
+                }),
+            ),
+            other_task(
+                &format!("{id}-d"),
+                0,
+                t,
+                Known::DepAdded(Dep { on: on.into() }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_blocked_task_others_wait_behind_rings_the_root_once_with_the_chain() {
+        let mut log = fixture();
+        log.push(blocker(10));
+        let s = fold(&log);
+        assert!(
+            chains(&s, &log, "h", at(200), &Config::default()).is_empty(),
+            "a blocker nobody waits behind is not a chain"
+        );
+        log.extend(queued_behind("b", "task:r/2", TASK));
+        log.extend(queued_behind("c", "task:r/3", "task:r/2"));
+        let s = fold(&log);
+        assert!(
+            chains(&s, &log, "h", at(69), &Config::default()).is_empty(),
+            "under chain_min"
+        );
+        let got = chains(&s, &log, "h", at(70), &Config::default());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].to.as_str(), got[0].kind, got[0].reference.as_str()),
+            (ROOT, "CHAIN", "blk")
+        );
+        let t = &got[0].text;
+        assert!(
+            t.starts_with("r/1 blocked 1h00m: device unlock (owner human)"),
+            "{t}"
+        );
+        assert!(
+            t.contains("r/2") && t.contains("r/3"),
+            "the whole chain: {t}"
+        );
+        assert!(
+            chains(&s, &log, "other", at(70), &Config::default()).is_empty(),
+            "only the root's host"
+        );
+        log.push(event(
+            "sent",
+            70,
+            "r",
+            Known::MsgSent(MsgSent {
+                to: ROOT.into(),
+                kind: "CHAIN".into(),
+                reference: "blk".into(),
+                text: String::new(),
+                closes: Vec::new(),
+            }),
+        ));
+        assert!(
+            chains(&s, &log, "h", at(300), &Config::default()).is_empty(),
+            "once"
+        );
+    }
+
+    fn ask(by: &str, mins: i64, t: Option<&str>) -> Event {
+        let mut e = event(
+            "ask1",
+            mins,
+            "r",
+            Known::AskRaised(AskRaised {
+                question: "ship it?".into(),
+                options: Vec::new(),
+                recommendation: None,
+                context: None,
+            }),
+        );
+        e.task = t.map(str::to_string);
+        e.actor = Actor {
+            kind: ActorKind::Agent,
+            id: by.into(),
+        };
+        e
+    }
+
+    #[test]
+    fn an_open_ask_rings_the_root_after_ask_min_unless_nobody_needs_it() {
+        let mut log = fixture();
+        log.push(ask(WORKER, 5, Some(TASK)));
+        let s = fold(&log);
+        assert!(asks(&s, &log, "h", at(124), &Config::default()).is_empty());
+        let got = asks(&s, &log, "h", at(125), &Config::default());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].kind, got[0].reference.as_str()),
+            ("DECISION", "ask1")
+        );
+        assert!(
+            got[0].text.contains("ship it?") && got[0].text.contains("holds r/1"),
+            "{}",
+            got[0].text
+        );
+        let mut gone = fixture();
+        gone.push(ask("agent:h/s/gone", 5, None));
+        let s = fold(&gone);
+        assert!(
+            asks(&s, &gone, "h", at(500), &Config::default()).is_empty(),
+            "a gone asker about nothing open"
+        );
+    }
+
+    #[test]
+    fn the_digest_goes_once_a_day_after_digest_at_and_ranks_by_age_over_expected() {
+        let log = fixture();
+        let s = fold(&log);
+        let day: NaiveDate = "2026-12-03".parse().unwrap();
+        let t = |hm: &str| NaiveTime::parse_from_str(hm, "%H:%M").unwrap();
+        let c = Config::default();
+        assert!(digest_due(&s, &log, "h", at(90), day, t("07:59"), &c).is_none());
+        let n = digest_due(&s, &log, "h", at(90), day, t("08:00"), &c).unwrap();
+        assert_eq!(
+            (n.to.as_str(), n.kind, n.reference.as_str()),
+            (ROOT, "DIGEST", "digest:2026-12-03")
+        );
+        assert!(
+            n.text.contains("1.5x r/1 1h30m of 1h00m expected (worker)"),
+            "{}",
+            n.text
+        );
+        assert!(
+            n.text.contains("Blocked chains: none") && n.text.contains("Open asks: none"),
+            "{}",
+            n.text
+        );
+        let mut sent = log.clone();
+        sent.push(event(
+            "dg",
+            90,
+            "r",
+            Known::MsgSent(MsgSent {
+                to: ROOT.into(),
+                kind: "DIGEST".into(),
+                reference: "digest:2026-12-03".into(),
+                text: String::new(),
+                closes: Vec::new(),
+            }),
+        ));
+        assert!(
+            digest_due(&s, &sent, "h", at(600), day, t("18:00"), &c).is_none(),
+            "once a day"
+        );
+        assert!(
+            digest_due(
+                &s,
+                &sent,
+                "h",
+                at(600),
+                day.succ_opt().unwrap(),
+                t("08:00"),
+                &c
+            )
+            .is_some()
         );
     }
 }

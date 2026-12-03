@@ -653,8 +653,32 @@ a domain-lead nor the root coordinator, the owner's host measures its age from t
 owner's lead hears, and past `k[2] x` the up root coordinator. Each recipient is rung at most once
 per task; the log's `msg.sent` events are the memory, so a host restart does not ring twice. The
 text carries the age, the expected time and its source (`flag`, `profile p90` or `default`), the
-owner's state and its last report. `SLOW` is not a status-report kind: the unread-report digest
-does not swallow it, and it is neither a chain nor an ask.
+owner's state and its last report. In this section "lead" means `escalate` (a dead lead is
+passed up its chain) and "root" is the newest up root coordinator. `SLOW` is not a status-report
+kind: the unread-report digest does not swallow it.
+
+The rest of the section is fleet-wide. Each check runs only on the host of the up root
+coordinator, so a check is sent once, and it takes the most sensitive `chain_min`, `ask_min` and
+`digest_at` that any connected repository sets.
+
+- **`CHAIN`** (`ref`: the blocker id). An open `blocker.raised` on an open task that other open
+  tasks wait behind, directly or through each other (`task.dep.added`), older than `chain_min`
+  (default 60). The root gets one tell per blocker:
+  `<task> blocked <age>: <what> (owner <owner>); waiting behind it: <tasks>`. A blocker nobody
+  waits behind is not a chain.
+- **`DECISION`** (`ref`: the ask id). An `ask.raised` still open after `ask_min` (default 120).
+  The root gets one tell with the question, who asked, and the open tasks it holds: its own task,
+  and those with a blocker whose `owner` is the ask. An ask whose asker is gone and whose task is
+  not open is skipped.
+- **`DIGEST`** (`ref`: `digest:<local date>`). Once a day at or after `digest_at` (default
+  `08:00`, the host's local time), the root gets the text `agent-fleet digest` prints:
+  - per lead, the five open tasks with the highest age / expected;
+  - the blocked chains;
+  - the open asks.
+
+`agent-fleet task add <task> --queued` records a task with no owner, as planned work that has not
+started; the orphan sweep leaves it alone. `--after <task>` (repeatable) writes `task.dep.added`,
+so a queued task waits on the task before it, and `CHAIN` can name the whole line.
 
 ## Chores
 

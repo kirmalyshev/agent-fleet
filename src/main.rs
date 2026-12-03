@@ -401,6 +401,9 @@ enum Cmd {
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
     /// read yet), or `read`.
     Sent,
+    /// Slow work now: per lead the five open tasks furthest past their expected time, the
+    /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
+    Digest,
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
     /// instead: doorbell latency and loss, event lag, host and hub load.
@@ -613,6 +616,8 @@ enum RepoCmd {
 #[derive(Subcommand)]
 enum TaskCmd {
     /// Create a task if new and assign it. Refused (409) if someone holds it; never spooled.
+    /// `--queued` only records it, with no owner, as work that waits its turn; `--after`
+    /// records what it waits on (`dep add`), so the fleet can ring the root when the chain stalls.
     Add {
         task: String,
         #[arg(long)]
@@ -620,10 +625,16 @@ enum TaskCmd {
         #[arg(long)]
         url: Option<String>,
         /// Assignee [default: you].
-        #[arg(long)]
+        #[arg(long, conflicts_with = "queued")]
         to: Option<String>,
         #[arg(long)]
         lead: Option<String>,
+        /// Record the task with no owner: planned work, not started.
+        #[arg(long)]
+        queued: bool,
+        /// A task this one waits on; repeat for several.
+        #[arg(long, value_name = "TASK")]
+        after: Vec<String>,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {
@@ -1445,6 +1456,13 @@ async fn main() -> Result<()> {
             let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
             update::wait(&ctx.client()?, &id, &hosts).await?;
         }
+        Cmd::Digest => {
+            let state = ctx.client()?.state().await?;
+            println!(
+                "{}",
+                crate::slow::digest(&state, chrono::Utc::now(), &crate::slow::Config::default())
+            );
+        }
         Cmd::Stats {
             since,
             by,
@@ -1614,6 +1632,8 @@ async fn main() -> Result<()> {
                 url,
                 to,
                 lead,
+                queued,
+                after,
             } => {
                 let task = ctx.task_id(task);
                 let project = ctx.project_of(&task);
@@ -1637,6 +1657,27 @@ async fn main() -> Result<()> {
                         }),
                     );
                     client.write_exclusive(&created.task(&task)).await?;
+                }
+                for on in after {
+                    let on = ctx.task_id(on);
+                    if known
+                        .tasks
+                        .get(&task)
+                        .is_some_and(|t| t.blocked_by.contains(&on))
+                    {
+                        continue;
+                    }
+                    let dep = Envelope::new(
+                        me.clone(),
+                        &project,
+                        Known::DepAdded(Dep { on: on.clone() }),
+                    );
+                    client.write(&dep.task(&task)).await?;
+                    println!("{task} waits on {on}");
+                }
+                if *queued {
+                    println!("{task} queued, no owner");
+                    return Ok(());
                 }
                 if known.owner_of(&task) == Some(agent.as_str()) {
                     println!("{task} is already assigned to {agent}");
