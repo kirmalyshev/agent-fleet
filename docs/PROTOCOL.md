@@ -875,7 +875,8 @@ home. Otherwise its processes may be the human's. It still counts as recorded fo
 there. With no such record, a record that is a main checkout without `--in-place`, or a spawn
 that failed or is unanswered, the orphan is refused. A domain-lead or the root-coordinator may
 kill an orphan whose working directory is known and in no worktree recorded for another agent,
-the same standing `keep` uses for a process no worktree owns. On any host it also
+the same standing `keep` uses for a process no worktree owns. As in `keep`, another agent's
+recorded path counts even when no fleet-known worktree holds it yet. On any host it also
 kills a process outside every agent's tree whose working directory
 is in a linked worktree there that the caller holds, whatever its ancestry (a job the agent started
 over ssh has `sshd` for an ancestor): a tree whose latest ok spawn record on that host, or else its

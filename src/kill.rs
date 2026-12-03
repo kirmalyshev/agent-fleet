@@ -436,7 +436,8 @@ fn home_in<'a>(cwd: &str, worktrees: &'a [String]) -> Option<&'a String> {
 /// fleet knows here, `mains` those of them that are a repository's main checkout. A main
 /// checkout is never the caller's root except when its `--in-place` spawn recorded that checkout
 /// as its home; otherwise its processes may be the human's (as in `doctor::killable`). It still
-/// counts in `others`, which only ever refuses more.
+/// counts in `others`, which only ever refuses more; so does another agent's assigned path when
+/// no fleet-known tree holds it yet, as `tree_owner` already rules for `keep`.
 pub fn homes(
     me: &str,
     agents: &[(String, Option<String>, bool)],
@@ -455,7 +456,7 @@ pub fn homes(
         others: agents
             .iter()
             .filter(|(id, _, _)| id != me)
-            .filter_map(|(_, c, _)| home(c))
+            .filter_map(|(_, c, _)| home(c).or_else(|| c.clone()))
             .collect(),
     }
 }
@@ -1510,6 +1511,21 @@ mod tests {
             homes("a:me", &agents, &[], &[]).mine,
             None,
             "no worktree recorded"
+        );
+    }
+
+    #[test]
+    fn an_assigned_path_outside_known_trees_still_counts_for_other_agents() {
+        let agents = [(
+            "a:you".to_string(),
+            Some("/fresh/checkout".to_string()),
+            false,
+        )];
+        let h = homes("a:me", &agents, &[], &[]);
+        assert_eq!(h.others, vec!["/fresh/checkout".to_string()]);
+        assert_eq!(
+            h.mine, None,
+            "the caller's own root still fails closed without a known tree"
         );
     }
 
