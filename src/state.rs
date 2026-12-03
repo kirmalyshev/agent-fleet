@@ -2017,11 +2017,42 @@ impl State {
             .collect()
     }
 
-    /// `assigned_worktrees`, with whether the assigning spawn was `--in-place`: that spawn's
-    /// checkout is the agent's home, where a spawn into an existing checkout is not.
+    /// `assigned_worktrees`, with whether the assigning spawn was `--in-place` or inherited that
+    /// home through a handoff chain: that checkout is the agent's home, where a spawn into an
+    /// existing checkout is not.
     pub fn assigned_worktree_details(&self, host: &str) -> Vec<AssignedWorktree> {
+        // Home semantics follow the work through handoffs, even one written before the request
+        // itself carried the bit. Only successful, externally requested spawns prove the chain;
+        // a failed handoff does not erase its parent, matching the assignment rule below.
+        let mut ordered: Vec<_> = self.spawns.iter().collect();
+        ordered.sort_by(|(ai, a), (bi, b)| a.since.cmp(&b.since).then_with(|| ai.cmp(bi)));
+        let mut lineage: BTreeMap<&str, (String, bool)> = BTreeMap::new();
+        let mut home_by_event: BTreeMap<&str, bool> = BTreeMap::new();
+        for (event, s) in ordered {
+            let agent = s.request.agent.as_str();
+            if s.request.host != host || s.by == agent {
+                continue;
+            }
+            let Some(tree) = s
+                .result
+                .as_ref()
+                .filter(|r| r.ok)
+                .and_then(|r| r.worktree.clone())
+            else {
+                continue;
+            };
+            let inherited = s
+                .request
+                .replaces
+                .as_deref()
+                .and_then(|old| lineage.get(old))
+                .is_some_and(|(old_tree, home)| *home && *old_tree == tree);
+            let home = s.request.in_place || inherited;
+            home_by_event.insert(event.as_str(), home);
+            lineage.insert(agent, (tree, home));
+        }
         let mut out: BTreeMap<&str, (DateTime<Utc>, Option<String>, bool)> = BTreeMap::new();
-        for s in self.spawns.values() {
+        for (event, s) in self.spawns.iter() {
             let agent = s.request.agent.as_str();
             if s.request.host != host || s.by == agent || !self.agents.contains_key(agent) {
                 continue;
@@ -2037,7 +2068,8 @@ impl State {
             };
             let slot = out.entry(agent).or_insert((s.since, None, false));
             if slot.1.is_none() || s.since >= slot.0 {
-                *slot = (s.since, Some(tree), s.request.in_place);
+                let home = home_by_event.get(event.as_str()).copied().unwrap_or(false);
+                *slot = (s.since, Some(tree), home);
             }
         }
         for (id, a) in &self.agents {
@@ -2394,6 +2426,93 @@ mod tests {
         assert!(
             s.assigned_worktree_details("h")[0].in_place,
             "the latest successful spawn carries the home rule"
+        );
+    }
+
+    #[test]
+    fn a_handoff_chain_inherits_an_in_place_home() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "x", "agent": "agent:h/s/x", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let spawn = |request: SpawnRequested, since, tree: &str| {
+            let agent = request.agent.clone();
+            Spawn {
+                request,
+                by: "agent:h/s/coord".into(),
+                project: "p".into(),
+                result: Some(SpawnResult {
+                    agent,
+                    ok: true,
+                    pane: None,
+                    worktree: Some(tree.into()),
+                    error: None,
+                }),
+                since,
+                answered: None,
+            }
+        };
+        let live = || Agent {
+            host: "h".into(),
+            kind: None,
+            pane: None,
+            state: AgentState::Idle,
+            since: now,
+            worked: None,
+            finished: None,
+            usage: None,
+        };
+        let mut a = req.clone();
+        a.name = "a".into();
+        a.agent = "agent:h/s/a".into();
+        a.in_place = true;
+        let mut b = req.clone();
+        b.name = "b".into();
+        b.agent = "agent:h/s/b".into();
+        b.worktree = Some("/main".into());
+        b.replaces = Some(a.agent.clone());
+        let mut c = req.clone();
+        c.name = "c".into();
+        c.agent = "agent:h/s/c".into();
+        c.worktree = Some("/main".into());
+        c.replaces = Some(b.agent.clone());
+        let mut moved = req.clone();
+        moved.name = "moved".into();
+        moved.agent = "agent:h/s/moved".into();
+        moved.worktree = Some("/other".into());
+        moved.replaces = Some(c.agent.clone());
+        let mut s = State::default();
+        s.agents.insert(c.agent.clone(), live());
+        s.agents.insert(moved.agent.clone(), live());
+        s.spawns.insert("e1".into(), spawn(a, now, "/main"));
+        s.spawns.insert(
+            "e2".into(),
+            spawn(b, now + chrono::Duration::minutes(1), "/main"),
+        );
+        s.spawns.insert(
+            "e3".into(),
+            spawn(c, now + chrono::Duration::minutes(2), "/main"),
+        );
+        s.spawns.insert(
+            "e4".into(),
+            spawn(moved, now + chrono::Duration::minutes(3), "/other"),
+        );
+        let got = s.assigned_worktree_details("h");
+        assert!(
+            got.iter()
+                .find(|a| a.agent == "agent:h/s/c")
+                .unwrap()
+                .in_place,
+            "a legacy handoff chain still proves the checkout home"
+        );
+        assert!(
+            !got.iter()
+                .find(|a| a.agent == "agent:h/s/moved")
+                .unwrap()
+                .in_place,
+            "a different checkout does not inherit it"
         );
     }
 
