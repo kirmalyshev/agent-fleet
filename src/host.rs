@@ -663,12 +663,12 @@ struct ProbeOutput {
     stderr: Vec<u8>,
 }
 
-/// Collect a child process's output, keeping what it already wrote when the timeout has to kill
-/// it. `Command::output` would drop the partial output with the future; a logged-out agy prints
+/// Collect a child process's output, keeping what it already wrote when `stop` (the probe's
+/// timer; a test's own signal, so no wall clock decides it) resolves first and it is killed. `Command::output` would drop the partial output with the future; a logged-out agy prints
 /// its authentication failure and then stays alive waiting for a code.
 async fn command_output_partial(
     mut command: tokio::process::Command,
-    wait: Duration,
+    stop: impl std::future::Future<Output = ()>,
 ) -> Option<ProbeOutput> {
     async fn read_pipe<R>(mut pipe: R, into: Arc<Mutex<Vec<u8>>>)
     where
@@ -691,7 +691,10 @@ async fn command_output_partial(
     let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = tokio::spawn(read_pipe(stdout_pipe, stdout_bytes.clone()));
     let mut stderr = tokio::spawn(read_pipe(stderr_pipe, stderr_bytes.clone()));
-    let killed = tokio::time::timeout(wait, child.wait()).await.is_err();
+    let killed = tokio::select! {
+        _ = child.wait() => false,
+        () = stop => true,
+    };
     if killed {
         let _ = child.kill().await;
     }
@@ -861,10 +864,19 @@ fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<String>) {
 /// an authentication code; the timeout kills the process rather than letting it hold the host's
 /// quota loop.
 async fn agy_probe(host: String) -> Option<AgentQuota> {
-    agy_probe_cmd(Path::new("agy"), host, Duration::from_secs(20)).await
+    agy_probe_cmd(
+        Path::new("agy"),
+        host,
+        tokio::time::sleep(Duration::from_secs(20)),
+    )
+    .await
 }
 
-async fn agy_probe_cmd(program: &Path, host: String, wait: Duration) -> Option<AgentQuota> {
+async fn agy_probe_cmd(
+    program: &Path,
+    host: String,
+    stop: impl std::future::Future<Output = ()>,
+) -> Option<AgentQuota> {
     // Stamp the read when the probe starts, not when the process exits: a cap line written while
     // the probe was in flight is newer evidence than the answer that probe had already received.
     let read_at = Utc::now();
@@ -882,7 +894,7 @@ async fn agy_probe_cmd(program: &Path, host: String, wait: Duration) -> Option<A
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let out = command_output_partial(command, wait).await?;
+    let out = command_output_partial(command, stop).await?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     crate::quota::agy_output(&host, &stdout, read_at)
@@ -3379,17 +3391,27 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("agy");
+        let printed = dir.path().join("printed");
+        // It prints, says so through `printed`, then waits for a code that never comes. The
+        // probe is stopped only once it has printed: no wall-clock budget to lose under load
+        // (#289, #323).
         std::fs::write(
             &program,
-            "#!/bin/sh\nprintf '%s' '{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"authentication failed or timed out\"}'\nexec sleep 30\n",
+            format!(
+                "#!/bin/sh\nprintf '%s' '{{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"authentication failed or timed out\"}}'\n: > '{}'\nexec sleep 30\n",
+                printed.display()
+            ),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&program).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&program, perms).unwrap();
-        let q = agy_probe_cmd(&program, "h".into(), Duration::from_millis(100))
-            .await
-            .unwrap();
+        let stop = async {
+            while !printed.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let q = agy_probe_cmd(&program, "h".into(), stop).await.unwrap();
         assert!(
             q.exhausted && q.windows.is_empty(),
             "the partial output still proves the host is logged out"
