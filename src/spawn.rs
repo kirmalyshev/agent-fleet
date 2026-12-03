@@ -307,6 +307,9 @@ impl FleetConfig {
         {
             bail!("fleet.toml: slow.k must be positive and increasing");
         }
+        if self.slow.digest_time().is_none() {
+            bail!("fleet.toml: slow.digest_at must be HH:MM");
+        }
         self.chores
             .check(&self.profiles)
             .map_err(|e| anyhow::anyhow!("fleet.toml: {e}"))?;
@@ -2662,12 +2665,50 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
             Some((task_project(&repo).to_string(), fc.slow))
         })
         .collect();
+    // The fleet-wide checks take the most sensitive value any repository sets.
+    let mut each = cfgs.values();
+    let first = each.next().cloned().unwrap_or_default();
+    let fleet = each.fold(first, |mut f, c| {
+        f.chain_min = f.chain_min.min(c.chain_min);
+        f.ask_min = f.ask_min.min(c.ask_min);
+        if c.digest_time() < f.digest_time() {
+            f.digest_at = c.digest_at.clone();
+        }
+        f
+    });
     let cfg = |project: &str| cfgs.get(project).cloned().unwrap_or_default();
-    for n in crate::slow::due(state, events, &host.cfg.host, Utc::now(), &cfg) {
+    let now = Utc::now();
+    let local = chrono::Local::now();
+    let mut due = crate::slow::due(state, events, &host.cfg.host, now, &cfg);
+    due.extend(crate::slow::chains(
+        state,
+        events,
+        &host.cfg.host,
+        now,
+        &fleet,
+    ));
+    due.extend(crate::slow::asks(
+        state,
+        events,
+        &host.cfg.host,
+        now,
+        &fleet,
+    ));
+    due.extend(crate::slow::digest_due(
+        state,
+        events,
+        &host.cfg.host,
+        now,
+        local.date_naive(),
+        local.time(),
+        &fleet,
+        &cfg,
+    ));
+    for n in due {
         host.publish(host.presence(Known::MsgSent(MsgSent {
             to: n.to,
-            kind: "SLOW".into(),
-            reference: n.task,
+            kind: n.kind.into(),
+            reference: n.reference,
             text: n.text,
             closes: Vec::new(),
         })))
