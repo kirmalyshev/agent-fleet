@@ -1067,6 +1067,9 @@ leaves it standing. A `hung` or `orphan` process, and a
 alone; when the process is still there one watch sweep later, the notice escalates to its lead
 and the root coordinator. When the agent is down or unknown, that escalation is immediate.
 Each recipient is told once per episode, and a hung tell waits until its report is in the log.
+An orphan's episode is the process itself and its proof: it dates from the process's start, not
+from its `proc.orphaned` record, so a proof that drops out for one scan and comes back is not
+told again; only a new `why` for the same process is (#307).
 An orphan proved by a
 dead lock owner also lists the simulators booted on the host, which may keep its holder alive,
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings
