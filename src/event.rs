@@ -809,9 +809,9 @@ pub struct ProcessHung {
 }
 
 /// A process on the writer's host doctor proved an orphan: reparented to init with its
-/// device gone, a lock's recorded owner dead, or a reparented leftover of a retired or
-/// deleted worktree. `why`/`cwd`/`since` absent clears it — the process is gone or somebody's
-/// parent chain claimed it.
+/// device gone, a lock's recorded owner dead, or a reparented leftover of a retired,
+/// deleted or unheld worktree. `why`/`cwd`/`since` absent clears it — the process is gone
+/// or somebody's parent chain claimed it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessOrphaned {
@@ -821,8 +821,9 @@ pub struct ProcessOrphaned {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// The proof: `"group leader dead"`, `"device gone"`, `"<resource> lock owner dead"`,
-    /// `"worktree retired"`, `"worktree gone"`, or `"stray in a live worktree"` (reported, but
-    /// the fleet never proves it killable — the tree's own agent can still `kill` it).
+    /// `"worktree retired"`, `"worktree gone"`, `"stray in an unheld worktree"`, or
+    /// `"stray in a live worktree"` (reported, but the fleet never proves it killable —
+    /// the tree's own agent can still `kill` it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// When the proof first held.
