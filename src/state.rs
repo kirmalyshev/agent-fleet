@@ -3963,6 +3963,30 @@ mod tests {
     }
 
     #[test]
+    fn an_implementation_leads_task_is_released_on_down() {
+        let owner = "agent:h/s/lead";
+        let events: Vec<Event> = [
+            role(owner, Level::ImplementationLead),
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: owner.into(),
+                lead: None,
+            }))
+            .into_event(),
+            ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: owner.into(),
+                    reason: None,
+                }),
+            )
+            .into_event(),
+        ]
+        .into();
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    #[test]
     fn a_domain_or_root_leads_task_survives_down_but_not_an_explicit_retire() {
         for level in [Level::DomainLead, Level::RootCoordinator] {
             let owner = "agent:h/s/lead";

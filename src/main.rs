@@ -965,6 +965,8 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
     for task in &tasks {
         let project = ctx.project_of(task);
         // Resolve first: a crash before the cancel leaves the task in the next sweep's list.
+        // Releasing before the cancel gives the close its retired reason, and is retry-safe
+        // because an ownerless open task is still orphaned.
         let blockers: Vec<String> = state
             .blockers
             .iter()
@@ -983,6 +985,15 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
             client.write_unspooled(&resolve).await?;
             resolved += 1;
         }
+        let release = Envelope::new(
+            me.clone(),
+            project.clone(),
+            Known::TaskUnassigned(TaskUnassigned {
+                reason: Some("retired".into()),
+            }),
+        )
+        .task(task.clone());
+        client.write_unspooled(&release).await?;
         let cancel = Envelope::new(
             me.clone(),
             project.clone(),
@@ -2986,6 +2997,7 @@ mod tests {
         sweep_orphaned_tasks(&ctx).await.unwrap();
         let s = seed.state().await.unwrap();
         assert_eq!(s.tasks["task:p/1"].state, TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/1"].owner, None);
         assert_eq!(s.tasks["task:p/2"].state, TaskState::Canceled);
         assert_eq!(s.tasks["task:p/3"].state, TaskState::Working);
         assert!(s.blockers.is_empty());
