@@ -87,7 +87,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | task | `task.created` | title, url? | task | agent, host |
-| | `task.assigned` | agent, lead? — **exclusive** | task | agent, host |
+| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task | agent, host |
 | | `task.unassigned` | reason? | task | agent, host |
 | | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) | task | agent, host |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
@@ -99,7 +99,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `msg.delivered` | to, observed, rung?, attempts? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
-| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, why | | agent, host |
+| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | | agent, host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error? | re = the request | host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, text | re = the request | host |
@@ -289,7 +289,7 @@ is still up — `updates` (who asked, each host's `update.result`) keyed by `upd
 kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h,
-`tasks` (state + since, owner, lead,
+`tasks` (state + since, owner, lead, assigned_at?, expect?,
 blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, undelivered
 `msgs` keyed by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and
 the ring count, kept until read or handed to the coordinator), `escalated` (tells handed back to
@@ -638,6 +638,18 @@ neither rings it `IDLE`/`HELD` nor retires it while the footer shows, for at mos
 ends does not mute it forever); an unreadable screen changes nothing.
 `[idle] exempt = ["name"]` lists agents the host never rings or retires, by agent name or by the
 basename of the worktree they work in; for a hand-started agent every project's list applies.
+
+## Slow tasks
+
+A project's fleet.toml `[slow]` sets `k` (default `[1, 1.5, 2]`) and `default_expect` in minutes
+(default 60). While a task is open and its owner is up, but is neither a domain-lead nor the root
+coordinator, the owner's host measures its age from the current `task.assigned`. Strictly past
+`k[0] x expect` it sends the owner one `SLOW` tell whose `ref` is the task id; past `k[1] x` the
+owner's lead hears, and past `k[2] x` the up root coordinator. Each recipient is rung at most once
+per task; the log's `msg.sent` events are the memory, so a host restart does not ring twice. The
+text carries the age, the expected time and its source (`flag`, `profile p90` or `default`), the
+owner's state and its last report. `SLOW` is not a status-report kind: the unread-report digest
+does not swallow it, and it is neither a chain nor an ask.
 
 ## Chores
 
@@ -1058,6 +1070,14 @@ HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a value is
 never re-expanded and a placeholder with no value refuses the spawn. `--dry-run` prints the
 decision and the brief and writes nothing; otherwise `spawn.requested` is written and the CLI
 follows the hub until `spawn.result` arrives (10 min, `--no-wait` skips the wait).
+
+`spawn --expect 30m` (also `s`, `h` or `d`) fixes how long the task is expected to stay open. The
+request stores it as `expect: {seconds, source}`; without the flag the CLI reads the profile's p90
+minutes-to-done from the last 14 days of the log (`source: profile-p90`), and with no finished
+spawns to read uses `[slow] default_expect` minutes (`source: default`; 60 unless the project
+sets it). The host copies the request's `expect` into the `task.assigned` it writes (the CLI does
+it for a no-issue spawn), and the reducer stores it on the task, so a later config or scorecard
+change does not rewrite the expectation.
 
 Work with no issue: `agent-fleet spawn <owner/repo> --title "<what>"`. The rules match on the
 title, the default name is the profile's prefix plus the title's words (32 characters at most),

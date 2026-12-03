@@ -19,6 +19,7 @@ mod scan;
 mod scorecard;
 mod setup;
 mod signal;
+mod slow;
 mod spawn;
 mod state;
 mod stats;
@@ -308,6 +309,9 @@ enum Cmd {
         /// The agent.role level [default: the rule's, else implementer].
         #[arg(long, value_parser = parse_level)]
         level: Option<Level>,
+        /// How long the task is expected to stay open (`30m`, `2h`, `1d`) before `SLOW` rings.
+        #[arg(long, value_parser = parse_expect)]
+        expect: Option<i64>,
         /// An extra brief token, `KEY=VALUE`. Repeatable.
         #[arg(long = "set", value_parser = parse_set)]
         set: Vec<(String, String)>,
@@ -562,6 +566,13 @@ fn open_board(hub: &str, token: &str) -> Result<()> {
             "could not run {opener}; open {hub}/ yourself and paste the token from the token file"
         ),
     }
+}
+
+fn parse_expect(s: &str) -> Result<i64, String> {
+    let n = parse_window(s)?;
+    (n > 0)
+        .then_some(n)
+        .ok_or_else(|| format!("not a positive duration: {s}"))
 }
 
 fn parse_window(s: &str) -> Result<i64, String> {
@@ -881,6 +892,21 @@ impl Ctx {
                     .unwrap_or_else(|| "?".into());
                 let note = format!("hub unreachable ({err}); local replica, last event {age} ago");
                 Ok((s, Some(note)))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The hub's event log, or the local replica's when the hub is unreachable.
+    async fn events(&self) -> Result<Vec<Event>> {
+        let unreachable = |err: &anyhow::Error| {
+            err.downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_connect() || e.is_timeout())
+        };
+        match self.client()?.all_events().await {
+            Ok(events) => Ok(events),
+            Err(err) if unreachable(&err) && self.paths.replica().exists() => {
+                Ok(Store::open(&self.paths.replica())?.all()?)
             }
             Err(err) => Err(err),
         }
@@ -1620,6 +1646,7 @@ async fn main() -> Result<()> {
                     me,
                     &project,
                     Known::TaskAssigned(TaskAssigned {
+                        expect: None,
                         agent: agent.clone(),
                         lead: lead.clone(),
                     }),
@@ -1970,6 +1997,7 @@ async fn main() -> Result<()> {
             profile,
             host,
             level,
+            expect,
             set,
             dry_run,
             no_wait,
@@ -2099,6 +2127,17 @@ async fn main() -> Result<()> {
                 print!("{brief}");
                 return Ok(());
             }
+            let events = match expect {
+                Some(_) => Vec::new(),
+                None => ctx.events().await?,
+            };
+            let expect = slow::resolve(
+                &events,
+                Utc::now(),
+                &d.profile,
+                expect.map(|s| s as u64),
+                &cfg.slow,
+            );
             println!(
                 "spawn {target_ref} → {} ({}) on {} as {name} · {}",
                 d.profile, prof.kind, d.host, d.why
@@ -2121,6 +2160,7 @@ async fn main() -> Result<()> {
                     me.clone(),
                     spawn::task_project(&repo),
                     Known::TaskAssigned(TaskAssigned {
+                        expect: Some(expect),
                         agent: agent.clone(),
                         lead: Some(lead.clone()),
                     }),
@@ -2142,6 +2182,7 @@ async fn main() -> Result<()> {
                 worktree: None,
                 replaces: None,
                 in_place: *in_place,
+                expect: Some(expect),
                 why: d.why.clone(),
             };
             let id = ctx
@@ -2920,6 +2961,7 @@ mod tests {
                 actor(owner, ActorKind::Agent),
                 "p",
                 Known::TaskAssigned(TaskAssigned {
+                    expect: None,
                     agent: owner.into(),
                     lead: None,
                 }),
@@ -3025,6 +3067,19 @@ mod tests {
     #[test]
     fn hook_mail_eats_any_arguments() {
         assert!(Cli::try_parse_from(["agent-fleet", "hook", "mail", "--bogus", "x"]).is_ok());
+    }
+
+    #[test]
+    fn spawn_expect_is_a_positive_duration() {
+        let expect = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Spawn { expect, .. } => expect,
+            _ => panic!("not spawn"),
+        };
+        assert_eq!(
+            expect(&["agent-fleet", "spawn", "o/r#1", "--expect", "30m"]),
+            Some(30 * 60)
+        );
+        assert!(Cli::try_parse_from(["agent-fleet", "spawn", "o/r#1", "--expect", "0m"]).is_err());
     }
 
     #[test]

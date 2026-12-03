@@ -1307,6 +1307,7 @@ mod tests {
             },
             "p",
             Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: agent.into(),
                 lead: None,
             }),

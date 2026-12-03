@@ -866,6 +866,7 @@ mod tests {
             },
             "p",
             Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/a".into(),
                 lead: None,
             }),
@@ -971,6 +972,7 @@ mod tests {
                 },
                 "p",
                 Known::TaskAssigned(TaskAssigned {
+                    expect: None,
                     agent: who.into(),
                     lead: None,
                 }),

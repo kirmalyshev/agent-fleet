@@ -79,6 +79,9 @@ pub struct FleetConfig {
     /// finished one.
     #[serde(default)]
     pub idle: crate::idle::Config,
+    /// `[slow]`: when an open task outlives its expected duration.
+    #[serde(default)]
+    pub slow: crate::slow::Config,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
     /// `setup::registered`, which needs no valid rules.
@@ -295,6 +298,14 @@ impl FleetConfig {
                 "fleet.toml: max_swap_used_gb cannot be negative{}",
                 line_of(src, "max_swap_used_gb")
             );
+        }
+        if self.slow.default_expect == 0 {
+            bail!("fleet.toml: slow.default_expect must be positive");
+        }
+        if self.slow.k.iter().any(|k| !k.is_finite() || *k <= 0.0)
+            || self.slow.k.windows(2).any(|w| w[0] >= w[1])
+        {
+            bail!("fleet.toml: slow.k must be positive and increasing");
         }
         self.chores
             .check(&self.profiles)
@@ -1209,6 +1220,7 @@ pub fn handoff_request(
         bail!("profile {to:?} names the same agent {agent}; a handoff must replace it");
     }
     Ok(SpawnRequested {
+        expect: old.expect,
         name: name.clone(),
         agent,
         host: old.host.clone(),
@@ -2112,6 +2124,7 @@ async fn assign_issue(host: &Host, sp: &Spawn, issue: u64) {
         host.actor(),
         task_project(&sp.request.repo),
         Known::TaskAssigned(TaskAssigned {
+            expect: sp.request.expect,
             agent: sp.request.agent.clone(),
             lead,
         }),
@@ -2635,6 +2648,33 @@ async fn idle(host: &Host, state: &State) {
     }
 }
 
+/// Open tasks whose age passed their expected duration are rung `SLOW`, owner first and then
+/// up the escalation chain. The pure decision is `slow::due`; the log's `msg.sent` events are
+/// its once-per-recipient memory.
+async fn slow(host: &Host, state: &State, events: &[Event]) {
+    let cfgs: BTreeMap<String, crate::slow::Config> = host
+        .cfg
+        .checkouts_now()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(repo, dir)| {
+            let (fc, _) = load_in(&dir, host.cfg.config_dir.as_deref()).ok()?;
+            Some((task_project(&repo).to_string(), fc.slow))
+        })
+        .collect();
+    let cfg = |project: &str| cfgs.get(project).cloned().unwrap_or_default();
+    for n in crate::slow::due(state, events, &host.cfg.host, Utc::now(), &cfg) {
+        host.publish(host.presence(Known::MsgSent(MsgSent {
+            to: n.to,
+            kind: "SLOW".into(),
+            reference: n.task,
+            text: n.text,
+            closes: Vec::new(),
+        })))
+        .await;
+    }
+}
+
 /// The unanswered requests for this host/session, split into `expired` (answered "expired",
 /// not executed) and `todo`. Each request id is attempted at most once per process — a request
 /// whose `spawn.result` could not be published is not retried every scan.
@@ -2869,6 +2909,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         stuck(&host, state, events, &mut stuck_seen, &handed).await;
         still_waiting(&host, state).await;
         idle(&host, state).await;
+        slow(&host, state, events).await;
         crate::chores::serve(&host, state, &mut chores_seen).await;
     }
 }
@@ -3065,6 +3106,38 @@ profile = "devin"
             read_at: Utc::now(),
             ts: Utc::now(),
             exhausted_since: None,
+        }
+    }
+
+    #[test]
+    fn slow_config_defaults_and_validation() {
+        assert_eq!(cfg(CFG).unwrap().slow, crate::slow::Config::default());
+        let ok = format!(
+            "{CFG}
+[slow]
+k = [1.0, 2.0, 3.0]
+default_expect = 30
+"
+        );
+        let parsed = cfg(&ok).unwrap().slow;
+        assert_eq!(parsed.k, [1.0, 2.0, 3.0]);
+        assert_eq!(parsed.default_expect, 30);
+
+        for slow in [
+            "k = [0.0, 1.5, 2.0]",
+            "k = [1.5, 1.0, 2.0]",
+            "default_expect = 0",
+        ] {
+            let src = format!(
+                "{CFG}
+[slow]
+{slow}
+"
+            );
+            assert!(
+                cfg(&src).unwrap_err().to_string().contains("slow"),
+                "{slow}"
+            );
         }
     }
 
@@ -3460,6 +3533,7 @@ host = ["rule-a", "rule-b"]
                 },
             );
             let req = SpawnRequested {
+                expect: None,
                 name: id.into(),
                 agent: id.into(),
                 host: "h".into(),
@@ -3650,6 +3724,7 @@ profile = ["devin", "codex", "agy"]
                 },
             );
             let req = SpawnRequested {
+                expect: None,
                 name: name.into(),
                 agent: id,
                 host: "h".into(),
@@ -3825,6 +3900,7 @@ profile = ["devin", "codex", "agy"]
     #[test]
     fn reducer_tracks_and_prunes_spawns() {
         let req = |_id: &str| SpawnRequested {
+            expect: None,
             name: "a".into(),
             agent: "agent:h/s/a".into(),
             host: "h".into(),
@@ -4131,6 +4207,7 @@ profile = "devin"
 
     fn req(wt: Option<String>) -> SpawnRequested {
         SpawnRequested {
+            expect: None,
             name: "dv-7".into(),
             agent: "agent:h/s/dv-7".into(),
             host: "h".into(),
@@ -5400,6 +5477,8 @@ profile = "devin"
                 since: Utc::now(),
                 owner: None,
                 lead: None,
+                assigned_at: None,
+                expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
             },

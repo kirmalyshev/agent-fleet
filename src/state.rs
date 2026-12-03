@@ -413,6 +413,13 @@ pub struct Task {
     pub since: DateTime<Utc>,
     pub owner: Option<String>,
     pub lead: Option<String>,
+    /// When the current owner's `task.assigned` was written. Unlike `since`, a later task-state
+    /// change does not move it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_at: Option<DateTime<Utc>>,
+    /// The expected open time the current task carries; an assignment without one leaves it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<crate::event::Expect>,
     pub blocked_by: BTreeSet<String>,
     /// Ids of `handoff` events, oldest first.
     pub handoffs: Vec<String>,
@@ -1358,6 +1365,10 @@ impl State {
             Known::TaskAssigned(d) => {
                 if let Some(t) = self.task_for(e) {
                     t.owner = Some(d.agent.clone());
+                    t.assigned_at = Some(ts);
+                    if d.expect.is_some() {
+                        t.expect = d.expect;
+                    }
                     if d.lead.is_some() {
                         t.lead = d.lead.clone();
                     }
@@ -1371,6 +1382,7 @@ impl State {
             Known::TaskUnassigned(_) => {
                 if let Some(t) = self.task_for(e) {
                     t.owner = None;
+                    t.assigned_at = None;
                 }
             }
             Known::TaskState(d) => {
@@ -1380,6 +1392,7 @@ impl State {
                     // Reopening a finished task does not hand it back to whoever finished it.
                     if t.state.is_terminal() && !d.state.is_terminal() {
                         t.owner = None;
+                        t.assigned_at = None;
                     }
                     t.state = d.state;
                     t.since = ts;
@@ -2025,6 +2038,8 @@ impl State {
             since: ts,
             owner: None,
             lead: None,
+            assigned_at: None,
+            expect: None,
             blocked_by: BTreeSet::new(),
             handoffs: Vec::new(),
         })
@@ -3576,6 +3591,8 @@ mod tests {
         s.msgs.insert("01A".into(), msg("DONE", 30, "done"));
         s.msgs.insert("01C".into(), msg("MERGED", 5, "fresh"));
         s.msgs.insert("01D".into(), msg("ASK", 7, "a question"));
+        s.msgs
+            .insert("01E".into(), msg("SLOW", 30, "open too long"));
         let (ids, d) = s.report_digest("h", now).unwrap();
         assert_eq!(ids, vec!["01A", "01B"], "oldest first, reports only");
         assert_eq!((d.to.as_str(), d.kind.as_str()), (COORDINATOR, DEADLETTER));
@@ -3592,6 +3609,10 @@ mod tests {
         assert!(
             !dl.contains(&"01A".to_string()),
             "an expired report goes in the digest only"
+        );
+        assert!(
+            dl.contains(&"01E".to_string()),
+            "SLOW is not a status report: it dead-letters, never digests"
         );
         let e = ev(ActorKind::Host, Known::MsgSent(d)).into_event();
         s.apply(&e);
@@ -3877,6 +3898,7 @@ mod tests {
                 url: None,
             })),
             agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/a".into(),
                 lead: None,
             })),
@@ -3919,6 +3941,7 @@ mod tests {
         let mut s = State::default();
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/a".into(),
                 lead: None,
             }))
@@ -3948,6 +3971,7 @@ mod tests {
         };
         let events: Vec<Event> = [
             agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: owner.into(),
                 lead: None,
             }))
@@ -3982,6 +4006,7 @@ mod tests {
         let owner = "agent:h/s/a";
         let retire = |ok: bool| {
             let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: owner.into(),
                 lead: None,
             }))
@@ -4031,6 +4056,7 @@ mod tests {
         let events: Vec<Event> = [
             role(owner, Level::ImplementationLead),
             agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: owner.into(),
                 lead: None,
             }))
@@ -4069,6 +4095,7 @@ mod tests {
                 s.apply(&role(owner, level));
                 s.apply(
                     &agent_ev(Known::TaskAssigned(TaskAssigned {
+                        expect: None,
                         agent: owner.into(),
                         lead: None,
                     }))
@@ -4137,6 +4164,7 @@ mod tests {
         let mut s = State::default();
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/gone".into(),
                 lead: None,
             }))
@@ -4150,6 +4178,7 @@ mod tests {
         );
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/gone".into(),
                 lead: None,
             }))
@@ -4159,6 +4188,7 @@ mod tests {
         s.apply(&role("agent:h/s/lead", Level::DomainLead));
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/lead".into(),
                 lead: None,
             }))
@@ -4411,6 +4441,7 @@ mod tests {
     #[test]
     fn newer_version_of_a_known_type_is_skipped() {
         let mut e = agent_ev(Known::TaskAssigned(TaskAssigned {
+            expect: None,
             agent: "agent:h/s/a".into(),
             lead: None,
         }))
@@ -4426,6 +4457,7 @@ mod tests {
         let mut s = State::default();
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/a".into(),
                 lead: None,
             }))
@@ -4439,6 +4471,7 @@ mod tests {
         );
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/b".into(),
                 lead: None,
             }))
@@ -4495,6 +4528,7 @@ mod tests {
         let mut s = State::default();
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
                 agent: "agent:h/s/a".into(),
                 lead: None,
             }))
