@@ -659,7 +659,8 @@ struct Ground<'a> {
     owners: &'a HashMap<String, Vec<String>>,
     /// Worktrees a spawn still claims — the handoff gap: an unanswered spawn's request
     /// worktree, a marked tree whose agent has an unanswered spawn, and an answered spawn's
-    /// tree while its agent is not up yet. A failed spawn claims nothing.
+    /// tree while its agent is not up yet, and a tree named for a live agent here
+    /// (`scan::named_worktrees`). A failed spawn claims nothing.
     claimed: &'a HashSet<String>,
     /// Agents that are up.
     up: &'a HashSet<String>,
@@ -1945,6 +1946,16 @@ impl Host {
         let herdr_root = herdr
             .as_ref()
             .map(|root| crate::scan::real(&root.to_string_lossy()));
+        // A scratch tree a live agent here made itself (`<name>-check`) is its own (#317).
+        if let Some(root) = &herdr_root {
+            let names: Vec<&str> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| a.host == self.cfg.host)
+                .map(|(id, _)| short(id))
+                .collect();
+            claimed.extend(scan::named_worktrees(&all, root, &names));
+        }
         let (retired, gone, live, unheld) = {
             let ground = Ground {
                 all: &all,
@@ -4460,6 +4471,64 @@ mod tests {
         assert!(
             unheld_worktrees(&ground, None).is_empty(),
             "without herdr's root there is no unheld ground"
+        );
+    }
+
+    #[test]
+    fn a_scratch_worktree_named_for_a_live_agent_is_held_until_it_is_gone() {
+        // #317: `<agent>-check`, made by the agent itself, not by spawn.
+        let now = Utc::now();
+        let stray = scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 10,
+            name: "cargo".into(),
+            cwd: Some("/herdr/repo/dv-3976-check/gen".into()),
+            deleted: false,
+            args: None,
+            started: Some(now - chrono::Duration::hours(1)),
+            pgid: Some(41),
+            zombie: false,
+        };
+        let procs = scan::Procs(HashMap::from([(41, stray.clone())]));
+        let before = scan::Procs(HashMap::from([(41, stray)]));
+        let all = vec![("/herdr/repo/dv-3976-check".to_string(), true)];
+        let proved = |names: &[&str]| {
+            let claimed: HashSet<String> = scan::named_worktrees(&all, "/herdr", names)
+                .into_iter()
+                .collect();
+            let (owners, up, assigned, recorded) =
+                (HashMap::new(), HashSet::new(), Vec::new(), Vec::new());
+            let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+            let unanswered = HashSet::new();
+            let marked = |_: &str, _: Option<&str>| false;
+            let ground = Ground {
+                all: &all,
+                assigned: &assigned,
+                owners: &owners,
+                claimed: &claimed,
+                up: &up,
+                recorded: &recorded,
+                on_disk: &on_disk,
+                unanswered: &unanswered,
+                marked: &marked,
+            };
+            let unheld = unheld_worktrees(&ground, Some("/herdr"));
+            scan::unheld_strays(
+                &procs,
+                &before,
+                &unheld,
+                &HashSet::new(),
+                now,
+                scan::ORPHAN_MIN,
+            )
+        };
+        assert!(proved(&["dv-3976", "s-1"]).is_empty(), "held by dv-3976");
+        assert!(!proved(&["dv-39761"]).is_empty(), "dv-39761 is no claimant");
+        assert_eq!(
+            proved(&[]),
+            HashMap::from([(41, scan::UNHELD_WHY)]),
+            "its agent gone: an orphan"
         );
     }
 
