@@ -1,16 +1,37 @@
-//! The README's animated diagrams: each GIF exists, is small, and sits under its heading.
+//! The README is a short front page: its animated diagrams sit under their headings, and the
+//! manual it links to keeps every section that moved out of it.
 
 use std::path::Path;
 
 /// (heading, gif file) — the README section each diagram illustrates.
 const DIAGRAMS: &[(&str, &str)] = &[
-    ("## How it works", "hub-and-hosts.gif"),
-    ("## How it works", "doorbell.gif"),
+    ("# agent-fleet", "hub-and-hosts.gif"),
     ("## How it works", "claim.gif"),
-    ("## How a task is routed", "routing.gif"),
-    ("## The life of a task", "task-life.gif"),
-    ("## When an agent stops", "agent-states.gif"),
-    ("### Clean up worktrees", "cleanup.gif"),
+    ("## How it works", "routing.gif"),
+    ("## How it works", "task-life.gif"),
+    ("## How it works", "doorbell.gif"),
+    ("## How it works", "agent-states.gif"),
+    ("## How it works", "cleanup.gif"),
+];
+
+/// The manual's sections that left the README for docs/GUIDE.md: each keeps its heading, and so
+/// its anchor, there.
+const MOVED: &[&str] = &[
+    "## Prerequisites",
+    "## Connect a repository",
+    "### Clean up worktrees",
+    "## Per-worktree dev environments",
+    "## Run the hub and host as services",
+    "## Wire the agents",
+    "## Watch and steer the fleet: `agent-fleet tui`",
+    "## Configuration",
+    "## How a task is routed",
+    "## The life of a task",
+    "## When an agent stops",
+    "## Roles",
+    "## Glossary",
+    "## Commands",
+    "## Security",
 ];
 
 /// The README text under `heading`, up to the next heading of any level (code blocks skipped).
@@ -78,4 +99,45 @@ fn the_diagrams_can_be_rendered_again() {
     }
     assert!(src.contains("function seek("));
     assert!(script.contains("diagrams.html"));
+}
+
+#[test]
+fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let guide = std::fs::read_to_string(root.join("docs/GUIDE.md")).unwrap();
+    let lines = readme.lines().count();
+    assert!(lines <= 150, "README is {lines} lines, over 150");
+    for heading in MOVED {
+        assert!(
+            guide.lines().any(|l| l == *heading),
+            "docs/GUIDE.md has no {heading:?}"
+        );
+    }
+    // Every link into the guide names a heading the guide has.
+    for doc in ["README.md", "CONTRIBUTING.md"] {
+        let text = std::fs::read_to_string(root.join(doc)).unwrap();
+        for (i, _) in text.match_indices("docs/GUIDE.md#") {
+            let anchor: String = text[i + 14..].chars().take_while(|c| *c != ')').collect();
+            assert!(
+                guide
+                    .lines()
+                    .filter(|l| l.starts_with('#'))
+                    .any(|l| slug(l) == anchor),
+                "{doc} links to docs/GUIDE.md#{anchor}, which has no heading"
+            );
+        }
+    }
+}
+
+/// GitHub's anchor for a heading line: lowercase, punctuation dropped, spaces to dashes.
+fn slug(heading: &str) -> String {
+    heading
+        .trim_start_matches('#')
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
 }
