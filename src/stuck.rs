@@ -566,6 +566,77 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
     })
 }
 
+/// What a Devin screen says about the program, when herdr's own status cannot be trusted:
+/// after a rate-limit notice herdr may keep a Devin pane `working` (or call it `done`) while
+/// it sits at its input box. `Blocked` with the reset is the rate-limit notice as the last
+/// thing above an idle box, until the reset; past the reset, or an empty box with no spinner,
+/// is `Idle`; a spinner or the busy box is `Working`. `None`: no box found, or text typed in it.
+pub(crate) fn devin_screen(
+    screen: &str,
+    now: DateTime<Utc>,
+) -> Option<(AgentState, Option<DateTime<Utc>>)> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let rule = |l: &str| l.starts_with(&"─".repeat(10));
+    let top = (0..lines.len().saturating_sub(1))
+        .rev()
+        .find(|&i| rule(lines[i]) && lines[i + 1].trim_start().starts_with('❭'))?;
+    let input = lines[top + 1].trim_start().trim_start_matches('❭').trim();
+    let spinner = lines[top.saturating_sub(4)..]
+        .iter()
+        .any(|l| l.contains("(esc"));
+    if spinner || input.starts_with("Guide Devin while it works") {
+        return Some((AgentState::Working, None));
+    }
+    if !(input.is_empty() || input.starts_with("Ask Devin to build features")) {
+        return None;
+    }
+    // The last block above the box: the program's notice opens it with an alert icon.
+    let block: Vec<&str> = lines[..top]
+        .iter()
+        .rev()
+        .skip_while(|l| l.trim().is_empty())
+        .take_while(|l| !l.trim().is_empty())
+        .copied()
+        .collect();
+    let limited = block.last().is_some_and(|l| alert_icon(l))
+        && block
+            .iter()
+            .any(|l| l.to_lowercase().contains("rate limit"));
+    if !limited {
+        return Some((AgentState::Idle, None));
+    }
+    let until = block
+        .iter()
+        .find_map(|l| reset_at(l, now))
+        .or_else(|| block.iter().find_map(|l| retry_in(l)).map(|w| now + w))
+        .unwrap_or(now + RL_DEFAULT);
+    let state = if now < until {
+        AgentState::Blocked
+    } else {
+        AgentState::Idle
+    };
+    Some((state, Some(until)))
+}
+
+/// Devin's `(at 15:01 UTC)`: the reset as a clock time, the instant within 12 h of `now`.
+fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let rest = &line[line.find("(at ")? + 4..];
+    let (hm, tail) = rest.split_once(' ')?;
+    if !tail.starts_with("UTC") {
+        return None;
+    }
+    let (h, m) = hm.split_once(':')?;
+    let t = chrono::NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)?;
+    let at = now.date_naive().and_time(t).and_utc();
+    Some(if at < now - Duration::hours(12) {
+        at + Duration::days(1)
+    } else if at > now + Duration::hours(12) {
+        at - Duration::days(1)
+    } else {
+        at
+    })
+}
+
 /// The cause for a stopped agent: an intentional hold first, then herdr's `blocked` (a
 /// permission or trust prompt) and a legitimate resource wait, then the program's own
 /// signal, and `waiting` once the agent has worked, `unknown` before that.
@@ -577,7 +648,12 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
             until: None,
         };
     }
-    if a.state == AgentState::Blocked {
+    // A rate limit blocks too: Devin's notice makes its host record `blocked` (#310).
+    if a.state == AgentState::Blocked
+        && detected
+            .as_ref()
+            .is_none_or(|c| c.kind != StuckCause::RateLimit)
+    {
         return Cause::simple(StuckCause::Permission, "a permission or trust prompt waits");
     }
     if let Some((detail, _, _)) = crate::doctor::resource_wait(s, a) {
@@ -690,6 +766,22 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             )
         }
         StuckCause::RateLimit => {
+            // The lead hears once per episode when it lifts; the agent is not lost.
+            if !ep.fired
+                && let Some(u) = cause.until.filter(|u| now < *u)
+            {
+                ep.fired = true;
+                return tell(
+                    s,
+                    id,
+                    cause.kind,
+                    format!(
+                        "{} is rate limited until {}; its tells wait and it is told to continue then",
+                        crate::host::short(id),
+                        crate::ui::at(now, u)
+                    ),
+                );
+            }
             if !ep.continued && cause.until.is_none_or(|u| now >= u) {
                 ep.continued = true;
                 return Some(Act::Continue);
@@ -1122,7 +1214,10 @@ pub async fn check(
         && a.kind.as_deref() == Some("agy")
         && s.signals
             .get(id)
-            .is_some_and(|sig| sig.signal == "quota" && a.worked.is_none_or(|w| sig.since >= w));
+            .is_some_and(|sig| sig.signal == "quota" && a.worked.is_none_or(|w| sig.since >= w))
+        // Devin's rate limit is read off its own notice and lasts minutes: the grace would
+        // outlast it.
+        || (cause.kind == StuckCause::RateLimit && a.kind.as_deref() == Some("devin"));
     if closed
         || busy
         || (!immediate && now - a.since < Duration::minutes(host.cfg.stall_min as i64))
@@ -1245,6 +1340,106 @@ async fn run(
 mod tests {
     use super::*;
     use crate::state::Quota;
+
+    /// A Devin screen: `above` the input box, `input` in it.
+    fn devin(above: &str, input: &str) -> String {
+        let r = "─".repeat(60);
+        format!(
+            "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 164k / 262k tokens (62%)\n"
+        )
+    }
+
+    const LIMIT: &str = " ✓ Read lines 1-300 in ./scripts/x.ts\n\n ▲ Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 10 minutes (at 15:01 UTC). Send a message to retry\n";
+
+    fn utc(h: u32, m: u32) -> DateTime<Utc> {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 3)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+            .and_utc()
+    }
+
+    #[test]
+    fn a_devin_rate_limit_screen_is_blocked_until_its_reset_then_idle() {
+        let s = devin(LIMIT, "Ask Devin to build features");
+        let reset = Some(utc(15, 1));
+        assert_eq!(
+            devin_screen(&s, utc(14, 51)),
+            Some((AgentState::Blocked, reset))
+        );
+        // Past the reset the same screen is a pane at its prompt.
+        assert_eq!(
+            devin_screen(&s, utc(15, 2)),
+            Some((AgentState::Idle, reset))
+        );
+        // An empty box reads the same.
+        assert_eq!(
+            devin_screen(&devin(LIMIT, ""), utc(14, 51)),
+            Some((AgentState::Blocked, reset))
+        );
+        // Without the clock time the countdown counts from now.
+        let rel = devin(
+            " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes. Send a message to retry",
+            "",
+        );
+        assert_eq!(
+            devin_screen(&rel, utc(14, 0)),
+            Some((AgentState::Blocked, Some(utc(14, 10))))
+        );
+    }
+
+    #[test]
+    fn a_devin_at_its_prompt_is_idle_and_one_with_a_spinner_is_working() {
+        let idle = devin(
+            " ✓ Edited ./a.rs +1\n\nDone: the PR is open.\n",
+            "Ask Devin to build features",
+        );
+        assert_eq!(
+            devin_screen(&idle, utc(14, 0)),
+            Some((AgentState::Idle, None))
+        );
+        let busy = devin(
+            " ✓ Edited ./a.rs +1\n\n⠈⠃ Thinking · 2m 45s (esc twice to interrupt)",
+            "Guide Devin while it works",
+        );
+        assert_eq!(
+            devin_screen(&busy, utc(14, 0)),
+            Some((AgentState::Working, None))
+        );
+        // A notice above a busy box is history: the turn resumed.
+        let resumed = devin(
+            &format!("{LIMIT}\n⠈⠃ Thinking · 5s (esc twice to interrupt)"),
+            "Guide Devin while it works",
+        );
+        assert_eq!(
+            devin_screen(&resumed, utc(14, 51)),
+            Some((AgentState::Working, None))
+        );
+        // A notice further up, the agent's later work below it: not limited.
+        let later = devin(
+            &format!("{LIMIT}\n ✓ Ran agent-fleet read\n"),
+            "Ask Devin to build features",
+        );
+        assert_eq!(
+            devin_screen(&later, utc(14, 51)),
+            Some((AgentState::Idle, None))
+        );
+        // Text typed in the box, or no box: nothing to say.
+        assert_eq!(
+            devin_screen(&devin("x", "half a sentence"), utc(14, 0)),
+            None
+        );
+        assert_eq!(devin_screen("plain output\n", utc(14, 0)), None);
+        // Prose quoting the phrase is not a notice.
+        let prose = devin(
+            "The rate limit resets in 3 minutes, I said.",
+            "Ask Devin to build features",
+        );
+        assert_eq!(
+            devin_screen(&prose, utc(14, 0)),
+            Some((AgentState::Idle, None))
+        );
+    }
 
     #[test]
     fn a_claude_footer_with_a_running_shell_is_background_work() {
@@ -1731,10 +1926,17 @@ mod tests {
         ));
         let past = now + Duration::minutes(11);
         assert!(step(&ctx("", past, None), &near, ep3).is_none());
-        // rate limit: nothing before until, continue once after
+        // rate limit: one tell naming the reset before until, continue once after
         let mut ep4 = Episode::default();
         let ep4 = ep4.for_cause(a.since, StuckCause::RateLimit);
         let rl = cause(StuckCause::RateLimit, Some(now + Duration::minutes(5)));
+        match step(&ctx("", now, None), &rl, ep4) {
+            Some(Act::Tell { kind, text, .. }) => {
+                assert_eq!(kind, "RATE_LIMIT");
+                assert!(text.contains("rate limited until"), "{text}");
+            }
+            _ => panic!("no tell before the reset"),
+        }
         assert!(step(&ctx("", now, None), &rl, ep4).is_none());
         let later = now + Duration::minutes(6);
         assert!(matches!(

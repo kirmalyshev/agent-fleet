@@ -2782,6 +2782,63 @@ fn has_id(screen: &str, id: &str) -> bool {
 }
 
 impl Host {
+    /// herdr's status for a Devin pane does not follow its screen after a rate-limit notice: it
+    /// stays `working` (or turns `done`) while the pane waits at its input box (#310). Each pass
+    /// reads every Devin pane here and records what the screen shows: `blocked` while the notice
+    /// stands before its reset (with an `agent.signal` `rate_limit` naming the reset, once per
+    /// episode), `idle` at the box, `working` with a spinner. A pane with a dialog open is left
+    /// to herdr.
+    pub(crate) async fn devin_screens(&self, s: &State) {
+        let now = chrono::Utc::now();
+        let panes: Vec<(String, String, u64, AgentState)> = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, l)| {
+                s.agents.get(&l.agent).and_then(|a| a.kind.as_deref()) == Some("devin")
+            })
+            .map(|(p, l)| (p.clone(), l.agent.clone(), l.epoch, l.state))
+            .collect();
+        for (pane, agent, epoch, was) in panes {
+            let Some(screen) = crate::stuck::screen_of(self, &pane).await else {
+                continue;
+            };
+            if crate::stuck::dialog_open(&screen) {
+                continue;
+            }
+            let Some((state, until)) = crate::stuck::devin_screen(&screen, now) else {
+                continue;
+            };
+            if state == AgentState::Blocked
+                && let Some(until) = until
+            {
+                let worked = s.agents.get(&agent).and_then(|a| a.worked);
+                let known = s.signals.get(&agent).is_some_and(|g| {
+                    g.signal == "rate_limit" && worked.is_none_or(|w| g.since >= w)
+                });
+                if !known {
+                    let mins = ((until - now).num_seconds() + 59) / 60;
+                    let detail = format!(
+                        "rate limit resets in {mins} minutes (at {} UTC)",
+                        until.format("%H:%M")
+                    );
+                    self.publish(self.presence(Known::AgentSignal(AgentSignal {
+                        agent: agent.clone(),
+                        program: "devin".into(),
+                        signal: "rate_limit".into(),
+                        detail: Some(detail),
+                    })))
+                    .await;
+                }
+            }
+            if state != was {
+                eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
+                self.observe(&pane, epoch, state).await;
+            }
+        }
+    }
+
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -3734,6 +3791,61 @@ mod tests {
             fake.prompts.lock().unwrap().len(),
             1,
             "typed again after idle"
+        );
+    }
+
+    /// A Devin screen with `above` over its input box holding `input`.
+    fn devin_screen(above: &str, input: &str) -> String {
+        let r = "─".repeat(60);
+        format!(
+            "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 1k / 262k tokens (1%)\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_devin_herdr_calls_working_is_blocked_at_a_rate_limit_then_rung_at_its_prompt() {
+        // #310: herdr keeps a Devin pane `working` after a rate-limit notice. The screen decides.
+        let dir = tempfile::tempdir().unwrap();
+        let reset = (chrono::Utc::now() + chrono::Duration::minutes(10)).format("%H:%M");
+        let limited = devin_screen(
+            &format!(
+                " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes (at {reset} UTC). Send a message to retry\n"
+            ),
+            "Ask Devin to build features",
+        );
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&limited, false)).await;
+        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
+        host.devin_screens(&host.view().unwrap().state).await;
+        assert_eq!(state(&host), AgentState::Blocked);
+        let v = host.view().unwrap();
+        let sig = &v.state.signals["agent:h/s/a"];
+        assert_eq!(sig.signal, "rate_limit");
+        assert!(
+            sig.detail
+                .as_deref()
+                .unwrap()
+                .contains(&format!("at {reset} UTC")),
+            "{sig:?}"
+        );
+        // Once per episode: the next pass adds no second signal.
+        host.devin_screens(&host.view().unwrap().state).await;
+        let n = |h: &Arc<Host>| types(h).iter().filter(|t| *t == "agent.signal").count();
+        assert_eq!(n(&host), 1);
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "not typed while limited"
+        );
+        // The limit lifted: the pane waits at its prompt, herdr still says working.
+        *fake.screen.lock().unwrap() = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
+        host.devin_screens(&host.view().unwrap().state).await;
+        assert_eq!(state(&host), AgentState::Idle);
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "rung at its prompt"
         );
     }
 
