@@ -525,7 +525,8 @@ how many worktrees may hold any of a set of resources at once.
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
-| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself) |
+| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself). A proof a still-live `proc.kept` answers is no finding and no killable pid |
+| `kept` | a `proc.kept` still holding (`until` not passed), with the pid, its `why`, the owner — and the writer when it was the owner's lead — and `until` when set; it carries no kill hint |
 | `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan it carries the kill command, and once the host stopped one it stays visible for an hour |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
 | `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |

@@ -1094,11 +1094,11 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             seen.waiting.insert(q.pid, (name.clone(), q.since));
         }
     }
-    let now = Utc::now();
+    let kept_at = Utc::now();
     for o in s.orphans.values().filter(|o| o.host == me) {
         // A kept pid is no orphan: same process start, `until` not passed.
         let started = procs.0.get(&o.pid).and_then(|p| p.started);
-        if s.keep_of(&me, o.pid, started, now).is_some() {
+        if s.keep_of(&me, o.pid, started, kept_at).is_some() {
             continue;
         }
         let cwd = o.cwd.clone().or_else(|| crate::scan::cwd_of(o.pid));
@@ -1117,6 +1117,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         }
         None => seen.output_at = None,
     }
+    let now = Utc::now();
     let v = w.step(procs, now, &seen);
     // A tick that only primed classified nothing: it clears and tells nothing either.
     let Some(procs) = w.last() else {

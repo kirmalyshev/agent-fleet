@@ -1982,6 +1982,9 @@ async fn main() -> Result<()> {
             if why.trim().is_empty() {
                 bail!("--why says what the process is for");
             }
+            if until.is_some_and(|u| u <= now) {
+                bail!("--until is already past");
+            }
             let host = ctx.host_name();
             let procs = scan::Procs::read();
             let Some(p) = procs.0.get(pid) else {
@@ -1990,7 +1993,12 @@ async fn main() -> Result<()> {
             let Some(started) = p.started else {
                 bail!("pid {pid}: no start time; a keep cannot pin it against pid reuse");
             };
-            let Some(cwd) = p.cwd.clone().or_else(|| scan::cwd_of(*pid)) else {
+            let Some(cwd) = p
+                .cwd
+                .clone()
+                .or_else(|| scan::cwd_of(*pid))
+                .map(|c| scan::real(&c))
+            else {
                 bail!("pid {pid}: where it runs is unreadable — whose process is this?");
             };
             let state = ctx.state().await?;
@@ -1998,13 +2006,28 @@ async fn main() -> Result<()> {
                 .worktrees
                 .values()
                 .filter(|w| w.state.host == host)
-                .map(|w| w.state.path.clone())
+                .map(|w| scan::real(&w.state.path))
                 .collect();
-            let Some(owner) = kill::tree_owner(&state.assigned_worktrees(&host), &trees, &cwd)
-            else {
+            let assigned: Vec<(String, Option<String>)> = state
+                .assigned_worktrees(&host)
+                .into_iter()
+                .map(|(a, t)| (a, t.map(|t| scan::real(&t))))
+                .collect();
+            let Some(owner) = kill::tree_owner(&assigned, &trees, &cwd) else {
                 bail!("pid {pid} runs in {cwd}: no agent's assigned worktree holds it");
             };
             let me = ctx.me().await?;
+            if me
+                .id
+                .strip_prefix("agent:")
+                .and_then(|r| r.split('/').next())
+                != Some(host.as_str())
+            {
+                bail!(
+                    "a keep speaks only for this host: {} is not an agent of {host}",
+                    me.id
+                );
+            }
             if me.id != owner && !state.chain(&owner).contains(&me.id.as_str()) {
                 bail!("pid {pid} belongs to {owner}; only it or its lead may keep it");
             }
