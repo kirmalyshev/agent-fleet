@@ -339,7 +339,11 @@ mod tests {
             [] => None,
             got => panic!("{got:?}"),
         };
-        assert_eq!(ring_to(&s), None, "a gone lead and no root: nobody to tell");
+        assert_eq!(
+            ring_to(&s).as_deref(),
+            Some("agent:h/s/lead"),
+            "a gone lead and nobody above: still the recorded lead"
+        );
         s.agents.insert(root.into(), lead);
         s.roles.insert(
             root.into(),

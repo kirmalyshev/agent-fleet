@@ -431,7 +431,8 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
                     .any(|r| r.request.agent == l && r.result.as_ref().is_some_and(|x| x.ok)))
     };
     let mut seen: Vec<&str> = vec![id];
-    let mut next = s.roles.get(id).and_then(|r| r.lead.as_deref());
+    let first = s.roles.get(id).and_then(|r| r.lead.as_deref());
+    let mut next = first;
     while let Some(l) = next {
         if !dead(l) {
             return (l != id).then_some(l);
@@ -442,7 +443,9 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
         seen.push(l);
         next = s.roles.get(l).and_then(|r| r.lead.as_deref());
     }
-    s.coordinator().filter(|r| *r != id)
+    // Nobody up above: the recorded lead still gets it, so its tell dead-letters to the
+    // coordinator later instead of never being written.
+    s.coordinator().or(first).filter(|r| *r != id)
 }
 
 /// "; <who> told" when a stuck agent has somebody, "; nobody to tell" when it does not.

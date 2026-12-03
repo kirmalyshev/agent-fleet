@@ -1225,8 +1225,11 @@ impl State {
             // names the old id as its lead, move with it (#268).
             Known::AgentRenamed(d) => {
                 if let Some(from) = d.from.as_deref().filter(|f| *f != d.agent) {
-                    if let Some(r) = self.roles.remove(from) {
-                        self.roles.entry(d.agent.clone()).or_insert(r);
+                    // The newer of the two roles wins.
+                    if let Some(r) = self.roles.remove(from)
+                        && self.roles.get(&d.agent).is_none_or(|n| n.since <= r.since)
+                    {
+                        self.roles.insert(d.agent.clone(), r);
                     }
                     for r in self.roles.values_mut() {
                         if r.lead.as_deref() == Some(from) {
@@ -5093,5 +5096,23 @@ mod tests {
             Some("agent:h/s/coordinator"),
             "#268"
         );
+        // A newer role already on the new id is not overwritten by the moved one.
+        let mut newer = role("agent:h/s/x", Level::DomainLead, None);
+        newer.ts += chrono::Duration::hours(1);
+        s.apply(&role("agent:h/s/p9", Level::Implementer, None));
+        s.apply(&newer);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRenamed(AgentRenamed {
+                    agent: "agent:h/s/x".into(),
+                    pane: "p9".into(),
+                    from: Some("agent:h/s/p9".into()),
+                    rule: "t".into(),
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(s.roles["agent:h/s/x"].level, Level::DomainLead);
     }
 }
