@@ -1113,15 +1113,22 @@ fn linux_open_in(dir: &Path) -> Result<Vec<u32>, String> {
     let uid = unsafe { libc::getuid() }.to_string();
     // An unreadable fd table of the user's own process (a non-dumpable browser helper) could
     // hold the dir: refuse. Another user's, or one that exited meanwhile, cannot.
-    let blocks = |pid: u32, e: &std::io::Error| match e.kind() {
-        ErrorKind::NotFound => false,
-        ErrorKind::PermissionDenied => std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .map_or(true, |st| {
+    let uids = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|st| {
                 st.lines()
                     .find_map(|l| l.strip_prefix("Uid:"))
-                    .and_then(|u| u.split_whitespace().next())
-                    .is_none_or(|real| real == uid)
-            }),
+                    .map(|u| u.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+            })
+    };
+    // Unreadable is a holder we cannot rule out when the process is ours: real and effective
+    // uid both this user's (a non-dumpable browser helper). A setuid one runs as its owner.
+    let blocks = |pid: u32, e: &std::io::Error| match e.kind() {
+        ErrorKind::NotFound => false,
+        ErrorKind::PermissionDenied => {
+            uids(pid).is_none_or(|u| u.first() == Some(&uid) && u.get(1) == Some(&uid))
+        }
         _ => true,
     };
     let mut out = Vec::new();
@@ -1137,7 +1144,9 @@ fn linux_open_in(dir: &Path) -> Result<Vec<u32>, String> {
         }
         let mut hit = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
             Ok(p) => inside(&p.to_string_lossy(), &dir),
-            Err(e) if blocks(pid, &e) => return Err(format!("pid {pid} cwd: {e}")),
+            Err(e) if blocks(pid, &e) => {
+                return Err(format!("pid {pid} (uids {:?}) cwd: {e}", uids(pid)));
+            }
             Err(_) => false,
         };
         match std::fs::read_dir(format!("/proc/{pid}/fd")) {
@@ -1149,7 +1158,9 @@ fn linux_open_in(dir: &Path) -> Result<Vec<u32>, String> {
                             .is_ok_and(|p| inside(&p.to_string_lossy(), &dir))
                     });
             }
-            Err(e) if blocks(pid, &e) => return Err(format!("pid {pid} fds: {e}")),
+            Err(e) if blocks(pid, &e) => {
+                return Err(format!("pid {pid} (uids {:?}) fds: {e}", uids(pid)));
+            }
             Err(_) => {}
         }
         if hit {
