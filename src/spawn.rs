@@ -1787,7 +1787,7 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
 /// The brief, as the scripts learned to send it: wait for the input box (`idle`), prompt with a
 /// wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting in the box —
 /// and only an agent still not started gets one re-send. A brief never lands twice.
-async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
+async fn brief_send(host: &Host, r: &SpawnRequested, pane: &str) -> Result<()> {
     let sock = &host.cfg.herdr_socket;
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
@@ -1822,10 +1822,49 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
     if wait(&STARTED, 15_000).await.is_ok() {
         return Ok(());
     }
-    prompt(30_000)
-        .await
-        .map(|_| ())
-        .context("the agent never took the brief")
+    match prompt(30_000).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(
+            anyhow!("{e:#}; the screen:\n{}", screen_tail(sock, pane).await)
+                .context("the agent never took the brief"),
+        ),
+    }
+}
+
+/// The last non-blank lines of the pane's visible screen: a stall names its own cause (a
+/// dialog, a login, a crash) in `spawn.result`.
+async fn screen_tail(sock: &Path, pane: &str) -> String {
+    const LINES: usize = 15;
+    match herdr_call(
+        sock,
+        "pane.read",
+        json!({ "pane_id": pane, "source": "visible", "strip_ansi": true }),
+    )
+    .await
+    {
+        Ok(v) => {
+            let lines: Vec<&str> = v["read"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.is_empty())
+                .collect();
+            lines[lines.len().saturating_sub(LINES)..].join("\n")
+        }
+        Err(e) => format!("(unreadable: {e:#})"),
+    }
+}
+
+/// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
+/// worktree never is: the brief would land on the dialog. Trust the worktree for this run only;
+/// an inline table keys the path whole, where a dotted `-c` key splits it at its dots.
+fn codex_trust_args(worktree: &str) -> [String; 2] {
+    let key = toml::Value::String(worktree.into());
+    [
+        "-c".into(),
+        format!("projects={{{key}={{trust_level=\"trusted\"}}}}"),
+    ]
 }
 
 /// Wire fields that reach git or a shell must not look like flags; `branch` must be a ref.
@@ -2054,6 +2093,9 @@ async fn run_spawn(
     )
     .await
     .context("ctrl-c before agent.start")?;
+    if prof.kind == "codex" {
+        prof.args.extend(codex_trust_args(&wt));
+    }
     agent_start(
         host,
         &r.name,
@@ -2061,7 +2103,7 @@ async fn run_spawn(
         made.pane.as_deref().unwrap_or_default(),
     )
     .await?;
-    brief_send(host, r).await?;
+    brief_send(host, r, made.pane.as_deref().unwrap_or_default()).await?;
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
         worktree: wt,
@@ -4874,6 +4916,95 @@ profile = "devin"
             .clone();
         assert_eq!(keys["keys"], json!(["enter"]));
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_brief_that_never_lands_names_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let screen = "  Folder access\n\n  Trust this folder?\n\n> 1. Trust and continue\n\n\n";
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                (
+                    "pane.read",
+                    vec![json!({"result": {"type": "pane_read", "read": {"text": screen}}})],
+                ),
+            ],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        let r = result(&host).unwrap();
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.contains("agent_prompt_stalled"), "{e}");
+        assert!(
+            e.ends_with("  Folder access\n  Trust this folder?\n> 1. Trust and continue"),
+            "{e}"
+        );
+        let read = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "pane.read")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(read["pane_id"], "w:1");
+    }
+
+    #[tokio::test]
+    async fn a_codex_start_trusts_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        std::fs::write(
+            &toml_path,
+            format!(
+                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--x\"]\nprefix = \"cx-\"\n"
+            ),
+        )
+        .unwrap();
+        // A dot and a quote in the path: the key must survive TOML quoting whole.
+        let wt = co.join("w.t\"q");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "codex".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        assert!(result(&host).unwrap().ok);
+        let start = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "agent.start")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(start["kind"], "codex");
+        let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
+        assert_eq!(args[..2], ["--x", "-c"]);
+        let v: toml::Table = toml::from_str(&args[2]).unwrap();
+        assert_eq!(
+            v["projects"][wt.to_str().unwrap()]["trust_level"].as_str(),
+            Some("trusted"),
+            "{}",
+            args[2]
+        );
     }
 
     #[tokio::test]
