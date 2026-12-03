@@ -421,6 +421,18 @@ retries with backoff instead of misreading events; replica sync and delivery kee
   this loop set ends at its recorded reset even then. A countdown with no clock time counts from
   the first sighting (the signal's time), never from each read. A doorbell typed into such a pane
   that shows in its transcript is delivered even when no `working` is seen.
+- A Codex pane's screen overrides herdr's status the same way: herdr calls it `done` at its
+  usage-limit notice (#335). The notice (`■` … `usage limit` … `try again at 9:26 PM`, or `try
+  again at Dec 4th, 2026 1:15 AM` for another day, in local wall-clock time) as the last block
+  above an empty box (`Ask Codex to do anything`) is `blocked` until that time, with one
+  `agent.signal` `quota` per episode whose `detail` names the reset in UTC (a notice with no time
+  lifts 30 min after it was first seen, and is read again). That reset stays the episode's until
+  the agent works: the same clock time left on screen and read as the next day's is not a new
+  limit; `esc to interrupt` above the box is `working`; anything else at an empty box is `idle`. A
+  `blocked` agent with a quota (or rate-limit) cause is not read as a permission prompt, and a
+  Codex quota signal acts without the stall grace, as agy's does: `ps` shows QUOTA and the
+  profile's `on_quota` handoff runs as for any quota. Each program's reader is one entry of the
+  host's per-kind screen classifier.
 
 If any of the host agent's loops stops (a panic, a poisoned lock), the process exits, so a
 supervisor restarts it rather than leaving a host that looks healthy and no longer delivers.
