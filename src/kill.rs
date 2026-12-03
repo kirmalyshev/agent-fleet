@@ -301,6 +301,51 @@ pub fn tree_owner(
 /// Why a kill of a pid that no longer exists is refused: nothing was there to kill.
 pub const GONE: &str = "no such process";
 
+/// The agent a `keep` names as the process's owner. An owned pid keeps the worktree rule:
+/// only its owner or a lead may keep it, and `--for` has no meaning there. A pid no
+/// worktree owns is recorded for `--for` or, by default, the caller itself — but only the
+/// named agent itself, a domain-lead or the root-coordinator may write that keep. `me_level`
+/// is the caller's declared `agent.role` level, `is_lead_of` the owner's chain.
+pub fn keep_owner(
+    pid: u32,
+    owner: Option<String>,
+    for_agent: Option<&str>,
+    me: &str,
+    me_level: Option<crate::event::Level>,
+    is_lead_of: impl Fn(&str) -> bool,
+) -> std::result::Result<String, String> {
+    use crate::event::Level;
+    match owner {
+        Some(owner) => {
+            if let Some(named) = for_agent {
+                return Err(format!(
+                    "--for {named} names an owner only for a process no worktree owns; \
+                     pid {pid} belongs to {owner}"
+                ));
+            }
+            if me == owner || is_lead_of(&owner) {
+                Ok(owner)
+            } else {
+                Err(format!(
+                    "pid {pid} belongs to {owner}; only it or its lead may keep it"
+                ))
+            }
+        }
+        None => {
+            let named = for_agent.unwrap_or(me);
+            let standing = matches!(me_level, Some(Level::DomainLead | Level::RootCoordinator));
+            if named == me || standing {
+                Ok(named.to_string())
+            } else {
+                Err(format!(
+                    "pid {pid} is owned by no worktree; only {named} itself, a domain-lead \
+                     or the root-coordinator may keep it"
+                ))
+            }
+        }
+    }
+}
+
 /// Whether the orphan tree rooted at `proof` belongs in the caller's recorded worktree.
 /// `pid` is the process the caller named; the proof may be that pid or one of its ancestors.
 fn orphan_in_worktree(
@@ -1730,5 +1775,111 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+    }
+
+    #[test]
+    fn a_keep_of_an_owned_pid_names_its_worktree_owner() {
+        use crate::event::Level;
+        let no_lead = |_: &str| false;
+        let impl_ = Some(Level::Implementer);
+        let a = "agent:h/s/a".to_string();
+        // the owner keeps its own pid, its lead may too
+        assert_eq!(
+            keep_owner(7, Some(a.clone()), None, "agent:h/s/a", impl_, no_lead),
+            Ok(a.clone())
+        );
+        assert_eq!(
+            keep_owner(
+                7,
+                Some(a.clone()),
+                None,
+                "agent:h/s/dl",
+                impl_,
+                |o: &str| { o == "agent:h/s/a" }
+            ),
+            Ok(a.clone())
+        );
+        // another agent may not
+        assert!(keep_owner(7, Some(a.clone()), None, "agent:h/s/b", impl_, no_lead).is_err());
+        // --for has no meaning once a worktree owns the pid
+        assert!(
+            keep_owner(
+                7,
+                Some(a),
+                Some("agent:h/s/b"),
+                "agent:h/s/dl",
+                Some(Level::DomainLead),
+                no_lead
+            )
+            .unwrap_err()
+            .contains("--for")
+        );
+    }
+
+    #[test]
+    fn a_keep_of_an_unowned_pid_names_the_caller_or_the_for_agent() {
+        use crate::event::Level;
+        let no_lead = |_: &str| false;
+        let impl_ = Some(Level::Implementer);
+        let lead = Some(Level::DomainLead);
+        let root = Some(Level::RootCoordinator);
+        // the caller keeps it for itself by default, whatever its level
+        for level in [impl_, lead, root, None] {
+            assert_eq!(
+                keep_owner(7, None, None, "agent:h/s/impl", level, no_lead),
+                Ok("agent:h/s/impl".into()),
+                "{level:?}"
+            );
+        }
+        // the agent named in --for itself keeps it too
+        assert_eq!(
+            keep_owner(
+                7,
+                None,
+                Some("agent:h/s/impl"),
+                "agent:h/s/impl",
+                impl_,
+                no_lead
+            ),
+            Ok("agent:h/s/impl".into())
+        );
+        // a domain-lead or the root-coordinator may name another agent
+        for level in [lead, root] {
+            assert_eq!(
+                keep_owner(
+                    7,
+                    None,
+                    Some("agent:h/s/review"),
+                    "agent:h/s/dl",
+                    level,
+                    no_lead
+                ),
+                Ok("agent:h/s/review".into()),
+                "{level:?}"
+            );
+        }
+        // an implementer keeping someone else's unowned pid is refused
+        let why = keep_owner(
+            7,
+            None,
+            Some("agent:h/s/review"),
+            "agent:h/s/impl",
+            impl_,
+            no_lead,
+        )
+        .unwrap_err();
+        assert!(why.contains("domain-lead"), "{why}");
+        // an implementation-lead is no domain-lead
+        assert!(
+            keep_owner(
+                7,
+                None,
+                Some("agent:h/s/review"),
+                "agent:h/s/il",
+                Some(Level::ImplementationLead),
+                no_lead
+            )
+            .is_err()
+        );
     }
 }

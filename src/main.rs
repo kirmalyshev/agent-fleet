@@ -232,7 +232,9 @@ enum Cmd {
     /// Declare a process on this host intentional: it gets no ORPHAN verdict or kill
     /// suggestion while the keep holds — until `--until` passes, the pid is reused, or the
     /// owning agent retires. Only the agent whose assigned worktree it runs in, or its
-    /// lead, may keep it. `proc`, `ps` and `doctor` show it kept, with `--why`.
+    /// lead, may keep it. A process no worktree owns is kept for `--for` — default: the
+    /// caller — and only the named agent itself, a domain-lead or the root-coordinator may
+    /// write that keep. `proc`, `ps` and `doctor` show it kept, with `--why`.
     Keep {
         /// The process to keep.
         pid: u32,
@@ -242,6 +244,10 @@ enum Cmd {
         /// When the keep lapses: `HH:MM` today, local time, or an RFC 3339 timestamp.
         #[arg(long, value_parser = parse_until)]
         until: Option<DateTime<Utc>>,
+        /// The agent the keep belongs to when no worktree owns the process; default: the
+        /// caller. Only a domain-lead or the root-coordinator may name another agent.
+        #[arg(long = "for")]
+        for_agent: Option<String>,
     },
     /// Hooks for agent harnesses.
     Hook {
@@ -1978,7 +1984,12 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Cmd::Keep { pid, why, until } => {
+        Cmd::Keep {
+            pid,
+            why,
+            until,
+            for_agent,
+        } => {
             if why.trim().is_empty() {
                 bail!("--why says what the process is for");
             }
@@ -2013,9 +2024,6 @@ async fn main() -> Result<()> {
                 .into_iter()
                 .map(|(a, t)| (a, t.map(|t| scan::real(&t))))
                 .collect();
-            let Some(owner) = kill::tree_owner(&assigned, &trees, &cwd) else {
-                bail!("pid {pid} runs in {cwd}: no agent's assigned worktree holds it");
-            };
             let me = ctx.me().await?;
             if me
                 .id
@@ -2028,8 +2036,21 @@ async fn main() -> Result<()> {
                     me.id
                 );
             }
-            if me.id != owner && !state.chain(&owner).contains(&me.id.as_str()) {
-                bail!("pid {pid} belongs to {owner}; only it or its lead may keep it");
+            let owner = kill::keep_owner(
+                *pid,
+                kill::tree_owner(&assigned, &trees, &cwd),
+                for_agent.as_deref(),
+                &me.id,
+                state.roles.get(&me.id).map(|r| r.level),
+                |o| state.chain(o).contains(&me.id.as_str()),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if owner
+                .strip_prefix("agent:")
+                .and_then(|r| r.split('/').next())
+                != Some(host.as_str())
+            {
+                bail!("the keep's owner {owner} is not an agent of {host}");
             }
             ctx.write(Envelope::new(
                 me,

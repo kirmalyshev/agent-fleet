@@ -839,7 +839,9 @@ pub struct ProcessOrphaned {
 /// An agent's declaration that a process on `host` it runs on purpose is not an orphan:
 /// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid
 /// is reused (`started` no longer matches), or the owning `agent` retires. Written by the
-/// owning agent or its lead; a second keep for the same `<host>:<pid>` replaces the first.
+/// owning agent or its lead — or, for a process no worktree owns, by the agent named in
+/// `--for` itself, a domain-lead or the root-coordinator (`agent` is then `--for` or the
+/// caller). A second keep for the same `<host>:<pid>` replaces the first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessKept {

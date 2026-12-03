@@ -2462,6 +2462,49 @@ mod tests {
             .into_event(),
         );
         assert!(s.kept.contains_key("h:48"));
+        // a keep for a pid no worktree owns folds the same: a domain-lead declares a review
+        // server for a named agent; the watch skips it while it holds
+        s.apply(&keep(49, "agent:h/s/impl", "agent:h/s/dl", None));
+        assert_eq!(
+            (&s.kept["h:49"].agent, &s.kept["h:49"].by),
+            (&"agent:h/s/impl".to_string(), &"agent:h/s/dl".to_string())
+        );
+        assert!(
+            s.keep_of("h", 49, Some(t0 - chrono::Duration::minutes(5)), Utc::now())
+                .is_some(),
+            "the watch skips it"
+        );
+        // and it ends with the named owner's retire
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: "agent:h/s/impl".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::RetireResult(RetireResult {
+                    agent: "agent:h/s/impl".into(),
+                    ok: true,
+                    text: "done".into(),
+                }),
+            )
+            .re(re)
+            .into_event(),
+        );
+        assert!(
+            !s.kept.contains_key("h:49"),
+            "the named owner's retire ends it"
+        );
+        assert!(s.kept.contains_key("h:48"));
     }
 
     #[test]
