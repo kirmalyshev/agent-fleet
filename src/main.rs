@@ -1955,7 +1955,13 @@ async fn main() -> Result<()> {
                         .filter(|w| w.state.path == w.state.repo)
                         .map(|w| w.state.path.clone())
                         .collect();
-                    let mut h = kill::homes(&a.id, &s.assigned_worktrees(&host), &trees, &mains);
+                    let assigned: Vec<_> = s
+                        .assigned_worktree_details(&host)
+                        .into_iter()
+                        .map(|a| (a.agent, a.worktree, a.in_place))
+                        .collect();
+                    let mut h = kill::homes(&a.id, &assigned, &trees, &mains);
+                    h.level = s.roles.get(&a.id).map(|r| r.level);
                     // Held trees and process cwds are resolved paths: so are the others, or a
                     // symlinked path would never let another agent's tree win.
                     h.others = h.others.iter().map(|o| scan::real(o)).collect();

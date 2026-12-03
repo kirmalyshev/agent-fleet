@@ -869,10 +869,14 @@ recorded for another agent. The caller's worktree is the one from its most recen
 answered ok on this host, never one it requested for itself and never its pane's live cwd. An
 agent no one else spawned (started by hand in a pane) has instead the worktree holding the first
 `agent.usage` cwd its own host reported for it, fixed until `agent.down`. A repository's main
-checkout (a worktree whose path is its repo) is never the caller's worktree, from either source:
-its processes may be the human's. It still counts as recorded for the agent there. With no such
-record, a record that is a main checkout, or a spawn that failed or is unanswered, the orphan is
-refused. On any host it also kills a process outside every agent's tree whose working directory
+checkout (a worktree whose path is its repo) is never the caller's worktree from either source,
+except when the assigning spawn was `--in-place`: that spawn's recorded checkout is the agent's
+home. Otherwise its processes may be the human's. It still counts as recorded for the agent
+there. With no such record, a record that is a main checkout without `--in-place`, or a spawn
+that failed or is unanswered, the orphan is refused. A domain-lead or the root-coordinator may
+kill an orphan whose working directory is known and in no worktree recorded for another agent,
+the same standing `keep` uses for a process no worktree owns. On any host it also
+kills a process outside every agent's tree whose working directory
 is in a linked worktree there that the caller holds, whatever its ancestry (a job the agent started
 over ssh has `sshd` for an ancestor): a tree whose latest ok spawn record on that host, or else its
 spawn marker, names the caller; or, with neither, a tree under herdr's worktree directory named

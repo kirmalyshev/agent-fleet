@@ -336,6 +336,9 @@ pub struct Homes {
     pub held: Vec<String>,
     /// Login shells on this host (`login_shells`): a person's session, never held ground.
     pub sessions: Vec<u32>,
+    /// The caller's declared role: a domain-lead or the root-coordinator may kill a proven
+    /// orphan whose cwd is in no worktree recorded for another agent, as `keep` already allows.
+    pub level: Option<crate::event::Level>,
 }
 
 /// Every login shell here: argv[0] starts with `-` (`-bash`, `-zsh`), as sshd and terminals
@@ -429,13 +432,14 @@ fn home_in<'a>(cwd: &str, worktrees: &'a [String]) -> Option<&'a String> {
         .max_by_key(|w| w.len())
 }
 
-/// `agents` are (id, assigned worktree) on this host; `worktrees` the paths the fleet knows here,
-/// `mains` those of them that are a repository's main checkout. A main checkout is never the
-/// caller's root: its processes may be the human's (as in `doctor::killable`). It still counts
-/// in `others`, which only ever refuses more.
+/// `agents` are (id, assigned worktree, in-place) on this host; `worktrees` the paths the
+/// fleet knows here, `mains` those of them that are a repository's main checkout. A main
+/// checkout is never the caller's root except when its `--in-place` spawn recorded that checkout
+/// as its home; otherwise its processes may be the human's (as in `doctor::killable`). It still
+/// counts in `others`, which only ever refuses more.
 pub fn homes(
     me: &str,
-    agents: &[(String, Option<String>)],
+    agents: &[(String, Option<String>, bool)],
     worktrees: &[String],
     mains: &[String],
 ) -> Homes {
@@ -443,15 +447,15 @@ pub fn homes(
     Homes {
         held: Vec::new(),
         sessions: Vec::new(),
+        level: None,
         mine: agents
             .iter()
-            .find(|(id, _)| id == me)
-            .and_then(|(_, c)| home(c))
-            .filter(|w| !mains.contains(w)),
+            .find(|(id, _, _)| id == me)
+            .and_then(|(_, c, in_place)| home(c).filter(|w| *in_place || !mains.contains(w))),
         others: agents
             .iter()
-            .filter(|(id, _)| id != me)
-            .filter_map(|(_, c)| home(c))
+            .filter(|(id, _, _)| id != me)
+            .filter_map(|(_, c, _)| home(c))
             .collect(),
     }
 }
@@ -560,14 +564,38 @@ fn orphan_in_worktree(
     } else {
         format!("it descends from orphan {proof} ({})", name(t, proof))
     };
-    let (Some(root), Some(at)) = (homes.mine.as_deref(), at.as_deref()) else {
-        return Err(if homes.mine.is_none() {
-            format!(
-                "pid {pid} ({}) is not yours: {relation}, but the fleet records no \
-                 worktree for you to attribute it to",
-                name(t, pid)
-            )
-        } else if proof == pid {
+    let root = homes.mine.as_deref();
+    let at = at.as_deref();
+    if let Some(o) = at.and_then(|at| {
+        homes
+            .others
+            .iter()
+            .find(|o| Some(o.as_str()) != root && inside(at, o))
+    }) {
+        let what = if proof == pid {
+            format!("is an orphan in {o}")
+        } else {
+            format!("descends from orphan {proof} ({}) in {o}", name(t, proof))
+        };
+        return Err(format!(
+            "pid {pid} ({}) {what}, a worktree recorded for another agent",
+            name(t, pid)
+        ));
+    }
+    if let (Some(root), Some(at)) = (root, at)
+        && inside(at, root)
+    {
+        return Ok(());
+    }
+    let lead = matches!(
+        homes.level,
+        Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
+    );
+    if lead && at.is_some() {
+        return Ok(());
+    }
+    if at.is_none() {
+        return Err(if proof == pid {
             format!(
                 "pid {pid} ({}) is not yours: an orphan whose working directory is unknown",
                 name(t, pid)
@@ -579,30 +607,23 @@ fn orphan_in_worktree(
                 name(t, proof)
             )
         });
-    };
-    if let Some(o) = homes.others.iter().find(|o| *o != root && inside(at, o)) {
-        let what = if proof == pid {
-            format!("is an orphan in {o}")
-        } else {
-            format!("descends from orphan {proof} ({}) in {o}", name(t, proof))
-        };
-        Err(format!(
-            "pid {pid} ({}) {what}, a worktree recorded for another agent",
-            name(t, pid)
-        ))
-    } else if inside(at, root) {
-        Ok(())
-    } else {
-        let what = if proof == pid {
-            "an orphan".to_string()
-        } else {
-            format!("in the tree of orphan {proof} ({})", name(t, proof))
-        };
-        Err(format!(
-            "pid {pid} ({}) is not yours: {what} outside your worktree {root}",
-            name(t, pid)
-        ))
     }
+    let Some(root) = root else {
+        return Err(format!(
+            "pid {pid} ({}) is not yours: {relation}, but the fleet records no \
+             worktree for you to attribute it to",
+            name(t, pid)
+        ));
+    };
+    let what = if proof == pid {
+        "an orphan".to_string()
+    } else {
+        format!("in the tree of orphan {proof} ({})", name(t, proof))
+    };
+    Err(format!(
+        "pid {pid} ({}) is not yours: {what} outside your worktree {root}",
+        name(t, pid)
+    ))
 }
 
 /// `judge`, plus the caller's recorded worktree (`homes`) and a working-directory lookup: a dev server the
@@ -1194,6 +1215,7 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Level;
     use serde_json::json;
 
     #[test]
@@ -1450,17 +1472,18 @@ mod tests {
             others: vec!["/w/other".into()],
             held: vec![],
             sessions: vec![],
+            level: None,
         }
     }
 
     #[test]
     fn homes_come_from_the_assigned_worktrees_not_from_where_the_caller_stands() {
-        let ag = |id: &str, c: &str| (id.to_string(), Some(c.to_string()));
+        let ag = |id: &str, c: &str| (id.to_string(), Some(c.to_string()), false);
         let wts: Vec<String> = ["/w/mine", "/w/other", "/w"].map(String::from).into();
         let agents = [
             ag("a:me", "/w/mine/web"),
             ag("a:you", "/w/other"),
-            ("a:blank".into(), None),
+            ("a:blank".into(), None, false),
         ];
         assert_eq!(
             homes("a:me", &agents, &wts, &[]),
@@ -1469,6 +1492,7 @@ mod tests {
                 others: vec!["/w/other".into()],
                 held: vec![],
                 sessions: vec![],
+                level: None,
             },
             "the longest recorded worktree holds the cwd"
         );
@@ -1528,7 +1552,7 @@ mod tests {
 
     #[test]
     fn a_main_checkout_is_never_the_callers_root() {
-        let ag = |id: &str, c: &str| (id.to_string(), Some(c.to_string()));
+        let ag = |id: &str, c: &str| (id.to_string(), Some(c.to_string()), false);
         // `/r` and `/s` are main checkouts (path == repo); `/r-wt/*` are linked worktrees of `/r`.
         let wts: Vec<String> = ["/r", "/s", "/r-wt/hand", "/r-wt/spawned"]
             .map(String::from)
@@ -1583,6 +1607,84 @@ mod tests {
     }
 
     #[test]
+    fn an_in_place_agents_main_checkout_is_its_home() {
+        let ag =
+            |id: &str, c: &str, in_place: bool| (id.to_string(), Some(c.to_string()), in_place);
+        let wts: Vec<String> = ["/repo/main", "/repo/other"].map(String::from).into();
+        let mains: Vec<String> = ["/repo/main"].map(String::from).into();
+        let agents = [
+            ag("a:in-place", "/repo/main", true),
+            ag("a:main", "/repo/main", false),
+            ag("a:other", "/repo/other", false),
+        ];
+        let h = |me| homes(me, &agents, &wts, &mains);
+        assert_eq!(h("a:in-place").mine.as_deref(), Some("/repo/main"));
+        assert_eq!(
+            h("a:main").mine,
+            None,
+            "a spawn into main stays human ground"
+        );
+
+        let mut t = fleet();
+        for pid in [700, 701] {
+            t.insert(
+                pid,
+                Proc {
+                    ppid: 1,
+                    name: "make".into(),
+                    args: None,
+                },
+            );
+        }
+        let cwd = |p: u32| match p {
+            700 => Some("/repo/main/gate".to_string()),
+            701 => Some("/repo/other/gate".to_string()),
+            _ => None,
+        };
+        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd);
+        assert_eq!(go(700, "a:in-place"), Ok(()));
+        let other = go(701, "a:in-place").unwrap_err();
+        assert!(other.contains("recorded for another agent"), "{other}");
+    }
+
+    #[test]
+    fn a_lead_kills_an_orphan_in_an_unrecorded_checkout() {
+        let mut t = fleet();
+        for pid in [700, 701] {
+            t.insert(
+                pid,
+                Proc {
+                    ppid: 1,
+                    name: "make".into(),
+                    args: None,
+                },
+            );
+        }
+        let cwd = |p: u32| match p {
+            701 => Some("/checkout/other".to_string()),
+            _ => Some("/checkout/unrecorded".to_string()),
+        };
+        for level in [Level::DomainLead, Level::RootCoordinator] {
+            let homes = Homes {
+                others: vec!["/checkout/other".into()],
+                level: Some(level),
+                ..Default::default()
+            };
+            assert_eq!(judge_in(&t, ME, 700, |_| false, &homes, &cwd), Ok(()));
+            let other = judge_in(&t, ME, 701, |_| false, &homes, &cwd).unwrap_err();
+            assert!(other.contains("recorded for another agent"), "{other}");
+        }
+        for level in [Level::Implementer, Level::ImplementationLead] {
+            let homes = Homes {
+                level: Some(level),
+                ..Default::default()
+            };
+            let why = judge_in(&t, ME, 700, |_| false, &homes, &cwd).unwrap_err();
+            assert!(why.contains("records no worktree"), "{level:?}: {why}");
+        }
+    }
+
+    #[test]
     fn a_remote_job_started_over_ssh_is_yours_when_its_cwd_is_in_a_tree_you_hold() {
         // On another host: kill runs in one ssh session, the agent's job in an earlier one.
         let t = parse_ps(
@@ -1608,6 +1710,7 @@ mod tests {
             others: vec![],
             held: vec!["/wt/repo/dv-1-check".into()],
             sessions: vec![51],
+            level: None,
         };
         assert_eq!(judge_in(&t, 22, 32, |_| false, &homes, &cwd), Ok(()));
         assert_eq!(
