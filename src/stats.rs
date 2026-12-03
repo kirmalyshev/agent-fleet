@@ -57,6 +57,9 @@ pub struct LogStats {
 pub struct Doorbells {
     pub sent: usize,
     pub delivered: usize,
+    /// Read before its ring, so never delivered.
+    #[serde(default)]
+    pub read_unrung: usize,
     /// Undelivered, younger than `LOST_AFTER_S`.
     pub pending: usize,
     /// Undelivered for longer than `LOST_AFTER_S`.
@@ -151,6 +154,13 @@ pub fn compute(rows: &[(Event, Option<i64>)], now: DateTime<Utc>, window: Durati
                     react.push(ms(e.ts - rung));
                 }
                 s.doorbells.retried += usize::from(d.attempts.is_some_and(|a| a > 1));
+            }
+            Known::MsgRead(_) => {
+                if let Some(re) = e.re.as_deref()
+                    && sent.remove(re).is_some()
+                {
+                    s.doorbells.read_unrung += 1;
+                }
             }
             Known::AgentUp(a) => {
                 s.presence.ups += 1;
@@ -554,6 +564,42 @@ mod tests {
         assert_eq!(h.last.as_ref().unwrap().uptime_s, 5);
         let narrow = compute(&rows, Utc::now(), Duration::minutes(5));
         assert_eq!(narrow.events, 0);
+    }
+
+    #[test]
+    fn a_tell_read_before_its_ring_is_not_lost() {
+        let t0 = Utc::now() - Duration::minutes(30);
+        let send = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "x".into(),
+                text: "t".into(),
+                closes: Vec::new(),
+            }),
+        );
+        let send = at(send, t0);
+        let read = at(
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/b".into(),
+                },
+                "p",
+                Known::MsgRead(MsgRead {}),
+            )
+            .re(&send.id),
+            t0 + Duration::seconds(5),
+        );
+        let rows = vec![(send, None), (read, None)];
+        let d = compute(&rows, Utc::now(), Duration::hours(1)).doorbells;
+        assert_eq!((d.sent, d.delivered, d.pending, d.lost), (1, 0, 0, 0));
+        assert_eq!(d.read_unrung, 1);
     }
 
     #[test]

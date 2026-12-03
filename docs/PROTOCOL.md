@@ -442,7 +442,8 @@ stops. The quota proxy is the rise of the program's busiest `agent.quota`
 window over the agent's life; concurrent agents share it. A figure with no data prints `?` and is `null` in `--json`. A spawn with no
 `spawn.result` and no `agent.up` is `unconfirmed` and left out of every other figure.
 
-- **Doorbells.** Sent, delivered, pending, and lost (undelivered for over 10 minutes). Time to
+- **Doorbells.** Sent, delivered, read unrung (read before their ring, so never delivered),
+  pending, and lost (neither delivered nor read for over 10 minutes). Time to
   delivery splits into `wait` (sent until the ring that worked: the agent was busy) and
   `react` (that ring until the agent turned `working`), from `msg.delivered.rung`. A delivery
   that took more than one ring (`attempts`) counts as retried.

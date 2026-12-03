@@ -588,7 +588,7 @@ function findingsTab() {
 function doorbellsTab(s) {
   const d = stats?.log?.doorbells;
   const cards = d ? `<div class="cards">
-    ${card(d.sent, "sent, last 24 h")}${card(d.delivered, "delivered")}${card(d.pending, "waiting now")}${card(d.lost, "lost, undelivered > 10 min", d.lost > 0)}
+    ${card(d.sent, "sent, last 24 h")}${card(d.delivered, "delivered")}${card(d.read_unrung, "read before a ring")}${card(d.pending, "waiting now")}${card(d.lost, "lost, undelivered > 10 min", d.lost > 0)}
     ${card(dur(d.total_ms.p50), "send → working, median")}${card(dur(d.total_ms.p90), "p90, includes busy agents")}${card(dur(d.react_ms.p50), "ring → working, median")}${card(d.retried, "needed a second ring", false)}
   </div>` : "";
   const rows = Object.entries(s.msgs).filter(([, m]) => match(m.from, m.to, m.kind, m.text)).sort(([, a], [, b]) => Date.parse(a.since) - Date.parse(b.since));
