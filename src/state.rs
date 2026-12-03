@@ -113,6 +113,9 @@ pub struct State {
     /// Processes each host proved orphaned, keyed `<host>:<pid>`.
     #[serde(default)]
     pub orphans: BTreeMap<String, Orphan>,
+    /// Processes an agent declared kept on purpose, keyed `<host>:<pid>`.
+    #[serde(default)]
+    pub kept: BTreeMap<String, Kept>,
     /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
     #[serde(default)]
     pub hogs: BTreeMap<String, Hog>,
@@ -516,6 +519,25 @@ pub struct Orphan {
     pub cwd: Option<String>,
     pub why: String,
     /// First proved.
+    pub since: DateTime<Utc>,
+}
+
+/// A `proc.kept` fold: the declaration, who wrote it (`by` is the envelope actor — the
+/// owning agent or its lead), and when it was written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Kept {
+    pub host: String,
+    pub pid: u32,
+    /// The agent the process belongs to; its retire ends the keep.
+    pub agent: String,
+    /// Who declared it (the event's actor id).
+    pub by: String,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    /// The process's start time: `keep_of` matches on it so a reused pid is not covered.
+    pub started: DateTime<Utc>,
+    /// When declared.
     pub since: DateTime<Utc>,
 }
 
@@ -1041,6 +1063,20 @@ impl State {
     /// The profile the latest `spawn.requested` for `agent` named, for cap counting.
     pub fn profile_of(&self, agent: &str) -> Option<&str> {
         self.spawn_of(agent).map(|s| s.request.profile.as_str())
+    }
+
+    /// The live keep covering `pid` on `host`, only while `started` still matches the
+    /// process it named (pid reuse ends it; `None` fails closed) and `until` has not passed.
+    pub fn keep_of(
+        &self,
+        host: &str,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<&Kept> {
+        self.kept
+            .get(&format!("{host}:{pid}"))
+            .filter(|k| Some(k.started) == started && k.until.is_none_or(|u| u > now))
     }
 
     pub fn apply(&mut self, e: &Event) {
@@ -1699,6 +1735,27 @@ impl State {
                     }
                 }
             }
+            // A keep speaks only for its own host: the writer must be an agent of that host
+            // naming an owner of that host.
+            Known::ProcessKept(d)
+                if e.actor.kind != crate::event::ActorKind::Agent
+                    || agent_host(&e.actor.id) != Some(d.host.as_str())
+                    || agent_host(&d.agent) != Some(d.host.as_str()) => {}
+            Known::ProcessKept(d) => {
+                self.kept.insert(
+                    format!("{}:{}", d.host, d.pid),
+                    Kept {
+                        host: d.host.clone(),
+                        pid: d.pid,
+                        agent: d.agent.clone(),
+                        by: e.actor.id.clone(),
+                        why: d.why.clone(),
+                        until: d.until,
+                        started: d.started,
+                        since: ts,
+                    },
+                );
+            }
             // A hot group's kill proof comes from the orphan reports; only its own host may
             // report or clear it.
             Known::ProcessHog(d)
@@ -1785,6 +1842,7 @@ impl State {
                 };
                 if answered && d.ok {
                     self.release_tasks_of(&d.agent);
+                    self.kept.retain(|_, k| k.agent != d.agent);
                 }
             }
             Known::MergeRequested(d) => {
@@ -1863,6 +1921,7 @@ impl State {
             .retain(|id| msgs.contains_key(id) || unread.contains_key(id));
         self.gone.retain(|_, at| e.ts - *at <= MSG_EXPIRE);
         self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
+        self.kept.retain(|_, k| k.until.is_none_or(|u| u > e.ts));
         // The reducer has no clock: a spawn is pruned once a later event's `ts` is more than
         // SPAWN_KEPT past its answer (or its request, when it was never answered) — but never
         // while its agent is still up, so cap counting cannot lose sight of it.
@@ -2279,6 +2338,167 @@ mod tests {
             .into_event(),
         );
         assert!(s.first_cwd.is_empty(), "a new lifetime starts afresh");
+    }
+
+    #[test]
+    fn a_keep_folds_ends_at_the_owners_retire_and_expires() {
+        let t0 = Utc::now();
+        let keep = |pid: u32, agent: &str, by: &str, until| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: by.into(),
+                },
+                "p",
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid,
+                    agent: agent.into(),
+                    why: "review server".into(),
+                    until,
+                    started: t0 - chrono::Duration::minutes(5),
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        // an agent keeps a pid for itself, a lead for its reportee
+        s.apply(&keep(42, "agent:h/s/a", "agent:h/s/a", None));
+        s.apply(&keep(43, "agent:h/s/a", "agent:h/s/lead", None));
+        assert_eq!(
+            (&s.kept["h:42"].agent, &s.kept["h:42"].by),
+            (&"agent:h/s/a".to_string(), &"agent:h/s/a".to_string())
+        );
+        assert_eq!(s.kept["h:43"].by, "agent:h/s/lead");
+        // a writer on another host folds nothing, nor does a keep naming a foreign owner
+        s.apply(&keep(44, "agent:h/s/a", "agent:x/s/a", None));
+        s.apply(&keep(45, "agent:x/s/a", "agent:h/s/a", None));
+        assert!(!s.kept.contains_key("h:44"));
+        assert!(!s.kept.contains_key("h:45"));
+        // a host actor is no keep writer either
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid: 46,
+                    agent: "agent:h/s/a".into(),
+                    why: "x".into(),
+                    until: None,
+                    started: t0,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.kept.contains_key("h:46"));
+        // a re-keep replaces
+        s.apply(&keep(
+            42,
+            "agent:h/s/a",
+            "agent:h/s/a",
+            Some(t0 + chrono::Duration::hours(2)),
+        ));
+        assert_eq!(s.kept["h:42"].until, Some(t0 + chrono::Duration::hours(2)));
+        // an expired keep is pruned by the next event
+        s.apply(&keep(
+            47,
+            "agent:h/s/a",
+            "agent:h/s/a",
+            Some(t0 - chrono::Duration::minutes(1)),
+        ));
+        assert!(!s.kept.contains_key("h:47"), "already past its until");
+        // the owner's retire ends its keeps
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::RetireResult(RetireResult {
+                    agent: "agent:h/s/a".into(),
+                    ok: true,
+                    text: "done".into(),
+                }),
+            )
+            .re(re)
+            .into_event(),
+        );
+        assert!(s.kept.is_empty(), "retire ended 42 and 43");
+        // a refused or failed retire ends nothing
+        s.apply(&keep(48, "agent:h/s/b", "agent:h/s/b", None));
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: "agent:h/s/b".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::RetireResult(RetireResult {
+                    agent: "agent:h/s/b".into(),
+                    ok: false,
+                    text: "uncommitted changes".into(),
+                }),
+            )
+            .re(re)
+            .into_event(),
+        );
+        assert!(s.kept.contains_key("h:48"));
+    }
+
+    #[test]
+    fn keep_of_covers_only_the_same_process_until_its_end() {
+        let t0 = Utc::now();
+        let mut s = State::default();
+        s.kept.insert(
+            "h:42".into(),
+            Kept {
+                host: "h".into(),
+                pid: 42,
+                agent: "agent:h/s/a".into(),
+                by: "agent:h/s/a".into(),
+                why: "review server".into(),
+                until: None,
+                started: t0,
+                since: t0,
+            },
+        );
+        let now = t0 + chrono::Duration::minutes(10);
+        assert!(s.keep_of("h", 42, Some(t0), now).is_some());
+        assert!(
+            s.keep_of("h", 42, Some(t0 + chrono::Duration::minutes(1)), now)
+                .is_none(),
+            "a reused pid is another process"
+        );
+        assert!(
+            s.keep_of("h", 42, None, now).is_none(),
+            "an unreadable start cannot prove the same process"
+        );
+        assert!(s.keep_of("h", 99, Some(t0), now).is_none());
+        s.kept.get_mut("h:42").unwrap().until = Some(now - chrono::Duration::minutes(1));
+        assert!(s.keep_of("h", 42, Some(t0), now).is_none(), "past until");
+        assert!(
+            s.keep_of("h", 42, Some(t0), now - chrono::Duration::minutes(2))
+                .is_some()
+        );
     }
 
     #[test]

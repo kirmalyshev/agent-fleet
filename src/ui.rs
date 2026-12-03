@@ -240,6 +240,24 @@ HOSTS
     if !q.is_empty() {
         let _ = write!(out, "\n{:<20} PLAN    WINDOWS\n{q}", "QUOTA");
     }
+    let kept: Vec<String> = s
+        .kept
+        .values()
+        .filter(|k| k.until.is_none_or(|u| u > now))
+        .map(|k| {
+            let mut l = format!("{}:{}  {} — {}", k.host, k.pid, k.why, k.agent);
+            if k.by != k.agent {
+                l += &format!(" (by {})", k.by);
+            }
+            if let Some(u) = k.until {
+                l += &format!("  until {}", at(now, u));
+            }
+            l
+        })
+        .collect();
+    if !kept.is_empty() {
+        let _ = write!(out, "\n{:<12} WHY — OWNER\n{}\n", "KEPT", kept.join("\n"));
+    }
     out
 }
 
@@ -856,6 +874,40 @@ mod tests {
         assert!(row("h:claude").contains("week 8%"));
         assert!(row("h:claude").contains("read 3m ago"));
         assert!(row("h:devin").ends_with("  EXHAUSTED"));
+    }
+
+    #[test]
+    fn ps_shows_kept_processes_with_their_reason_and_end() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.kept.insert(
+            "h:55".into(),
+            crate::state::Kept {
+                host: "h".into(),
+                pid: 55,
+                agent: "agent:h/s/a".into(),
+                by: "agent:h/s/a".into(),
+                why: "serving the review build".into(),
+                until: Some(now + chrono::Duration::hours(2)),
+                started: now - chrono::Duration::minutes(5),
+                since: now - chrono::Duration::minutes(5),
+            },
+        );
+        s.kept.insert(
+            "h:56".into(),
+            crate::state::Kept {
+                until: Some(now - chrono::Duration::minutes(1)),
+                ..s.kept["h:55"].clone()
+            },
+        );
+        let out = ps(&s, now);
+        assert!(out.contains("KEPT"), "{out}");
+        let row = out.lines().find(|l| l.contains("h:55")).unwrap_or("?");
+        assert!(
+            row.contains("agent:h/s/a") && row.contains("serving the review build"),
+            "{row}"
+        );
+        assert!(!out.lines().any(|l| l.contains("h:56")), "expired: {out}");
     }
 
     #[test]

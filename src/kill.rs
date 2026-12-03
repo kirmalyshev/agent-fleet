@@ -278,6 +278,26 @@ pub fn homes(
     }
 }
 
+/// Which agent a path belongs to: the one whose worktree is the deepest to contain it.
+/// `assigned` are (agent id, recorded path) on this host as `State::assigned_worktrees`
+/// reports them — a spawn's worktree root or a hand-started agent's first-seen cwd —
+/// resolved to a tree through `worktrees`, the fleet-known roots, when one holds it.
+pub fn tree_owner(
+    assigned: &[(String, Option<String>)],
+    worktrees: &[String],
+    at: &str,
+) -> Option<String> {
+    assigned
+        .iter()
+        .filter_map(|(id, w)| {
+            let w = w.as_deref()?;
+            let root = home_in(w, worktrees).map_or(w, String::as_str);
+            inside(at, root).then_some((root.len(), id))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, id)| id.clone())
+}
+
 /// Why a kill of a pid that no longer exists is refused: nothing was there to kill.
 pub const GONE: &str = "no such process";
 
@@ -1094,6 +1114,43 @@ mod tests {
             None,
             "no worktree recorded"
         );
+    }
+
+    #[test]
+    fn the_tree_owner_is_the_deepest_assigned_worktree() {
+        let a = |id: &str, t: Option<&str>| (id.to_string(), t.map(str::to_string));
+        let trees: Vec<String> = ["/w/mine", "/w/mine/sub", "/other"]
+            .map(String::from)
+            .into();
+        let assigned = vec![
+            a("agent:h/s/a", Some("/w/mine")),
+            a("agent:h/s/b", Some("/w/mine/sub")),
+            a("agent:h/s/c", None),
+            a("agent:h/s/d", Some("/other")),
+        ];
+        let owner = |at: &str| tree_owner(&assigned, &trees, at);
+        assert_eq!(owner("/w/mine").as_deref(), Some("agent:h/s/a"));
+        assert_eq!(
+            owner("/w/mine/sub/dir").as_deref(),
+            Some("agent:h/s/b"),
+            "the deepest holding tree owns it"
+        );
+        assert_eq!(owner("/other/x").as_deref(), Some("agent:h/s/d"));
+        assert_eq!(owner("/elsewhere"), None);
+        assert_eq!(owner("/w/mine2"), None, "a prefix is not inside");
+        // a hand-started agent's first-seen cwd resolves to the tree that holds it
+        let assigned = vec![a("agent:h/s/a", Some("/w/mine/web"))];
+        let owner = |at: &str| tree_owner(&assigned, &trees, at);
+        assert_eq!(owner("/w/mine").as_deref(), Some("agent:h/s/a"));
+        assert_eq!(owner("/w/mine/srv").as_deref(), Some("agent:h/s/a"));
+        // and when no known tree holds it, the recorded path still attributes
+        assert_eq!(owner("/w/mine/web/x").as_deref(), Some("agent:h/s/a"));
+        let assigned = vec![a("agent:h/s/a", Some("/elsewhere/run"))];
+        assert_eq!(
+            tree_owner(&assigned, &trees, "/elsewhere/run/x").as_deref(),
+            Some("agent:h/s/a")
+        );
+        assert_eq!(tree_owner(&assigned, &trees, "/elsewhere"), None);
     }
 
     #[test]

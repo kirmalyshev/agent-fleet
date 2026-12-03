@@ -108,6 +108,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.done` | repo, pr, sha, commit? — a PR `merge` merged; a record, the state keeps nothing | | agent, host |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since? — no `why` clears the report | | host |
+| | `proc.kept` | host, pid, agent, why, until?, started — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional; folded only from an agent actor of that host naming an agent of that host, a re-keep replaces, and an `until` already past folds nothing | | agent |
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record | | host |
@@ -293,7 +294,8 @@ keyed by agent id, `spawns` (the request, who asked, the result) keyed by `spawn
 is still up — `updates` (who asked, each host's `update.result`) keyed by `update.requested` id,
 kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
-when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h,
+when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (agent, by, why,
+until?, started, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`,
 `tasks` (state + since, owner, lead, assigned_at?, expect?,
 blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, undelivered
 `msgs` keyed by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and
@@ -938,6 +940,13 @@ prove nothing this way, nor does a process still rooted in another live worktree
 list is only read when a reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet kill` accepts them. The same proof inside
 a live agent's assigned worktree is reported too (`stray in a live worktree`) but the fleet
 never proves it killable — the tree's own agent can still `kill` the stray itself.
+A process a `proc.kept` still covers — the pid's start time still the one it declared and
+`until` not passed — carries no proof at all: the scan reports nothing for it, a stale
+record clears, and no hot group can stop through it. `agent-fleet keep <pid> --why
+<reason> [--until <time>]` writes one, only for the agent whose assigned worktree the
+process runs in, or its lead; the keep ends when `until` passes, when the pid is reused,
+or when the owning agent retires, and `ps`, `doctor` (a `kept` finding) and `agent-fleet
+proc` show it while it holds.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
 group between the scan's two samples; a group at or over 50% of one core in three scans whose
@@ -996,8 +1005,9 @@ An orphan proved by a
 dead lock owner also lists the simulators booted on the host, which may keep its holder alive,
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings
 (subject `<host>:<pid>`), `agent-fleet kill` accepts its pids as above, and `agent-fleet proc
-<pid>` prints what the log says of a pid on this host: `hung`, `orphan`, `waiting`, `no report`
-or `gone`. Apart from a hog group whose every member is a proved orphan, nothing is killed
+<pid>` prints what the log says of a pid on this host: `hung`, `kept` (a `proc.kept` still
+covering it — a stale orphan record under a live keep reads `kept` until the scan clears it),
+`orphan`, `waiting`, `no report` or `gone`. Apart from a hog group whose every member is a proved orphan, nothing is killed
 automatically.
 
 ## Spawning

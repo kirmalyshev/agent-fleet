@@ -475,14 +475,23 @@ pub fn killable(
         .filter(|p| p.procs.host == host)
         .flat_map(|p| p.procs.pids.iter().map(|&pid| (pid, p.procs.path.clone())))
         .collect();
-    for o in s
-        .orphans
-        .values()
-        .filter(|o| o.host == host && o.why != crate::scan::LIVE_WHY)
-    {
+    for o in s.orphans.values().filter(|o| {
+        o.host == host
+            && o.why != crate::scan::LIVE_WHY
+            && !answered_by_keep(s, &format!("{host}:{}", o.pid), o.since, now)
+    }) {
         out.insert(o.pid, o.cwd.clone().unwrap_or_else(|| "/".into()));
     }
     out
+}
+
+/// A live keep written after the proof answers it — the host's scan clears the record itself,
+/// so neither a finding nor a kill proof is drawn from it meanwhile. A proof newer than the
+/// keep is not answered: the scan saw the pid past the keep and still proved it.
+fn answered_by_keep(s: &State, key: &str, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    s.kept
+        .get(key)
+        .is_some_and(|k| k.since >= since && k.until.is_none_or(|u| u > now))
 }
 
 /// Pids on `host` a `proc.hung` report names, with when it was first found hung: a live
@@ -722,6 +731,9 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
     }
     for (key, o) in &s.orphans {
+        if answered_by_keep(s, key, o.since, now) {
+            continue;
+        }
         // A stray in a live agent's tree is reported, not killable: nobody's `kill` should
         // reach into a worktree an agent still runs.
         let how = if o.why == crate::scan::LIVE_WHY {
@@ -733,6 +745,21 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             )
         };
         out.push(finding("orphan", key.clone(), how));
+    }
+    for (key, k) in &s.kept {
+        // The pid check is the watch's and `proc`'s — doctor has no process table; an
+        // `until` already past is no finding.
+        if k.until.is_some_and(|u| u <= now) {
+            continue;
+        }
+        let mut detail = format!("kept {}, {} — {}", k.pid, k.why, k.agent);
+        if k.by != k.agent {
+            detail += &format!(" (by {})", k.by);
+        }
+        if let Some(u) = k.until {
+            detail += &format!(", until {}", crate::ui::at(now, u));
+        }
+        out.push(finding("kept", key.clone(), detail));
     }
     for (key, h) in &s.hogs {
         let d = &h.hog;
@@ -2032,6 +2059,64 @@ mod tests {
             findings(&s, now).iter().all(|f| f.kind != "hog"),
             "a stopped hog is history, not a current finding"
         );
+    }
+
+    #[test]
+    fn a_kept_process_is_shown_with_its_reason_and_no_kill_hint() {
+        let mut s = State::default();
+        let now = Utc::now();
+        s.kept.insert(
+            "h:55".into(),
+            crate::state::Kept {
+                host: "h".into(),
+                pid: 55,
+                agent: "agent:h/s/a".into(),
+                by: "agent:h/s/a".into(),
+                why: "serving the review build".into(),
+                until: Some(now + Duration::hours(2)),
+                started: now - Duration::minutes(5),
+                since: now - Duration::minutes(5),
+            },
+        );
+        let f = findings(&s, now);
+        let kept = f.iter().find(|f| f.kind == "kept").expect("kept finding");
+        assert_eq!(kept.subject, "h:55");
+        assert!(
+            kept.detail.contains("agent:h/s/a")
+                && kept.detail.contains("serving the review build")
+                && !kept.detail.contains("agent-fleet kill"),
+            "{}",
+            kept.detail
+        );
+        // a keep written by the reportee's lead says so
+        s.kept.get_mut("h:55").unwrap().by = "agent:h/s/lead".into();
+        let f = findings(&s, now);
+        let kept = f.iter().find(|f| f.kind == "kept").unwrap();
+        assert!(kept.detail.contains("agent:h/s/lead"), "{}", kept.detail);
+        // an expired keep is no finding
+        s.kept.get_mut("h:55").unwrap().until = Some(now - Duration::minutes(1));
+        assert!(findings(&s, now).iter().all(|f| f.kind != "kept"));
+        // kept pids are never killable proof
+        assert!(killable(&s, now, "h").is_empty());
+        // a proof the keep answered (older `since`) draws no finding and no killable pid;
+        // a proof newer than the keep still does
+        s.kept.get_mut("h:55").unwrap().until = None;
+        s.orphans.insert(
+            "h:55".into(),
+            crate::state::Orphan {
+                host: "h".into(),
+                pid: 55,
+                cwd: Some("/w".into()),
+                why: "worktree retired".into(),
+                since: now - Duration::minutes(10),
+            },
+        );
+        let f = findings(&s, now);
+        assert!(f.iter().all(|f| f.kind != "orphan"), "{f:?}");
+        assert!(killable(&s, now, "h").is_empty());
+        s.orphans.get_mut("h:55").unwrap().since = now;
+        assert!(findings(&s, now).iter().any(|f| f.kind == "orphan"));
+        assert!(killable(&s, now, "h").contains_key(&55));
     }
 
     #[test]
