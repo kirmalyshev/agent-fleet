@@ -962,7 +962,8 @@ pub struct SpawnRequested {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
     /// Run in the host's own checkout of `repo`: no worktree, no branch, and retire only closes
-    /// the pane. Mutually exclusive with `worktree`.
+    /// the pane. Mutually exclusive with `worktree`, except that a handoff carrying an in-place
+    /// checkout forward sets both: `worktree` pins the checkout the replaced agent used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place: bool,
     /// An agent to close once the new one has taken its brief (a handoff).

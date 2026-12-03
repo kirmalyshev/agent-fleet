@@ -1282,7 +1282,7 @@ pub fn handoff_request(
         lead,
         worktree: Some(worktree),
         replaces: Some(old.agent.clone()),
-        in_place: false,
+        in_place: old.in_place,
         why,
     })
 }
@@ -2037,16 +2037,16 @@ async fn run_spawn(
         agy_log_arg(host, &r.name, &mut prof)?;
     }
     check_wire_fields(&checkout, r).await?;
-    if r.in_place && r.worktree.is_some() {
+    if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
     }
     // In place: the host's own checkout is the "existing worktree"; nothing is created, so a
-    // failure or a retire only ever closes the pane.
-    let existing = if r.in_place {
-        Some(checkout.to_string_lossy().into_owned())
-    } else {
-        r.worktree.clone()
-    };
+    // failure or a retire only ever closes the pane. A handoff of one names that checkout in
+    // `worktree`, so the replacement does not follow a changed repo mapping elsewhere.
+    let existing = r
+        .worktree
+        .clone()
+        .or_else(|| r.in_place.then(|| checkout.to_string_lossy().into_owned()));
     let res = match &existing {
         Some(wt) => {
             if !Path::new(wt).is_dir() {
@@ -5444,6 +5444,35 @@ profile = "devin"
     }
 
     #[tokio::test]
+    async fn an_in_place_handoff_uses_the_exact_checkout_it_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let inherited = dir.path().join("inherited");
+        std::fs::create_dir(&inherited).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[(
+                "workspace.create",
+                vec![ws_created(inherited.to_str().unwrap())],
+            )],
+        )
+        .await;
+        let mut r = req(Some(inherited.to_str().unwrap().into()));
+        r.in_place = true;
+        r.replaces = Some("agent:h/s/dv-7".into());
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        let got = stub.calls.lock().unwrap().clone();
+        let create = got.iter().find(|(m, _)| m == "workspace.create");
+        assert!(
+            create.is_some_and(|(_, params)| params["cwd"] == inherited.to_str().unwrap()),
+            "the inherited checkout, not the host checkout {co:?}: {got:?}"
+        );
+        assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
     async fn a_worktree_create_collision_reclaims_an_empty_branch() {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
@@ -5789,6 +5818,40 @@ profile = "devin"
         .unwrap()
         .brief;
         assert_eq!(b, "implementer brief", "only a root-coordinator changes");
+    }
+
+    #[test]
+    fn a_handoff_of_an_in_place_spawn_carries_the_checkout_home() {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "implementer brief").unwrap();
+        let mut r = req(None);
+        r.in_place = true;
+        let mut sp = spawn_of(r);
+        sp.result = Some(SpawnResult {
+            agent: sp.request.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: Some("/main".into()),
+            error: None,
+        });
+        let out = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "sonnet",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.in_place,
+            "the replacement inherits the checkout as home"
+        );
+        assert_eq!(out.worktree.as_deref(), Some("/main"));
+        assert_eq!(out.replaces.as_deref(), Some("agent:h/s/dv-7"));
     }
 
     #[test]

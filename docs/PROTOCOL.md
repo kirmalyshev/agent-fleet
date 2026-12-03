@@ -1271,9 +1271,11 @@ spawn record's day and even an `rm -rf` of the tree itself. With `worktree` set 
 handoff), it opens a `workspace.create` there instead and never removes the worktree. With
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
-refused. A retire of an in-place agent closes its pane and removes nothing (neither `retire`
-hook nor `git worktree remove` runs). `agent-fleet spawn --brief <file>` sends the file as
-`brief` as written: no token rendering, no coordinator prompt; an empty file is refused. Then
+refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the
+checkout the replaced agent used. A retire of an in-place agent closes its pane and removes
+nothing (neither `retire` hook nor `git worktree remove` runs). `agent-fleet spawn --brief <file>`
+sends the file as `brief` as written: no token rendering, no coordinator prompt; an empty file
+is refused. Then
 `ready` runs (new worktrees only, 15 min). Before any real command is typed, the pane's shell
 proves it is reading complete input lines: the host sends disposable arithmetic probes whose
 output is a sum never present in the echoed command (up to 30 probes, each waited on for 2 s,

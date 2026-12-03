@@ -1525,7 +1525,7 @@
               "type": "string"
             },
             "in_place": {
-              "description": "Run in the host's own checkout of `repo`: no worktree, no branch, and retire only closes\nthe pane. Mutually exclusive with `worktree`.",
+              "description": "Run in the host's own checkout of `repo`: no worktree, no branch, and retire only closes\nthe pane. Mutually exclusive with `worktree`, except that a handoff carrying an in-place\ncheckout forward sets both: `worktree` pins the checkout the replaced agent used.",
               "type": "boolean"
             },
             "issue": {
@@ -4167,7 +4167,7 @@
               "type": "string"
             },
             "in_place": {
-              "description": "Run in the host's own checkout of `repo`: no worktree, no branch, and retire only closes\nthe pane. Mutually exclusive with `worktree`.",
+              "description": "Run in the host's own checkout of `repo`: no worktree, no branch, and retire only closes\nthe pane. Mutually exclusive with `worktree`, except that a handoff carrying an in-place\ncheckout forward sets both: `worktree` pins the checkout the replaced agent used.",
               "type": "boolean"
             },
             "issue": {
