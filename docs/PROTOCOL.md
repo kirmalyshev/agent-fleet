@@ -1071,7 +1071,8 @@ the host can watch only the log it assigns. The host reads that file for the pro
 Every codex spawn is launched with `-c projects={"<worktree>"={trust_level="trusted"}}`: codex
 asks "Trust this folder?" in each directory its config does not list, and a fresh worktree never
 is, so the brief would land on the dialog. The override holds for that run only and replaces
-codex's `projects` table for it; `~/.codex/config.toml` is not written. When an agent never goes
+codex's `projects` table for it, so the path is keyed both as given and with symlinks resolved
+(codex looks up its real cwd); `~/.codex/config.toml` is not written. When an agent never goes
 idle or never takes the brief, the failed `spawn.result` ends with the last non-blank lines of the
 pane's visible screen.
 

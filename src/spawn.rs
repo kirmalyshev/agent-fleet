@@ -1830,8 +1830,11 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
 
 /// The last non-blank lines of the pane's visible screen: a brief that never lands names its own
 /// cause (a dialog, a login, a crash) in `spawn.result`.
+/// At most `LINES` lines and `BYTES` bytes (its end kept), so the failure's 4 KiB `tail` still
+/// holds the cause in front of it: a 200-column rule of `─` is 600 bytes.
 async fn screen_tail(sock: &Path, pane: &str) -> String {
     const LINES: usize = 15;
+    const BYTES: usize = 2048;
     match herdr_call(
         sock,
         "pane.read",
@@ -1840,14 +1843,22 @@ async fn screen_tail(sock: &Path, pane: &str) -> String {
     .await
     {
         Ok(v) => {
-            let lines: Vec<&str> = v["read"]["text"]
-                .as_str()
-                .unwrap_or_default()
+            let Some(text) = v["read"]["text"].as_str() else {
+                return "(unreadable: no read.text in herdr's reply)".into();
+            };
+            let lines: Vec<&str> = text
                 .lines()
                 .map(str::trim_end)
                 .filter(|l| !l.is_empty())
                 .collect();
-            lines[lines.len().saturating_sub(LINES)..].join("\n")
+            if lines.is_empty() {
+                return "(the screen is blank)".into();
+            }
+            let screen = lines[lines.len().saturating_sub(LINES)..].join("\n");
+            if screen.len() <= BYTES {
+                return screen;
+            }
+            format!("…{}", tail_bytes(&screen, BYTES))
         }
         Err(e) => format!("(unreadable: {e:#})"),
     }
@@ -1855,13 +1866,16 @@ async fn screen_tail(sock: &Path, pane: &str) -> String {
 
 /// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
 /// worktree never is: the brief would land on the dialog. Trust the worktree for this run only;
-/// an inline table keys the path whole, where a dotted `-c` key splits it at its dots.
+/// an inline table keys the path whole, where a dotted `-c` key splits it at its dots. The table
+/// replaces codex's own `projects` for the run, so the path is keyed as given and as resolved:
+/// codex looks up its cwd, which is the real path when the given one runs through a symlink.
 fn codex_trust_args(worktree: &str) -> [String; 2] {
-    let key = toml::Value::String(worktree.into());
-    [
-        "-c".into(),
-        format!("projects={{{key}={{trust_level=\"trusted\"}}}}"),
-    ]
+    let keys: BTreeSet<String> = [worktree.to_string(), crate::scan::real(worktree)].into();
+    let table: Vec<String> = keys
+        .into_iter()
+        .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
+        .collect();
+    ["-c".into(), format!("projects={{{}}}", table.join(","))]
 }
 
 /// Wire fields that reach git or a shell must not look like flags; `branch` must be a ref.
@@ -2218,7 +2232,12 @@ async fn close_replaced(host: &Host, old: &str) {
 
 /// The last 4 KiB of `s`, on a char boundary: herdr or script spew stays a one-line finding.
 pub(crate) fn tail(s: &str) -> String {
-    let mut i = s.len().saturating_sub(4096);
+    tail_bytes(s, 4096)
+}
+
+/// The last `n` bytes of `s`, on a char boundary.
+fn tail_bytes(s: &str, n: usize) -> String {
+    let mut i = s.len().saturating_sub(n);
     while i < s.len() && !s.is_char_boundary(i) {
         i += 1;
     }
@@ -4986,6 +5005,49 @@ profile = "devin"
         );
     }
 
+    /// The spawn's error when `agent.prompt` stalls and `pane.read` answers `read`.
+    async fn stalled_with_screen(read: Value) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                ("pane.read", vec![read]),
+            ],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        result(&host).unwrap().error.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_wide_screen_never_pushes_the_cause_out_and_a_blank_one_says_so() {
+        let rule = "\u{2500}".repeat(200);
+        let wide = format!("{}last\n", format!("{rule}\n").repeat(15));
+        let e = stalled_with_screen(json!({"result": {"read": {"text": wide}}})).await;
+        assert!(
+            e.contains("agent_prompt_stalled") && e.ends_with("last"),
+            "{e}"
+        );
+        let e = stalled_with_screen(json!({"result": {"read": {"text": "\n \n"}}})).await;
+        assert!(e.ends_with("(the screen is blank)"), "{e}");
+        let e = stalled_with_screen(json!({"result": {"other": 1}})).await;
+        assert!(
+            e.ends_with("(unreadable: no read.text in herdr's reply)"),
+            "{e}"
+        );
+        let e = stalled_with_screen(err("pane_not_found")).await;
+        assert!(
+            e.contains("agent_prompt_stalled") && e.contains("(unreadable: herdr pane.read"),
+            "{e}"
+        );
+    }
+
     #[tokio::test]
     async fn a_codex_start_trusts_its_worktree() {
         let dir = tempfile::tempdir().unwrap();
@@ -5000,8 +5062,11 @@ profile = "devin"
         )
         .unwrap();
         // A dot and a quote in the path: the key must survive TOML quoting whole.
-        let wt = co.join("w.t\"q");
-        std::fs::create_dir(&wt).unwrap();
+        let real_dir = co.join("w.t\"q");
+        std::fs::create_dir(&real_dir).unwrap();
+        // Reached through a symlink, as a checkout registered by a linked path is.
+        let wt = co.join("link");
+        std::os::unix::fs::symlink(&real_dir, &wt).unwrap();
         let (host, stub) = run(
             dir.path(),
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
@@ -5026,12 +5091,16 @@ profile = "devin"
         let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
         assert_eq!(args[..2], ["--x", "-c"]);
         let v: toml::Table = toml::from_str(&args[2]).unwrap();
-        assert_eq!(
-            v["projects"][wt.to_str().unwrap()]["trust_level"].as_str(),
-            Some("trusted"),
-            "{}",
-            args[2]
-        );
+        // As given and as codex's cwd sees it: a symlinked path (macOS /var, /tmp) is keyed by both.
+        let real = std::fs::canonicalize(&real_dir).unwrap();
+        for key in [wt.to_str().unwrap(), real.to_str().unwrap()] {
+            assert_eq!(
+                v["projects"][key]["trust_level"].as_str(),
+                Some("trusted"),
+                "{key}: {}",
+                args[2]
+            );
+        }
     }
 
     #[tokio::test]
