@@ -1787,7 +1787,7 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
 /// The brief, as the scripts learned to send it: wait for the input box (`idle`), prompt with a
 /// wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting in the box —
 /// and only an agent still not started gets one re-send. A brief never lands twice.
-async fn brief_send(host: &Host, r: &SpawnRequested, pane: &str) -> Result<()> {
+async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
     let sock = &host.cfg.herdr_socket;
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
@@ -1822,17 +1822,14 @@ async fn brief_send(host: &Host, r: &SpawnRequested, pane: &str) -> Result<()> {
     if wait(&STARTED, 15_000).await.is_ok() {
         return Ok(());
     }
-    match prompt(30_000).await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(
-            anyhow!("{e:#}; the screen:\n{}", screen_tail(sock, pane).await)
-                .context("the agent never took the brief"),
-        ),
-    }
+    prompt(30_000)
+        .await
+        .map(|_| ())
+        .context("the agent never took the brief")
 }
 
-/// The last non-blank lines of the pane's visible screen: a stall names its own cause (a
-/// dialog, a login, a crash) in `spawn.result`.
+/// The last non-blank lines of the pane's visible screen: a brief that never lands names its own
+/// cause (a dialog, a login, a crash) in `spawn.result`.
 async fn screen_tail(sock: &Path, pane: &str) -> String {
     const LINES: usize = 15;
     match herdr_call(
@@ -2103,7 +2100,11 @@ async fn run_spawn(
         made.pane.as_deref().unwrap_or_default(),
     )
     .await?;
-    brief_send(host, r, made.pane.as_deref().unwrap_or_default()).await?;
+    if let Err(e) = brief_send(host, r).await {
+        let pane = made.pane.as_deref().unwrap_or_default();
+        let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
+        bail!("{e:#}; the screen:\n{screen}");
+    }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
         worktree: wt,
@@ -4957,6 +4958,32 @@ profile = "devin"
             .1
             .clone();
         assert_eq!(read["pane_id"], "w:1");
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_never_goes_idle_names_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.wait", vec![err("timeout")]),
+                (
+                    "pane.read",
+                    vec![json!({"result": {"read": {"text": "Update now?\n"}}})],
+                ),
+            ],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        let e = result(&host).unwrap().error.unwrap();
+        assert!(
+            e.contains("never went idle") && e.ends_with("Update now?"),
+            "{e}"
+        );
     }
 
     #[tokio::test]
