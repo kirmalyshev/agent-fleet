@@ -1784,9 +1784,11 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
     Err(err.context("agent.start"))
 }
 
-/// The brief, as the scripts learned to send it: wait for the input box (`idle`), prompt with a
-/// wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting in the box —
-/// and only an agent still not started gets one re-send. A brief never lands twice.
+/// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
+/// `done`: herdr 0.9.5 reports codex 0.172's fresh home screen as `done`, never `idle`, #305),
+/// prompt with a wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting
+/// in the box — and only an agent still not working or blocked gets one re-send (`done` is where
+/// it rested before the brief, so it proves nothing). A brief never lands twice.
 async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
     let sock = &host.cfg.herdr_socket;
     let wait = |until: &[&str], ms: u64| {
@@ -1807,9 +1809,9 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
             }),
         )
     };
-    wait(&["idle"], 120_000)
+    wait(&["idle", "done"], 120_000)
         .await
-        .context("the agent never went idle")?;
+        .context("the agent never went idle or done")?;
     if prompt(30_000).await.is_ok() {
         return Ok(());
     }
@@ -1819,7 +1821,7 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
         json!({ "target": r.name, "keys": ["enter"] }),
     )
     .await;
-    if wait(&STARTED, 15_000).await.is_ok() {
+    if wait(&["working", "blocked"], 15_000).await.is_ok() {
         return Ok(());
     }
     prompt(30_000)
@@ -2114,8 +2116,8 @@ async fn run_spawn(
         made.pane.as_deref().unwrap_or_default(),
     )
     .await?;
+    let pane = made.pane.as_deref().unwrap_or_default();
     if let Err(e) = brief_send(host, r).await {
-        let pane = made.pane.as_deref().unwrap_or_default();
         let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
         bail!("{e:#}; the screen:\n{screen}");
     }
@@ -5045,6 +5047,65 @@ profile = "devin"
             e.contains("agent_prompt_stalled") && e.contains("(unreadable: herdr pane.read"),
             "{e}"
         );
+    }
+
+    /// A spawn of profile `codex` (kind codex) with `script`; the stub's calls and the result.
+    async fn codex_spawn(script: &[(&str, Vec<Value>)]) -> (Vec<(String, Value)>, SpawnResult) {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        std::fs::write(
+            &toml_path,
+            format!("{body}\n[profiles.codex]\nkind = \"codex\"\nprefix = \"cx-\"\n"),
+        )
+        .unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let mut sc = vec![("worktree.create", vec![created(wt.to_str().unwrap())])];
+        sc.extend(script.iter().cloned());
+        let (host, stub) = run(dir.path(), &sc).await;
+        let mut r = req(None);
+        r.profile = "codex".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        let calls = stub.calls.lock().unwrap().clone();
+        (calls, result(&host).unwrap())
+    }
+
+    fn waits(calls: &[(String, Value)]) -> Vec<Value> {
+        calls
+            .iter()
+            .filter(|(n, _)| n == "agent.wait")
+            .map(|(_, p)| p["until"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_codex_resting_at_done_gets_its_brief() {
+        // codex 0.172's fresh home screen: herdr reports `done`, never `idle` (#305).
+        let done = json!({"result": {"type": "agent_info", "agent": {"agent_status": "done"}}});
+        let (calls, res) = codex_spawn(&[("agent.wait", vec![done])]).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(waits(&calls), [json!(["idle", "done"])]);
+        assert!(calls.iter().any(|(n, _)| n == "agent.prompt"));
+    }
+
+    #[tokio::test]
+    async fn after_a_stall_done_is_not_taken_for_started() {
+        // At rest codex is `done`: after the Enter only working|blocked proves the brief landed.
+        let (calls, res) = codex_spawn(&[
+            ("agent.prompt", vec![err("agent_prompt_stalled")]),
+            ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+        ])
+        .await;
+        assert!(!res.ok);
+        assert_eq!(
+            waits(&calls),
+            [json!(["idle", "done"]), json!(["working", "blocked"])]
+        );
+        assert_eq!(calls.iter().filter(|(n, _)| n == "agent.prompt").count(), 2);
     }
 
     #[tokio::test]
