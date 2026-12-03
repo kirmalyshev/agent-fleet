@@ -445,17 +445,20 @@ pub fn linked_worktrees_under(root: &Path) -> Vec<String> {
         return Vec::new();
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
+        let path = entry.path();
         if path.join(".git").is_file() {
             found.insert(path);
             continue;
         }
         for nested in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            if !nested.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
             let path = nested.path();
-            if path.is_dir() && path.join(".git").is_file() {
+            if path.join(".git").is_file() {
                 found.insert(path);
             }
         }
@@ -2077,6 +2080,22 @@ mod tests {
             .map(|p| real(&root.join(p).to_string_lossy()))
             .collect();
         assert_eq!(found, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktrees_under_never_follows_a_symlinked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside/wt");
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(".git"), "gitdir: x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("repo/link")).unwrap();
+        assert!(
+            linked_worktrees_under(&root).is_empty(),
+            "a symlink can point outside the worktrees root"
+        );
     }
 
     #[test]

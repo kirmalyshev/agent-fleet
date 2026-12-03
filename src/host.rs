@@ -673,6 +673,15 @@ struct Ground<'a> {
     marked: &'a dyn Fn(&str, Option<&str>) -> bool,
 }
 
+/// A scanned worktree as orphan ground: its canonical path, and whether it is linked rather
+/// than the repository's main checkout. Git canonicalizes the paths it prints while a configured
+/// repo path may pass through a symlink, so both sides are canonicalized before the comparison.
+fn worktree_ground(w: &WorktreeState) -> (String, bool) {
+    let path = crate::scan::real(&w.path);
+    let linked = path != crate::scan::real(&w.repo);
+    (path, linked)
+}
+
 /// The linked worktrees no live agent holds and no spawn claims. `assigned` containment runs
 /// both ways, as it does for a grave: a pane first seen in a subdirectory still holds its tree,
 /// and a held nested tree protects the root around it. A main checkout never appears here —
@@ -1734,10 +1743,7 @@ impl Host {
                     .await;
                 }
             }
-            all.extend(found.into_iter().map(|w| {
-                let linked = w.path != w.repo;
-                (crate::scan::real(&w.path), linked)
-            }));
+            all.extend(found.iter().map(worktree_ground));
         }
         let groups = scan::by_worktree(&procs, &agent_pids, &all, |d| Path::new(d).exists());
         for (path, g) in &groups {
@@ -4341,6 +4347,34 @@ mod tests {
             [],
             "no table proves nothing"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_main_checkout_reached_through_a_symlink_is_not_linked_ground() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("real/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let link = tmp.path().join("link/repo");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        let w = WorktreeState {
+            host: "h".into(),
+            herdr: false,
+            path: repo.canonicalize().unwrap().to_string_lossy().into(),
+            repo: link.to_string_lossy().into(),
+            branch: Some("main".into()),
+            head: "0".repeat(40),
+            unpushed: 0,
+            dirty: 0,
+            dirty_submodules: 0,
+            files: Vec::new(),
+            last_commit: Utc::now(),
+            in_main: true,
+        };
+        let (path, linked) = worktree_ground(&w);
+        assert_eq!(path, repo.canonicalize().unwrap().to_string_lossy());
+        assert!(!linked, "a main checkout is never unheld-worktree ground");
     }
 
     #[test]
