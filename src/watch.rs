@@ -595,7 +595,8 @@ pub fn verdict_of(
     ("no report", None)
 }
 
-/// Who hears about a process: the agent that started it, its lead, and the root coordinator.
+/// The agent, its lead and the root coordinator, deduplicated: everyone a process notice can
+/// reach once it escalates.
 pub fn recipients(s: &State, agent: Option<&str>) -> Vec<String> {
     let root = s.agents.keys().find(|a| {
         s.roles
@@ -613,6 +614,42 @@ pub fn recipients(s: &State, agent: Option<&str>) -> Vec<String> {
         }
     }
     out
+}
+
+/// Who hears about a process at this tick. A live owner is asked alone first; after it has had
+/// one sweep to act, the notice escalates to its lead and the root coordinator. An owner down or
+/// unknown cannot act, so the escalation hears immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn notice_recipients(
+    s: &State,
+    events: &[Event],
+    agent: Option<&str>,
+    kind: &str,
+    key: &str,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let live = agent.filter(|a| s.agents.contains_key(*a));
+    let all: Vec<String> = recipients(s, agent)
+        .into_iter()
+        .filter(|to| Some(to.as_str()) != agent || live.is_some())
+        .collect();
+    let Some(agent) = live else { return all };
+    let first = events
+        .iter()
+        .filter(|e| {
+            e.ts >= since
+                && matches!(&e.body, Body::Known(Known::MsgSent(m))
+                    if m.kind == kind && m.reference == key && m.to == agent)
+        })
+        .map(|e| e.ts)
+        .min();
+    let sweep = Duration::from_std(EVERY).unwrap_or(MIN_AGE);
+    if first.is_some_and(|t| now - t >= sweep) {
+        all
+    } else {
+        vec![agent.to_string()]
+    }
 }
 
 /// The pids of a hung report that `agent-fleet kill` would accept from anyone: `Err(why kill
@@ -944,9 +981,9 @@ pub fn unsent(
         .collect()
 }
 
-/// Every `EVERY`: classify what the agents started, report hung processes, and tell the agent,
-/// its lead and the root coordinator once about a hung or orphaned process and a wait past
-/// `WAIT_MAX`.
+/// Every `EVERY`: classify what the agents started, report hung processes, and tell the owning
+/// agent about a hung or orphaned process and a wait past `WAIT_MAX`; one sweep later a still
+/// standing one escalates to its lead and the root coordinator.
 pub(crate) async fn watch_loop(host: Arc<Host>) {
     let mut w = Watch::default();
     let mut tick = tokio::time::interval(EVERY);
@@ -1159,6 +1196,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             "HUNG",
             &key,
             since,
+            now,
             text,
         )
         .await;
@@ -1226,6 +1264,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             "ORPHAN",
             &key,
             o.since,
+            now,
             text,
         )
         .await;
@@ -1252,6 +1291,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             "WAITING",
             &key,
             since,
+            now,
             text,
         )
         .await;
@@ -1269,9 +1309,16 @@ async fn tell(
     kind: &str,
     key: &str,
     since: DateTime<Utc>,
+    now: DateTime<Utc>,
     text: String,
 ) {
-    for to in unsent(events, recipients(s, agent), kind, key, since) {
+    for to in unsent(
+        events,
+        notice_recipients(s, events, agent, kind, key, since, now),
+        kind,
+        key,
+        since,
+    ) {
         host.publish(host.presence(Known::MsgSent(MsgSent {
             to,
             kind: kind.into(),
@@ -2392,6 +2439,135 @@ mod tests {
         let late: Vec<_> = overdue(&v, at(0)).collect();
         assert_eq!(late.len(), 1);
         assert_eq!((late[0].1.as_str(), late[0].2), ("sim", at(-31)));
+    }
+
+    fn notice_state() -> State {
+        let mut s = State::default();
+        for (id, level, lead) in [
+            (
+                "agent:h/s/worker",
+                Level::Implementer,
+                Some("agent:h/s/lead"),
+            ),
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/root", Level::RootCoordinator, None),
+        ] {
+            s.agents.insert(
+                id.into(),
+                crate::state::Agent {
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: crate::event::AgentState::Idle,
+                    since: at(0),
+                    worked: None,
+                    finished: None,
+                    usage: None,
+                },
+            );
+            s.roles.insert(
+                id.into(),
+                crate::state::Role {
+                    level,
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                    by: "x".into(),
+                    since: at(0),
+                },
+            );
+        }
+        s
+    }
+
+    fn notice_sent(ts: DateTime<Utc>, to: &str, kind: &str) -> Event {
+        let mut e = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: "h:30".into(),
+                text: String::new(),
+                closes: Vec::new(),
+            }),
+        )
+        .into_event();
+        e.ts = ts;
+        e
+    }
+
+    fn notice_routing(s: &State, log: &[Event], agent: Option<&str>, kind: &str) -> Vec<String> {
+        notice_recipients(s, log, agent, kind, "h:30", at(-3), at(0))
+    }
+
+    #[test]
+    fn a_process_notice_initially_rings_only_its_live_agent() {
+        let s = notice_state();
+        for kind in ["HUNG", "ORPHAN", "WAITING"] {
+            assert_eq!(
+                notice_routing(&s, &[], Some("agent:h/s/worker"), kind),
+                vec!["agent:h/s/worker"],
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_notice_waits_one_sweep_before_escalating() {
+        let s = notice_state();
+        let log = [notice_sent(at(-1), "agent:h/s/worker", "ORPHAN")];
+        assert_eq!(
+            notice_routing(&s, &log, Some("agent:h/s/worker"), "ORPHAN"),
+            vec!["agent:h/s/worker"]
+        );
+        let log = [notice_sent(at(-4), "agent:h/s/worker", "ORPHAN")];
+        assert_eq!(
+            notice_routing(&s, &log, Some("agent:h/s/worker"), "ORPHAN"),
+            vec!["agent:h/s/worker"],
+            "a tell from an older episode does not start the grace period"
+        );
+        let log = [notice_sent(at(-2), "agent:h/s/worker", "HUNG")];
+        assert_eq!(
+            notice_routing(&s, &log, Some("agent:h/s/worker"), "ORPHAN"),
+            vec!["agent:h/s/worker"],
+            "another kind's tell does not start it either"
+        );
+    }
+
+    #[test]
+    fn a_process_notice_escalates_one_sweep_after_the_agent_was_rung() {
+        let s = notice_state();
+        for kind in ["HUNG", "ORPHAN", "WAITING"] {
+            let log = [notice_sent(at(-2), "agent:h/s/worker", kind)];
+            let to = notice_routing(&s, &log, Some("agent:h/s/worker"), kind);
+            assert_eq!(
+                to,
+                vec!["agent:h/s/worker", "agent:h/s/lead", "agent:h/s/root"],
+                "{kind}"
+            );
+            assert_eq!(
+                unsent(&log, to, kind, "h:30", at(-3)),
+                vec!["agent:h/s/lead", "agent:h/s/root"],
+                "{kind}: the agent is not rung again"
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_notice_for_a_down_or_unknown_agent_escalates_at_once() {
+        let mut s = notice_state();
+        s.agents.remove("agent:h/s/worker");
+        assert_eq!(
+            notice_routing(&s, &[], Some("agent:h/s/worker"), "ORPHAN"),
+            vec!["agent:h/s/lead", "agent:h/s/root"]
+        );
+        assert_eq!(
+            notice_routing(&s, &[], None, "ORPHAN"),
+            vec!["agent:h/s/root"]
+        );
     }
 
     #[test]

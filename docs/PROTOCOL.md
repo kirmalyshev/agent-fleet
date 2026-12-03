@@ -924,9 +924,12 @@ clears when its pid is gone or is now another process, when a parent's report co
 when its agent's tree was walked and found it working or waiting, or when no tick confirmed it
 for 6 minutes and it is not idle now; until then a tree the tick could not read, or a process that left the tree,
 leaves it standing. A `hung` or `orphan` process, and a
-`waiting` one past 30 minutes, are told once per episode — a `msg.sent` of kind `HUNG`,
-`ORPHAN` or `WAITING` with `ref` `<host>:<pid>` — to the agent that started it, its lead and
-the root coordinator; a hung tell waits until its report is in the log. An orphan proved by a
+`waiting` one past 30 minutes, raises a `msg.sent` of kind `HUNG`, `ORPHAN` or `WAITING` with
+`ref` `<host>:<pid>`. When the agent that started it is up, the first tell goes to that agent
+alone; when the process is still there one watch sweep later, the notice escalates to its lead
+and the root coordinator. When the agent is down or unknown, that escalation is immediate.
+Each recipient is told once per episode, and a hung tell waits until its report is in the log.
+An orphan proved by a
 dead lock owner also lists the simulators booted on the host, which may keep its holder alive,
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings
 (subject `<host>:<pid>`), `agent-fleet kill` accepts its pids as above, and `agent-fleet proc
