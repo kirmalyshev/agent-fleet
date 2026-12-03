@@ -673,6 +673,31 @@ struct Ground<'a> {
     marked: &'a dyn Fn(&str, Option<&str>) -> bool,
 }
 
+/// The linked worktrees no live agent holds and no spawn claims. `assigned` containment runs
+/// both ways, as it does for a grave: a pane first seen in a subdirectory still holds its tree,
+/// and a held nested tree protects the root around it. A main checkout never appears here —
+/// `all` marks it unlinked — because its processes may be the operator's own.
+fn unheld_worktrees(g: &Ground) -> Vec<String> {
+    let held = |path: &str| {
+        g.assigned
+            .iter()
+            .any(|a| crate::scan::inside(path, a) || crate::scan::inside(a, path))
+            || g.claimed
+                .iter()
+                .any(|c| crate::scan::inside(path, c) || crate::scan::inside(c, path))
+    };
+    let mut out: Vec<String> = g
+        .all
+        .iter()
+        .filter(|(_, linked)| *linked)
+        .map(|(path, _)| path.clone())
+        .filter(|path| !held(path))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The worktrees dead to the fleet, split from the live ones: `retired` — linked (`all`'s
 /// flag) worktrees on disk — and `gone` — `recorded` worktrees no longer on disk. Either is a
 /// grave only when the fleet provably made it — a spawn record names it (`owners`), or the
@@ -680,9 +705,10 @@ struct Ground<'a> {
 /// pruned 24 h after its answer; the marker is not) — every agent that ever spawned into it
 /// is down, nobody is assigned it, and no unanswered spawn claims it (the gap between a
 /// handoff's old agent closing and its new one landing). A worktree nobody spawned — the
-/// user's own, even under herdr's directory — is `live` ground forever, as is every other
-/// worktree the scan knows. An `assigned` path can sit inside its worktree (a hand-started
-/// agent's first cwd is the pane's, not the root), so `inside` in either direction claims it.
+/// user's own, even under herdr's directory — is `live` ground for these grave proofs, as is
+/// every other worktree the scan knows. An `assigned` path can sit inside its worktree (a
+/// hand-started agent's first cwd is the pane's, not the root), so `inside` in either direction
+/// claims it.
 fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<String>) {
     let is_assigned = |path: &str| {
         g.assigned
@@ -1793,6 +1819,16 @@ impl Host {
                 .await;
             }
         }
+        // A linked tree under herdr's worktree directory is orphan ground even when its
+        // repository is not served any more. It joins only here, after `worktree.procs`:
+        // an orphan proof must not make an unserved tree a reported worktree.
+        if let Some(root) = &herdr {
+            for path in scan::linked_worktrees_under(root) {
+                if !all.iter().any(|(p, _)| *p == path) {
+                    all.push((path, true));
+                }
+            }
+        }
         // Orphans only this host can prove: a reparented device/test tool whose group
         // leader is dead (or, the older proof, whose device is gone), a lock's recorded
         // holder alive under init after its owner died, and every member of the dead
@@ -1821,9 +1857,9 @@ impl Host {
         }
         // A worktree its agent retired, or that is gone from disk, can no longer stop what it
         // left: a reparented (or leader-dead) process rooted there, idle or ORPHAN_MIN old, is
-        // an orphan the coordinator can kill. A worktree no spawn produced (the human's own),
-        // a main checkout and a live agent's tree never prove one; on macOS `ps` carries no
-        // cwd, so nothing is proved there either.
+        // an orphan the coordinator can kill. Below, the same proof in a linked worktree no
+        // live agent holds is killable too; a main checkout and a live agent's tree never
+        // prove one.
         let assigned: Vec<String> = state
             .assigned_worktrees(&self.cfg.host)
             .into_iter()
@@ -1895,17 +1931,21 @@ impl Host {
             .map(|w| (crate::scan::real(&w.path), w.repo.clone()))
             .collect();
         let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
-        let (retired, gone, live) = dead_worktrees(&Ground {
-            all: &all,
-            assigned: &assigned,
-            owners: &owners,
-            claimed: &claimed,
-            up: &up,
-            recorded: &recorded,
-            on_disk: &on_disk,
-            unanswered: &unanswered,
-            marked: &crate::scan::fleet_marked,
-        });
+        let (retired, gone, live, unheld) = {
+            let ground = Ground {
+                all: &all,
+                assigned: &assigned,
+                owners: &owners,
+                claimed: &claimed,
+                up: &up,
+                recorded: &recorded,
+                on_disk: &on_disk,
+                unanswered: &unanswered,
+                marked: &crate::scan::fleet_marked,
+            };
+            let (retired, gone, live) = dead_worktrees(&ground);
+            (retired, gone, live, unheld_worktrees(&ground))
+        };
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -1922,6 +1962,18 @@ impl Host {
                 live: &live,
                 in_deleted: &in_deleted,
             },
+            &exclude,
+            chrono::Utc::now(),
+            scan::ORPHAN_MIN,
+        ) {
+            proved.entry(pid).or_insert_with(|| why.to_string());
+        }
+        // A linked worktree nothing holds — no live agent assigned, no spawn in flight — can no
+        // longer clean up after itself. The same reparented, idle-or-old proof there is killable.
+        for (pid, why) in scan::unheld_strays(
+            &procs,
+            &before,
+            &unheld,
             &exclude,
             chrono::Utc::now(),
             scan::ORPHAN_MIN,
@@ -4288,6 +4340,141 @@ mod tests {
             gone_blockers(&s, "h", &empty),
             [],
             "no table proves nothing"
+        );
+    }
+
+    #[test]
+    fn an_unheld_worktree_stray_is_proved_until_a_live_agent_holds_it() {
+        let now = Utc::now();
+        let stray = scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 10,
+            name: "node".into(),
+            cwd: Some("/wt/free/x".into()),
+            deleted: false,
+            args: None,
+            started: Some(now - chrono::Duration::hours(1)),
+            pgid: Some(40),
+            zombie: false,
+        };
+        let procs = scan::Procs(HashMap::from([(40, stray.clone())]));
+        let before = scan::Procs(HashMap::from([(40, stray.clone())]));
+        let all = vec![
+            ("/wt/free".to_string(), true),
+            ("/repo/main".to_string(), false),
+        ];
+        let owners = HashMap::new();
+        let claimed = HashSet::new();
+        let up = HashSet::new();
+        let recorded = Vec::new();
+        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+        let unanswered = HashSet::new();
+        let marked = |_: &str, _: Option<&str>| false;
+        let no_one = State::default();
+        let assigned: Vec<String> = no_one
+            .assigned_worktrees("h")
+            .into_iter()
+            .filter_map(|(_, t)| t)
+            .collect();
+        let ground = Ground {
+            all: &all,
+            assigned: &assigned,
+            owners: &owners,
+            claimed: &claimed,
+            up: &up,
+            recorded: &recorded,
+            on_disk: &on_disk,
+            unanswered: &unanswered,
+            marked: &marked,
+        };
+        let unheld = unheld_worktrees(&ground);
+        assert_eq!(unheld, vec!["/wt/free"], "a main checkout is never unheld");
+        let claimed_one: HashSet<String> = ["/wt/free".to_string()].into_iter().collect();
+        let ground = Ground {
+            claimed: &claimed_one,
+            ..ground
+        };
+        assert!(
+            unheld_worktrees(&ground).is_empty(),
+            "a spawn in flight claims the tree"
+        );
+        let exclude = HashSet::new();
+        assert_eq!(
+            scan::unheld_strays(&procs, &before, &unheld, &exclude, now, scan::ORPHAN_MIN),
+            HashMap::from([(40, scan::UNHELD_WHY)]),
+            "a folded state with no agent for the tree proves the stray"
+        );
+
+        // The same process once a live agent's answered spawn assigns the tree: visible, not
+        // killable, as `LIVE_WHY`.
+        let agent = "agent:h/s/a";
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": "a", "agent": agent, "host": "h", "session": "s", "repo": "owner/repo",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let ask = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/coord".into(),
+            },
+            "p",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        let answer = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: agent.into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/wt/free".into()),
+                error: None,
+            }),
+        )
+        .re(ask.id.clone());
+        let up_event = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Working,
+                pane: Some("w:1".into()),
+            }),
+        );
+        let mut state = State::default();
+        for e in [ask, answer, up_event] {
+            state.apply(&e.into_event());
+        }
+        let assigned: Vec<String> = state
+            .assigned_worktrees("h")
+            .into_iter()
+            .filter_map(|(_, t)| t)
+            .collect();
+        let ground = Ground {
+            all: &all,
+            assigned: &assigned,
+            owners: &owners,
+            claimed: &claimed,
+            up: &up,
+            recorded: &recorded,
+            on_disk: &on_disk,
+            unanswered: &unanswered,
+            marked: &marked,
+        };
+        assert!(unheld_worktrees(&ground).is_empty());
+        assert_eq!(
+            scan::live_strays(&procs, &before, &assigned, &exclude, now, scan::ORPHAN_MIN),
+            HashMap::from([(40, scan::LIVE_WHY)])
         );
     }
 

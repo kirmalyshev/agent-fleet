@@ -435,6 +435,37 @@ pub fn herdr_worktrees() -> Option<PathBuf> {
     Some(herdr_dir(&config, &home))
 }
 
+/// The linked worktrees under herdr's worktree directory: a tree straight in it (`<root>/<tree>`)
+/// or one inside a repo directory (`<root>/<repo>/<tree>`), recognised by the `.git` pointer file
+/// a linked worktree carries. A main checkout's `.git` directory does not count. The scan is two
+/// levels deep at most, never a recursive walk.
+pub fn linked_worktrees_under(root: &Path) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path.join(".git").is_file() {
+            found.insert(path);
+            continue;
+        }
+        for nested in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            let path = nested.path();
+            if path.is_dir() && path.join(".git").is_file() {
+                found.insert(path);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|p| real(&p.to_string_lossy()))
+        .collect()
+}
+
 /// The file a spawn leaves in the worktree's git admin dir — `…/.git/worktrees/<name>/agent-fleet`.
 /// It is the durable proof the fleet made the tree: it survives the spawn record's 24 h
 /// pruning and a manual `rm -rf` of the tree itself, `git status` never sees it, and no
@@ -756,13 +787,19 @@ pub fn stray(
 }
 
 /// Every process still parented into a proved orphan joins the proof, inheriting its
-/// ancestor's `why`.
+/// ancestor's `why` — except the fleet's own pids and everything under one.
 pub fn descendants(procs: &Procs, proved: &mut HashMap<u32, String>) {
+    let guarded = fleet_pids(procs);
     loop {
         let new: Vec<(u32, String)> = procs
             .0
             .iter()
-            .filter(|(k, p)| !proved.contains_key(*k) && proved.contains_key(&p.ppid))
+            .filter(|(k, p)| {
+                !proved.contains_key(*k)
+                    && proved.contains_key(&p.ppid)
+                    && !guarded.contains(*k)
+                    && !procs.under_any(**k, &guarded)
+            })
             .map(|(&k, p)| (k, proved[&p.ppid].clone()))
             .collect();
         if new.is_empty() {
@@ -1488,16 +1525,21 @@ pub fn worktree_orphans(
 /// `doctor` shows it without a kill hint.
 pub const LIVE_WHY: &str = "stray in a live worktree";
 
-/// Strays in `trees` — the worktrees up agents are assigned — with the same proofs
-/// `worktree_orphans` applies (`reparented`, idle or `min` old, nobody else's): reported, not
-/// killed. A `proc.orphaned` with `LIVE_WHY` is what `doctor::killable` skips on purpose.
-pub fn live_strays(
+/// The `why` of a reparented process inside a linked worktree no live agent is assigned and
+/// no spawn in flight claims: proved, so `agent-fleet kill` may take it. The tree itself still
+/// exists; what is gone is the agent that could clean up after it.
+pub const UNHELD_WHY: &str = "stray in an unheld worktree";
+
+/// Strays in `trees` with the proofs `worktree_orphans` applies (`reparented`, idle or `min`
+/// old, nobody else's). `why` is the only difference between a report and a kill proof.
+fn strays_in(
     procs: &Procs,
     before: &Procs,
     trees: &[String],
     exclude: &HashSet<u32>,
     now: DateTime<Utc>,
     min: chrono::Duration,
+    why: &'static str,
 ) -> HashMap<u32, &'static str> {
     let guarded = fleet_pids(procs);
     let mut out = HashMap::new();
@@ -1517,10 +1559,37 @@ pub fn live_strays(
         let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
         let old = p.started.is_some_and(|s| now - s >= min);
         if idle || old {
-            out.insert(pid, LIVE_WHY);
+            out.insert(pid, why);
         }
     }
     out
+}
+
+/// Strays in `trees` — the linked worktrees no live agent holds and no spawn claims — proved
+/// killable as `UNHELD_WHY`.
+pub fn unheld_strays(
+    procs: &Procs,
+    before: &Procs,
+    trees: &[String],
+    exclude: &HashSet<u32>,
+    now: DateTime<Utc>,
+    min: chrono::Duration,
+) -> HashMap<u32, &'static str> {
+    strays_in(procs, before, trees, exclude, now, min, UNHELD_WHY)
+}
+
+/// Strays in `trees` — the worktrees up agents are assigned — with the same proofs
+/// `worktree_orphans` applies (`reparented`, idle or `min` old, nobody else's): reported, not
+/// killed. A `proc.orphaned` with `LIVE_WHY` is what `doctor::killable` skips on purpose.
+pub fn live_strays(
+    procs: &Procs,
+    before: &Procs,
+    trees: &[String],
+    exclude: &HashSet<u32>,
+    now: DateTime<Utc>,
+    min: chrono::Duration,
+) -> HashMap<u32, &'static str> {
+    strays_in(procs, before, trees, exclude, now, min, LIVE_WHY)
 }
 
 /// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
@@ -1882,6 +1951,8 @@ mod tests {
             (10, 1, 10, "java"),
             (11, 10, 10, "xcodebuild"),
             (12, 11, 12, "runner"), // a grandchild, another group
+            (13, 11, 13, "agent-fleet"),
+            (14, 13, 14, "node"),
             (20, 1, 20, "zsh"),
             (21, 20, 20, "vim"),
         ]);
@@ -1988,6 +2059,24 @@ mod tests {
             pgid: None,
             zombie: false,
         }
+    }
+
+    #[test]
+    fn linked_worktrees_under_finds_flat_and_nested_worktrees_but_no_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for d in ["repo/wt", "flat", "repo/main", "repo/plain"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("repo/wt/.git"), "gitdir: x").unwrap();
+        std::fs::write(root.join("flat/.git"), "gitdir: x").unwrap();
+        std::fs::create_dir(root.join("repo/main/.git")).unwrap();
+        let found = linked_worktrees_under(root);
+        let want: Vec<String> = ["flat", "repo/wt"]
+            .into_iter()
+            .map(|p| real(&root.join(p).to_string_lossy()))
+            .collect();
+        assert_eq!(found, want);
     }
 
     #[test]
@@ -2397,6 +2486,54 @@ mod tests {
                 (28, "worktree gone"),
             ])
         );
+    }
+
+    #[test]
+    fn unheld_strays_proves_a_reparented_stray_in_an_unheld_worktree() {
+        let now = Utc::now();
+        let at = |ppid: u32, pgid: u32, cwd: &str| {
+            let mut p = proc(ppid, 0, cwd, false);
+            p.name = "node".into();
+            p.pgid = Some(pgid);
+            p.started = Some(now - chrono::Duration::hours(1));
+            p
+        };
+        let t = Procs(HashMap::from([
+            // reparented into a worktree no live agent holds, old: proved
+            (40, at(1, 40, "/wt/free/x")),
+            // reparented into it but young and busy: not proved
+            (41, {
+                let mut p = at(1, 41, "/wt/free/x");
+                p.started = Some(now);
+                p.cpu_ms = 9;
+                p
+            }),
+            // a fleet process is never proved
+            (42, {
+                let mut p = at(1, 42, "/wt/free/x");
+                p.name = "agent-fleet".into();
+                p
+            }),
+            // nor is a process under one
+            (43, {
+                let mut p = at(42, 43, "/wt/free/x");
+                p.pgid = Some(43);
+                p
+            }),
+            // the caller's own pids are never proved
+            (44, at(1, 44, "/wt/free/x")),
+            // outside the unheld tree: no proof here
+            (45, at(1, 45, "/wt/other/x")),
+        ]));
+        let mut before = Procs::default();
+        for (&pid, p) in &t.0 {
+            before.0.insert(pid, p.clone());
+        }
+        before.0.get_mut(&41).unwrap().cpu_ms = 0;
+        let trees = vec!["/wt/free".to_string()];
+        let exclude: HashSet<u32> = [44].into_iter().collect();
+        let found = unheld_strays(&t, &before, &trees, &exclude, now, ORPHAN_MIN);
+        assert_eq!(found, HashMap::from([(40, UNHELD_WHY)]));
     }
 
     #[test]
