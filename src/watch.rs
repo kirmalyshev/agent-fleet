@@ -365,9 +365,10 @@ impl<'a> Tick<'a> {
         }
     }
 
-    /// `sleep 270` / `timeout 270 cmd`, still inside its own duration: it waits for its clock,
-    /// not for anything that can hang. Past it, the process is overdue and judged as any other.
-    /// `sleep infinity` has no end to be past, so it waits by design.
+    /// `sleep 270` / `timeout 270 cmd`, still inside its own duration plus one watch interval:
+    /// it waits for its clock, not for anything that can hang. Past that slack the process is
+    /// overdue and judged as any other. `sleep infinity` has no end to be past, so it waits by
+    /// design.
     fn timed_wait(&self, p: &Proc) -> bool {
         let Some(started) = p.started else {
             return false;
@@ -414,7 +415,9 @@ impl<'a> Tick<'a> {
             }
             _ => None,
         };
-        total.is_some_and(|t| (self.at - started).num_milliseconds() as f64 / 1000.0 < t)
+        total.is_some_and(|t| {
+            (self.at - started).num_milliseconds() as f64 / 1000.0 < t + EVERY.as_secs_f64()
+        })
     }
 
     /// A command whose hung members are all idle by design is not hung. A wrapper (`bash -c
@@ -1734,6 +1737,35 @@ mod tests {
         assert!(
             v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
             "{v:#?}"
+        );
+    }
+
+    #[test]
+    fn a_sleep_is_not_hung_until_a_full_watch_interval_past_its_duration() {
+        let run = |elapsed: Duration| {
+            let mut w = Watch::default();
+            let t = || {
+                let mut t = tree(&[
+                    (30, SHELL, "bash", "bash -c go", 0, 20),
+                    (31, 30, "sleep", "sleep 300", 0, 20),
+                ]);
+                t.0.get_mut(&31).unwrap().started = Some(at(4) - elapsed);
+                t
+            };
+            w.step(t(), at(0), &seen());
+            w.step(t(), at(2), &seen());
+            w.step(t(), at(4), &seen())
+        };
+        let v = run(Duration::milliseconds(300_500));
+        assert!(
+            !matches!(verdict(&v, 31), Some(Verdict::Hung(_))),
+            "just past its own duration is clock-resolution noise: {v:#?}"
+        );
+        let overtime = Duration::seconds(300) + Duration::from_std(EVERY * 2).unwrap();
+        let v = run(overtime);
+        assert!(
+            matches!(verdict(&v, 31), Some(Verdict::Hung(_))),
+            "two whole intervals past its own duration is overdue: {v:#?}"
         );
     }
 
