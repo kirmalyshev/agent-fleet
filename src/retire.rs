@@ -1287,6 +1287,7 @@ mod tests {
             "sp".into(),
             crate::state::Spawn {
                 request: crate::event::SpawnRequested {
+                    expect: None,
                     name: "a".into(),
                     agent: "agent:kir/s/a".into(),
                     host: "kir".into(),
@@ -1605,6 +1606,7 @@ mod tests {
             "e1".into(),
             crate::state::Spawn {
                 request: crate::event::SpawnRequested {
+                    expect: None,
                     name: "t-1".into(),
                     agent: agent.clone(),
                     host: "h".into(),
@@ -1682,6 +1684,7 @@ mod tests {
         let f = fx();
         let mut s = crate::state::State::default();
         let req = |wt: Option<String>| crate::event::SpawnRequested {
+            expect: None,
             name: "dv-9".into(),
             agent: "agent:h/s/dv-9".into(),
             host: "h".into(),

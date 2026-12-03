@@ -49,7 +49,8 @@ prompt (a "doorbell"), for example:
 ```
 
 A hung or orphaned process gets the same kind of message (`HUNG`, `ORPHAN`), with the
-`agent-fleet kill` command that stops it safely. A process group that stays over 50% CPU for
+`agent-fleet kill` command that stops it safely; an open task that outlives its expected duration
+gets a `SLOW` message, first its owner, then its lead and the coordinator. A process group that stays over 50% CPU for
 15 minutes while no agent or gate owns it is a `hog` finding with its parent chain; the host
 stops it itself only when every member is a proved orphan. You answer agents, send them work and finish
 tasks from the CLI, the TUI or the browser board (`agent-fleet ui`):

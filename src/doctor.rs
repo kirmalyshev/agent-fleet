@@ -2546,6 +2546,8 @@ mod tests {
                 since: h(1),
                 owner: Some("agent:h/s/held".into()),
                 lead: None,
+                assigned_at: None,
+                expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
             },

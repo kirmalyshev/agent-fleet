@@ -639,6 +639,9 @@ pub struct TaskAssigned {
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<String>,
+    /// The expected open time this assignment carries, copied from the spawn that caused it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Expect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -938,8 +941,32 @@ pub struct SpawnRequested {
     /// An agent to close once the new one has taken its brief (a handoff).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// How long the task is expected to stay open; fixed here so a later config or profile
+    /// change does not rewrite history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Expect>,
     /// Every step of the routing decision, for the views.
     pub why: String,
+}
+
+/// Where an expected task duration came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpectSource {
+    /// `agent-fleet spawn --expect`.
+    Flag,
+    /// The routing profile's p90 minutes-to-done over the last 14 days at spawn time.
+    ProfileP90,
+    /// `[slow] default_expect`: no flag and no profile history.
+    Default,
+}
+
+/// How long a task is expected to stay open, fixed when it is spawned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    pub seconds: u64,
+    pub source: ExpectSource,
 }
 
 /// The `spawn.requested` named by `re`, answered by the host that ran it.

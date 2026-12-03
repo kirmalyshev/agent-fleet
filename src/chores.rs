@@ -944,6 +944,7 @@ mod tests {
     #[test]
     fn holders_are_live_agents_and_fresh_requests_on_any_host() {
         let req = |agent: &str, host: &str| crate::event::SpawnRequested {
+            expect: None,
             name: agent.into(),
             agent: format!("agent:h/s/{agent}"),
             host: host.into(),
@@ -1026,6 +1027,7 @@ mod tests {
     fn a_failed_or_expired_request_cools_its_issue_and_a_pending_one_is_not_live() {
         let spawn = |agent: &str, issue: u64, result: Option<bool>, since: i64| {
             let req = crate::event::SpawnRequested {
+                expect: None,
                 name: agent.into(),
                 agent: format!("agent:h/s/{agent}"),
                 host: "h".into(),

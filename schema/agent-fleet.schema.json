@@ -550,6 +550,45 @@
           ],
           "type": "object"
         },
+        "Expect": {
+          "additionalProperties": false,
+          "description": "How long a task is expected to stay open, fixed when it is spawned.",
+          "properties": {
+            "seconds": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "source": {
+              "$ref": "#/$defs/ExpectSource"
+            }
+          },
+          "required": [
+            "seconds",
+            "source"
+          ],
+          "type": "object"
+        },
+        "ExpectSource": {
+          "description": "Where an expected task duration came from.",
+          "oneOf": [
+            {
+              "const": "flag",
+              "description": "`agent-fleet spawn --expect`.",
+              "type": "string"
+            },
+            {
+              "const": "profile-p90",
+              "description": "The routing profile's p90 minutes-to-done over the last 14 days at spawn time.",
+              "type": "string"
+            },
+            {
+              "const": "default",
+              "description": "`[slow] default_expect`: no flag and no profile history.",
+              "type": "string"
+            }
+          ]
+        },
         "Handoff": {
           "additionalProperties": false,
           "properties": {
@@ -1414,6 +1453,17 @@
               "description": "The rendered brief.",
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expect"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How long the task is expected to stay open; fixed here so a later config or profile\nchange does not rewrite history."
+            },
             "host": {
               "type": "string"
             },
@@ -1602,6 +1652,17 @@
           "properties": {
             "agent": {
               "type": "string"
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expect"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The expected open time this assignment carries, copied from the spawn that caused it."
             },
             "lead": {
               "type": [
@@ -2918,6 +2979,45 @@
           ],
           "type": "object"
         },
+        "Expect": {
+          "additionalProperties": false,
+          "description": "How long a task is expected to stay open, fixed when it is spawned.",
+          "properties": {
+            "seconds": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "source": {
+              "$ref": "#/$defs/ExpectSource"
+            }
+          },
+          "required": [
+            "seconds",
+            "source"
+          ],
+          "type": "object"
+        },
+        "ExpectSource": {
+          "description": "Where an expected task duration came from.",
+          "oneOf": [
+            {
+              "const": "flag",
+              "description": "`agent-fleet spawn --expect`.",
+              "type": "string"
+            },
+            {
+              "const": "profile-p90",
+              "description": "The routing profile's p90 minutes-to-done over the last 14 days at spawn time.",
+              "type": "string"
+            },
+            {
+              "const": "default",
+              "description": "`[slow] default_expect`: no flag and no profile history.",
+              "type": "string"
+            }
+          ]
+        },
         "Hog": {
           "description": "A hot process-group report and when it was last refreshed.",
           "properties": {
@@ -3914,6 +4014,17 @@
               "description": "The rendered brief.",
               "type": "string"
             },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expect"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How long the task is expected to stay open; fixed here so a later config or profile\nchange does not rewrite history."
+            },
             "host": {
               "type": "string"
             },
@@ -4129,12 +4240,31 @@
         },
         "Task": {
           "properties": {
+            "assigned_at": {
+              "description": "When the current owner's `task.assigned` was written. Unlike `since`, a later task-state\nchange does not move it.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "blocked_by": {
               "items": {
                 "type": "string"
               },
               "type": "array",
               "uniqueItems": true
+            },
+            "expect": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expect"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The expected open time the current task carries; an assignment without one leaves it unchanged."
             },
             "handoffs": {
               "description": "Ids of `handoff` events, oldest first.",

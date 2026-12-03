@@ -45,7 +45,11 @@ fn assign(task: usize, agent: usize) -> Envelope<Known> {
             id: agent.clone(),
         },
         "bench",
-        Known::TaskAssigned(TaskAssigned { agent, lead: None }),
+        Known::TaskAssigned(TaskAssigned {
+            agent,
+            lead: None,
+            expect: None,
+        }),
     )
     .task(format!("task:bench/{task}"))
 }
