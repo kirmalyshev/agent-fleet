@@ -1087,9 +1087,11 @@ pane's visible screen.
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
 under it for the others; `AGENT_FLEET_CONFIG_DIR` names the directory outright. `agent-fleet init`
-writes both from `docs/fleet.example.toml` and `docs/brief.example.md`, with a profile for each
-agent program on `PATH` (`claude`, `codex`, `devin`, `agy`; all four when none is found) and a default
-rule on the first; it never overwrites a file. It also lists the user-level skills
+writes both from `docs/fleet.example.toml` and `docs/brief.example.md`, reduced to the agent
+programs on `PATH` (`claude`, `codex`, `devin`, `agy`; the template verbatim when none is found):
+a profile whose program is missing is dropped, and every mention of it — a `fallback`, a rule's
+`profile` — resolves down the fallback chain to the first program that is there, a mention with
+none dropping its rule; it never overwrites a file. It also lists the user-level skills
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)
 that name herdr, tmux or cmux, and warns that in a fleet agents message each other with `tell`
 and start agents with `spawn`; it changes nothing about them. A checkout with its own
