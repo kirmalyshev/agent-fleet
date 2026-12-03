@@ -427,8 +427,11 @@ plus `-` or `.` and a suffix, becomes its own breakdown entry with `agent` when 
 proofs attribute the short name to exactly one agent on this host; those bytes leave the root's
 unowned remainder exactly once. A name another agent also claims (another session's same short
 name, an overlapping name, a live agent no spawn proves, a spawn in flight) is ambiguous and
-stays unowned, and so does a name without a `-` (`go`, `uv`: a shared tool cache) or the
-fleet's own scratch base. One breakdown spends at most 10 s,
+stays unowned, and so does a name without a `-` (`go`, `uv`: a shared tool cache), a
+well-known tool cache whatever an agent is called (`ms-playwright`, `go-build`, `node-gyp`,
+`pre-commit`, `google-chrome*`, `cargo`, `pip`, `uv`, `agent-fleet`, ...) and the fleet's own
+scratch base. `AGENT_FLEET_CACHE_ROOT`, when set, replaces `~/.cache` as the root read here,
+by `doctor` and by `retire`. One breakdown spends at most 10 s,
 measuring roots one at a time, never-measured first; a root it does not reach keeps its last
 size, and one that cannot finish even with the whole 10 s is tried last. Swap is
 the size `sysctl vm.swapusage` or `/proc/meminfo` reports, and `other` is the volume's used bytes
@@ -914,9 +917,11 @@ the directory's size in MB, and `no agent up` when that agent is not up; an empt
 proofs attribute to exactly one agent on this machine (exactly the short name, or that name plus
 `-` or `.` and a suffix), whose agent is down, is reported with its recursive file-byte size. A
 live agent's cache is its own business, and an ambiguous name (as in the disk breakdown) is
-attributed to nobody. `doctor --apply` removes a down agent's attributed cache directory only when the process
-probe proves no live process has its cwd or an open file under it; a busy or unproven one is left
-and reported.
+attributed to nobody. An agent with a spawn under its id still in flight is not down: the respawn reuses
+its caches. `doctor --apply` removes a down agent's attributed cache directory only when the
+process probe proves no live process has its cwd or an open file under it, twice: once in place,
+then again after the directory is moved aside under a dot-name, so nothing that opens it between
+the two looks is lost; a busy or unproven one is moved back, left and reported.
 
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
 `[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch and that has had no
@@ -1054,7 +1059,8 @@ retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says
 (`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Under the same
 locks it removes the retiring agent's legacy cache directories directly under `~/.cache` (the
 short name exact, or plus `-` or `.` and a suffix, attributed to it alone as in the disk
-breakdown) when no live process has one open, reporting
+breakdown, and not while a respawn under its id is in flight) when no live process has one
+open (proved as for `doctor --apply`), reporting
 their bytes as `cache freed`; a busy or unproven cache is left and named in the result. Only a proved
 leftover is stopped: one reparented to init or a service manager, or under a dead group
 leader, plus a descendant still inside one's own process group; a process that is

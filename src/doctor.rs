@@ -267,7 +267,7 @@ pub fn cache_finding(e: &crate::cache::Entry, suffix: &str) -> Finding {
 pub fn cache_findings(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
     crate::cache::entries_in(s, host, root)
         .iter()
-        .filter(|e| !s.agents.contains_key(&e.agent))
+        .filter(|e| !crate::cache::in_use(s, &e.agent))
         .map(|e| cache_finding(e, ""))
         .collect()
 }
@@ -277,7 +277,7 @@ pub fn cache_findings(s: &State, host: &str, root: &std::path::Path) -> Vec<Find
 pub async fn cache_apply(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
     let mut out = Vec::new();
     for e in crate::cache::entries_in(s, host, root) {
-        if s.agents.contains_key(&e.agent) {
+        if crate::cache::in_use(s, &e.agent) {
             continue;
         }
         let suffix = match crate::cache::remove_unused(&e.path).await {
@@ -1427,6 +1427,23 @@ mod tests {
         );
         assert!(root.join("dv-2-book").exists(), "live agent's cache stays");
         assert!(f.iter().any(|x| x.detail.ends_with("; removed")), "{f:#?}");
+    }
+
+    #[tokio::test]
+    async fn cache_apply_leaves_a_cache_whose_agent_is_being_respawned() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir(root.join("dv-3-shots")).unwrap();
+        let mut s = State::default();
+        s.spawns
+            .insert("a".into(), successful_cache_spawn("agent:h/s/dv-3", now));
+        let mut again = successful_cache_spawn("agent:h/s/dv-3", now);
+        again.result = None;
+        s.spawns.insert("b".into(), again);
+        assert!(cache_findings(&s, "h", root).is_empty());
+        assert!(cache_apply(&s, "h", root).await.is_empty());
+        assert!(root.join("dv-3-shots").exists(), "the respawn reuses it");
     }
 
     fn kinds(f: &[Finding]) -> Vec<(&str, &str)> {

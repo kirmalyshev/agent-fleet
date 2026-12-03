@@ -1125,12 +1125,14 @@ fn linux_open_in(dir: &Path) -> Result<Vec<u32>, String> {
         _ => true,
     };
     let mut out = Vec::new();
+    let mut saw_me = false;
     for e in std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))? {
         let e = e.map_err(|e| format!("/proc: {e}"))?;
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
         if pid == me {
+            saw_me = true;
             continue;
         }
         let mut hit = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
@@ -1153,6 +1155,10 @@ fn linux_open_in(dir: &Path) -> Result<Vec<u32>, String> {
         if hit {
             out.push(pid);
         }
+    }
+    // An empty or foreign /proc (not mounted, another pid namespace) lists nobody: no proof.
+    if !saw_me {
+        return Err("/proc does not list this process: no process table".into());
     }
     out.sort_unstable();
     Ok(out)

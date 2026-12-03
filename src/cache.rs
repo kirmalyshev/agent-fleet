@@ -6,10 +6,18 @@ use std::path::{Path, PathBuf};
 use crate::state::State;
 
 /// The legacy per-user cache root agents wrote beside their fleet scratch: `~/.cache` on
-/// Linux and macOS alike (the issue this cleans predates per-agent XDG cache homes).
+/// Linux and macOS alike (the issue this cleans predates per-agent XDG cache homes), or
+/// `AGENT_FLEET_CACHE_ROOT` when set and non-empty.
 pub fn root() -> Option<PathBuf> {
+    root_from(std::env::var_os("AGENT_FLEET_CACHE_ROOT"))
+}
+
+fn root_from(env: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(r) = env.filter(|r| !r.is_empty()) {
+        return Some(PathBuf::from(r));
+    }
     if cfg!(test) {
-        // A test's retire or doctor never scans — much less removes — the real user cache.
+        // A test's retire or doctor never scans, much less removes, the real user cache.
         let t = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
         return Some(
             std::env::temp_dir().join(format!("agent-fleet-cache-test-{}-{t}", std::process::id())),
@@ -17,6 +25,28 @@ pub fn root() -> Option<PathBuf> {
     }
     directories::BaseDirs::new().map(|b| b.home_dir().join(".cache"))
 }
+
+/// Shared tool caches no agent name ever owns, whatever an agent is called (a prefix match).
+const NEVER_AN_AGENTS: &[&str] = &[
+    "agent-fleet",
+    "cargo",
+    "chromium",
+    "claude",
+    "codex",
+    "devin",
+    "go-build",
+    "google-chrome",
+    "huggingface",
+    "ms-playwright",
+    "node-gyp",
+    "pip",
+    "pnpm",
+    "pre-commit",
+    "puppeteer",
+    "typescript",
+    "uv",
+    "yarn",
+];
 
 /// One cache directory attributed to a fleet-spawned agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,12 +108,16 @@ fn direct_dirs(root: &Path) -> Vec<PathBuf> {
 /// `Ok(Some(bytes))` is a removal (0 for one already gone), `Ok(None)` a busy directory left
 /// alone. A symlink is never removed: attribution only ever names real direct directories.
 pub async fn remove_unused(dir: &Path) -> Result<Option<u64>, String> {
-    remove_unused_with(dir, crate::scan::open_in(dir)).await
+    remove_unused_with(dir, crate::scan::open_in).await
 }
 
+/// The probe runs twice: on the dir, then on it moved aside under a dot-name no agent matches.
+/// The move closes the window the first probe leaves open (whatever opens the old name after
+/// it gets a fresh dir), and the second probe sees any holder that got in before it: open fds
+/// follow the rename. Busy or unproven then, it is moved back and left.
 async fn remove_unused_with(
     dir: &Path,
-    probe: impl std::future::Future<Output = Result<Vec<u32>, String>>,
+    probe: impl AsyncFn(&Path) -> Result<Vec<u32>, String>,
 ) -> Result<Option<u64>, String> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
@@ -95,19 +129,38 @@ async fn remove_unused_with(
     }
     // lsof escapes non-ASCII and control bytes in the names it prints: such a path could never
     // match its table, so "nobody has it open" would be unproven.
-    if !dir
+    let plain = dir
         .to_str()
-        .is_some_and(|p| p.chars().all(|c| c.is_ascii() && !c.is_ascii_control()))
-    {
+        .is_some_and(|p| p.chars().all(|c| c.is_ascii() && !c.is_ascii_control()));
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()).filter(|_| plain) else {
         return Err(format!("{} is not plain ASCII", dir.display()));
-    }
+    };
     let bytes = crate::tmpdir::size(dir);
-    if !probe.await?.is_empty() {
+    if !probe(dir).await?.is_empty() {
         return Ok(None);
     }
-    std::fs::remove_dir_all(dir)
-        .map(|()| Some(bytes))
-        .map_err(|e| format!("remove {}: {e}", dir.display()))
+    // ponytail: a crash between the move and the removal leaves the dot-dir; nothing names it.
+    let aside = dir.with_file_name(format!(".{name}.agent-fleet-removing"));
+    std::fs::rename(dir, &aside).map_err(|e| format!("move {} aside: {e}", dir.display()))?;
+    let back = || {
+        std::fs::rename(&aside, dir).map_err(|e| {
+            format!(
+                "{} busy or unproven, and moving it back failed, left at {}: {e}",
+                dir.display(),
+                aside.display()
+            )
+        })
+    };
+    match probe(&aside).await {
+        Ok(pids) if pids.is_empty() => std::fs::remove_dir_all(&aside)
+            .map(|()| Some(bytes))
+            .map_err(|e| format!("remove {}: {e}", aside.display())),
+        Ok(_) => back().map(|()| None),
+        Err(e) => {
+            back()?;
+            Err(e)
+        }
+    }
 }
 
 /// Every short cache-dir name an agent on this host claims, mapped to the one agent id it is
@@ -157,10 +210,26 @@ fn claims_of<'a>(claims: &mut BTreeMap<&'a str, BTreeSet<&'a str>>, id: &'a str)
     }
 }
 
+/// Whether `agent` is up or a spawn under its id is still in flight: its caches are in use,
+/// or about to be reused by the respawn.
+pub fn in_use(s: &State, agent: &str) -> bool {
+    s.agents.contains_key(agent) || respawning(s, agent)
+}
+
+fn respawning(s: &State, agent: &str) -> bool {
+    s.spawns
+        .values()
+        .any(|sp| sp.request.agent == agent && sp.result.is_none())
+}
+
 /// The cache dirs under `root` that `agent` alone is proven to own (`owned_in`): what a
 /// retire takes. A dir another spawned agent's name also matches stays, and so does every dir
-/// of an agent no spawn proves.
-pub fn owned_by(s: &State, host: &str, root: &Path, agent: &str) -> Vec<PathBuf> {
+/// of an agent no spawn proves. Nothing while a respawn under the id is in flight, nor while
+/// the agent is up unless `up_ok` (the retire of the agent itself, before its pane closes).
+pub fn owned_by(s: &State, host: &str, root: &Path, agent: &str, up_ok: bool) -> Vec<PathBuf> {
+    if respawning(s, agent) || (!up_ok && s.agents.contains_key(agent)) {
+        return Vec::new();
+    }
     owned_in(s, host, root)
         .into_iter()
         .filter(|o| o.agent == agent)
@@ -179,6 +248,12 @@ pub fn owned_in(s: &State, host: &str, root: &Path) -> Vec<Owned> {
     direct_dirs(root)
         .into_iter()
         .filter(|path| !base.as_deref().is_some_and(|b| b.starts_with(path)))
+        .filter(|path| {
+            path.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                !NEVER_AN_AGENTS.iter().any(|d| n.starts_with(d))
+            })
+        })
         .filter_map(|path| {
             let dir = path.file_name()?.to_string_lossy();
             let name = owner_name(&dir, names.keys().map(String::as_str))?;
@@ -397,7 +472,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cache = d.path().join("dv-1-shots");
         std::fs::create_dir(&cache).unwrap();
-        let err = remove_unused_with(&cache, async { Err("probe timed out".to_string()) })
+        let err = remove_unused_with(&cache, async |_: &Path| Err("probe timed out".to_string()))
             .await
             .expect_err("an unknown process table is not permission to remove");
         assert!(err.contains("probe timed out"), "{err}");
@@ -421,21 +496,30 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            names(owned_by(&s, "h", d.path(), "agent:h/s/dv-1")),
+            names(owned_by(&s, "h", d.path(), "agent:h/s/dv-1", false)),
             vec!["dv-1", "dv-1-a", "dv-1.a"],
             "dv-1-shots may be the live dv-1-shots' own cache: never taken by dv-1's retire"
         );
         assert!(
-            owned_by(&s, "h", d.path(), "agent:h/s/dv-9").is_empty(),
+            owned_by(&s, "h", d.path(), "agent:h/s/dv-9", false).is_empty(),
             "no spawn proof, nothing to take"
         );
         s.spawns
             .insert("c".into(), spawn("agent:h/two/dv-1", "h", true));
         assert!(
-            owned_by(&s, "h", d.path(), "agent:h/s/dv-1").is_empty(),
+            owned_by(&s, "h", d.path(), "agent:h/s/dv-1", false).is_empty(),
             "a short name two sessions share is attributed to neither"
         );
-        assert!(owned_by(&s, "h", Path::new("/definitely/missing"), "agent:h/s/dv-1").is_empty());
+        assert!(
+            owned_by(
+                &s,
+                "h",
+                Path::new("/definitely/missing"),
+                "agent:h/s/dv-1",
+                false
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -469,6 +553,105 @@ mod tests {
     }
 
     #[test]
+    fn owned_by_takes_nothing_from_an_agent_up_or_being_respawned() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("dv-1-shots")).unwrap();
+        let mut s = State::default();
+        s.spawned.insert("agent:h/s/dv-1".into());
+        let id = "agent:h/s/dv-1";
+        assert_eq!(owned_by(&s, "h", d.path(), id, false).len(), 1);
+        s.agents.insert(
+            id.into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        assert!(owned_by(&s, "h", d.path(), id, false).is_empty(), "up");
+        assert_eq!(
+            owned_by(&s, "h", d.path(), id, true).len(),
+            1,
+            "the retire of the agent itself, while its pane still stands"
+        );
+        let mut sp = spawn(id, "h", true);
+        sp.result = None;
+        s.spawns.insert("again".into(), sp);
+        assert!(
+            owned_by(&s, "h", d.path(), id, true).is_empty(),
+            "a respawn under the same id is about to reuse it"
+        );
+    }
+
+    #[test]
+    fn well_known_tool_caches_are_never_an_agents() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in [
+            "ms-playwright",
+            "go-build",
+            "node-gyp",
+            "pre-commit",
+            "google-chrome-headless",
+            "agent-fleet",
+        ] {
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        let mut s = State::default();
+        for id in [
+            "agent:h/s/ms-playwright",
+            "agent:h/s/go-build",
+            "agent:h/s/node-gyp",
+            "agent:h/s/pre-commit",
+            "agent:h/s/google-chrome",
+            "agent:h/s/agent-fleet",
+        ] {
+            s.spawned.insert(id.into());
+        }
+        assert!(owned_in(&s, "h", d.path()).is_empty());
+    }
+
+    #[test]
+    fn the_cache_root_env_override_wins() {
+        assert_eq!(
+            root_from(Some("/c/root".into())),
+            Some(PathBuf::from("/c/root"))
+        );
+        assert_ne!(root_from(None), Some(PathBuf::from("/c/root")));
+        assert_ne!(root_from(Some("".into())), Some(PathBuf::new()));
+    }
+
+    #[tokio::test]
+    async fn a_cache_busy_once_moved_aside_is_put_back_and_left() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path().join("dv-1-shots");
+        std::fs::create_dir(&cache).unwrap();
+        let seen = std::sync::Mutex::new(Vec::new());
+        // Unused under its name; a holder shows up on the second look, at the aside path.
+        let got = remove_unused_with(&cache, async |p: &Path| {
+            let mut v = seen.lock().unwrap();
+            v.push(p.to_path_buf());
+            Ok(if v.len() == 1 { vec![] } else { vec![7] })
+        })
+        .await;
+        assert_eq!(got, Ok(None));
+        assert!(cache.exists(), "put back under its own name");
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 2, "probed before and after the move");
+        assert_eq!(seen[0], cache);
+        assert_ne!(seen[1], cache);
+        assert_eq!(
+            std::fs::read_dir(d.path()).unwrap().count(),
+            1,
+            "no aside left"
+        );
+    }
+
+    #[test]
     fn a_name_without_a_dash_claims_no_shared_tool_cache() {
         let d = tempfile::tempdir().unwrap();
         for dir in ["go-build", "uv", "node-gyp"] {
@@ -490,7 +673,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cache = d.path().join("dv-1-sh\u{e9}ts");
         std::fs::create_dir(&cache).unwrap();
-        let err = remove_unused_with(&cache, async { Ok(Vec::new()) })
+        let err = remove_unused_with(&cache, async |_: &Path| Ok(Vec::new()))
             .await
             .expect_err("lsof escapes non-ASCII bytes: a match could never be proven");
         assert!(err.contains("not plain ASCII"), "{err}");
@@ -509,7 +692,7 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         for p in [&link, &file] {
             assert!(
-                remove_unused_with(p, async { Ok(Vec::new()) })
+                remove_unused_with(p, async |_: &Path| Ok(Vec::new()))
                     .await
                     .is_err()
             );

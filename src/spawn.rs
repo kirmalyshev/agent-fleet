@@ -1527,7 +1527,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
             // No view, no proof: the caches stay (doctor names them once the view is back).
             let cache = match (crate::cache::root(), host.view()) {
                 (Some(root), Ok(v)) => {
-                    crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent)
+                    crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
                 }
                 _ => Vec::new(),
             };

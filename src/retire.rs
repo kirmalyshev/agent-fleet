@@ -893,7 +893,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
     let patches = patches_dir(cfg.retire_patches.as_deref(), home.as_deref(), h.data_dir)?;
     let cache = crate::cache::root()
-        .map(|root| crate::cache::owned_by(h.state, h.host, &root, &sp.request.agent))
+        .map(|root| crate::cache::owned_by(h.state, h.host, &root, &sp.request.agent, true))
         .unwrap_or_default();
     let cmd = format!("agent-fleet retire {agent}");
     let plan = Plan {
@@ -1104,7 +1104,7 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         h.data_dir,
     )?;
     let cache = match (crate::cache::root(), marked.as_deref()) {
-        (Some(root), Some(agent)) => crate::cache::owned_by(h.state, h.host, &root, agent),
+        (Some(root), Some(agent)) => crate::cache::owned_by(h.state, h.host, &root, agent, false),
         _ => Vec::new(),
     };
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
