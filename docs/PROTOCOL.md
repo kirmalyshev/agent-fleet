@@ -870,8 +870,9 @@ answered ok on this host, never one it requested for itself and never its pane's
 agent no one else spawned (started by hand in a pane) has instead the worktree holding the first
 `agent.usage` cwd its own host reported for it, fixed until `agent.down`. A repository's main
 checkout (a worktree whose path is its repo) is never the caller's worktree from either source,
-except when the assigning spawn was `--in-place`: that spawn's recorded checkout is the agent's
-home. Otherwise its processes may be the human's. It still counts as recorded for the agent
+except when the assigning spawn was `--in-place` or inherited that home through a handoff
+chain: that spawn's recorded checkout is the agent's home. Otherwise its processes may be the
+human's. It still counts as recorded for the agent
 there. With no such record, a record that is a main checkout without `--in-place`, or a spawn
 that failed or is unanswered, the orphan is refused. A domain-lead or the root-coordinator may
 kill an orphan whose working directory is known and in no worktree recorded for another agent,
@@ -1271,9 +1272,11 @@ spawn record's day and even an `rm -rf` of the tree itself. With `worktree` set 
 handoff), it opens a `workspace.create` there instead and never removes the worktree. With
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
-refused. A retire of an in-place agent closes its pane and removes nothing (neither `retire`
-hook nor `git worktree remove` runs). `agent-fleet spawn --brief <file>` sends the file as
-`brief` as written: no token rendering, no coordinator prompt; an empty file is refused. Then
+refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the
+checkout the replaced agent used. A retire of an in-place agent closes its pane and removes
+nothing (neither `retire` hook nor `git worktree remove` runs). `agent-fleet spawn --brief <file>`
+sends the file as `brief` as written: no token rendering, no coordinator prompt; an empty file
+is refused. Then
 `ready` runs (new worktrees only, 15 min). Before any real command is typed, the pane's shell
 proves it is reading complete input lines: the host sends disposable arithmetic probes whose
 output is a sum never present in the echoed command (up to 30 probes, each waited on for 2 s,
