@@ -27,6 +27,7 @@ On one machine, with herdr running:
 ```sh
 agent-fleet hub &                      # the event log; first start writes a token file
 agent-fleet host &                     # in a herdr pane; elsewhere add --herdr-socket and --session
+export AGENT_FLEET_AGENT=agent:laptop/main/me   # outside an agent pane: who you are
 cd <checkout of owner/repo>
 agent-fleet repo add owner/repo        # connect the repository
 agent-fleet spawn owner/repo#123       # an agent on issue 123, in its own worktree and pane
@@ -45,9 +46,10 @@ from the events in order.
 Claiming a task is the one thing that needs the hub's answer. If someone already holds the task,
 the hub answers 409, so two agents never do the same work.
 
-![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](docs/images/routing.gif)
+![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, label:review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](docs/images/routing.gif)
 
-`spawn` picks the agent and the machine from the rules in `fleet.toml`; the first match wins. A
+`spawn` picks the agent and the machine from the rules in `fleet.toml`, by the issue's labels and
+title; the first match wins. A
 profile at its cap or out of quota hands the work to its fallback.
 
 ![The six steps of a task: issue, spawn, work, PR with verdict, gate and merge, retire; a red gate sends the agent back to work](docs/images/task-life.gif)

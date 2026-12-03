@@ -114,17 +114,32 @@ fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
             "docs/GUIDE.md has no {heading:?}"
         );
     }
-    // Every link into the guide names a heading the guide has.
-    for doc in ["README.md", "CONTRIBUTING.md"] {
-        let text = std::fs::read_to_string(root.join(doc)).unwrap();
-        for (i, _) in text.match_indices("docs/GUIDE.md#") {
-            let anchor: String = text[i + 14..].chars().take_while(|c| *c != ')').collect();
+    // Every link into the guide names a heading the guide has (a `#` line in a code block is
+    // not one).
+    let mut in_code = false;
+    let anchors: Vec<String> = guide
+        .lines()
+        .filter(|l| {
+            in_code ^= l.starts_with("```");
+            !in_code && l.starts_with('#')
+        })
+        .map(slug)
+        .collect();
+    let mut docs = vec![root.join("README.md"), root.join("CONTRIBUTING.md")];
+    for entry in std::fs::read_dir(root.join("docs")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "md") {
+            docs.push(path);
+        }
+    }
+    for doc in docs {
+        let text = std::fs::read_to_string(&doc).unwrap();
+        for (i, _) in text.match_indices("GUIDE.md#") {
+            let anchor: String = text[i + 9..].chars().take_while(|c| *c != ')').collect();
             assert!(
-                guide
-                    .lines()
-                    .filter(|l| l.starts_with('#'))
-                    .any(|l| slug(l) == anchor),
-                "{doc} links to docs/GUIDE.md#{anchor}, which has no heading"
+                anchors.contains(&anchor),
+                "{} links to GUIDE.md#{anchor}, which has no heading",
+                doc.display()
             );
         }
     }

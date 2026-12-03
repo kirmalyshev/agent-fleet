@@ -1,5 +1,21 @@
 # agent-fleet guide
 
+agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
+Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
+few. With five or ten of them at work, it is hard to keep track: which agent works on which
+issue, which one has stopped and why, whether two of them do the same work, and what they left
+behind. agent-fleet keeps that record for you and acts on it:
+
+- It starts an agent on a GitHub issue, in its own git worktree, with a brief.
+- It shows what every agent is doing: working, idle or blocked, on which task and branch.
+- It gives each task one owner, so two agents do not take the same issue.
+- It delivers messages to agents and records that they arrived.
+- It finds stuck agents, hung, orphaned or runaway processes, and forgotten worktrees, and
+  tells you or the agent that coordinates the others.
+
+It is for a developer who runs a fleet of coding agents on their own GitHub repositories. One
+Rust binary, no runtime. Linux and macOS.
+
 The whole manual: setup, services, wiring the agents, the TUI, configuration, how the fleet
 works, roles, the glossary and every command. The [README](../README.md) is the short version.
 
@@ -494,7 +510,7 @@ raised, a message was delivered) is a typed event. The state is computed from th
 (the machine's file, or the repository's own `.agent-fleet/fleet.toml`, read from the base
 branch, so a PR cannot change the rules that route it).
 
-![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](images/routing.gif)
+![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, label:review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](images/routing.gif)
 
 ```
  issue ──▶ rules, first match wins ──▶ profile (+ host) ──▶ agent in its own worktree
