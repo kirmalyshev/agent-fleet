@@ -686,6 +686,9 @@ async fn command_output_partial(
 
     command.process_group(0);
     let mut child = command.spawn().ok()?;
+    // Now, not after: tokio's `Child::id` is `None` once the child is reaped, and both the
+    // wait and the kill below reap it (#342).
+    let pgid = child.id();
     let stdout_pipe = child.stdout.take()?;
     let stderr_pipe = child.stderr.take()?;
     let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
@@ -711,7 +714,7 @@ async fn command_output_partial(
     stdout.abort();
     stderr.abort();
     if (killed || !drained)
-        && let Some(pgid) = child.id()
+        && let Some(pgid) = pgid
     {
         // SAFETY: kill only sends a signal; the negative pid is the child's own group.
         unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
@@ -3417,6 +3420,59 @@ mod tests {
             q.exhausted && q.windows.is_empty(),
             "the partial output still proves the host is logged out"
         );
+    }
+
+    #[tokio::test]
+    async fn a_killed_probe_takes_its_process_group_with_it() {
+        // #342: a helper the probed program started, holding its stdout open, dies with it.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("agy");
+        let helper = dir.path().join("helper");
+        let printed = dir.path().join("printed");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nprintf '%s' '{{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"authentication failed or timed out\"}}'\n: > '{}'\nexec sleep 30\n",
+                helper.display(),
+                printed.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&program).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&program, perms).unwrap();
+        let stop = async {
+            while !printed.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert!(agy_probe_cmd(&program, "h".into(), stop).await.is_some());
+        let pid: i32 = std::fs::read_to_string(&helper)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SIGKILL is sent before the probe returns; init reaps the helper soon after. The
+        // ceiling only bounds a failure: the helper's own sleep is 30 s.
+        let gone = |pid: i32| {
+            // SAFETY: signal 0 only checks that the pid exists.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            let zombie = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .is_ok_and(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim_start()
+                        .starts_with('Z')
+                });
+            !alive || zombie
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !gone(pid) && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone(pid), "helper {pid} outlived the probe");
     }
 
     /// A herdr stand-in: one pane `w:1` with one agent `a`, speaking the same NDJSON socket API.
