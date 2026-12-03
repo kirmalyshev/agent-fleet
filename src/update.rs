@@ -1,5 +1,6 @@
-//! `agent-fleet self-update`: each host pulls the clone its binary was built from, rebuilds into
-//! its own binary's place and exits, so its supervisor starts the new one.
+//! `agent-fleet self-update`: each host pulls the clone its binary was built from. A pull that
+//! changes what the binary is built from rebuilds into its own binary's place and exits, so its
+//! supervisor starts the new one.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,8 @@ pub fn short(commit: Option<&str>) -> &str {
 pub enum Outcome {
     /// The clone's `main` is the commit this binary runs: nothing to do.
     Current(String),
+    /// The pulled commits do not change the binary: the clone fast-forwarded, this commit still runs.
+    Skipped { running: String, target: String },
     /// The binary at `exe` was replaced by a build of this commit; the process must restart.
     Replaced(String),
 }
@@ -301,9 +304,55 @@ pub fn sweep(dir: &Path, older_than: Duration) {
     }
 }
 
+/// Whether this path changes what `cargo install` builds. `Cargo.*` is the root glob: this is
+/// one crate, and a manifest in a subdirectory is not its own.
+fn affects_binary(path: &str) -> bool {
+    path == "build.rs"
+        || path == "src"
+        || path.starts_with("src/")
+        || (path.starts_with("Cargo.") && !path.contains('/'))
+}
+
+/// Whether `from..to` changes anything the binary is built from.
+async fn binary_differs(clone: &Path, from: &str, to: &str) -> Result<bool> {
+    let diff = git_in(clone, &["diff", "--name-only", "-z", from, to], GIT).await?;
+    Ok(diff.split('\0').any(|p| !p.is_empty() && affects_binary(p)))
+}
+
+/// Whether `old` is an ancestor of `new` in `clone`.
+async fn ancestor(clone: &Path, old: &str, new: &str) -> Result<bool> {
+    let mut c = tokio::process::Command::new("git");
+    c.arg("-C")
+        .arg(clone)
+        .args(["merge-base", "--is-ancestor", old, new]);
+    let out = limited(c, GIT).await?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base ({}): {}",
+            out.status,
+            tail(String::from_utf8_lossy(&out.stderr).trim())
+        ),
+    }
+}
+
+/// Whether replacing the binary built from `running` with one built from `target` can change it.
+/// Anything not proved otherwise rebuilds: a skipped build must never strand a source change.
+async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
+    if running == target {
+        return false;
+    }
+    match ancestor(clone, running, target).await {
+        Ok(true) => binary_differs(clone, running, target).await.unwrap_or(true),
+        _ => true,
+    }
+}
+
 /// Pulls `clone` (which must be on `main` with no uncommitted changes), and unless `running` is
-/// already its head, builds it and renames the build over `exe`. The old binary stays as
-/// `<exe>.prev`: to roll back, rename it over `exe` and restart.
+/// already its head, builds it and renames the build over `exe`. A pull whose commits touch none
+/// of `src/`, root `Cargo.*` or `build.rs` fast-forwards the clone but does not build. The old
+/// binary stays as `<exe>.prev`: to roll back, rename it over `exe` and restart.
 pub async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outcome> {
     update_waiting(clone, exe, running, LOCK_WAIT).await
 }
@@ -340,10 +389,20 @@ async fn update_waiting(
     {
         bail!("{} has uncommitted changes", clone.display());
     }
-    git_in(clone, &["pull", "--ff-only", "--quiet"], PULL).await?;
+    git_in(clone, &["fetch", "--quiet", "origin", "main"], PULL).await?;
+    let target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
+    git_in(clone, &["merge", "--ff-only", &target], GIT).await?;
     let head = git_in(clone, &["rev-parse", "HEAD"], GIT).await?;
     if running == Some(head.as_str()) {
         return Ok(Outcome::Current(head));
+    }
+    if let Some(running) = running
+        && !binary_change(clone, running, &head).await
+    {
+        return Ok(Outcome::Skipped {
+            running: running.to_string(),
+            target: head,
+        });
     }
     let dir = exe.parent().context("the binary has no directory")?;
     // Built beside the binary, so the rename is atomic. Overwriting it in place kills the running
@@ -618,6 +677,14 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, seen: &mut Seen) {
                 io.note(format!("update: already at {}", short(Some(&head))));
                 (Some(head), None, false)
             }
+            Ok(Outcome::Skipped { running, target }) => {
+                io.note(format!(
+                    "update: {} does not change the binary; still at {}",
+                    short(Some(&target)),
+                    short(Some(&running))
+                ));
+                (Some(running), None, false)
+            }
             Ok(Outcome::Replaced(head)) => {
                 io.note(format!(
                     "update: built and installed {} (was {}); restarting once spawns and handoffs in flight end",
@@ -686,20 +753,18 @@ async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
     if target == running {
         return Ok(None);
     }
-    // 0: ancestor (behind); 1: not (a build from somewhere else: not ours to replace).
-    let mut c = tokio::process::Command::new("git");
-    c.arg("-C")
-        .arg(clone)
-        .args(["merge-base", "--is-ancestor", running, "origin/main"]);
-    let out = limited(c, GIT).await?;
-    match out.status.code() {
-        Some(0) => Ok(Some(target)),
-        Some(1) => Ok(None),
-        _ => bail!(
-            "git merge-base ({}): {}",
-            out.status,
-            tail(String::from_utf8_lossy(&out.stderr).trim())
-        ),
+    // Behind only when the commits change what the binary is built from. A docs-only
+    // `origin/main` is not a reason to restart, and does not start `behind_since`.
+    if !ancestor(clone, running, "origin/main").await? {
+        return Ok(None);
+    }
+    if binary_differs(clone, running, &target)
+        .await
+        .unwrap_or(true)
+    {
+        Ok(Some(target))
+    } else {
+        Ok(None)
     }
 }
 
@@ -955,8 +1020,7 @@ chmod +x "$root/bin/agent-fleet"
             "nothing new: no build"
         );
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
-        std::fs::write(origin.join("f"), "2").unwrap();
-        sh(&origin, &["commit", "-qam", "two"]);
+        newer(&origin);
         let second = sh(&origin, &["rev-parse", "HEAD"]);
         assert_eq!(
             update(&clone, &exe, Some(&first)).await.unwrap(),
@@ -976,6 +1040,90 @@ chmod +x "$root/bin/agent-fleet"
         );
     }
 
+    #[tokio::test]
+    async fn a_change_outside_the_binary_fast_forwards_but_does_not_build() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        std::fs::write(origin.join("README.md"), "docs\n").unwrap();
+        sh(&origin, &["add", "README.md"]);
+        sh(&origin, &["commit", "-qm", "docs"]);
+        let target = sh(&origin, &["rev-parse", "HEAD"]);
+        assert!(update(&clone, &exe, Some(&first)).await.is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&exe).unwrap(),
+            "old",
+            "nothing that changes the binary: no build"
+        );
+        assert!(!exe.with_file_name("agent-fleet.prev").exists());
+        assert_eq!(
+            sh(&clone, &["rev-parse", "HEAD"]),
+            target,
+            "the clone still fast-forwards"
+        );
+    }
+
+    #[test]
+    fn only_source_manifests_and_the_build_script_count_as_binary_changes() {
+        for path in [
+            "src",
+            "src/main.rs",
+            "src/nested/x.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "Cargo.config",
+            "build.rs",
+        ] {
+            assert!(affects_binary(path), "{path}");
+        }
+        for path in [
+            "README.md",
+            "docs/PROTOCOL.md",
+            "schema/agent-fleet.schema.json",
+            "nested/Cargo.toml",
+            "cargo.toml",
+            "build",
+        ] {
+            assert!(!affects_binary(path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_change_after_a_skipped_one_still_builds() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        commit_file(&origin, "README.md", "docs\n", "docs");
+        assert!(matches!(
+            update(&clone, &exe, Some(&first)).await.unwrap(),
+            Outcome::Skipped { .. }
+        ));
+        newer(&origin);
+        let target = sh(&origin, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            update(&clone, &exe, Some(&first)).await.unwrap(),
+            Outcome::Replaced(target)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_source_build_is_not_forgotten_when_only_docs_follow() {
+        let t = tempfile::tempdir().unwrap();
+        let builds = t.path().join("builds");
+        let (_f, origin, clone, exe) = fixture_with(&format!(
+            "echo x >> {}; echo 'error: boom' >&2; exit 1\n",
+            builds.display()
+        ));
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        assert!(update(&clone, &exe, Some(&first)).await.is_err());
+        commit_file(&origin, "README.md", "docs\n", "docs");
+        assert!(update(&clone, &exe, Some(&first)).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&builds).unwrap().lines().count(),
+            2,
+            "the docs commit did not erase the source change already pulled"
+        );
+    }
+
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -983,8 +1131,7 @@ chmod +x "$root/bin/agent-fleet"
     #[tokio::test]
     async fn a_failed_cargo_keeps_the_old_binary_and_leaves_nothing() {
         let (_t, origin, clone, exe) = fixture_with("echo 'error: boom' >&2; exit 101\n");
-        std::fs::write(origin.join("f"), "2").unwrap();
-        sh(&origin, &["commit", "-qam", "two"]);
+        newer(&origin);
         let err = update(&clone, &exe, None).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("cargo install: error: boom"),
@@ -1027,15 +1174,14 @@ chmod +x "$root/bin/agent-fleet"
         std::fs::write(origin.join("f"), "2").unwrap();
         sh(&origin, &["commit", "-qam", "two"]);
         let err = update(&clone, &exe, None).await.unwrap_err();
-        assert!(format!("{err:#}").contains("git pull"), "{err:#}");
+        assert!(format!("{err:#}").contains("git merge"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
     }
 
     #[tokio::test]
     async fn a_second_update_in_one_clone_is_refused_while_the_first_holds_the_lock() {
         let (_t, origin, clone, exe) = fixture();
-        std::fs::write(origin.join("f"), "2").unwrap();
-        sh(&origin, &["commit", "-qam", "two"]);
+        newer(&origin);
         let held = lock(&clone).await.unwrap();
         let err = update_waiting(&clone, &exe, None, Duration::from_millis(300))
             .await
@@ -1052,8 +1198,7 @@ chmod +x "$root/bin/agent-fleet"
     #[tokio::test]
     async fn an_update_waits_for_a_sibling_in_the_clone_instead_of_failing() {
         let (_t, origin, clone, exe) = fixture();
-        std::fs::write(origin.join("f"), "2").unwrap();
-        sh(&origin, &["commit", "-qam", "two"]);
+        newer(&origin);
         let held = lock(&clone).await.unwrap();
         let (done, _) = tokio::join!(
             update_waiting(&clone, &exe, None, Duration::from_secs(10)),
@@ -1173,9 +1318,18 @@ chmod +x "$root/bin/agent-fleet"
         }
     }
 
+    fn commit_file(origin: &Path, path: &str, content: &str, message: &str) {
+        let file = origin.join(path);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(file, content).unwrap();
+        sh(origin, &["add", path]);
+        sh(origin, &["commit", "-qm", message]);
+    }
+
     fn newer(origin: &Path) {
-        std::fs::write(origin.join("f"), "2").unwrap();
-        sh(origin, &["commit", "-qam", "two"]);
+        commit_file(origin, "src/main.rs", "fn main() {}\n", "two");
     }
 
     #[tokio::test]
@@ -1420,6 +1574,40 @@ chmod +x "$root/bin/agent-fleet"
                 .as_deref()
                 .unwrap()
                 .contains("boom")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_timer_ignores_a_target_that_does_not_change_the_binary() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        commit_file(&origin, "README.md", "docs\n", "docs");
+        let exe = Ok(exe);
+        let io = Fake::default();
+        let mut t = Timer::default();
+        timer(&io, &ctx(&clone, &exe, Some(&first)), &mut t).await;
+        assert!(io.log.borrow().is_empty(), "nothing to rebuild: no request");
+        assert!(t.behind_since.is_none());
+        assert!(behind(&clone, Some(&first)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_skipped_update_answers_with_the_commit_it_still_runs_and_never_exits() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        commit_file(&origin, "README.md", "docs\n", "docs");
+        let exe = Ok(exe);
+        let io = Fake::default();
+        *io.pending.borrow_mut() = ids(&["r1"]);
+        tick(&io, &ctx(&clone, &exe, Some(&first)), &mut Seen::default()).await;
+        assert_eq!(*io.log.borrow(), ["publish r1 ok=true"]);
+        let r = &io.results.borrow()[0];
+        assert!(r.ok);
+        assert_eq!(r.commit.as_deref(), Some(first.as_str()));
+        assert!(
+            io.notes.borrow()[0].contains("does not change the binary"),
+            "{:?}",
+            io.notes
         );
     }
 

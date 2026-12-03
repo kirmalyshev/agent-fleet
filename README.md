@@ -208,8 +208,9 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](docs
 
 ## Run the hub and host as services
 
-`self-update` (and the host's own check every 5 minutes for a newer `origin/main`) rebuilds the
-binary, and then the host **exits with status 75** so that its supervisor starts the new binary.
+`self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
+`origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
+supervisor starts the new binary.
 A host started by hand stays down after an update. The hub follows a replaced binary by itself
 (same pid), so it needs a supervisor only to start at login and to recover from a crash.
 
@@ -598,7 +599,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing |
-| `self-update` | Every host that is up pulls `main` in the clone its binary was built from, rebuilds and restarts; prints the commit each one then runs. A dirty clone or one not on `main` refuses |
+| `self-update` | Every host that is up pulls `main` in the clone its binary was built from, rebuilds and restarts when the pulled commits change the binary, and prints the commit each one then runs. A dirty clone or one not on `main` refuses |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
 | `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. Start the one coordinator with it, e.g. `claude --append-system-prompt "$(agent-fleet coordinator)"`, then `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first message has it take the root-coordinator role |
