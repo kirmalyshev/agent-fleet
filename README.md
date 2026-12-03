@@ -91,8 +91,11 @@ agent-fleet init
 `agent-fleet init` writes this machine's `fleet.toml`, `brief.md` and `coordinator.md` into the user config dir
 (`~/.config/agent-fleet` on Linux, `instances/<name>` under it for an instance other than
 `default`; `AGENT_FLEET_CONFIG_DIR` overrides it). They are the rules
-`spawn` uses for every repository: a profile for each agent program found on `PATH` (claude,
-codex, devin, agy), one default rule, and a comment on every key. It never overwrites a file. It also
+`spawn` uses for every repository: the reference routing a production fleet settled on — devin,
+sonnet, haiku, codex, agy and opus profiles chained by fallback, a `label:<profile>` rule pinning
+each program, research and review routed to opus, and implementation to the least-loaded of the
+implementers — reduced to the programs found on `PATH` (a mention of a missing one resolves down
+the fallback chain), and a comment on every key. It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
 into each other's panes. Edit the two files, then start the hub and the host as in the quick

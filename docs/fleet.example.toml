@@ -1,11 +1,13 @@
 # fleet.toml: how `agent-fleet spawn` starts agents, and which repositories this machine serves.
 #
-# `agent-fleet init` writes this file, with a profile for each agent program it finds on PATH,
-# into the user config dir (~/.config/agent-fleet on Linux, instances/<name> under it for an
-# instance other than `default`; AGENT_FLEET_CONFIG_DIR overrides it), next to brief.md. These are the machine's rules: every connected repository uses them,
-# unless the repository has its own `.agent-fleet/fleet.toml`, which then replaces this file
-# wholesale for that repository ([repos] below is only ever read from the machine's file).
-# A commented-out key shows its default or an example: uncomment it to use it.
+# `agent-fleet init` writes this file into the user config dir (~/.config/agent-fleet on Linux,
+# instances/<name> under it for an instance other than `default`; AGENT_FLEET_CONFIG_DIR overrides
+# it), next to brief.md, reduced to the agent programs found on PATH: a profile whose program is
+# missing is dropped, and every reference to it — a fallback, a rule — resolves down the fallback
+# chain to the first program that is there. These are the machine's rules: every connected
+# repository uses them, unless the repository has its own `.agent-fleet/fleet.toml`, which then
+# replaces this file wholesale for that repository ([repos] below is only ever read from the
+# machine's file). A commented-out key shows its default or an example: uncomment it to use it.
 
 # session = "work"               # herdr session agents run in; absent = the session the CLI runs in (HERDR_SESSION)
 # base = "origin/main"           # branch point for a new worktree
@@ -34,8 +36,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # [vars]                         # extra brief tokens: @@ORG@@ renders "example"
 # ORG = "example"
 
-# Profiles: how to start one agent program. One profile per program found on PATH; add more,
-# e.g. one per model. Keys:
+# Profiles: how to start one agent program. Keys:
 #   kind        the program: claude, codex, devin or agy (agent.start's kind and agent.quota's kind)
 #   args        extra arguments for the program, e.g. ["--model", "opus"]; an agy profile may
 #               not choose --log-file, because the host assigns one it can watch
@@ -50,39 +51,58 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #   handoff_min minutes a spawned agent has to reach `working` before its lead is told (default 5)
 #   host        pin this profile to one host; strict unless an explicit --host overrides it.
 #               A handoff keeps the old worktree, so a profile pinned elsewhere cannot take it
-
-[profiles.claude]
-kind = "claude"
-args = []
-prefix = "c-"
-
-[profiles.codex]
-kind = "codex"
-args = []
-prefix = "x-"
+#
+# The chain below is devin → sonnet → haiku → codex → agy: the implementer a quota-out or a
+# handoff steps down to. opus stands aside — nothing substitutes for it but itself.
 
 [profiles.devin]
 kind = "devin"
 args = ["--model", "swe-2-1"]       # Devin's default model here: SWE-2.1
 prefix = "dv-"
+cap = 5                             # the workhorse: most implementer seats are devin's
+fallback = "sonnet"
+
+[profiles.sonnet]
+kind = "claude"
+args = ["--model", "sonnet", "--dangerously-skip-permissions"]  # unattended: nobody answers a permission prompt
+unset_env = ["CLAUDE_CONFIG_DIR"]   # a fleet agent starts from the stock config, not the operator's
+prefix = "s-"
+cap = 3
+fallback = "haiku"
+
+[profiles.haiku]
+kind = "claude"
+args = ["--model", "haiku", "--dangerously-skip-permissions"]
+unset_env = ["CLAUDE_CONFIG_DIR"]
+prefix = "h-"
+cap = 2                             # small and fast: the last claude seat before the chain leaves the kind
+fallback = "codex"
+
+[profiles.codex]
+kind = "codex"
+args = ["--dangerously-bypass-approvals-and-sandbox"]  # unattended, as above
+prefix = "x-"
+cap = 2
+fallback = "agy"
 
 [profiles.agy]
 kind = "agy"
-args = []
-prefix = "ag-"
-# host = "linux-box"              # agy is installed only there; an explicit --host can override
+args = ["--dangerously-skip-permissions"]
+prefix = "g-"
+cap = 2                             # the chain's end: a shared account, so few seats
+# host = "linux-box"                # agy is installed only there in this example; an explicit --host can override
 # Spawning agy is refused when its host has no fresh quota/login report, is logged out, has under
 # 50% of the Gemini 5-hour bucket with a reset over 30m away, or under 15% of the Gemini week.
 # agy (Google Antigravity CLI) asks "Do you trust this folder?" in every new folder and stays
 # blocked until answered: a `ready` script can add the worktree path to the
 # `trustedWorkspaces` list in its settings.json.
 
-# [profiles.opus]                # a second claude profile, picked by a rule below
-# kind = "claude"
-# args = ["--model", "opus"]
-# prefix = "o-"
-# cap = 2
-# fallback = "claude"
+[profiles.opus]
+kind = "claude"
+args = ["--model", "opus", "--dangerously-skip-permissions"]
+unset_env = ["CLAUDE_CONFIG_DIR"]
+prefix = "o-"
+# No cap, no fallback: research and review wait for opus itself rather than shipping weaker thinking.
 
 # Rules route an issue to a profile: the first rule that matches wins, so the default rule
 # (no `match`) comes last. `match` keywords are OR'd, case-insensitive whole words against the
@@ -90,15 +110,43 @@ prefix = "ag-"
 #   host   the host to spawn on (default: the host running the CLI), or an ordered list: the first
 #          is preferred, the others may take it when the first is over the load/disk limit
 #   level  the agent.role level of the new agent (default implementer)
-# [[rules]]
-# match = ["research", "design", "label:design"]
-# profile = "opus"
-# host = "build-box"
-# `profile` may also be a list: ["devin", "codex", "agy"] takes the least-loaded one with a seat
-# (`cap`) and quota; list order breaks ties.
+# `profile` may also be a list: ["devin", "sonnet", "haiku"] takes the least-loaded one with a
+# seat (`cap`) and quota; list order breaks ties.
 
-[[rules]]                        # the default rule
-profile = "claude"
+[[rules]]
+# a label pins the program: the asker wants agy itself, not the chain's substitute
+match = ["label:agy"]
+profile = "agy"
+
+[[rules]]
+# a label pins the program, as above
+match = ["label:codex"]
+profile = "codex"
+
+[[rules]]
+# a label pins the program, as above
+match = ["label:sonnet"]
+profile = "sonnet"
+
+[[rules]]
+# a label pins the program, as above
+match = ["label:haiku"]
+profile = "haiku"
+
+[[rules]]
+# a design label is implementation work, not opus thinking work
+match = ["label:design"]
+profile = "devin"
+
+[[rules]]
+# research, audit and review LABELS are thinking work; never the bare words — "review" in a
+# title ("App Review rejected") is implementation work, and a keyword matches titles too
+match = ["label:research", "label:audit", "label:review"]
+profile = "opus"
+
+[[rules]]
+# implementation: the least-loaded of devin, sonnet and haiku with a free seat and quota
+profile = ["devin", "sonnet", "haiku"]
 
 # Pull requests no live agent owns (`agent-fleet doctor`, finding `orphan-pr`).
 # [orphan_pr]
