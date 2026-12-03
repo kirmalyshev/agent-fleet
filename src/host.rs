@@ -664,8 +664,9 @@ struct ProbeOutput {
 }
 
 /// Collect a child process's output, keeping what it already wrote when `stop` (the probe's
-/// timer; a test's own signal, so no wall clock decides it) resolves first and it is killed. `Command::output` would drop the partial output with the future; a logged-out agy prints
-/// its authentication failure and then stays alive waiting for a code.
+/// timer; a test's own signal, so no wall clock decides it) resolves first and it is killed.
+/// `Command::output` would drop the partial output with the future; a logged-out agy prints its
+/// authentication failure and then stays alive waiting for a code.
 async fn command_output_partial(
     mut command: tokio::process::Command,
     stop: impl std::future::Future<Output = ()>,
