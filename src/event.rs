@@ -1000,6 +1000,9 @@ pub struct RetireRequested {
     /// The rule that asked, when a rule and not a person did: `idle.auto_retire`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// `--replace-lead <reason>`: why a standing lead may be retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_lead: Option<String>,
 }
 
 /// The `retire.requested` named by `re`, answered by the host that ran it.

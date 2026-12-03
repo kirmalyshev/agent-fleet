@@ -1401,6 +1401,13 @@
               "description": "The host that runs it: the agent's.",
               "type": "string"
             },
+            "replace_lead": {
+              "description": "`--replace-lead <reason>`: why a standing lead may be retired.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "rule": {
               "description": "The rule that asked, when a rule and not a person did: `idle.auto_retire`.",
               "type": [
@@ -3855,6 +3862,13 @@
               "description": "The host that runs it: the agent's.",
               "type": "string"
             },
+            "replace_lead": {
+              "description": "`--replace-lead <reason>`: why a standing lead may be retired.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "rule": {
               "description": "The rule that asked, when a rule and not a person did: `idle.auto_retire`.",
               "type": [
@@ -4813,7 +4827,7 @@
         },
         "lead_idled": {
           "default": [],
-          "description": "Agents the host has rung `IDLE` since they came up. A domain-lead is asked once: this\noutlives a state change, unlike `idle_rung`. Gone on `agent.down`.",
+          "description": "Agents the host has rung `IDLE` since they came up. A standing lead is asked once: this\noutlives a state change, unlike `idle_rung`. Gone on `agent.down`.",
           "items": {
             "type": "string"
           },

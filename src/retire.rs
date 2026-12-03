@@ -771,6 +771,8 @@ pub struct Here<'a> {
     pub sp: &'a crate::state::Spawn,
     pub host: &'a str,
     pub decide: Option<Decide>,
+    /// `--replace-lead <reason>`: the logged override that may retire a standing lead.
+    pub replace_lead: Option<&'a str>,
     pub machine: Option<PathBuf>,
     /// The checkout to use when the repo is not registered: the CLI's own, if it is in one.
     pub cwd_checkout: Option<PathBuf>,
@@ -807,6 +809,13 @@ pub async fn run_here(h: &Here<'_>) -> Done {
 async fn try_here(h: &Here<'_>) -> Result<Done> {
     let sp = h.sp;
     let agent = crate::spawn::short(&sp.request.agent);
+    let standing = matches!(
+        h.state.roles.get(&sp.request.agent).map(|r| r.level),
+        Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
+    );
+    if standing && h.replace_lead.is_none() {
+        return Ok(done(false, "standing lead; leads are not retired"));
+    }
     // In place: no tree was made; retire is the pane close and nothing else.
     if sp.request.in_place && sp.request.host == h.host {
         let up = h.state.agents.contains_key(&sp.request.agent);
@@ -1181,6 +1190,7 @@ pub async fn serve(host: &crate::host::Host, seen: &mut std::collections::HashSe
                     sp,
                     host: &host.cfg.host,
                     decide,
+                    replace_lead: req.request.replace_lead.as_deref(),
                     machine: host.cfg.config_dir.clone(),
                     // The host's `--repo` flags too, as a spawn resolves its checkout.
                     cwd_checkout: host
@@ -1242,6 +1252,7 @@ mod tests {
             sp: &sp,
             host: "h",
             decide: None,
+            replace_lead: None,
             machine: None,
             cwd_checkout: None,
             data_dir: &data,
@@ -1250,6 +1261,94 @@ mod tests {
         let d = run_here(&here).await;
         assert!(d.ok, "{}", d.text);
         assert!(d.text.contains("left alone"));
+    }
+
+    fn standing_in_place(level: crate::event::Level) -> (crate::state::Spawn, crate::state::State) {
+        use crate::state::{Role, Spawn, State};
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "lead", "agent": "agent:h/s/lead", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "lead", "profile": "p", "brief": "x", "why": "t", "in_place": true
+        }))
+        .unwrap();
+        let sp = Spawn {
+            request,
+            by: "agent:h/s/me".into(),
+            project: "p".into(),
+            result: None,
+            since: chrono::Utc::now(),
+            answered: None,
+        };
+        let mut state = State::default();
+        state.roles.insert(
+            sp.request.agent.clone(),
+            Role {
+                level,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/me".into(),
+                since: chrono::Utc::now(),
+            },
+        );
+        (sp, state)
+    }
+
+    fn lead_here<'a>(
+        state: &'a crate::state::State,
+        sp: &'a crate::state::Spawn,
+        replace_lead: Option<&'a str>,
+        data: &'a Path,
+    ) -> Here<'a> {
+        Here {
+            state,
+            sp,
+            host: "h",
+            decide: None,
+            replace_lead,
+            machine: None,
+            cwd_checkout: None,
+            data_dir: data,
+            sock: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_standing_lead_refuses_retire_without_replace_lead() {
+        for level in [
+            crate::event::Level::DomainLead,
+            crate::event::Level::RootCoordinator,
+        ] {
+            let (sp, state) = standing_in_place(level);
+            let data = std::env::temp_dir();
+            let d = run_here(&lead_here(&state, &sp, None, &data)).await;
+            assert!(!d.ok, "{level:?}");
+            assert_eq!(d.text, "standing lead; leads are not retired", "{level:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_lead_lets_a_standing_lead_retire() {
+        for level in [
+            crate::event::Level::DomainLead,
+            crate::event::Level::RootCoordinator,
+        ] {
+            let (sp, state) = standing_in_place(level);
+            let data = std::env::temp_dir();
+            let d = run_here(&lead_here(&state, &sp, Some("broken pane"), &data)).await;
+            assert!(d.ok, "{level:?}: {}", d.text);
+        }
+    }
+
+    #[test]
+    fn the_replace_lead_reason_is_in_the_retire_request_event() {
+        let body = crate::event::RetireRequested {
+            agent: "agent:h/s/lead".into(),
+            host: "h".into(),
+            decide: None,
+            rule: None,
+            replace_lead: Some("broken pane".into()),
+        };
+        let json = serde_json::to_value(body).unwrap();
+        assert_eq!(json["replace_lead"], "broken pane");
     }
 
     #[test]
@@ -1267,6 +1366,7 @@ mod tests {
                         host: host.into(),
                         decide: None,
                         rule: None,
+                        replace_lead: None,
                     },
                     by: "agent:mac/s/me".into(),
                     project: "p".into(),

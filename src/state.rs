@@ -53,7 +53,7 @@ pub struct State {
     /// (key: the id + `UNMANAGED_KEY`); gone once the agent works or goes down.
     #[serde(default)]
     pub idle_rung: BTreeMap<String, DateTime<Utc>>,
-    /// Agents the host has rung `IDLE` since they came up. A domain-lead is asked once: this
+    /// Agents the host has rung `IDLE` since they came up. A standing lead is asked once: this
     /// outlives a state change, unlike `idle_rung`. Gone on `agent.down`.
     #[serde(default)]
     pub lead_idled: BTreeSet<String>,
@@ -4042,6 +4042,7 @@ mod tests {
                     host: "h".into(),
                     decide: None,
                     rule: None,
+                    replace_lead: None,
                 }),
             );
             let id = req.id.clone();
@@ -4151,6 +4152,7 @@ mod tests {
                     host: "h".into(),
                     decide: None,
                     rule: None,
+                    replace_lead: Some("respawn of a broken pane".into()),
                 }),
             );
             let id = req.id.clone();
@@ -4170,7 +4172,7 @@ mod tests {
             assert_eq!(
                 retired.owner_of("task:p/1"),
                 None,
-                "an explicit retire releases even a {level}'s task"
+                "a replacement retire releases even a {level}'s task"
             );
         }
     }
@@ -4619,6 +4621,7 @@ mod tests {
                 host: "kir".into(),
                 decide: None,
                 rule: None,
+                replace_lead: None,
             }),
         );
         let id = req.id.clone();
