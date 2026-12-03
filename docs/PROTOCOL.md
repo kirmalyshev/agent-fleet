@@ -500,7 +500,7 @@ how many worktrees may hold any of a set of resources at once.
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
-| `orphan` | processes running in a deleted or retired worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself) |
+| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself) |
 | `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan it carries the kill command, and once the host stopped one it stays visible for an hour |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
 | `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |
@@ -740,9 +740,10 @@ refuses, killing nothing, when any pid is:
   look at the process agrees (below).
 
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
-a deleted or retired worktree or a `forgotten` linked worktree (never a repository's main
-checkout) (on Linux, still in that directory). It kills an orphan (parent pid 1, `systemd` or `launchd`) whose
-working directory is inside the caller's worktree, unless that path is also inside a worktree
+a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
+main checkout) (on Linux, still in that directory). It kills an orphan (parent pid 1,
+`systemd` or `launchd`) whose working directory is inside the caller's worktree, unless
+that path is also inside a worktree
 recorded for another agent. The caller's worktree is the one from its most recent `spawn.result`
 answered ok on this host, never one it requested for itself and never its pane's live cwd. An
 agent no one else spawned (started by hand in a pane) has instead the worktree holding the first
@@ -847,9 +848,10 @@ held; no `why` clears it). A process reparented to init that is a device or test
 `/.maestro/lib/`), `simctl`, `idb`, `xctest`, a `WebDriverAgentRunner`, or `log stream` —
 whose process-group leader is dead (the group id names no live process) is an orphan once it
 is two minutes old — the floor only spares a script mid-`exec`; its descendants are orphans
-with it. When the leader is alive the older proof remains: two hours and a UDID that is
-neither connected (`devicectl list devices`) nor booted (`simctl list devices booted`); a tool
-that names no device, or a list the toolchain cannot produce, proves nothing that way. And a
+with it, except the fleet's own processes and everything under one. When the leader is alive
+the older proof remains: two hours and a UDID that is neither connected (`devicectl list
+devices`) nor booted (`simctl list devices booted`); a tool that names no device, or a list
+the toolchain cannot produce, proves nothing that way. And a
 lock's recorded holder still alive under init while its `owner` file names a dead process is
 an orphan whatever program it runs — the tool list does not apply — and so is every member of
 the lock's recorded `pgid` group whose ancestry reaches init or a proved pid: an owner that
@@ -861,14 +863,17 @@ record names it, or the spawn's marker sits in the tree's git admin dir) whose r
 agents are all down and that nothing claims — not assigned, not a spawn in flight (its
 request or the marker's agent name), not a landing agent's — or a recorded worktree like it
 gone from disk while its repo still answers `worktree list` — is an orphan once it
-used no CPU between the scan's two samples or it is two minutes old; a repository's main
-checkout, a live agent's own worktree, a worktree nobody spawned (the user's own, wherever it
-sits) and the fleet's own processes prove nothing this way,
-nor does a process still rooted in another live worktree. The device list is only read when a
-reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet
-kill` accepts them. The same proof inside a live agent's assigned worktree is reported too
-(`stray in a live worktree`) but the fleet never proves it killable — the tree's own agent
-can still `kill` the stray itself.
+used no CPU between the scan's two samples or it is two minutes old. The same reparented,
+idle-or-old proof inside a linked worktree under herdr's worktree directory, whether or not
+its repo is served, is an orphan too when no live agent is assigned the tree and no spawn in
+flight claims it (`stray in an unheld worktree`); the fleet need not have made that tree,
+because the reparented process itself is the leak proof. A repository's main checkout, a live
+agent's own worktree, a linked worktree outside herdr's directory (the operator's own, or one
+a tool makes inside a checkout), a tree a spawn in flight claims and the fleet's own processes
+prove nothing this way, nor does a process still rooted in another live worktree. The device
+list is only read when a reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet kill` accepts them. The same proof inside
+a live agent's assigned worktree is reported too (`stray in a live worktree`) but the fleet
+never proves it killable — the tree's own agent can still `kill` the stray itself.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
 group between the scan's two samples; a group at or over 50% of one core in three scans whose

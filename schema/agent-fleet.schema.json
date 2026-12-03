@@ -1172,7 +1172,7 @@
         },
         "ProcessOrphaned": {
           "additionalProperties": false,
-          "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, a lock's recorded owner dead, or a reparented leftover of a retired or\ndeleted worktree. `why`/`cwd`/`since` absent clears it — the process is gone or somebody's\nparent chain claimed it.",
+          "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, a lock's recorded owner dead, or a reparented leftover of a retired,\ndeleted or unheld worktree. `why`/`cwd`/`since` absent clears it — the process is gone\nor somebody's parent chain claimed it.",
           "properties": {
             "cwd": {
               "description": "Where it runs, when the platform reports one.",
@@ -1198,7 +1198,7 @@
               ]
             },
             "why": {
-              "description": "The proof: `\"group leader dead\"`, `\"device gone\"`, `\"<resource> lock owner dead\"`,\n`\"worktree retired\"`, `\"worktree gone\"`, or `\"stray in a live worktree\"` (reported, but\nthe fleet never proves it killable — the tree's own agent can still `kill` it).",
+              "description": "The proof: `\"group leader dead\"`, `\"device gone\"`, `\"<resource> lock owner dead\"`,\n`\"worktree retired\"`, `\"worktree gone\"`, `\"stray in an unheld worktree\"`, or\n`\"stray in a live worktree\"` (reported, but the fleet never proves it killable —\nthe tree's own agent can still `kill` it).",
               "type": [
                 "string",
                 "null"
@@ -3238,7 +3238,7 @@
           "type": "object"
         },
         "Orphan": {
-          "description": "A process the host's scan proved an orphan: reparented to init or a dead group leader,\nits device gone, its lock's recorded owner dead, its worktree retired or gone, or a stray\nin a live agent's worktree (reported only — the fleet never proves that one killable).",
+          "description": "A process the host's scan proved an orphan: reparented to init or a dead group leader,\nits device gone, its lock's recorded owner dead, its worktree retired, gone or unheld,\nor a stray in a live agent's worktree (reported only — the fleet never proves that one\nkillable).",
           "properties": {
             "cwd": {
               "type": [
