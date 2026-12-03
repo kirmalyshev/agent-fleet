@@ -340,7 +340,8 @@ enum Cmd {
     /// (ignored files such as `target/` go with it). Run it on any host: from another host it asks the agent's host (through the hub) to run it there.
     /// `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's
     /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
-    /// has no agent for must be closed by hand first.
+    /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
+    /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
     Retire {
         /// The agent: a name or full id with a spawn record.
         #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
@@ -353,6 +354,9 @@ enum Cmd {
         /// What to do with real uncommitted changes: delete, keep, or stash.
         #[arg(long)]
         decide: Option<retire::Decide>,
+        /// Replace a standing lead (domain-lead or root-coordinator); the reason is logged.
+        #[arg(long, value_name = "REASON", conflicts_with = "worktree")]
+        replace_lead: Option<String>,
     },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
@@ -2316,6 +2320,7 @@ async fn main() -> Result<()> {
             agent,
             worktree,
             decide,
+            replace_lead,
         } => {
             if let Some(wt) = worktree {
                 let state = ctx.state().await?;
@@ -2342,9 +2347,17 @@ async fn main() -> Result<()> {
                 bail!("{agent} has no spawn record; it was not spawned by the fleet");
             };
             let host = ctx.host_name();
+            // A domain-lead or root-coordinator is a standing lead: its retire is fleet
+            // business, never a silent local close. It always goes through the hub, even on the
+            // agent's own host, so the log carries the refused `retire.result` or the request's
+            // `replace_lead` reason — only the host may write a retire's result.
+            let standing = matches!(
+                state.roles.get(&sp.request.agent).map(|r| r.level),
+                Some(event::Level::DomainLead | event::Level::RootCoordinator)
+            );
             // The agent's host runs the retire: its herdr socket closes the pane, its checkout
             // and hook retire the tree. From any other host the request goes through the hub.
-            if sp.request.host != host {
+            if sp.request.host != host || standing {
                 // A short name is reused across hosts: never retire a remote agent by a name that
                 // also names another one.
                 let mut same: Vec<&str> = state
@@ -2367,7 +2380,21 @@ async fn main() -> Result<()> {
                     host: sp.request.host.clone(),
                     decide: decide.map(|d| d.to_string()),
                     rule: None,
+                    replace_lead: replace_lead.clone(),
                 });
+                if standing && replace_lead.is_none() {
+                    // The answer is the standing-lead refusal, and the host's `retire.result`
+                    // is the logged refusal: don't hold the operator on a host that may be
+                    // down. Best-effort — the refusal stands whether the write lands or not.
+                    if let Err(e) = ctx
+                        .write(Envelope::new(ctx.me().await?, &sp.project, body))
+                        .await
+                    {
+                        eprintln!("the refusal was not logged: {e:#}");
+                    }
+                    eprintln!("standing lead; leads are not retired");
+                    std::process::exit(1);
+                }
                 let id = ctx
                     .write(Envelope::new(ctx.me().await?, &sp.project, body))
                     .await?;
@@ -2389,6 +2416,7 @@ async fn main() -> Result<()> {
                 sp: &sp,
                 host: &host,
                 decide: *decide,
+                replace_lead: replace_lead.as_deref(),
                 machine: spawn::machine_dir(&ctx.cli.instance),
                 cwd_checkout: git_toplevel().ok().map(PathBuf::from),
                 data_dir: &ctx.paths.dir,

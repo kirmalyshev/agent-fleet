@@ -95,8 +95,8 @@ pub fn due(
         }
         let idle = now - a.since;
         let level = s.roles.get(id).map(|r| r.level);
-        let is_lead = level == Some(Level::DomainLead);
-        // A lead is not finished while anyone it leads is up; a domain-lead never is (#201).
+        let is_lead = matches!(level, Some(Level::DomainLead | Level::RootCoordinator));
+        // A lead is not finished while anyone it leads is up; a standing lead never is (#201, #288).
         let leads_live = s
             .reports(id)
             .into_iter()
@@ -162,7 +162,7 @@ pub fn due(
         if held.is_none() && (leads_working || (sp.is_none() && level.is_none())) {
             continue;
         }
-        // A domain-lead idles on purpose: asked once since it came up, and never "retire?".
+        // A standing lead idles on purpose: asked once since it came up, and never "retire?".
         if is_lead && held.is_none() && s.lead_idled.contains(id) {
             continue;
         }
@@ -709,13 +709,131 @@ mod tests {
     }
 
     #[test]
-    fn a_domain_lead_is_never_auto_retired() {
-        let mut s = state();
-        spawned(&mut s, "agent:h/s/a");
-        merged(&mut s);
-        assert!(is_retire(&acts(&s, 30, retiring())), "control: finished");
-        s.roles.get_mut("agent:h/s/a").unwrap().level = crate::event::Level::DomainLead;
-        assert!(!is_retire(&acts(&s, 30, retiring())));
+    fn a_standing_lead_is_never_auto_retired() {
+        // #288: a root-coordinator stands too, not only a domain-lead (#201).
+        for level in [
+            crate::event::Level::DomainLead,
+            crate::event::Level::RootCoordinator,
+        ] {
+            let mut s = state();
+            spawned(&mut s, "agent:h/s/a");
+            merged(&mut s);
+            assert!(is_retire(&acts(&s, 30, retiring())), "control: finished");
+            s.roles.get_mut("agent:h/s/a").unwrap().level = level;
+            assert!(!is_retire(&acts(&s, 30, retiring())), "{level:?}");
+        }
+    }
+
+    #[test]
+    fn a_done_lead_with_a_completed_task_is_not_retired_when_events_fold() {
+        use crate::event::{
+            ActorKind, AgentRole, AgentUp, Envelope, Known, MsgSent, SpawnRequested, TaskAssigned,
+            TaskStateChanged,
+        };
+        for (level, retired) in [
+            (crate::event::Level::Implementer, true),
+            (crate::event::Level::DomainLead, false),
+            (crate::event::Level::RootCoordinator, false),
+        ] {
+            let a = "agent:h/s/a";
+            let ev = |mins: i64, kind: ActorKind, actor: &str, body: Known, task: Option<&str>| {
+                let mut e = Envelope::new(
+                    crate::event::Actor {
+                        kind,
+                        id: actor.into(),
+                    },
+                    "p",
+                    body,
+                );
+                if let Some(task) = task {
+                    e = e.task(task);
+                }
+                let mut e = e.into_event();
+                e.ts = t0() + Duration::minutes(mins);
+                e
+            };
+            let spawn: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": a, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "", "why": "t"
+            }))
+            .unwrap();
+            let events: Vec<crate::event::Event> = [
+                ev(
+                    0,
+                    ActorKind::Host,
+                    "host:h",
+                    Known::AgentUp(AgentUp {
+                        agent: a.into(),
+                        host: "h".into(),
+                        kind: None,
+                        pane: None,
+                        state: AgentState::Idle,
+                    }),
+                    None,
+                ),
+                ev(
+                    0,
+                    ActorKind::Agent,
+                    "agent:h/s/lead",
+                    Known::SpawnRequested(Box::new(spawn)),
+                    None,
+                ),
+                ev(
+                    1,
+                    ActorKind::Agent,
+                    a,
+                    Known::AgentRole(AgentRole {
+                        agent: a.into(),
+                        level: Some(level),
+                        lead: (level != crate::event::Level::RootCoordinator)
+                            .then(|| "agent:h/s/lead".into()),
+                        domain: None,
+                    }),
+                    None,
+                ),
+                ev(
+                    2,
+                    ActorKind::Agent,
+                    a,
+                    Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: a.into(),
+                        lead: None,
+                    }),
+                    Some("task:p/1"),
+                ),
+                ev(
+                    3,
+                    ActorKind::Agent,
+                    a,
+                    Known::TaskState(TaskStateChanged {
+                        state: crate::event::TaskState::Completed,
+                    }),
+                    Some("task:p/1"),
+                ),
+                ev(
+                    4,
+                    ActorKind::Agent,
+                    a,
+                    Known::MsgSent(MsgSent {
+                        to: "agent:h/s/lead".into(),
+                        kind: "DONE".into(),
+                        reference: "o/r#1".into(),
+                        text: "done".into(),
+                        closes: Vec::new(),
+                    }),
+                    None,
+                ),
+            ]
+            .into();
+            let s = State::fold(&events);
+            assert_eq!(
+                s.tasks["task:p/1"].state,
+                crate::event::TaskState::Completed,
+                "{level:?}"
+            );
+            assert_eq!(is_retire(&acts(&s, 30, retiring())), retired, "{level:?}");
+        }
     }
 
     #[test]
@@ -979,6 +1097,7 @@ mod tests {
                     host: "h".into(),
                     decide: None,
                     rule: None,
+                    replace_lead: None,
                 },
                 by: "host:h".into(),
                 project: "p".into(),
@@ -1040,6 +1159,7 @@ mod tests {
                     host: "h".into(),
                     decide: None,
                     rule: None,
+                    replace_lead: None,
                 },
                 by: "host:h".into(),
                 project: "p".into(),

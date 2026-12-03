@@ -2643,6 +2643,7 @@ async fn idle(host: &Host, state: &State) {
                         host: host.cfg.host.clone(),
                         decide: None,
                         rule: Some("idle.auto_retire".into()),
+                        replace_lead: None,
                     }),
                 ))
                 .await;

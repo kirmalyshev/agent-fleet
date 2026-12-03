@@ -101,7 +101,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | | agent, host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error? | re = the request | host |
-| | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`) — the agent's host runs `retire` itself | | agent, host |
+| | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, text | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind? — `[merge] host` runs `merge` itself | | agent, host |
 | | `merge.result` | ok, text | re = the request | host |
@@ -130,7 +130,12 @@ blockers open on those tasks. A domain-lead or root-coordinator task survives `a
 because that role survives the restart and its holder comes back under the same id. An explicit
 retire is different: a `retire.result` with `ok: true` releases the owner's open tasks whatever
 level it holds, and a failed or refused retire releases nothing. This release is part of the
-fold, not a synthetic event appended behind anyone's back.
+fold, not a synthetic event appended behind anyone's back. A domain-lead or root-coordinator is a
+standing lead: `agent-fleet retire` refuses one (`standing lead; leads are not retired`) wherever
+the command runs, unless `--replace-lead <reason>` says why the lead is being replaced. A standing
+lead's retire always goes through the hub, even on the agent's own host, because only the host may
+write a retire's result: the refused `retire.result` is the logged refusal, and the request carries
+the replacement's reason as `replace_lead`.
 
 `agent-fleet task rm --orphaned` is the coded backlog sweep for logs written before that rule:
 for every open task whose owner is gone, and every ownerless open task past `submitted`, it
@@ -631,7 +636,7 @@ the same lookup. A lead the log never saw up is still addressed. With `auto_reti
 `retire.requested` (`rule: idle.auto_retire`), asked once per idle stretch: the same locked retire, which stops on
 uncommitted work and rings the lead. A tell from its lead after that `DONE` (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
-lead is still rung `IDLE` and can retire it by hand). A domain-lead is never auto-retired, nor is an agent while any agent that reports to it is up (#201; a lead's own old task ending does not finish it). A domain-lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record (started by hand)
+lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record (started by hand)
 gets one `UNMANAGED` ring and is listed by `doctor` as `unmanaged`; it is never auto-retired —
 `agent-fleet retire --worktree <path>` removes its tree by hand, under the same locks, refusals
 and leftover stops a recorded retire runs — a main checkout, a live agent's tree and one a
