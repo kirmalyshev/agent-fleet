@@ -849,7 +849,17 @@ agent no one else spawned (started by hand in a pane) has instead the worktree h
 checkout (a worktree whose path is its repo) is never the caller's worktree, from either source:
 its processes may be the human's. It still counts as recorded for the agent there. With no such
 record, a record that is a main checkout, or a spawn that failed or is unanswered, the orphan is
-refused. It also kills the pids of a `proc.hung` report on the caller's
+refused. On any host it also kills a process outside every agent's tree whose working directory
+is in a linked worktree there that the caller holds, whatever its ancestry (a job the agent started
+over ssh has `sshd` for an ancestor): a tree whose latest ok spawn record on that host, or else its
+spawn marker, names the caller; or, with neither, a tree under herdr's worktree directory named
+for the caller's short name (`<name>`, `<name>-…`, `<name>.…`) and for no other live agent on
+any host. A worktree recorded for another agent at the same depth or deeper still wins (paths
+compared resolved), and a person's session is never held ground: a process that is, or runs
+under, a login shell (argv[0] `-bash`, `-zsh`: what sshd or a terminal starts for someone
+logging in) or a `tmux`/`screen` server stays refused. Without the login-shell list, no tree is
+held. The rule trusts the caller's declared identity (`--as`), as the orphan rule does. The kill's line says so
+(`killed N (cargo): TERM; cwd in your worktree <tree>`). It also kills the pids of a `proc.hung` report on the caller's
 host, also inside another agent's tree, when the live process started before the report's
 `since` (a later one with that pid is not the one that hung) and the report was `checked` in
 the last 6 minutes (one nobody re-checks proves nothing), and only when `kill`'s own look at the

@@ -1923,7 +1923,47 @@ async fn main() -> Result<()> {
                         .filter(|w| w.state.path == w.state.repo)
                         .map(|w| w.state.path.clone())
                         .collect();
-                    kill::homes(&a.id, &s.assigned_worktrees(&host), &trees, &mains)
+                    let mut h = kill::homes(&a.id, &s.assigned_worktrees(&host), &trees, &mains);
+                    // Held trees and process cwds are resolved paths: so are the others, or a
+                    // symlinked path would never let another agent's tree win.
+                    h.others = h.others.iter().map(|o| scan::real(o)).collect();
+                    // A tree the caller holds here by record, marker or name: its job started
+                    // over ssh has sshd for an ancestor, yet it is the caller's (#325).
+                    let linked: Vec<String> = here
+                        .iter()
+                        .filter(|w| w.state.path != w.state.repo)
+                        .map(|w| scan::real(&w.state.path))
+                        .collect();
+                    let recorded = |t: &str| {
+                        s.spawns
+                            .values()
+                            .filter(|sp| sp.request.host == host)
+                            .filter(|sp| {
+                                sp.result.as_ref().is_some_and(|r| {
+                                    r.ok && r
+                                        .worktree
+                                        .as_deref()
+                                        .is_some_and(|w| scan::real(w) == t)
+                                })
+                            })
+                            .max_by_key(|sp| sp.since)
+                            .map(|sp| sp.request.agent.clone())
+                            .or_else(|| scan::marked_agent(t))
+                    };
+                    let root = scan::herdr_worktrees().map(|r| scan::real(&r.to_string_lossy()));
+                    let live: Vec<&str> = s.agents.keys().map(String::as_str).collect();
+                    h.held = kill::held_trees(&a.id, &linked, &recorded, root.as_deref(), &live);
+                    // No list of logins: no held ground at all, rather than a person's shell.
+                    match kill::login_shells() {
+                        Ok(l) => h.sessions = l,
+                        Err(e) => {
+                            eprintln!(
+                                "agent-fleet kill: no login-shell list, so no held trees: {e:#}"
+                            );
+                            h.held.clear();
+                        }
+                    }
+                    h
                 }
                 _ => Default::default(),
             };
@@ -1978,6 +2018,14 @@ async fn main() -> Result<()> {
                     pids.len()
                 );
             }
+            // Why a held-tree kill was allowed, read before the process (and its cwd) is gone.
+            let held: std::collections::HashMap<u32, String> = pids
+                .iter()
+                .filter_map(|&pid| {
+                    let tree = kill::held_in(&homes, scan::cwd_of(pid).as_deref())?;
+                    Some((pid, format!("; cwd in your worktree {tree}")))
+                })
+                .collect();
             let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
             for &pid in pids {
                 signal(pid, libc::SIGTERM);
@@ -1997,8 +2045,9 @@ async fn main() -> Result<()> {
                 } else {
                     "TERM".into()
                 };
+                let held = held.get(&pid).map_or("", String::as_str);
                 println!(
-                    "killed {pid} ({}): {how}",
+                    "killed {pid} ({}): {how}{held}",
                     t.get(&pid).map_or("?", |p| &p.name)
                 );
             }
