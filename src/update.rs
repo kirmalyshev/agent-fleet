@@ -758,7 +758,10 @@ async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
     if !ancestor(clone, running, "origin/main").await? {
         return Ok(None);
     }
-    if binary_differs(clone, running, &target).await? {
+    if binary_differs(clone, running, &target)
+        .await
+        .unwrap_or(true)
+    {
         Ok(Some(target))
     } else {
         Ok(None)
