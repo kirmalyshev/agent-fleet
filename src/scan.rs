@@ -1735,8 +1735,8 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
 pub const ORPHAN_MIN: chrono::Duration = STRAY_LEADER_MIN;
 
 /// The floor for `unheld_strays`: an unheld tree may be one a person or an agent made by hand
-/// (over ssh, say) and still runs a job in, so a busy stray there waits as long as the
-/// repository's own worktree sweep does (`--proc-age-min 10`) before it is proved (#366).
+/// (over ssh, say) and still runs a job in, so a stray there, idle or busy, waits as long as
+/// the repository's own worktree sweep does (`--proc-age-min 10`) before it is proved (#366).
 pub const UNHELD_MIN: chrono::Duration = chrono::Duration::minutes(10);
 
 /// Where a leftover may prove an orphan, and where it may not. `retired` — linked worktrees
@@ -1812,7 +1812,9 @@ pub const LIVE_WHY: &str = "stray in a live worktree";
 pub const UNHELD_WHY: &str = "stray in an unheld worktree";
 
 /// Strays in `trees` with the proofs `worktree_orphans` applies (`reparented`, idle or `min`
-/// old, nobody else's). `why` is the only difference between a report and a kill proof.
+/// old, nobody else's) — except an `UNHELD_WHY` kill proof, which needs `min` age whatever idle
+/// says (an unknown start time proves nothing): a job waiting on a browser or the network looks
+/// idle between two samples.
 fn strays_in(
     procs: &Procs,
     before: &Procs,
@@ -1822,6 +1824,7 @@ fn strays_in(
     min: chrono::Duration,
     why: &'static str,
 ) -> HashMap<u32, &'static str> {
+    let idle_proves = why != UNHELD_WHY;
     let guarded = fleet_pids(procs);
     let mut out = HashMap::new();
     for (&pid, p) in &procs.0 {
@@ -1839,7 +1842,7 @@ fn strays_in(
         }
         let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
         let old = p.started.is_some_and(|s| now - s >= min);
-        if idle || old {
+        if (idle_proves && idle) || old {
             out.insert(pid, why);
         }
     }
@@ -1882,7 +1885,8 @@ pub fn named_worktrees(all: &[(String, bool)], root: &str, names: &[&str]) -> Ve
 }
 
 /// Strays in `trees` — the linked worktrees no live agent holds and no spawn claims — proved
-/// killable as `UNHELD_WHY`, a busy one once it is `UNHELD_MIN` old.
+/// killable as `UNHELD_WHY` once it is `UNHELD_MIN` old, idle or not: a job waiting on a
+/// browser or the network looks idle between two samples.
 pub fn unheld_strays(
     procs: &Procs,
     before: &Procs,
@@ -3017,25 +3021,27 @@ mod tests {
 
     #[test]
     fn an_unheld_busy_stray_waits_unheld_min_not_orphan_min() {
-        // #366: a job someone may still be running over ssh is 3 min old, busy: no verdict.
+        // #366: a job someone may still be running over ssh, 3 min old: no verdict, busy or
+        // idle (a job waiting on a browser or the network looks idle between two samples).
         let now = Utc::now();
-        let busy = |age: i64| {
-            let mut p = proc(1, 9, "/wt/free/x", false);
+        let at = |age: Option<i64>, cpu_ms: u64| {
+            let mut p = proc(1, cpu_ms, "/wt/free/x", false);
             p.pgid = Some(40);
-            p.started = Some(now - chrono::Duration::minutes(age));
+            p.started = age.map(|m| now - chrono::Duration::minutes(m));
             p
         };
         let trees = vec!["/wt/free".to_string()];
-        let found = |age: i64| {
-            let t = Procs(HashMap::from([(40, busy(age))]));
-            let mut was = busy(age);
-            was.cpu_ms = 0;
-            let before = Procs(HashMap::from([(40, was)]));
+        let found = |age: Option<i64>, busy: bool| {
+            let t = Procs(HashMap::from([(40, at(age, if busy { 9 } else { 0 }))]));
+            let before = Procs(HashMap::from([(40, at(age, 0))]));
             unheld_strays(&t, &before, &trees, &HashSet::new(), now)
         };
         assert!(UNHELD_MIN > ORPHAN_MIN);
-        assert!(found(3).is_empty(), "3 min old and busy: too young");
-        assert_eq!(found(11), HashMap::from([(40, UNHELD_WHY)]));
+        for busy in [true, false] {
+            assert!(found(Some(3), busy).is_empty(), "3 min old: too young");
+            assert_eq!(found(Some(11), busy), HashMap::from([(40, UNHELD_WHY)]));
+            assert!(found(None, busy).is_empty(), "no start time: never proved");
+        }
     }
 
     #[test]

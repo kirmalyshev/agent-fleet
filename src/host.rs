@@ -2169,7 +2169,8 @@ impl Host {
         }
         // A linked worktree under herdr's root that nothing holds — no live agent assigned, no
         // spawn in flight, no up agent or lead it is named for — can no longer clean up after
-        // itself. The same proof there is killable, once a busy stray is `UNHELD_MIN` old.
+        // itself. The same proof there is killable, once a stray is `UNHELD_MIN` old,
+        // idle or not.
         for (pid, why) in
             scan::unheld_strays(&procs, &before, &unheld, &exclude, chrono::Utc::now())
         {

@@ -1065,8 +1065,9 @@ gone from disk while its repo still answers `worktree list` — is an orphan onc
 used no CPU between the scan's two samples or it is two minutes old. The same reparented,
 idle-or-old proof inside a linked worktree under herdr's worktree directory, whether or not
 its repo is served, is an orphan too when no live agent is assigned the tree and no spawn in
-flight claims it (`stray in an unheld worktree`), once it used no CPU between the samples or
-it is ten minutes old (a job someone made by hand may still run there); the fleet need not
+flight claims it (`stray in an unheld worktree`), but only once it is ten minutes old, idle
+or not (a job someone made by hand may still run there and wait on the network; an unknown
+start time proves nothing); the fleet need not
 have made that tree, because the reparented process itself is the leak proof. A repository's
 main checkout, a live agent's own worktree, a linked worktree outside herdr's directory (the
 operator's own, or one a tool makes inside a checkout), a tree a spawn in flight claims, a
