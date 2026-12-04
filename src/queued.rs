@@ -123,6 +123,38 @@ pub fn admit(
         .map(|(id, _)| id.clone()))
 }
 
+/// Whether a queued entry is the shape `kept_args` writes: only `--instance`/`--project` with
+/// values before the subcommand, the subcommand `spawn`, its target the entry's, no `--as` after.
+/// The entry comes from the hub, and the host runs it as itself: anything else is never run.
+pub fn shape(q: &Queued) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("not a queued spawn ({why}): {:?}", q.request.args));
+    let mut a = q.request.args.iter();
+    let sub = loop {
+        let Some(w) = a.next() else {
+            return bad("no subcommand");
+        };
+        match w.as_str() {
+            "--instance" | "--project" => match a.next() {
+                Some(v) if !v.is_empty() && !v.starts_with('-') && v != "spawn" => {}
+                _ => return bad("flag without a value"),
+            },
+            _ if (w.starts_with("--instance=") || w.starts_with("--project="))
+                && !w.ends_with('=') => {}
+            _ => break w,
+        }
+    };
+    if sub != "spawn" {
+        return bad("subcommand is not spawn");
+    }
+    if a.next() != Some(&q.request.target) {
+        return bad("target is not the entry's");
+    }
+    if a.any(|w| w == "--as" || w.starts_with("--as=")) {
+        return bad("--as");
+    }
+    Ok(())
+}
+
 /// The arguments of the retry: the same spawn, written as its requester, never queued again.
 fn retry_args(q: &Queued) -> Vec<String> {
     let mut a = vec!["--as".into(), q.by.clone()];
@@ -190,6 +222,19 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             Step::Try(_) if done => {}
             Step::Try(id) => {
                 let q = &s.queued[&id];
+                let checked = shape(q).and_then(|()| {
+                    if std::path::Path::new(&q.request.dir).is_dir() {
+                        Ok(())
+                    } else {
+                        Err(format!("no directory {:?} to run it in", q.request.dir))
+                    }
+                });
+                if let Err(why) = checked {
+                    let text = format!("queued spawn of {} not run: {why}", q.request.target);
+                    tell(host, q, text.clone()).await;
+                    unqueue(host, &id, Unqueued::Failed, text).await;
+                    continue;
+                }
                 let exe = match std::env::current_exe() {
                     Ok(x) => x,
                     Err(e) => {
@@ -338,6 +383,32 @@ mod tests {
             .insert("q1".into(), queued("box", "agent:box/s/l", 1, now));
         assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(Some("q1".into())));
         assert_eq!(admit(&s, "box", "o/r#2", true, now), Ok(None));
+    }
+
+    #[test]
+    fn a_queued_entry_that_is_not_the_kept_spawn_shape_is_never_run() {
+        let now = Utc::now();
+        let with = |args: &[&str]| {
+            let mut q = queued("box", "agent:box/s/l", 1, now);
+            q.request.args = args.iter().map(|a| a.to_string()).collect();
+            q
+        };
+        assert_eq!(shape(&with(&["spawn", "o/r#1", "--scope", "docs"])), Ok(()));
+        assert_eq!(
+            shape(&with(&["--instance", "x", "--project=p", "spawn", "o/r#1"])),
+            Ok(())
+        );
+        for bad in [
+            &["kill", "1234"][..],
+            &["spawn", "o/r#2"],
+            &["spawn"],
+            &["--hub", "h", "spawn", "o/r#1"],
+            &["--instance", "spawn", "o/r#1"],
+            &["spawn", "o/r#1", "--as", "agent:x/s/y"],
+            &["spawn", "o/r#1", "--as=agent:x/s/y"],
+        ] {
+            assert!(shape(&with(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

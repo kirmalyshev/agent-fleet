@@ -1324,7 +1324,10 @@ does not stop that retry. A refusal is queued only when `agent-fleet host` is up
 (a `host.health` in the last 3 min) and the target is an issue; the same target already queued on
 this host is named, not queued twice. The host stops a pass at the first refusal for the limits,
 so nothing younger jumps the queue, and a retry it could not run (or cut off at 60 s) stays
-queued. The `[chores.queue]` passes `--no-queue`: it has its own retry. A profile at `cap`
+queued. The `[chores.queue]` passes `--no-queue`: it has its own retry. The host runs an entry only in
+the shape `spawn` writes — `--instance`/`--project` with values, then `spawn <target>` with the
+entry's target, no `--as` — in a directory that exists; anything else is `failed` and told,
+never run. A profile at `cap`
 (live agents of the profile for this repo plus pending requests) has no seat: the spawn is
 refused, never moved to another profile. A profile whose kind's quota on the target host is
 exhausted — while a 100% window's reset is still ahead or the `exhausted` read is under 30 min
