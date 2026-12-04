@@ -882,10 +882,10 @@ tool-call hook that adds context for the agent, so their tells keep arriving by 
 `agent-fleet hook statusline` stays the status-line wrapper: it stores the `rate_limits`
 it is fed for the host's `agent.quota` read, emits `context_full` as above when the process
 sits in a herdr pane, and passes the input on to the command it wraps. For a pane in herdr it
-also drops the session's context size (`context_window.total_input_tokens`, the live input,
-cache writes and cache reads of the last API response) into `claude-context/<agent>.json` in
-the instance's data dir, keyed by the pane's agent id so a rotation under the same name replaces
-its own snapshot.
+also drops the session's live context size (`context_window.used_percentage` of
+`context_window.context_window_size`; `total_input_tokens` is the session's cumulative input,
+not the live size, and is never read) into `claude-context/<agent>.json` in the instance's data
+dir, keyed by the pane's agent id so a rotation under the same name replaces its own snapshot.
 
 When the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (off unless set), the host
 reads that snapshot once a minute: the up root coordinator on its own host, a `claude`, whose

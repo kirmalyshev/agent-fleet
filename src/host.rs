@@ -5218,7 +5218,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-1",
-                "context_window": { "total_input_tokens": 149_000 }
+                "context_window": { "used_percentage": 74.5, "context_window_size": 200_000 }
             }),
         );
         let mut warned = false;
@@ -5229,7 +5229,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-1",
-                "context_window": { "total_input_tokens": 151_000 }
+                "context_window": { "used_percentage": 75.5, "context_window_size": 200_000 }
             }),
         );
         host.rotate_once(&mut warned).await;
@@ -5247,7 +5247,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-2",
-                "context_window": { "total_input_tokens": 152_000 }
+                "context_window": { "used_percentage": 76.0, "context_window_size": 200_000 }
             }),
         );
         host.rotate_once(&mut warned).await;
@@ -5277,7 +5277,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-1",
-                "context_window": { "total_input_tokens": 190_000 }
+                "context_window": { "used_percentage": 95.0, "context_window_size": 200_000 }
             }),
         );
         host.rotate_once(&mut false).await;

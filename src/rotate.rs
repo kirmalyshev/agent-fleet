@@ -395,12 +395,15 @@ fn context_file(data_dir: &Path, agent: &str) -> PathBuf {
         .join(format!("{}.json", safe_name(agent)))
 }
 
-/// The context window's live input size in a statusline input: fresh input, cache writes and
-/// cache reads of the last API response. `0` before the first response means "no data".
+/// The context window's live size in a statusline input: its used percentage of the window.
+/// `total_input_tokens` is the session's cumulative input, not this — a long session passes any
+/// threshold with a small live context. Before the first response the percentage is null, which
+/// is "no data", as is a zero.
 pub fn context_tokens(input: &Value) -> Option<u64> {
-    input["context_window"]["total_input_tokens"]
-        .as_u64()
-        .filter(|t| *t > 0)
+    let pct = input["context_window"]["used_percentage"].as_f64()?;
+    let size = input["context_window"]["context_window_size"].as_u64()?;
+    let tokens = (pct * size as f64 / 100.0) as u64;
+    (tokens > 0).then_some(tokens)
 }
 
 /// Drop the hooked session's context snapshot for the host, whole or not at all. Best effort:
@@ -1071,13 +1074,14 @@ mod tests {
         s
     }
 
-    fn snapshot(dir: &Path, agent: &str, session: &str, tokens: u64) {
+    /// A statusline input at `pct` of a 200k window, dropped as the agent's snapshot.
+    fn snapshot(dir: &Path, agent: &str, session: &str, pct: f64) {
         store_context(
             dir,
             agent,
             &json!({
                 "session_id": session,
-                "context_window": { "total_input_tokens": tokens }
+                "context_window": { "used_percentage": pct, "context_window_size": 200_000 }
             }),
         );
     }
@@ -1085,15 +1089,32 @@ mod tests {
     #[test]
     fn a_statusline_snapshot_is_stored_keyed_by_agent_and_read_back() {
         let d = tempfile::tempdir().unwrap();
-        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 151_000);
+        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 75.5);
         let snap = read_context(d.path(), "agent:h/s/coordinator").unwrap();
-        assert_eq!(snap.tokens, 151_000);
+        assert_eq!(snap.tokens, 151_000, "75.5% of a 200k window");
         assert_eq!(snap.session, "sess-1");
-        // No first response yet (a zero count) stores nothing.
-        snapshot(d.path(), "agent:h/s/lead", "sess-2", 0);
+        // No first response yet (a null percentage) stores nothing.
+        store_context(
+            d.path(),
+            "agent:h/s/lead",
+            &json!({
+                "session_id": "sess-2",
+                "context_window": { "used_percentage": null, "context_window_size": 200_000 }
+            }),
+        );
+        assert!(read_context(d.path(), "agent:h/s/lead").is_none());
+        // The cumulative input total is not the live context size and is never read.
+        store_context(
+            d.path(),
+            "agent:h/s/lead",
+            &json!({
+                "session_id": "sess-2",
+                "context_window": { "total_input_tokens": 900_000 }
+            }),
+        );
         assert!(read_context(d.path(), "agent:h/s/lead").is_none());
         // A newer write replaces the older one, so a rotated session reads low again.
-        snapshot(d.path(), "agent:h/s/coordinator", "sess-2", 4_000);
+        snapshot(d.path(), "agent:h/s/coordinator", "sess-2", 2.0);
         let snap = read_context(d.path(), "agent:h/s/coordinator").unwrap();
         assert_eq!(snap.tokens, 4_000);
         assert_eq!(snap.session, "sess-2");
@@ -1102,7 +1123,7 @@ mod tests {
     #[test]
     fn the_rotation_is_due_only_for_this_hosts_claude_coordinator_over_the_threshold() {
         let d = tempfile::tempdir().unwrap();
-        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 151_000);
+        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 75.5);
         let s = coordinator_state("h", Some("claude"));
         let found =
             due(&s, "h", d.path(), 150_000, Utc::now()).expect("over the threshold on this host");
