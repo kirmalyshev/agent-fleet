@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::host::herdr_call;
 use crate::state::State;
+use crate::stuck::read_visible;
 
 /// The handover the running coordinator writes before `coordinator rotate`, in the config dir.
 pub const HANDOVER: &str = "coordinator-handover.md";
@@ -140,6 +141,37 @@ pub async fn finish(
     done
 }
 
+/// Wait for the old session to leave `pane` after `/exit`, answering claude's "Background work
+/// is running" dialog once with option 1 (exit and stop tasks): the new session sets up its own
+/// schedule from its brief and handover.
+async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + w.exit;
+    let mut answered = false;
+    loop {
+        // herdr answers `agent_not_found` for a pane back at its shell; any other hiccup is
+        // retried, and only a pane known to be empty ends the wait.
+        match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
+            Ok(got) => match got.get("agent").and_then(|a| a.get("agent")) {
+                Some(a) if a.is_null() => return Ok(()),
+                Some(_) => {}
+                None => bail!("herdr described {pane} without its agent: {got}"),
+            },
+            Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
+            Err(e) => eprintln!("agent-fleet: rotate: read {pane}: {e:#}"),
+        }
+        if !answered && screen(sock, pane).await.is_some_and(|t| exit_dialog(&t)) {
+            match keys(sock, pane, &["enter"]).await {
+                Ok(_) => answered = true,
+                Err(e) => eprintln!("agent-fleet: rotate: answer the exit dialog in {pane}: {e:#}"),
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the old session in {pane} did not leave after /exit; no new session started");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()> {
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
@@ -169,23 +201,19 @@ async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()
     )
     .await
     .context("ask the old session to /exit; it is still the coordinator")?;
-    let deadline = tokio::time::Instant::now() + w.exit;
-    loop {
-        // herdr answers `agent_not_found` for a pane back at its shell; any other hiccup is
-        // retried, and only a pane known to be empty ends the wait.
-        match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
-            Ok(got) => match got.get("agent").and_then(|a| a.get("agent")) {
-                Some(a) if a.is_null() => break,
-                Some(_) => {}
-                None => bail!("herdr described {pane} without its agent: {got}"),
-            },
-            Err(e) if format!("{e:#}").contains("agent_not_found") => break,
-            Err(e) => eprintln!("agent-fleet: rotate: read {pane}: {e:#}"),
+    if let Err(e) = leave(sock, pane, w).await {
+        // Leave the pane usable: a dialog still up would hold every later prompt.
+        let shown = screen(sock, pane).await;
+        if shown.as_deref().is_some_and(exit_dialog)
+            && let Err(k) = keys(sock, pane, &["esc"]).await
+        {
+            eprintln!("agent-fleet: rotate: esc the exit dialog in {pane}: {k:#}");
         }
-        if tokio::time::Instant::now() >= deadline {
-            bail!("the old session in {pane} did not leave after /exit; no new session started");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let tail = shown.map_or("(unreadable)".into(), |t| {
+            let lines: Vec<_> = t.trim_end().lines().collect();
+            lines[lines.len().saturating_sub(12)..].join("\n")
+        });
+        bail!("{e:#}; the pane's screen ended:\n{tail}");
     }
     let mut last = String::new();
     for _ in 0..START_TRIES {
@@ -208,6 +236,31 @@ async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()
         "{} failed {START_TRIES} times ({last}); {pane} is at its shell with no coordinator",
         start[0]
     )
+}
+
+/// Whether `screen` shows claude's "Background work is running" dialog, which `/exit` raises
+/// while a scheduled task or a background job lives. Its own lines, not the words in prose.
+fn exit_dialog(screen: &str) -> bool {
+    let line = |want: &str| {
+        screen
+            .lines()
+            .any(|l| l.trim().trim_start_matches('❯').trim() == want)
+    };
+    line("Background work is running") && line("1. Exit and stop tasks")
+}
+
+async fn screen(sock: &Path, pane: &str) -> Option<String> {
+    let got = read_visible(sock, pane).await.ok()?;
+    got["read"]["text"].as_str().map(str::to_string)
+}
+
+async fn keys(sock: &Path, pane: &str, ks: &[&str]) -> Result<serde_json::Value> {
+    herdr_call(
+        sock,
+        "agent.send_keys",
+        json!({ "target": pane, "keys": ks }),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -305,6 +358,15 @@ mod tests {
         bad_shape: bool,
         /// Reads that find the session working again: a doorbell started a turn.
         busy: Mutex<usize>,
+        /// `/exit` puts up claude's "Background work is running" dialog; the session stays
+        /// until it is answered.
+        dialog: bool,
+        /// `enter` does not clear the dialog.
+        deaf: bool,
+        /// Whether the dialog is answered.
+        answered: Mutex<bool>,
+        /// `agent.send_keys`, in order.
+        keys: Mutex<Vec<String>>,
     }
 
     impl Pane {
@@ -318,7 +380,7 @@ mod tests {
                 return json!({ "error": { "code": "busy", "message": "try again" } });
             }
             let mut left = self.leave_after.lock().unwrap();
-            let gone = exited && !self.stubborn && *left == 0;
+            let gone = exited && !self.stubborn && !self.dialog_up() && *left == 0;
             if exited {
                 *left = left.saturating_sub(1);
             }
@@ -334,7 +396,32 @@ mod tests {
             *busy = busy.saturating_sub(1);
             json!({ "agent": { "agent": "claude", "agent_status": status, "pane_id": "w:1" } })
         }
+
+        fn dialog_up(&self) -> bool {
+            self.dialog && *self.exited.lock().unwrap() && !*self.answered.lock().unwrap()
+        }
+
+        /// `agent.read`: the dialog verbatim while it is up.
+        fn read(&self) -> serde_json::Value {
+            let text = if self.dialog_up() {
+                EXIT_DIALOG
+            } else {
+                "❯ \n"
+            };
+            json!({ "read": { "text": text } })
+        }
     }
+
+    /// What claude showed live for `/exit` with a scheduled task (#398).
+    const EXIT_DIALOG: &str = "\
+  Background work is running
+  The following will stop when you exit:
+  scheduled task · 7,27,47 * * * * · <the coordinator's idle tick>
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+  Enter to confirm · Esc to cancel
+";
 
     async fn serve(fake: Arc<Pane>, listener: UnixListener) {
         loop {
@@ -358,6 +445,20 @@ mod tests {
                     }
                     "agent.get" if fake.bad_shape => json!({ "pane": "w:1" }),
                     "agent.get" => fake.get(),
+                    "agent.read" => fake.read(),
+                    "agent.send_keys" => {
+                        for k in req["params"]["keys"].as_array().unwrap() {
+                            let k = k.as_str().unwrap().to_string();
+                            if k == "enter" && !fake.deaf {
+                                *fake.answered.lock().unwrap() = true;
+                            }
+                            if k == "esc" {
+                                *fake.answered.lock().unwrap() = true;
+                            }
+                            fake.keys.lock().unwrap().push(k);
+                        }
+                        json!({})
+                    }
                     m => panic!("unexpected herdr call {m}"),
                 };
                 let reply = match result.get("error") {
@@ -449,6 +550,63 @@ mod tests {
             "the handover is back for a retry"
         );
         assert!(!lock.exists(), "and the lock is released");
+    }
+
+    #[tokio::test]
+    async fn the_background_work_dialog_is_answered_once_and_the_new_session_starts() {
+        let dialog = Pane {
+            dialog: true,
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(dialog, 0).await;
+        *fake.leave_after.lock().unwrap() = 2;
+        let lock = rotating_path(d.path());
+
+        finish(&sock, "w:1", &start, &lock, &FAST).await.unwrap();
+
+        assert_eq!(*fake.keys.lock().unwrap(), ["enter"], "option 1, once");
+        assert_eq!(starts(d.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dialog_that_never_clears_is_escaped_and_its_screen_reported() {
+        let deaf = Pane {
+            dialog: true,
+            deaf: true,
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(deaf, 0).await;
+        let lock = rotating_path(d.path());
+        let waits = Waits {
+            exit: Duration::from_millis(300),
+            ..FAST
+        };
+
+        let err = finish(&sock, "w:1", &start, &lock, &waits)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            *fake.keys.lock().unwrap(),
+            ["enter", "esc"],
+            "the pane is left usable"
+        );
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("Exit and stop tasks"),
+            "the screen tail: {err}"
+        );
+        assert_eq!(starts(d.path()), 0);
+        assert!(handover_path(d.path()).exists());
+    }
+
+    #[test]
+    fn only_the_dialogs_own_lines_count() {
+        assert!(exit_dialog(EXIT_DIALOG));
+        assert!(!exit_dialog(
+            "❯ why does Background work is running show Exit and stop tasks?"
+        ));
+        assert!(!exit_dialog("  Background work is running\n  ❯ 1. Stay\n"));
     }
 
     #[tokio::test]

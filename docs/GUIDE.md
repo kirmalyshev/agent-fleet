@@ -381,13 +381,16 @@ a handover (open asks, in-flight work, decisions pending, standing leads) to
 minutes old, any caller that does not hold the role, and a coordinator with no herdr name
 (`agent-fleet adopt <pane> coordinator` names it). Then the coordinator ends its turn. Once
 it is idle it gets `/exit`, and a new session starts in the pane with the coordinator prompt plus
-the handover. The role and the unread tells belong to the name, so both carry over; the swap's
+the handover. If claude answers `/exit` with its "Background work is running" dialog (a scheduled
+task or a background job is alive), rotate picks option 1, exit and stop tasks: the new session sets
+up its own schedule. The role and the unread tells belong to the name, so both carry over; the swap's
 progress goes to `coordinator-rotate.log` in the config dir. While a rotation runs, the handover
 is `coordinator-handover.md.rotating` and a second rotate is refused; once the swap is done it
 becomes `coordinator-handover.md.used`. When the swap fails (the session never rests or never
 leaves, or the new one does not start after three tries), the handover goes back to
 `coordinator-handover.md`, and a `BLOCKED` tell to `coordinator` says why and how to restart by
-hand. That tell waits for the next holder of the role.
+hand, with the tail of the pane's screen when the old session did not leave; a dialog still up then
+gets `esc`, so the pane takes prompts again. That tell waits for the next holder of the role.
 Other levels are `domain-lead`, `implementation-lead` and `implementer`, each with a `--lead`.
 
 ## Watch and steer the fleet: `agent-fleet tui`
