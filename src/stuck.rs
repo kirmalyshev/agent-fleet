@@ -1035,12 +1035,7 @@ pub(crate) async fn screen(host: &Host, id: &str) -> Option<String> {
 /// A failed read counts as a herdr error; a reply without `read.text` is logged once, since
 /// every screen check would then go blind without a word.
 pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
-    let got = herdr_call(
-        &host.cfg.herdr_socket,
-        "agent.read",
-        json!({ "target": target, "source": "visible", "strip_ansi": true }),
-    )
-    .await;
+    let got = read_visible(&host.cfg.herdr_socket, target).await;
     let text = got
         .as_ref()
         .ok()
@@ -1058,6 +1053,19 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
         }
     }
     text
+}
+
+/// herdr's `agent.read` of `target`'s visible screen, ANSI stripped; the text is `read.text`.
+pub(crate) async fn read_visible(
+    sock: &std::path::Path,
+    target: &str,
+) -> anyhow::Result<serde_json::Value> {
+    herdr_call(
+        sock,
+        "agent.read",
+        json!({ "target": target, "source": "visible", "strip_ansi": true }),
+    )
+    .await
 }
 
 /// Whether a claude footer says a background shell is still running (`· 1 shell still
