@@ -1221,7 +1221,7 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
             };
             let argv = setup::coordinator_argv(
                 program,
-                &setup::write_prompt(&dir, &prompt)?,
+                &setup::write_prompt(&dir, setup::PROMPT_FILE, &prompt)?,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
                 setup::COORDINATOR_OPENING,
             )?;
@@ -1230,9 +1230,26 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
                 );
             }
-            use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
-            return Err(anyhow::Error::new(err).context(format!("start {}", argv[0])));
+            let Some(pane) = pane else {
+                use std::os::unix::process::CommandExt;
+                let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
+                return Err(anyhow::Error::new(err).context(format!("start {}", argv[0])));
+            };
+            let st = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+                .with_context(|| format!("start {}", argv[0]))?;
+            if !st.success() {
+                bail!("{} {st}", argv.join(" "));
+            }
+            // herdr starts it unnamed (#402): without the name its tells are signed by the pane.
+            let st = std::process::Command::new("herdr")
+                .args(["agent", "rename", pane, COORDINATOR])
+                .status()
+                .context("herdr agent rename")?;
+            if !st.success() {
+                bail!("started, but not named: herdr agent rename {pane} {COORDINATOR} {st}");
+            }
         }
         Cmd::Repo { cmd: RepoCmd::Ls } => {
             for (repo, co) in setup::registered(&dir)? {
@@ -1421,41 +1438,76 @@ async fn main() -> Result<()> {
             let me = ctx.me().await?;
             if let Some(pane) = finish {
                 let lock = rotate::rotating_path(&dir);
-                let handover = std::fs::read_to_string(&lock)
-                    .with_context(|| format!("read {}", lock.display()))?;
-                let name = rotate::name_of(&me.id, pane)?;
-                let prompt = rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
-                let argv = setup::coordinator_argv(
-                    "claude",
-                    &setup::write_prompt(&dir, &prompt)?,
-                    Some((pane, name)),
-                    rotate::ROTATED_OPENING,
-                )?;
+                let prep = || -> Result<(&str, Vec<String>)> {
+                    let handover = std::fs::read_to_string(&lock)
+                        .with_context(|| format!("read {}", lock.display()))?;
+                    let name = rotate::name_of(&me.id, pane)?;
+                    let prompt =
+                        rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
+                    // Its own file: a `coordinator claude` meanwhile must not drop the handover
+                    // from the command a failure reports.
+                    let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
+                    let argv = setup::coordinator_argv(
+                        "claude",
+                        &file,
+                        Some((pane, name)),
+                        rotate::ROTATED_OPENING,
+                    )?;
+                    Ok((name, argv))
+                };
                 eprintln!("{now}: rotating {} in {pane}", me.id);
-                if let Err(e) = rotate::finish(&sock, pane, &argv, &lock, &rotate::WAITS).await {
-                    // The tell waits for whoever holds the role next: the old session when it
-                    // never left, else whoever restarts the coordinator.
+                let done = match prep() {
+                    Ok((name, argv)) => {
+                        rotate::finish(&sock, pane, name, &argv, &lock, &rotate::WAITS)
+                            .await
+                            .map(|()| name)
+                    }
+                    Err(e) => {
+                        if let Err(r) = std::fs::rename(&lock, rotate::handover_path(&dir)) {
+                            eprintln!("agent-fleet: rotate: move {} back: {r}", lock.display());
+                        }
+                        Err(e)
+                    }
+                };
+                let e = match done {
+                    Ok(name) => {
+                        println!(
+                            "{}: rotated: a fresh session of {name} started in {pane}",
+                            Utc::now()
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => e,
+                };
+                eprintln!("agent-fleet: rotate: {e:#}");
+                // The pane at its shell has no coordinator to read a tell: the standing leads
+                // hear of it (the log only, when none is up). Otherwise the old session still
+                // holds the role.
+                let to = match e.downcast_ref::<rotate::AtShell>() {
+                    Some(_) => rotate::standing_leads(&ctx.state().await?),
+                    None => vec![COORDINATOR.to_string()],
+                };
+                let text = format!(
+                    "coordinator rotate failed: {e:#}. The handover is back at {}; log: {}",
+                    rotate::handover_path(&dir).display(),
+                    log_path.display()
+                );
+                for to in to {
                     let body = Known::MsgSent(MsgSent {
-                        to: COORDINATOR.into(),
+                        to: to.clone(),
                         kind: "BLOCKED".into(),
                         reference: "coordinator-rotate".into(),
-                        text: format!(
-                            "coordinator rotate failed: {e:#}. The handover is back at {}; log: {}",
-                            rotate::handover_path(&dir).display(),
-                            log_path.display()
-                        ),
+                        text: text.clone(),
                         closes: Vec::new(),
                     });
-                    if let Err(w) = ctx.write(Envelope::new(me, &ctx.cli.project, body)).await {
-                        eprintln!("agent-fleet: rotate: tell the coordinator: {w:#}");
+                    if let Err(w) = ctx
+                        .write(Envelope::new(me.clone(), &ctx.cli.project, body))
+                        .await
+                    {
+                        eprintln!("agent-fleet: rotate: tell {to}: {w:#}");
                     }
-                    return Err(e);
                 }
-                println!(
-                    "{}: rotated: a fresh session of {name} started in {pane}",
-                    Utc::now()
-                );
-                return Ok(());
+                return Err(e);
             }
             rotate::refuse_unless_coordinator(&ctx.state().await?, &me.id)?;
             rotate::name_of(&me.id, &pane)?;

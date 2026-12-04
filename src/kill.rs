@@ -2440,7 +2440,7 @@ mod tests {
         assert_eq!(pane_holder(me, &w(None), &json!({})), None);
         assert_eq!(pane_holder(me, &w(None), &json!({ "agent": null })), None);
         // a named pane back at its shell: herdr 0.9.5 omits the inner `agent` key (#402)
-        let shell = json!({ "agent": { "name": "dv", "pane_id": "wB:p1" }, "type": "agent_info" });
+        let shell: serde_json::Value = serde_json::from_str(crate::host::tests::AT_SHELL).unwrap();
         assert_eq!(pane_holder(me, &w(None), &shell), None);
 
         let msg = pane_refusal(&w(None), "dv", "wB:p1");

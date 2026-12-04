@@ -1474,6 +1474,10 @@ impl Host {
             json!({ "target": pane }),
         )
         .await?;
+        if running_agent(&info).is_none() {
+            self.agent_down(pane, "agent left the pane").await;
+            return Ok(());
+        }
         self.observe(pane, epoch, agent_state(&info["agent"]["agent_status"]))
             .await;
         while let Some(line) = sub.lines.next_line().await? {
@@ -1563,6 +1567,8 @@ impl Host {
                 "pane_agent_detected" => {
                     let target = json!({ "target": pane });
                     match herdr_call(&self.cfg.herdr_socket, "agent.get", target).await {
+                        // Gone again before the read: nothing to bring up.
+                        Ok(info) if running_agent(&info).is_none() => {}
                         Ok(info) => {
                             let epoch = self.agent_up(&pane, &info["agent"]).await;
                             self.watch_pane(pane, epoch);
@@ -3353,7 +3359,7 @@ fn agent_tree_roots() -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::net::UnixListener;
 
@@ -3723,6 +3729,10 @@ mod tests {
         assert!(gone(pid), "helper {pid} outlived the probe");
     }
 
+    /// herdr 0.9.5's `agent.get` for a named pane back at its shell, verbatim from #402 (paths
+    /// and titles elided).
+    pub(crate) const AT_SHELL: &str = r#"{"agent":{"agent_status":"idle","cwd":"…","focused":false,"foreground_cwd":"…","name":"coordinator","pane_id":"w51:p1","revision":9,"terminal_title":"…","workspace_id":"w51"},"type":"agent_info"}"#;
+
     /// A herdr stand-in: one pane `w:1` with one agent `a`, speaking the same NDJSON socket API.
     #[derive(Default)]
     struct FakeHerdr {
@@ -3736,6 +3746,9 @@ mod tests {
         subs: tokio::sync::Mutex<Vec<OwnedWriteHalf>>,
         /// The `(target, name)` of each `agent.rename`.
         renames: Mutex<Vec<(String, String)>>,
+        /// The agent left: `agent.get` describes the named pane at its shell, as herdr 0.9.5
+        /// does (#402).
+        left: Mutex<bool>,
     }
 
     impl FakeHerdr {
@@ -3768,6 +3781,11 @@ mod tests {
                             .await
                             .unwrap();
                             fake.subs.lock().await.push(wr);
+                        }
+                        "agent.get" if *fake.left.lock().unwrap() => {
+                            wr.write_all(reply(serde_json::from_str(AT_SHELL).unwrap()).as_bytes())
+                                .await
+                                .unwrap();
                         }
                         "agent.get" => {
                             let status = fake.status.lock().unwrap().clone();
@@ -4929,6 +4947,22 @@ mod tests {
         );
         host.agent_down("w:2", "pane closed").await;
         assert!(types(&host).contains(&"agent.down".to_string()));
+    }
+
+    /// #402: the agent left before the watch subscribed; the catch-up read finds the named pane
+    /// at its shell, which is no idle agent.
+    #[tokio::test]
+    async fn a_watch_that_finds_the_pane_at_its_shell_takes_the_agent_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, epoch) = host_on_fake(dir.path(), "idle").await;
+        *fake.left.lock().unwrap() = true;
+        // Bounded: without the fix the watch waits on its subscription forever.
+        tokio::time::timeout(Duration::from_secs(5), host.watch("w:1", epoch))
+            .await
+            .expect("the watch returns once it finds the pane at its shell")
+            .unwrap();
+        assert!(types(&host).contains(&"agent.down".to_string()));
+        assert!(!host.panes.lock().unwrap().contains_key("w:1"));
     }
 
     /// #201: herdr drops an agent's name when the agent restarts in its pane; the host used to

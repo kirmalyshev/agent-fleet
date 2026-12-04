@@ -8,12 +8,16 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
+use crate::event::Level;
 use crate::host::{herdr_call, running_agent};
 use crate::state::State;
 use crate::stuck::read_visible;
 
 /// The handover the running coordinator writes before `coordinator rotate`, in the config dir.
 pub const HANDOVER: &str = "coordinator-handover.md";
+/// The rotated session's system prompt (the coordinator prompt and the handover), in the config
+/// dir.
+pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
 /// A handover older than this is a previous rotation's, not this one's.
 const FRESH: Duration = Duration::from_secs(30 * 60);
 
@@ -122,11 +126,12 @@ const REST_TRIES: usize = 5;
 pub async fn finish(
     sock: &Path,
     pane: &str,
+    name: &str,
     start: &[String],
     lock: &Path,
     w: &Waits,
 ) -> Result<()> {
-    let done = swap(sock, pane, start, w).await;
+    let done = swap(sock, pane, name, start, w).await;
     let back = match &done {
         Ok(()) => lock.with_extension("used"),
         Err(_) => lock.with_extension(""),
@@ -186,7 +191,30 @@ async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
     }
 }
 
-async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()> {
+/// A rotation that failed after the old session left: `pane` is at its shell with no
+/// coordinator, and nobody holds the role to read a tell about it.
+#[derive(Debug)]
+pub struct AtShell(pub String);
+
+impl std::fmt::Display for AtShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AtShell {}
+
+/// The standing leads, who hear of a rotation that left no coordinator: every domain-lead that
+/// is up.
+pub fn standing_leads(s: &State) -> Vec<String> {
+    s.roles
+        .iter()
+        .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(*id))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+async fn swap(sock: &Path, pane: &str, name: &str, start: &[String], w: &Waits) -> Result<()> {
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
@@ -241,24 +269,36 @@ async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()
             .output()
             .await
         {
-            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) if out.status.success() => {
+                // herdr starts the agent unnamed in a pane at its shell (#402): name it, or its
+                // tells are signed by the pane id.
+                let named = json!({ "target": pane, "name": name });
+                if let Err(e) = herdr_call(sock, "agent.rename", named).await {
+                    eprintln!(
+                        "agent-fleet: rotate: name {pane} {name}: {e:#}; run: herdr agent rename {pane} {name}"
+                    );
+                }
+                return Ok(());
+            }
             Ok(out) => {
-                last = format!(
-                    "{}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )
+                // herdr's CLI may answer its error on stdout.
+                let said = match String::from_utf8_lossy(&out.stderr).trim() {
+                    "" => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    e => e.to_string(),
+                };
+                last = format!("{}: {said}", out.status)
             }
             Err(e) => last = format!("run {}: {e}", start[0]),
         }
         tokio::time::sleep(w.retry).await;
     }
     let cmd: Vec<_> = start.iter().map(|a| sh_quote(a)).collect();
-    bail!(
-        "{} failed {START_TRIES} times ({last}); {pane} is at its shell with no coordinator; start it with: {}",
+    Err(AtShell(format!(
+        "{} failed {START_TRIES} times ({last}); {pane} is at its shell with no coordinator; start it with: {} && herdr agent rename {pane} {name}",
         start[0],
         cmd.join(" ")
-    )
+    ))
+    .into())
 }
 
 /// `a` as one shell word.
@@ -324,6 +364,7 @@ async fn keys(sock: &Path, pane: &str, ks: &[&str]) -> Result<serde_json::Value>
 mod tests {
     use super::*;
     use crate::event::*;
+    use crate::host::tests::AT_SHELL;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -429,6 +470,8 @@ mod tests {
         answered: Mutex<bool>,
         /// `agent.send_keys`, in order.
         keys: Mutex<Vec<String>>,
+        /// `agent.rename`, as (target, name).
+        renames: Mutex<Vec<(String, String)>>,
     }
 
     impl Pane {
@@ -479,10 +522,6 @@ mod tests {
         }
     }
 
-    /// herdr 0.9.5's `agent.get` for a named pane back at its shell, verbatim from #402 (paths
-    /// and titles elided).
-    const AT_SHELL: &str = r#"{"agent":{"agent_status":"idle","cwd":"…","focused":false,"foreground_cwd":"…","name":"coordinator","pane_id":"w51:p1","revision":9,"terminal_title":"…","workspace_id":"w51"},"type":"agent_info"}"#;
-
     #[tokio::test]
     async fn a_named_pane_back_at_its_shell_has_left_and_the_new_session_starts() {
         let named = Pane {
@@ -491,8 +530,89 @@ mod tests {
         };
         let (d, _fake, sock, start) = rig(named, 0).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", &start, &lock, &FAST).await.unwrap();
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap();
         assert_eq!(starts(d.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn the_started_pane_keeps_the_coordinators_name_so_its_tells_are_signed_by_it() {
+        let (d, fake, sock, start) = rig(Pane::default(), 0).await;
+        let lock = rotating_path(d.path());
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.renames.lock().unwrap(),
+            [("w:1".to_string(), "coordinator".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_after_the_old_session_left_is_at_shell_one_that_never_left_is_not() {
+        let (d, _fake, sock, start) = rig(Pane::default(), 3).await;
+        let lock = rotating_path(d.path());
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<AtShell>().is_some(), "{err:#}");
+        let stubborn = Pane {
+            stubborn: true,
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig(stubborn, 0).await;
+        let lock = rotating_path(d.path());
+        let waits = Waits {
+            exit: Duration::from_millis(300),
+            ..FAST
+        };
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<AtShell>().is_none(), "{err:#}");
+    }
+
+    #[test]
+    fn the_standing_leads_are_the_domain_leads_that_are_up() {
+        let id = |n: &str| format!("agent:h/s/{n}");
+        let ev = |body| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: id("x"),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        for n in ["lead-a", "lead-b", "worker", "coordinator"] {
+            s.apply(&ev(Known::AgentUp(AgentUp {
+                agent: id(n),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            })));
+        }
+        let role = |n: &str, level| {
+            Known::AgentRole(AgentRole {
+                agent: id(n),
+                level: Some(level),
+                lead: None,
+                domain: None,
+            })
+        };
+        s.apply(&ev(role("lead-a", Level::DomainLead)));
+        s.apply(&ev(role("lead-b", Level::DomainLead)));
+        s.apply(&ev(role("coordinator", Level::RootCoordinator)));
+        s.apply(&ev(Known::AgentDown(AgentDown {
+            agent: id("lead-b"),
+            reason: Some("gone".into()),
+        })));
+        assert_eq!(standing_leads(&s), [id("lead-a")]);
     }
 
     /// What claude showed live for `/exit` with a scheduled task (#398).
@@ -540,6 +660,13 @@ mod tests {
                             }
                             fake.keys.lock().unwrap().push(k);
                         }
+                        json!({})
+                    }
+                    "agent.rename" => {
+                        let p = &req["params"];
+                        let pair = (p["target"].as_str().unwrap(), p["name"].as_str().unwrap());
+                        let pair = (pair.0.to_string(), pair.1.to_string());
+                        fake.renames.lock().unwrap().push(pair);
                         json!({})
                     }
                     m => panic!("unexpected herdr call {m}"),
@@ -593,7 +720,9 @@ mod tests {
         *fake.busy.lock().unwrap() = 1;
         let lock = rotating_path(d.path());
 
-        finish(&sock, "w:1", &start, &lock, &FAST).await.unwrap();
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap();
 
         let calls = fake.calls.lock().unwrap().clone();
         let rest = ["agent.wait", "agent.get"];
@@ -623,7 +752,7 @@ mod tests {
             exit: Duration::from_millis(300),
             ..FAST
         };
-        let err = finish(&sock, "w:1", &start, &lock, &waits)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("/exit"), "{err}");
@@ -645,7 +774,9 @@ mod tests {
         *fake.leave_after.lock().unwrap() = 2;
         let lock = rotating_path(d.path());
 
-        finish(&sock, "w:1", &start, &lock, &FAST).await.unwrap();
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap();
 
         assert_eq!(*fake.keys.lock().unwrap(), ["enter"], "option 1, once");
         assert_eq!(starts(d.path()), 1);
@@ -665,7 +796,7 @@ mod tests {
             ..FAST
         };
 
-        let err = finish(&sock, "w:1", &start, &lock, &waits)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits)
             .await
             .unwrap_err();
 
@@ -697,13 +828,25 @@ mod tests {
             ..FAST
         };
 
-        let err = finish(&sock, "w:1", &start, &lock, &waits)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits)
             .await
             .unwrap_err();
 
         assert_eq!(*fake.keys.lock().unwrap(), ["esc"], "never enter on Stay");
         assert!(format!("{err:#}").contains("got esc"), "{err:#}");
         assert_eq!(starts(d.path()), 0);
+    }
+
+    #[test]
+    fn a_quoted_command_reads_back_as_the_same_argv() {
+        let argv = ["herdr", "a b", "it's", "`x` \"y\" $z", "", "plain-1.md"];
+        let cmd: Vec<_> = argv.iter().map(|a| sh_quote(a)).collect();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("printf '%s\\n' {}", cmd.join(" "))])
+            .output()
+            .unwrap();
+        let back = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(back.lines().collect::<Vec<_>>(), argv);
     }
 
     #[test]
@@ -733,7 +876,11 @@ mod tests {
         };
         let (d, _fake, sock, start) = rig(bad, 0).await;
         let lock = rotating_path(d.path());
-        assert!(finish(&sock, "w:1", &start, &lock, &FAST).await.is_err());
+        assert!(
+            finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+                .await
+                .is_err()
+        );
         assert_eq!(starts(d.path()), 0);
     }
 
@@ -741,7 +888,7 @@ mod tests {
     async fn a_failing_start_is_retried_then_reported_with_its_error() {
         let (d, _fake, sock, start) = rig(Pane::default(), 3).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", &start, &lock, &FAST)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
             .await
             .unwrap_err()
             .to_string();

@@ -512,11 +512,11 @@ pub const COORDINATOR_OPENING: &str = "Run `agent-fleet role me root-coordinator
 /// argument into a shell (#402), so the prompt goes by path.
 pub const PROMPT_FILE: &str = "coordinator-prompt.md";
 
-/// Writes `prompt` to [`PROMPT_FILE`] in `cfg_dir`, readable by its owner only.
-pub fn write_prompt(cfg_dir: &Path, prompt: &str) -> Result<PathBuf> {
+/// Writes `prompt` to `file` in `cfg_dir`, readable by its owner only.
+pub fn write_prompt(cfg_dir: &Path, file: &str, prompt: &str) -> Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let p = cfg_dir.join(PROMPT_FILE);
+    let p = cfg_dir.join(file);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -525,7 +525,8 @@ pub fn write_prompt(cfg_dir: &Path, prompt: &str) -> Result<PathBuf> {
         .open(&p)
         .with_context(|| format!("write {}", p.display()))?;
     // `mode` applies only to a new file.
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 600 {}", p.display()))?;
     f.write_all(prompt.as_bytes())
         .with_context(|| format!("write {}", p.display()))?;
     Ok(p)
@@ -1029,7 +1030,8 @@ digest_sec = 0
         assert_eq!(a[9..11], file);
         assert_eq!(a[11..], ["GO"]);
         assert!(coordinator_argv("codex", f, None, "GO").is_err());
-        // herdr 0.9.5 refuses an agent argument with a newline (#402): none may carry one.
+        // herdr 0.9.5 refuses an agent argument with a newline (#402); tried live, it takes
+        // quotes, backticks, `;` and spaces. No argument may carry one.
         for opening in [COORDINATOR_OPENING, crate::rotate::ROTATED_OPENING] {
             let a = coordinator_argv("claude", f, Some(("p1", "c")), opening).unwrap();
             assert!(a.iter().all(|x| !x.contains('\n')), "{a:?}");
@@ -1041,7 +1043,7 @@ digest_sec = 0
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join(PROMPT_FILE), "an older, longer prompt").unwrap();
-        let p = write_prompt(d.path(), "RULES\nline two").unwrap();
+        let p = write_prompt(d.path(), PROMPT_FILE, "RULES\nline two").unwrap();
         assert_eq!(p, d.path().join(PROMPT_FILE));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "RULES\nline two");
         let mode = std::fs::metadata(&p).unwrap().permissions().mode();
