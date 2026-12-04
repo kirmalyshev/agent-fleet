@@ -61,6 +61,10 @@ pub struct FleetConfig {
     /// the instance's data dir.
     #[serde(default)]
     pub retire_patches: Option<String>,
+    /// The reviewer brief template next to fleet.toml, for a profile's `review`; absent, the
+    /// generic one (`review::GENERIC`).
+    #[serde(default)]
+    pub review_brief: Option<String>,
     /// Extra brief tokens.
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
@@ -179,6 +183,10 @@ pub struct Profile {
     /// strict — a pinned host over its spawn limits refuses rather than rerouting.
     #[serde(default)]
     pub host: Option<String>,
+    /// For a worker that cannot run review subagents: at its `READY <slug>#<pr> ... <sha>` the
+    /// host spawns one reviewer of this profile for that PR and sha (`review::due`).
+    #[serde(default)]
+    pub review: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -321,6 +329,14 @@ impl FleetConfig {
                 bail!(
                     "fleet.toml: profile {name:?} falls back to an unknown profile {f:?}{}",
                     line_of(src, &format!("fallback = \"{f}\""))
+                );
+            }
+            if let Some(r) = &p.review
+                && !self.profiles.contains_key(r)
+            {
+                bail!(
+                    "fleet.toml: profile {name:?} names an unknown review profile {r:?}{}",
+                    line_of(src, &format!("review = \"{r}\""))
                 );
             }
             if let Some(o) = &p.on_quota
@@ -3176,6 +3192,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
+    let mut review_warned: HashSet<String> = HashSet::new();
     let mut chores_seen = crate::chores::Seen::default();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -3220,6 +3237,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         still_waiting(&host, state).await;
         idle(&host, state).await;
         slow(&host, state, events).await;
+        crate::review::serve(&host, state, &mut review_warned).await;
         crate::chores::serve(&host, state, &mut chores_seen).await;
     }
 }
@@ -4418,6 +4436,7 @@ profile = ["devin", "codex", "agy"]
             on_quota: None,
             handoff_min: None,
             host: None,
+            review: None,
         };
         agy_log_arg(&host, "ag-7", &mut prof).unwrap();
         assert_eq!(prof.args[0], "--log-file");
@@ -4435,6 +4454,7 @@ profile = ["devin", "codex", "agy"]
             on_quota: None,
             handoff_min: None,
             host: None,
+            review: None,
         };
         agy_log_arg(&host, "ag-7", &mut next).unwrap();
         assert_eq!(
@@ -8624,6 +8644,7 @@ profile = "devin"
             a,
             crate::state::Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "shipped".into(),
                 since: Utc::now() - chrono::Duration::minutes(40),
             },
@@ -8688,6 +8709,7 @@ profile = "devin"
             a.into(),
             crate::state::Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "shipped".into(),
                 since: Utc::now() - chrono::Duration::minutes(12),
             },
@@ -8798,6 +8820,7 @@ profile = "devin"
             a,
             crate::state::Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "shipped".into(),
                 since: Utc::now() - chrono::Duration::minutes(40),
             },

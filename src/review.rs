@@ -1,0 +1,505 @@
+//! An independent reviewer at READY (#369), for a worker that cannot run review subagents: a
+//! profile's `review = "<profile>"` makes its agent's `READY <slug>#<pr> ... <sha>` spawn one
+//! reviewer of that profile for the PR at that sha. The reviewer posts one PR comment ending
+//! `REVIEW: <sha> <n findings>` (never a `VERDICT`), marks its task done and tells the worker's
+//! lead `DONE`; the lead still decides and merges, and `auto_retire` retires it.
+
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::{DateTime, Duration, Utc};
+
+use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
+use crate::host::Host;
+use crate::spawn::{FleetConfig, find_spawn, name_problem, render, task_project};
+use crate::state::State;
+
+/// A READY older than this starts no reviewer: a host that was down past it does not review
+/// stale heads, and the spawn record (kept 24 h) and the reviewer's task outlive it, so one
+/// READY never spawns twice.
+pub const FRESH: Duration = Duration::hours(1);
+
+/// The reviewer brief when the repository's fleet.toml names no `review_brief`.
+pub const GENERIC: &str = "\
+You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR@@ at commit @@SHA@@, opened by @@WORKER@@, and change nothing. Your lead is @@LEAD@@.
+
+1. `git fetch origin pull/@@PR@@/head && git checkout --detach @@SHA@@`. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
+2. Review the diff at @@SHA@@ against its merge base: correctness, tests, what the issue asks, the repository's rules.
+3. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
+4. Never write a `VERDICT`, never push, never merge, never edit the repository: the lead decides.
+5. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
+";
+
+/// What `due` asks for: the reviewer's task, and the spawn that starts it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Want {
+    pub task: String,
+    pub title: String,
+    pub request: SpawnRequested,
+}
+
+/// A connected repository's fleet.toml and its `review_brief` template, read.
+pub struct Repo {
+    pub cfg: FleetConfig,
+    pub brief: Option<String>,
+}
+
+/// What a word in a tell may be wrapped in.
+const PUNCT: &[char] = &[',', '.', ';', ':', '(', ')', '[', ']', '`', '"', '\'', '*'];
+
+/// `#<n>` of the first `<repo>#<n>` word in `ref`, then in `text`.
+fn pr_of(repo: &str, reference: &str, text: &str) -> Option<u64> {
+    let pre = format!("{repo}#");
+    [reference, text]
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .find_map(|w| w.trim_matches(PUNCT).strip_prefix(&pre)?.parse().ok())
+}
+
+/// The last word of `text` that is a full commit sha (40 hex digits), lowercased. A short sha
+/// would give the same commit a second reviewer name; `merge` needs the full one anyway.
+fn sha_of(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(PUNCT))
+        .rfind(|w| w.len() == 40 && w.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+}
+
+/// The reviewers to spawn now for agents spawned on `host` in `session` (one host process per
+/// session, so only one of them asks): one per fresh `READY` from an
+/// agent whose profile names a `review` profile, unless that reviewer's task, agent or spawn
+/// already exists. `Err` says why a READY that should start one cannot.
+pub fn due(
+    s: &State,
+    host: &str,
+    session: &str,
+    now: DateTime<Utc>,
+    repos: &BTreeMap<String, Repo>,
+) -> Vec<Result<Want, String>> {
+    let mut out = Vec::new();
+    for (id, r) in &s.reports {
+        if !r.kind.eq_ignore_ascii_case("READY") || now - r.since > FRESH {
+            continue;
+        }
+        let Some(sp) =
+            find_spawn(s, id).filter(|sp| sp.request.host == host && sp.request.session == session)
+        else {
+            continue;
+        };
+        let w = &sp.request;
+        let Some(repo) = repos.get(&w.repo) else {
+            continue;
+        };
+        let Some(rv) = repo
+            .cfg
+            .profiles
+            .get(&w.profile)
+            .and_then(|p| p.review.as_ref())
+        else {
+            continue;
+        };
+        let (Some(pr), Some(sha)) = (pr_of(&w.repo, &r.reference, &r.text), sha_of(&r.text)) else {
+            out.push(Err(format!(
+                "{id} READY names no {}#<pr> and sha: {} {}",
+                w.repo, r.reference, r.text
+            )));
+            continue;
+        };
+        out.push(want(s, id, sp, repo, rv, pr, &sha));
+    }
+    out.retain(|w| match w {
+        Ok(w) => {
+            !s.tasks.contains_key(&w.task)
+                && !s.agents.contains_key(&w.request.agent)
+                && !s
+                    .spawns
+                    .values()
+                    .any(|x| x.request.agent == w.request.agent)
+        }
+        Err(_) => true,
+    });
+    out
+}
+
+fn want(
+    s: &State,
+    worker: &str,
+    sp: &crate::state::Spawn,
+    repo: &Repo,
+    rv: &str,
+    pr: u64,
+    sha: &str,
+) -> Result<Want, String> {
+    let w = &sp.request;
+    let prof = &repo.cfg.profiles[rv];
+    let sha8 = &sha[..sha.len().min(8)];
+    let name = format!("{}rv{pr}-{sha8}", prof.prefix);
+    if let Some(why) = name_problem(&name) {
+        return Err(format!("reviewer for {}#{pr}: {why}", w.repo));
+    }
+    let host = prof.host.clone().unwrap_or_else(|| w.host.clone());
+    let agent = format!("agent:{host}/{}/{name}", w.session);
+    let task = format!("task:{}/{name}", task_project(&w.repo));
+    let lead = s
+        .roles
+        .get(worker)
+        .and_then(|r| r.lead.clone())
+        .or_else(|| w.lead.clone())
+        .unwrap_or_else(|| sp.by.clone());
+    let mut vals = repo.cfg.vars.clone();
+    for (k, v) in [
+        ("NAME", name.as_str()),
+        ("SLUG", &w.repo),
+        ("PR", &pr.to_string()),
+        ("SHA", sha),
+        ("SHA8", sha8),
+        ("WORKER", worker),
+        ("LEAD", &lead),
+        ("TASK", &task),
+    ] {
+        vals.insert(k.into(), v.into());
+    }
+    let brief = render(repo.brief.as_deref().unwrap_or(GENERIC), &vals)
+        .map_err(|e| format!("reviewer brief for {}#{pr}: {e:#}", w.repo))?;
+    Ok(Want {
+        title: format!("review {}#{pr} at {sha8}", w.repo),
+        task,
+        request: SpawnRequested {
+            branch: name.clone(),
+            name,
+            agent,
+            host,
+            session: w.session.clone(),
+            repo: w.repo.clone(),
+            issue: None,
+            profile: rv.into(),
+            brief,
+            level: Some(Level::Implementer),
+            lead: Some(lead),
+            worktree: None,
+            in_place: false,
+            replaces: None,
+            expect: None,
+            why: format!(
+                "{worker} READY {}#{pr} at {sha8}; profile {} has review = {rv:?}",
+                w.repo, w.profile
+            ),
+        },
+    })
+}
+
+/// The host's tick: reads each connected repository's fleet.toml, then writes each due
+/// reviewer's spawn, then its task and the task's assignment. A spawn the hub did not take is
+/// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
+/// problem to one log line.
+pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
+    let mut warn = |msg: String| {
+        if warned.insert(msg.clone()) {
+            eprintln!("agent-fleet host: review: {msg}");
+        }
+    };
+    let checkouts = match host.cfg.checkouts_now() {
+        Ok(c) => c,
+        Err(e) => return warn(format!("connected repositories unreadable: {e:#}")),
+    };
+    let mut repos = BTreeMap::new();
+    for (slug, dir) in checkouts {
+        let (cfg, cfg_dir) = match crate::spawn::load_in(&dir, host.cfg.config_dir.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                warn(format!("{slug}: fleet.toml: {e:#}"));
+                continue;
+            }
+        };
+        if cfg.profiles.values().all(|p| p.review.is_none()) {
+            continue;
+        }
+        let brief = match &cfg.review_brief {
+            None => None,
+            Some(f) => match std::fs::read_to_string(cfg_dir.join(f)) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    warn(format!("{slug}: read review_brief {f:?}: {e}"));
+                    continue;
+                }
+            },
+        };
+        repos.insert(slug, Repo { cfg, brief });
+    }
+    for w in due(state, &host.cfg.host, &host.cfg.session, Utc::now(), &repos) {
+        let w = match w {
+            Ok(w) => w,
+            Err(e) => {
+                warn(e);
+                continue;
+            }
+        };
+        let project = task_project(&w.request.repo).to_string();
+        let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
+        let (agent, lead, why) = (
+            w.request.agent.clone(),
+            w.request.lead.clone(),
+            w.request.why.clone(),
+        );
+        if !host
+            .publish(ev(Known::SpawnRequested(Box::new(w.request))))
+            .await
+        {
+            continue;
+        }
+        eprintln!("agent-fleet host: review: {why}");
+        let task_ok = host
+            .publish(
+                ev(Known::TaskCreated(TaskCreated {
+                    title: w.title.clone(),
+                    url: None,
+                }))
+                .task(&w.task),
+            )
+            .await
+            && host
+                .publish(
+                    ev(Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: agent.clone(),
+                        lead,
+                    }))
+                    .task(&w.task),
+                )
+                .await;
+        if !task_ok {
+            eprintln!(
+                "agent-fleet host: review: {agent} has no task {}: auto_retire will not retire it; its lead retires it",
+                w.task
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Actor, ActorKind, AgentState, AgentUp, Envelope, MsgSent};
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TOML: &str = "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n";
+
+    fn repos(toml: &str, brief: Option<&str>) -> BTreeMap<String, Repo> {
+        BTreeMap::from([(
+            "o/r".to_string(),
+            Repo {
+                cfg: FleetConfig::parse(toml).unwrap(),
+                brief: brief.map(Into::into),
+            },
+        )])
+    }
+
+    fn apply(s: &mut State, kind: ActorKind, id: &str, body: Known) {
+        let e = Envelope::new(
+            Actor {
+                kind,
+                id: id.into(),
+            },
+            "r",
+            body,
+        );
+        s.apply(&e.into_event());
+    }
+
+    /// `dv-7`, a devin worker on host h whose lead is `lead`, up.
+    fn worker(profile: &str) -> State {
+        let mut s = State::default();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7", "agent": "agent:h/s/dv-7", "host": "h", "session": "s",
+            "repo": "o/r", "issue": 7, "branch": "dv-7", "profile": profile, "brief": "",
+            "lead": "agent:h/s/lead", "why": "t"
+        }))
+        .unwrap();
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/lead",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/dv-7".into(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            }),
+        );
+        s
+    }
+
+    fn tell(s: &mut State, kind: &str, reference: &str, text: &str) {
+        apply(
+            s,
+            ActorKind::Agent,
+            "agent:h/s/dv-7",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: kind.into(),
+                reference: reference.into(),
+                text: text.into(),
+                closes: Vec::new(),
+            }),
+        );
+    }
+
+    fn oks(s: &State, r: &BTreeMap<String, Repo>) -> Vec<Want> {
+        due(s, "h", "s", Utc::now(), r)
+            .into_iter()
+            .map(|w| w.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_ready_from_a_profile_with_review_asks_one_reviewer_for_that_pr_and_sha() {
+        let mut s = worker("devin");
+        let r = repos(TOML, None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        let got = oks(&s, &r);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let w = &got[0];
+        assert_eq!(w.request.name, "s-rv12-01234567");
+        assert_eq!(w.request.agent, "agent:h/s/s-rv12-01234567");
+        assert_eq!(w.request.profile, "sonnet");
+        assert_eq!(w.request.lead.as_deref(), Some("agent:h/s/lead"));
+        assert_eq!(w.request.issue, None, "never the worker's issue task");
+        assert_eq!(w.task, "task:r/s-rv12-01234567");
+        assert_eq!(w.title, "review o/r#12 at 01234567");
+        assert!(w.request.brief.contains(SHA), "{}", w.request.brief);
+    }
+
+    #[test]
+    fn the_reviewer_reports_to_the_worker_s_current_lead() {
+        let mut s = worker("devin");
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/lead2",
+            Known::AgentRole(crate::event::AgentRole {
+                agent: "agent:h/s/dv-7".into(),
+                level: Some(Level::Implementer),
+                lead: Some("agent:h/s/lead2".into()),
+                domain: None,
+            }),
+        );
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let w = oks(&s, &repos(TOML, None)).remove(0);
+        assert_eq!(w.request.lead.as_deref(), Some("agent:h/s/lead2"));
+        assert!(w.request.brief.contains("tell agent:h/s/lead2 DONE"));
+    }
+
+    #[test]
+    fn a_second_ready_at_the_same_sha_asks_none_and_a_new_sha_asks_a_new_one() {
+        let mut s = worker("devin");
+        let r = repos(TOML, None);
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let first = oks(&s, &r).remove(0);
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::SpawnRequested(Box::new(first.request)),
+        );
+        tell(&mut s, "READY", "o/r#12", &format!("again {SHA}"));
+        assert!(oks(&s, &r).is_empty(), "same (PR, sha)");
+        tell(
+            &mut s,
+            "READY",
+            "o/r#12",
+            "fixed at abcdef1234567890abcdef1234567890abcdef12, 1534 tests, build 20261204, abc1234",
+        );
+        let got = oks(&s, &r);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].request.name, "s-rv12-abcdef12");
+    }
+
+    #[test]
+    fn the_reviewer_task_alone_holds_off_a_second_reviewer() {
+        let mut s = worker("devin");
+        let r = repos(TOML, None);
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            Known::TaskCreated(TaskCreated {
+                title: "x".into(),
+                url: None,
+            }),
+        )
+        .task("task:r/s-rv12-01234567");
+        s.apply(&e.into_event());
+        assert!(oks(&s, &r).is_empty());
+    }
+
+    #[test]
+    fn no_review_key_no_other_kind_no_other_host_and_a_stale_ready_ask_none() {
+        let mut s = worker("sonnet");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        assert!(
+            oks(&s, &repos(TOML, None)).is_empty(),
+            "profile has no review"
+        );
+        let mut s = worker("devin");
+        tell(&mut s, "OPEN", "o/r#12", SHA);
+        assert!(oks(&s, &repos(TOML, None)).is_empty(), "not a READY");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        assert!(due(&s, "other", "s", Utc::now(), &repos(TOML, None)).is_empty());
+        assert!(
+            due(&s, "h", "s2", Utc::now(), &repos(TOML, None)).is_empty(),
+            "another session's host process"
+        );
+        let later = Utc::now() + FRESH + Duration::minutes(1);
+        assert!(due(&s, "h", "s", later, &repos(TOML, None)).is_empty());
+    }
+
+    #[test]
+    fn a_ready_without_pr_or_sha_is_an_error_not_a_spawn() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "dv-7", "all green");
+        let got = due(&s, "h", "s", Utc::now(), &repos(TOML, None));
+        assert!(matches!(got.as_slice(), [Err(_)]), "{got:?}");
+    }
+
+    #[test]
+    fn the_pr_may_be_in_the_text_and_the_repo_brief_wins() {
+        let mut s = worker("devin");
+        tell(
+            &mut s,
+            "READY",
+            "task:r/7",
+            &format!("o/r#12, head `{SHA}`."),
+        );
+        let got = oks(&s, &repos(TOML, Some("check @@SLUG@@#@@PR@@ @@SHA8@@")));
+        assert_eq!(got[0].request.brief, "check o/r#12 01234567");
+    }
+
+    #[test]
+    fn the_generic_brief_names_the_sha_and_forbids_verdict_push_and_merge() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let b = oks(&s, &repos(TOML, None)).remove(0).request.brief;
+        assert!(b.contains(&format!("REVIEW: {SHA} <n findings>")), "{b}");
+        assert!(b.contains("git checkout --detach 0123456789abcdef"), "{b}");
+        assert!(b.contains("Never write a `VERDICT`, never push, never merge"));
+        assert!(b.contains("agent-fleet task done task:r/s-rv12-01234567"));
+        assert!(b.contains("agent-fleet tell agent:h/s/lead DONE o/r#12"));
+        assert!(!b.contains("@@"), "{b}");
+    }
+
+    #[test]
+    fn a_review_profile_fleet_toml_does_not_know_is_refused() {
+        let bad = TOML.replace("review = \"sonnet\"", "review = \"nope\"");
+        let e = FleetConfig::parse(&bad).unwrap_err();
+        assert!(format!("{e:#}").contains("unknown review profile"), "{e:#}");
+    }
+}

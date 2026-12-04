@@ -16,6 +16,7 @@ mod orphanpr;
 mod prs;
 mod quota;
 mod retire;
+mod review;
 mod scan;
 mod scorecard;
 mod setup;

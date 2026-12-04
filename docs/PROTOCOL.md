@@ -1203,14 +1203,36 @@ the caller's process group instead: a signal sent to the caller's group (a Ctrl-
 the lock fd — and its timeout can only kill the hook itself. `[merge]` for `agent-fleet merge` (see Merging),
 `[vars]` for extra tokens, `[profiles]` —
 a `kind` (the `agent.start`/`agent.quota` program), `args`, `unset_env`, a `prefix` for agent
-names, an optional per-repo `cap`, a `fallback`, `handoff_min`, and an optional profile-level
-`host` pin — and `[[rules]]`, first
+names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
+`host` pin, and an optional `review` profile (see Reviewer at READY) — and `[[rules]]`, first
 match wins, a rule with no `match` being the default. A rule's `host` is one host or a list of
 hosts it allows: the first is preferred and the rest are reroute candidates. `match` keywords are
 case-insensitive whole words against the issue's title and labels — never the `--scope` text, which narrows the
 work and never picks the worker; `label:x` matches only
 a label named x. Config errors name the line that is wrong: an unknown profile, a fallback
 cycle, two defaults, no default.
+
+### Reviewer at READY
+
+For a worker that cannot run review subagents (#369), its profile names a reviewer profile:
+`review = "<profile>"`; `review_brief = "<file>"` next to fleet.toml is the reviewer brief, else a
+generic one. When an agent spawned on this host and session from such a profile sends a `READY` tell (its
+last `msg.sent`, the reducer's `reports`, which keeps the tell's `ref`) naming `<owner/repo>#<pr>`
+in its `ref` or text and a full commit sha (the text's last word of 40 hex digits), the host
+writes, once: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
+and `task.assigned` to the reviewer with the worker's lead as lead. The spawn is for
+`<review prefix>rv<pr>-<sha8>` of the review profile, on that profile's `host` pin or the worker's
+host, with no issue (the worker keeps its task) and the worker's lead as lead. A `READY` older than
+1 h starts nothing; an existing task, agent or spawn of that name holds off a second one, so a
+new `READY` at the same sha does nothing and one at a new sha starts a new reviewer. A `READY`
+missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
+spawn the hub refused is asked again next tick. The generic
+brief has the reviewer check out the sha, post ONE PR comment whose last line is
+`REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, then `task done` its task
+and tell the lead `DONE`; `auto_retire` then retires it (every task it owns ended). Brief tokens:
+`@@NAME@@ @@SLUG@@ @@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
+still posts the deciding `VERDICT`; `merge` skips `REVIEW:` comments by an owner, member or collaborator. No `review` key, nothing
+changes.
 
 A rule's `profile` is one name or a list (`profile = ["devin", "codex", "agy"]`). With a list, `spawn`
 takes the least-loaded listed profile that is under its `cap` and whose agent program has quota on
@@ -1419,8 +1441,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    head (a repeated request) reports the merge and does nothing.
 4. The PR's last issue comment (reviews are not read) is by an owner, member or collaborator,
    and its last non-blank line (`*` and backticks around it are fine) is exactly
-   `VERDICT: READY <the head's full sha>`. A comment after the verdict, a short sha, or
-   unreadable comments refuse. A `VERDICT: READY <other full sha>` still counts — it is
+   `VERDICT: READY <the head's full sha>`. A reviewer's comment, one by an owner, member or
+   collaborator whose last non-blank line starts `REVIEW:`, is skipped: it is no verdict and hides none. Any other comment after the
+   verdict, a short sha, or unreadable comments refuse. A `VERDICT: READY <other full sha>` still counts — it is
    "carried" — when every commit on the head's first-parent chain down to that sha is a clean
    two-parent merge: the other parent an ancestor of `origin/<base>` and the merge's tree equal
    to `git merge-tree --write-tree`'s own answer, so the verdict covered exactly this content.
