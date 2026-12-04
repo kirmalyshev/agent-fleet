@@ -5747,7 +5747,7 @@ pub(crate) mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|e| match e.body {
-                Body::Known(Known::MsgSent(m)) if m.kind == "ROTATE" => Some(m),
+                Body::Known(Known::MsgSent(m)) if m.kind == crate::rotate::NUDGE_KIND => Some(m),
                 _ => None,
             })
             .collect()

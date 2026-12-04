@@ -19,6 +19,9 @@ pub const HANDOVER: &str = "coordinator-handover.md";
 /// The rotated session's system prompt (the coordinator prompt and the handover), in the config
 /// dir.
 pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
+/// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
+/// session's, and the next one, under the same name, must never be rung with it (#414).
+pub const NUDGE_KIND: &str = "ROTATE";
 /// A handover older than this is a previous rotation's, not this one's.
 const FRESH: Duration = Duration::from_secs(30 * 60);
 
@@ -535,7 +538,7 @@ pub fn due(
 pub fn nudge_tell(due: &Due, threshold: u64) -> MsgSent {
     MsgSent {
         to: due.agent.clone(),
-        kind: "ROTATE".into(),
+        kind: NUDGE_KIND.into(),
         reference: "coordinator-rotate".into(),
         text: format!(
             "Your context is at {} tokens, past the fleet.toml threshold of {threshold}. \
