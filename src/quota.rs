@@ -467,6 +467,15 @@ async fn statusline_input(
     }
     if let (Ok(v), Some(paths)) = (serde_json::from_slice::<Value>(input), paths) {
         crate::signal::context_full(paths, hub, token_file, project, host, &v).await;
+        // The host's rotation trigger reads the context size off this file rather than asking
+        // claude, so every run drops it — one local socket lookup, capped like every hook write.
+        if crate::rotate::context_tokens(&v).is_some()
+            && let Ok(Some((agent, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), crate::signal::who(host))
+                    .await
+        {
+            crate::rotate::store_context(&paths.dir, &agent, &v);
+        }
     }
     let Some((prog, args)) = cmd.split_first() else {
         return;

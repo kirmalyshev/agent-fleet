@@ -71,7 +71,7 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
 
 /// Who the hooked process is: the herdr pane's agent id and program, exactly as `me()`
 /// derives them. Outside herdr (`HERDR_ENV` unset) there is nobody to report — `None`.
-async fn who(host: &str) -> Option<(String, String)> {
+pub(crate) async fn who(host: &str) -> Option<(String, String)> {
     if std::env::var("HERDR_ENV").as_deref() != Ok("1") {
         return None;
     }
@@ -371,7 +371,7 @@ pub async fn context_full(
 }
 
 /// `session` was already reported in `file` (a `{"sessions": […]}` list, capped at 1000).
-fn reported(file: &Path, session: &str) -> bool {
+pub(crate) fn reported(file: &Path, session: &str) -> bool {
     std::fs::read_to_string(file)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -379,7 +379,7 @@ fn reported(file: &Path, session: &str) -> bool {
         .is_some_and(|s| s.iter().any(|x| x.as_str() == Some(session)))
 }
 
-fn remember(file: &Path, session: &str) {
+pub(crate) fn remember(file: &Path, session: &str) {
     let mut sessions: Vec<String> = std::fs::read_to_string(file)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())

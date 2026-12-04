@@ -1946,6 +1946,7 @@ impl Host {
         let mut prev: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut hogwatch = crate::hog::Watch::default();
         let mut quotas = Quotas::default();
+        let mut rotate_cfg_warned = false;
         let start = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut tick = tokio::time::interval_at(start, SCAN_EVERY);
         let mut qt = tokio::time::interval_at(start, QUOTA_EVERY);
@@ -1957,7 +1958,10 @@ impl Host {
                         eprintln!("agent-fleet host: scan: {err:#}");
                     }
                 }
-                _ = qt.tick() => self.quota_once(&mut quotas).await,
+                _ = qt.tick() => {
+                    self.quota_once(&mut quotas).await;
+                    self.rotate_once(&mut rotate_cfg_warned).await;
+                }
             }
         }
     }
@@ -1991,6 +1995,51 @@ impl Host {
                     eprintln!("agent-fleet host: no {kind} quota source on this machine");
                 }
             }
+        }
+    }
+
+    /// Every `QUOTA_EVERY`: when the machine's fleet.toml sets `[coordinator] rotate_at_tokens`,
+    /// nudge the root coordinator on this host to rotate once its claude session's context
+    /// snapshot reaches it. Once per session: the rotation keeps the agent's name but never its
+    /// claude session, so the next one may trigger anew. Off when the switch is unset.
+    async fn rotate_once(&self, cfg_warned: &mut bool) {
+        let Some(dir) = self.cfg.config_dir.as_deref() else {
+            return;
+        };
+        let threshold = match crate::setup::coordinator_rotate_at_tokens(dir) {
+            Ok(t) => t,
+            Err(err) => {
+                if !*cfg_warned {
+                    eprintln!("agent-fleet host: [coordinator] rotate_at_tokens: {err:#}");
+                    *cfg_warned = true;
+                }
+                None
+            }
+        };
+        let Some(threshold) = threshold else { return };
+        let Ok(view) = self.view() else { return };
+        let Some(due) = crate::rotate::due(
+            &view.state,
+            &self.cfg.host,
+            &self.cfg.data_dir,
+            threshold,
+            Utc::now(),
+        ) else {
+            return;
+        };
+        let file = self.cfg.data_dir.join("claude-rotate-nudged.json");
+        if crate::signal::reported(&file, &due.session) {
+            return;
+        }
+        if self
+            .publish(self.presence(Known::MsgSent(crate::rotate::nudge_tell(&due, threshold))))
+            .await
+        {
+            crate::signal::remember(&file, &due.session);
+            eprintln!(
+                "agent-fleet host: coordinator nudged to rotate at {} context tokens",
+                due.tokens
+            );
         }
     }
 
@@ -4192,7 +4241,18 @@ pub(crate) mod tests {
         dir: &Path,
         status: &str,
         program: &str,
+        screen_echo: (&str, bool),
+    ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
+        fake_host_cfg(dir, status, program, screen_echo, None).await
+    }
+
+    /// As `fake_host`, with a machine config dir for fleet.toml-driven host behavior.
+    async fn fake_host_cfg(
+        dir: &Path,
+        status: &str,
+        program: &str,
         (screen, echo): (&str, bool),
+        config_dir: Option<PathBuf>,
     ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
         let sock = dir.join("herdr.sock");
         let fake = Arc::new(FakeHerdr::default());
@@ -4208,7 +4268,7 @@ pub(crate) mod tests {
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),
             checkouts: Default::default(),
-            config_dir: None,
+            config_dir,
             locks: Vec::new(),
             stall_min: 15,
             waiting_min: 10,
@@ -5676,6 +5736,113 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(digests.len(), 1, "{digests:?}");
         assert_eq!(digests[0].closes, ids);
+    }
+
+    /// The nudges one host wrote, as `rotate_once` writes them.
+    fn rotate_nudges(host: &Host) -> Vec<MsgSent> {
+        host.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "ROTATE" => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_over_the_threshold_is_nudged_once_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(
+            cfgdir.join("fleet.toml"),
+            "[coordinator]\nrotate_at_tokens = 150000\n",
+        )
+        .unwrap();
+        let (host, _fake, _) =
+            fake_host_cfg(dir.path(), "working", "claude", ("> ", true), Some(cfgdir)).await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        crate::rotate::store_context(
+            dir.path(),
+            root,
+            &json!({
+                "session_id": "sess-1",
+                "context_window": { "used_percentage": 74.5, "context_window_size": 200_000 }
+            }),
+        );
+        let mut warned = false;
+        host.rotate_once(&mut warned).await;
+        assert!(rotate_nudges(&host).is_empty(), "under the threshold");
+        crate::rotate::store_context(
+            dir.path(),
+            root,
+            &json!({
+                "session_id": "sess-1",
+                "context_window": { "used_percentage": 75.5, "context_window_size": 200_000 }
+            }),
+        );
+        host.rotate_once(&mut warned).await;
+        let nudges = rotate_nudges(&host);
+        assert_eq!(nudges.len(), 1, "{nudges:?}");
+        assert_eq!(nudges[0].to, root);
+        host.rotate_once(&mut warned).await;
+        assert_eq!(
+            rotate_nudges(&host).len(),
+            1,
+            "the same session is not nudged twice"
+        );
+        crate::rotate::store_context(
+            dir.path(),
+            root,
+            &json!({
+                "session_id": "sess-2",
+                "context_window": { "used_percentage": 76.0, "context_window_size": 200_000 }
+            }),
+        );
+        host.rotate_once(&mut warned).await;
+        assert_eq!(
+            rotate_nudges(&host).len(),
+            2,
+            "the rotated session may trigger anew"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_rotation_nudge_without_the_fleet_toml_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _fake, _) =
+            fake_host_cfg(dir.path(), "working", "claude", ("> ", true), Some(cfgdir)).await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        crate::rotate::store_context(
+            dir.path(),
+            root,
+            &json!({
+                "session_id": "sess-1",
+                "context_window": { "used_percentage": 95.0, "context_window_size": 200_000 }
+            }),
+        );
+        host.rotate_once(&mut false).await;
+        assert!(
+            rotate_nudges(&host).is_empty(),
+            "off unless fleet.toml sets it"
+        );
     }
 
     #[tokio::test]
