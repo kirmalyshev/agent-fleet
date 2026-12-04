@@ -1067,15 +1067,15 @@ idle-or-old proof inside a linked worktree under herdr's worktree directory, whe
 its repo is served, is an orphan too when no live agent is assigned the tree and no spawn in
 flight claims it (`stray in an unheld worktree`), once it used no CPU between the samples or
 it is ten minutes old (a job someone made by hand may still run there); the fleet need not
-have made that tree, because the reparented process itself is the leak proof. A repository's main checkout, a live
-agent's own worktree, a linked worktree outside herdr's directory (the operator's own, or one
-a tool makes inside a checkout), a tree a spawn in flight claims, a tree a live agent on this
-host made for itself (its directory named `<name>`, `<name>-…` or `<name>.…`, such as
-`dv-12-check`; a name two live agents both match is nobody's, and a tree a spawn made keeps
-the owner its record or marker names), a tree the fleet did not make whose directory name
-gives it to one agent (full or compact name, as `retire` attributes trees) that is up on
-any host or whose lead is up, such as `book-<lead>` a worker made over ssh, and the fleet's
-own processes
+have made that tree, because the reparented process itself is the leak proof. A repository's
+main checkout, a live agent's own worktree, a linked worktree outside herdr's directory (the
+operator's own, or one a tool makes inside a checkout), a tree a spawn in flight claims, a
+tree a live agent on this host made for itself (its directory named `<name>`, `<name>-…` or
+`<name>.…`, such as `dv-12-check`; a name two live agents both match is nobody's, and a tree
+a spawn made keeps the owner its record or marker names), a tree the fleet did not make whose
+directory name gives it to one agent (full or compact name, as `retire` attributes trees)
+that is up on any host or whose direct lead is up and is not the root coordinator, such as
+`book-<lead>` a worker made over ssh, and the fleet's own processes
 prove nothing this way, nor does a process still rooted in another live worktree. The device
 list is only read when a reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet kill` accepts them. The same proof inside
 a live agent's assigned worktree is reported too (`stray in a live worktree`) but the fleet

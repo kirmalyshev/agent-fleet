@@ -815,9 +815,10 @@ fn named_claims(
 }
 
 /// The trees under `root` the fleet did not make (no spawn record in `owners`, no marker) whose
-/// directory name `cache::tree_owner` gives to an agent that is up on any host, or whose lead
-/// (`State::chain`) is up: a tree an agent or its worker made by hand, over ssh too, is held
-/// while either lives (#366).
+/// directory name `cache::tree_owner` gives to an agent that is up on any host, or whose direct
+/// lead is up: a tree an agent or its worker made by hand, over ssh too, is held while either
+/// lives (#366). The root coordinator holds nothing this way: it leads every worker it spawned
+/// and runs for days, so its leftovers would never be proved.
 fn up_named_claims(
     all: &[(String, bool)],
     root: &str,
@@ -834,11 +835,16 @@ fn up_named_claims(
                 .and_then(|f| f.to_str())
                 .and_then(|dir| crate::cache::tree_owner(state, dir))
                 .is_some_and(|id| {
-                    state.agents.contains_key(&id)
-                        || state
-                            .chain(&id)
-                            .iter()
-                            .any(|l| state.agents.contains_key(*l))
+                    let up = |a: &str| state.agents.contains_key(a);
+                    let lead = state.roles.get(&id).and_then(|r| r.lead.as_deref());
+                    up(&id)
+                        || lead.is_some_and(|l| {
+                            up(l)
+                                && state
+                                    .roles
+                                    .get(l)
+                                    .is_none_or(|r| r.level != Level::RootCoordinator)
+                        })
                 })
         })
         .map(|(path, _)| path.clone())
@@ -2164,14 +2170,9 @@ impl Host {
         // A linked worktree under herdr's root that nothing holds — no live agent assigned, no
         // spawn in flight, no up agent or lead it is named for — can no longer clean up after
         // itself. The same proof there is killable, once a busy stray is `UNHELD_MIN` old.
-        for (pid, why) in scan::unheld_strays(
-            &procs,
-            &before,
-            &unheld,
-            &exclude,
-            chrono::Utc::now(),
-            scan::UNHELD_MIN,
-        ) {
+        for (pid, why) in
+            scan::unheld_strays(&procs, &before, &unheld, &exclude, chrono::Utc::now())
+        {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
         // The same leak inside a tree an agent still runs: reported (`LIVE_WHY`) so it is
@@ -5244,15 +5245,7 @@ mod tests {
         let unheld = unheld_worktrees(&ground, Some("/herdr"));
         assert_eq!(unheld, vec!["/herdr/repo/free"]);
         assert!(
-            scan::unheld_strays(
-                &procs,
-                &before,
-                &unheld,
-                &HashSet::new(),
-                now,
-                scan::ORPHAN_MIN
-            )
-            .is_empty(),
+            scan::unheld_strays(&procs, &before, &unheld, &HashSet::new(), now).is_empty(),
             "a person's own tree outside herdr's root is never kill ground"
         );
         assert!(
@@ -5302,14 +5295,7 @@ mod tests {
                 marked: &marked,
             };
             let unheld = unheld_worktrees(&ground, Some("/herdr"));
-            scan::unheld_strays(
-                &procs,
-                &before,
-                &unheld,
-                &HashSet::new(),
-                now,
-                scan::ORPHAN_MIN,
-            )
+            scan::unheld_strays(&procs, &before, &unheld, &HashSet::new(), now)
         };
         assert!(proved(&["dv-3976", "s-1"]).is_empty(), "held by dv-3976");
         assert!(!proved(&["dv-39761"]).is_empty(), "dv-39761 is no claimant");
@@ -5330,9 +5316,10 @@ mod tests {
     fn a_tree_named_for_an_up_agent_or_its_up_lead_is_held_on_any_host() {
         // #366: a worker on host a made `book-<lead>` over ssh on host h: no spawn record.
         let all = vec![
+            ("/herdr/repo/af-lead-review".to_string(), true), // fleet-made, recorded owner gone
             ("/herdr/repo/book-af-lead".to_string(), true),
             ("/herdr/repo/s-366-check".to_string(), true),
-            ("/herdr/repo/fleet-made".to_string(), true),
+            ("/herdr/repo/s-366-marked".to_string(), true), // fleet-made, marker only
         ];
         let ev = |known: Known| {
             Envelope::new(
@@ -5360,36 +5347,46 @@ mod tests {
                 reason: None,
             }))
         };
-        let (lead, worker) = ("agent:a/eait/af-lead", "agent:a/eait/s-366");
-        let role = ev(Known::AgentRole(AgentRole {
-            agent: worker.into(),
-            level: Some(Level::Implementer),
-            lead: Some(lead.into()),
-            domain: None,
-        }));
+        let role = |agent: &str, level: Level, lead: Option<&str>| {
+            ev(Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: None,
+            }))
+        };
+        let (coord, lead, worker) = ("agent:a/s/coord", "agent:a/s/af-lead", "agent:a/s/s-366");
+        let roles = [
+            role(coord, Level::RootCoordinator, None),
+            role(lead, Level::ImplementationLead, Some(coord)),
+            role(worker, Level::Implementer, Some(lead)),
+        ];
         let owners = HashMap::from([(
-            "/herdr/repo/fleet-made".to_string(),
-            vec!["agent:a/eait/gone".to_string()],
+            "/herdr/repo/af-lead-review".to_string(),
+            vec!["agent:a/s/gone".to_string()],
         )]);
-        let no_marker = |_: &str, _: Option<&str>| false;
+        let marker = |p: &str, _: Option<&str>| p.ends_with("-marked");
         let held = |events: &[Event]| {
             let mut s = State::default();
-            for e in events {
+            for e in roles.iter().chain(events) {
                 s.apply(e);
             }
-            up_named_claims(&all, "/herdr", &s, &owners, &no_marker)
+            up_named_claims(&all, "/herdr", &s, &owners, &marker)
         };
+        let both = vec!["/herdr/repo/book-af-lead", "/herdr/repo/s-366-check"];
+        // a tree the fleet made keeps its recorded owner: no name match claims it
+        assert_eq!(held(&[up(coord), up(lead), up(worker)]), both);
+        // the worker down, its direct lead up: the worker's tree is still held
+        assert_eq!(held(&[up(coord), up(lead), up(worker), down(worker)]), both);
+        // its lead down too: the root coordinator above them holds nothing, or every
+        // hand-made tree of every worker it ever spawned would stay held while it runs
         assert_eq!(
-            held(&[up(lead), up(worker), role.clone()]),
-            vec!["/herdr/repo/book-af-lead", "/herdr/repo/s-366-check"]
+            held(&[up(coord), up(lead), up(worker), down(worker), down(lead)]),
+            Vec::<String>::new()
         );
-        // the worker down, its lead up: the worker's tree is still held
-        assert_eq!(
-            held(&[up(lead), up(worker), role.clone(), down(worker)]),
-            vec!["/herdr/repo/book-af-lead", "/herdr/repo/s-366-check"]
-        );
-        // both down: nothing holds either
-        assert!(held(&[up(lead), up(worker), role, down(worker), down(lead)]).is_empty());
+        // and a worker the root coordinator leads directly holds nothing once it is down
+        let direct = role(worker, Level::Implementer, Some(coord));
+        assert!(held(&[up(coord), up(worker), direct, down(worker)]).is_empty());
     }
 
     #[test]
@@ -5450,7 +5447,7 @@ mod tests {
         );
         let exclude = HashSet::new();
         assert_eq!(
-            scan::unheld_strays(&procs, &before, &unheld, &exclude, now, scan::ORPHAN_MIN),
+            scan::unheld_strays(&procs, &before, &unheld, &exclude, now),
             HashMap::from([(40, scan::UNHELD_WHY)]),
             "a folded state with no agent for the tree proves the stray"
         );

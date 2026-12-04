@@ -1882,16 +1882,15 @@ pub fn named_worktrees(all: &[(String, bool)], root: &str, names: &[&str]) -> Ve
 }
 
 /// Strays in `trees` — the linked worktrees no live agent holds and no spawn claims — proved
-/// killable as `UNHELD_WHY`.
+/// killable as `UNHELD_WHY`, a busy one once it is `UNHELD_MIN` old.
 pub fn unheld_strays(
     procs: &Procs,
     before: &Procs,
     trees: &[String],
     exclude: &HashSet<u32>,
     now: DateTime<Utc>,
-    min: chrono::Duration,
 ) -> HashMap<u32, &'static str> {
-    strays_in(procs, before, trees, exclude, now, min, UNHELD_WHY)
+    strays_in(procs, before, trees, exclude, now, UNHELD_MIN, UNHELD_WHY)
 }
 
 /// Strays in `trees` — the worktrees up agents are assigned — with the same proofs
@@ -3012,7 +3011,7 @@ mod tests {
         before.0.get_mut(&41).unwrap().cpu_ms = 0;
         let trees = vec!["/wt/free".to_string()];
         let exclude: HashSet<u32> = [44].into_iter().collect();
-        let found = unheld_strays(&t, &before, &trees, &exclude, now, ORPHAN_MIN);
+        let found = unheld_strays(&t, &before, &trees, &exclude, now);
         assert_eq!(found, HashMap::from([(40, UNHELD_WHY)]));
     }
 
@@ -3032,7 +3031,7 @@ mod tests {
             let mut was = busy(age);
             was.cpu_ms = 0;
             let before = Procs(HashMap::from([(40, was)]));
-            unheld_strays(&t, &before, &trees, &HashSet::new(), now, UNHELD_MIN)
+            unheld_strays(&t, &before, &trees, &HashSet::new(), now)
         };
         assert!(UNHELD_MIN > ORPHAN_MIN);
         assert!(found(3).is_empty(), "3 min old and busy: too young");
