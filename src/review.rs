@@ -28,8 +28,18 @@ You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR
 2. Review the diff at @@SHA@@ against its merge base: correctness, tests, what the issue asks, the repository's rules.
 3. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
 4. Never write a `VERDICT`, never push, never merge, never edit the repository: the lead decides.
-5. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
+5. Restore the tree: `git checkout @@NAME@@ && git submodule update --init --recursive` (a PR in a submodule: also `git checkout --detach` back wherever you moved it first). `git status --short` must print nothing.
+6. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
 ";
+
+/// What a reviewer spawn's `why` says before the review profile; `made` reads it back.
+const MADE: &str = " has review = ";
+
+/// Whether `sp` is a reviewer's spawn, as `serve` writes it (a host asks, `why` names the
+/// review profile): its tree holds no work, which `retire` reads (#383).
+pub fn made(sp: &crate::state::Spawn) -> bool {
+    sp.by.starts_with("host:") && sp.request.why.contains(MADE)
+}
 
 /// What `due` asks for: the reviewer's task, and the spawn that starts it.
 #[derive(Debug, Clone, PartialEq)]
@@ -209,7 +219,7 @@ fn want(
             replaces: None,
             expect: None,
             why: format!(
-                "{worker} READY {slug}#{pr} at {sha8}; profile {} has review = {rv:?}",
+                "{worker} READY {slug}#{pr} at {sha8}; profile {}{MADE}{rv:?}",
                 w.profile
             ),
         },
@@ -571,6 +581,44 @@ mod tests {
         assert!(b.contains("agent-fleet task done task:r/s-rv12-01234567"));
         assert!(b.contains("agent-fleet tell agent:h/s/lead DONE o/r#12"));
         assert!(!b.contains("@@"), "{b}");
+    }
+
+    #[test]
+    fn the_generic_brief_restores_the_tree_before_done() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let b = oks(&s, &repos(TOML, None)).remove(0).request.brief;
+        let restore = b.find("git checkout s-rv12-01234567").expect(&b);
+        assert!(b[restore..].contains("git submodule update --init --recursive"));
+        assert!(b[restore..].contains("`git status --short` must print nothing"));
+        assert!(restore < b.find("agent-fleet task done").unwrap(), "{b}");
+    }
+
+    #[test]
+    fn only_a_spawn_serve_writes_is_a_reviewers() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let w = oks(&s, &repos(TOML, None)).remove(0);
+        let agent = w.request.agent.clone();
+        let mut by = |kind, id: &str, mut req: SpawnRequested, name: &str| {
+            req.agent = format!("agent:h/s/{name}");
+            apply(&mut s, kind, id, Known::SpawnRequested(Box::new(req)));
+            made(crate::spawn::find_spawn(&s, &format!("agent:h/s/{name}")).unwrap())
+        };
+        assert!(
+            by(ActorKind::Host, "host:h", w.request.clone(), "a"),
+            "{agent}"
+        );
+        assert!(
+            !by(ActorKind::Agent, "agent:h/s/lead", w.request.clone(), "b"),
+            "an agent's spawn, whatever its why says"
+        );
+        let mut plain = w.request.clone();
+        plain.why = "a lead asked".into();
+        assert!(
+            !by(ActorKind::Host, "host:h", plain, "c"),
+            "a host's other spawn"
+        );
     }
 
     #[test]

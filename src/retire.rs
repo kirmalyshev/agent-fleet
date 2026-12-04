@@ -156,28 +156,60 @@ fn is_gitlink(wt: &Path, p: &str) -> bool {
 
 /// A moved submodule pointer alone is not work: ` M <gitlink>` whose submodule is clean and has
 /// every commit on a remote. Anything else — another path, a dirty or unpushed submodule — is.
-fn clean_pointer(wt: &Path, line: &str) -> bool {
+fn clean_pointer(wt: &Path, line: &str, reviewer: bool) -> bool {
     let Some(sub) = line.strip_prefix(" M ") else {
         return false;
     };
-    is_gitlink(wt, sub) && pushed_clean(&wt.join(sub))
+    is_gitlink(wt, sub) && pushed_clean(&wt.join(sub), reviewer)
 }
 
 /// A submodule checkout with nothing that lives only there: clean, every commit on a remote.
-fn pushed_clean(inner: &Path) -> bool {
+/// For a `reviewer` a HEAD its remote advertises counts as on it too: a PR head fetched from
+/// `pull/<n>/head` sits under no `refs/remotes`.
+fn pushed_clean(inner: &Path, reviewer: bool) -> bool {
+    let mut args = vec!["rev-list", "--count", "--all", "--not", "--remotes"];
+    if reviewer && head_advertised(inner) {
+        args.push("HEAD");
+    }
     status(inner).is_some_and(|s| s.trim().is_empty())
-        && git(
-            inner,
-            &["rev-list", "--count", "--all", "--not", "--remotes"],
-        )
-        .is_some_and(|n| n.trim() == "0")
+        && git(inner, &args).is_some_and(|n| n.trim() == "0")
+}
+
+/// Whether one of `inner`'s remotes advertises its HEAD commit under some ref (`git ls-remote`).
+// ponytail: no timeout of its own; a remote that hangs holds the retire until git gives up.
+fn head_advertised(inner: &Path) -> bool {
+    let Some(head) = git(inner, &["rev-parse", "HEAD"]) else {
+        return false;
+    };
+    let head = head.trim();
+    git(inner, &["remote"])
+        .unwrap_or_default()
+        .lines()
+        .any(|r| {
+            Command::new("git")
+                .args(["-c", "core.fsmonitor=false", "-C"])
+                .arg(inner)
+                .args(["ls-remote", "--", r])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .is_some_and(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .any(|l| l.split('\t').next() == Some(head))
+                })
+        })
 }
 
 /// `wt`'s initialized submodules, None when it has none, else whether each is `pushed_clean`:
 /// `git worktree remove` refuses a tree with any unless forced, and forcing deletes their
 /// commits with the tree.
 // ponytail: top-level submodules only; nested ones are read through their parent's status.
-fn submodules_pushed(wt: &Path) -> Option<bool> {
+fn submodules_pushed(wt: &Path, reviewer: bool) -> Option<bool> {
     let subs: Vec<PathBuf> = git(wt, &["ls-files", "-s"])
         .unwrap_or_default()
         .lines()
@@ -185,12 +217,12 @@ fn submodules_pushed(wt: &Path) -> Option<bool> {
         .filter_map(|l| l.split_once('\t').map(|(_, p)| wt.join(p)))
         .filter(|p| p.join(".git").exists())
         .collect();
-    (!subs.is_empty()).then(|| subs.iter().all(|s| pushed_clean(s)))
+    (!subs.is_empty()).then(|| subs.iter().all(|s| pushed_clean(s, reviewer)))
 }
 
 /// Every uncommitted change in `wt` that is work, labelled against `base` and `origin/<branch>`.
-/// Err when git cannot answer — which is never a clean tree.
-pub fn changes(wt: &Path, base: &str, branch: &str) -> Result<Vec<Change>> {
+/// Err when git cannot answer — which is never a clean tree. `reviewer`: see `pushed_clean`.
+pub fn changes(wt: &Path, base: &str, branch: &str, reviewer: bool) -> Result<Vec<Change>> {
     let out =
         status(wt).with_context(|| format!("git status of {} could not be read", wt.display()))?;
     let pr = format!("origin/{branch}");
@@ -202,7 +234,7 @@ pub fn changes(wt: &Path, base: &str, branch: &str) -> Result<Vec<Change>> {
     };
     Ok(out
         .split('\n')
-        .filter(|l| !l.is_empty() && !clean_pointer(wt, l))
+        .filter(|l| !l.is_empty() && !clean_pointer(wt, l, reviewer))
         .map(|l| {
             let status = l.get(..2).unwrap_or("").to_string();
             let rest = l.get(3..).unwrap_or("");
@@ -412,6 +444,7 @@ pub async fn run_hook(
     script: Option<&str>,
     extra: &[&str],
     held: &Held,
+    reviewer: bool,
 ) -> Result<()> {
     let (mut cmd, what) = match script {
         Some(script) => {
@@ -430,7 +463,7 @@ pub async fn run_hook(
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE");
             let accepted = extra.contains(&"--decide=delete");
-            match submodules_pushed(Path::new(wt)) {
+            match submodules_pushed(Path::new(wt), reviewer) {
                 Some(true) => {
                     cmd.arg("--force");
                 }
@@ -549,6 +582,9 @@ pub struct Plan<'a> {
     /// Whether a commit is the head of a merged PR: commits on no remote keep an extra tree
     /// unless its HEAD is one.
     pub merged: &'a (dyn Fn(&str) -> bool + Sync),
+    /// The tree is a reviewer's (`review::made`): it changes nothing, so a submodule whose HEAD
+    /// its remote advertises (a PR head under `refs/pull/`) holds no work.
+    pub reviewer: bool,
 }
 
 /// No PR is known merged: unpushed commits keep an extra tree.
@@ -669,6 +705,7 @@ pub async fn sweep(
         cache: &[],
         extra: &found,
         merged,
+        reviewer: false,
     };
     let mut clean = Clean::default();
     for x in &found {
@@ -717,7 +754,8 @@ async fn take_extra(
         let s = if ahead == "1" { "" } else { "s" };
         return Err(format!("{ahead} commit{s} on no remote"));
     }
-    let found = changes(x, plan.base, &branch_of(x)).map_err(|e| format!("{e:#}"))?;
+    let found =
+        changes(x, plan.base, &branch_of(x), plan.reviewer).map_err(|e| format!("{e:#}"))?;
     let mut stashed = None;
     if !found.is_empty() {
         match decide {
@@ -730,7 +768,7 @@ async fn take_extra(
             Some(Decide::Delete) => {}
         }
     }
-    if submodules_pushed(x) == Some(false) {
+    if submodules_pushed(x, plan.reviewer) == Some(false) {
         return Err("a submodule with uncommitted or unpushed work".into());
     }
     let bytes = crate::tmpdir::size(x);
@@ -782,7 +820,7 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
                 tree.display()
             );
         }
-        changes(tree, plan.base, &branch_of(tree))
+        changes(tree, plan.base, &branch_of(tree), plan.reviewer)
     } else {
         Ok(vec![])
     }
@@ -812,7 +850,7 @@ pub fn assess(plan: &Plan<'_>, wt: &str, decide: Option<Decide>) -> Ready {
         dirt.push(report(tree, &found, plan.decide_cmd));
     }
     for x in plan.extra.iter().filter(|x| x.exists()) {
-        match changes(x, plan.base, &branch_of(x)) {
+        match changes(x, plan.base, &branch_of(x), plan.reviewer) {
             Err(e) => return Ready::Refused(format!("{e:#}; nothing removed")),
             Ok(f) if !f.is_empty() => dirt.push(report(x, &f, plan.decide_cmd)),
             Ok(_) => {}
@@ -996,7 +1034,7 @@ pub async fn finish(
         }
     }
     clean.freed = crate::scan::dir_bytes_wait(tree).await;
-    run_hook(plan.checkout, wt, plan.script, &extra, b).await?;
+    run_hook(plan.checkout, wt, plan.script, &extra, b, plan.reviewer).await?;
     // Resolved before the extra trees go: a gone path no longer canonicalizes.
     let extra_real: Vec<String> = plan
         .extra
@@ -1184,6 +1222,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         cache: &cache,
         extra: &extra,
         merged: &merged,
+        reviewer: crate::review::made(sp),
     };
     // Locked, then read, all BEFORE the pane closes: a refusal leaves the agent up and starts no
     // host retire; the host's retire of the close that does follow waits on these locks and finds
@@ -1395,6 +1434,23 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
     let slug = crate::spawn::slug_of(&repo);
     let merged = |sha: &str| slug.as_deref().is_some_and(|r| merged_head(r, sha));
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
+    // A reviewer's tree: the spawn whose record names it, else the one its marker names.
+    let reviewer = h
+        .state
+        .spawns
+        .values()
+        .find(|s| {
+            s.result
+                .as_ref()
+                .and_then(|r| r.worktree.as_deref())
+                .is_some_and(|w| crate::scan::real(w) == wt)
+        })
+        .or_else(|| {
+            marked
+                .as_deref()
+                .and_then(|a| crate::spawn::find_spawn(h.state, a))
+        })
+        .is_some_and(crate::review::made);
     let plan = Plan {
         checkout: &repo,
         script: cfg.as_ref().and_then(|c| c.retire.as_deref()),
@@ -1404,6 +1460,7 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         cache: &cache,
         extra: &extra,
         merged: &merged,
+        reviewer,
     };
     let (outcome, clean) = guarded(&plan, &wt, h.decide, WAIT).await?;
     let tail = match clean.text() {
@@ -1959,6 +2016,7 @@ mod tests {
                 cache: &[],
                 extra: &[],
                 merged: &none_merged,
+                reviewer: false,
             }
         }
         fn wt(&self) -> &str {
@@ -1989,7 +2047,7 @@ mod tests {
         f.dirty();
         std::fs::create_dir(f.wt.join("dir")).unwrap();
         std::fs::write(f.wt.join("dir/x"), "x\n").unwrap();
-        let mut got: Vec<(String, String)> = changes(&f.wt, "main", "feat")
+        let mut got: Vec<(String, String)> = changes(&f.wt, "main", "feat", false)
             .unwrap()
             .into_iter()
             .map(|c| (c.path, c.kind))
@@ -2855,6 +2913,77 @@ mod tests {
             .unwrap_err();
         assert!(format!("{e:#}").contains("unpushed work"), "{e:#}");
         assert!(f.wt.join("new.txt").exists());
+    }
+
+    /// `f` with its submodule `s` checked out (detached) at a commit its remote has only under
+    /// `refs/pull/7/head`, as a reviewer leaves a submodule PR's head.
+    fn at_pr_head(f: &Fx) {
+        with_submodule(f);
+        let up = f.co.parent().unwrap().join("up");
+        sh(&up, &["commit", "-q", "--allow-empty", "-m", "pr head"]);
+        sh(&up, &["update-ref", "refs/pull/7/head", "HEAD"]);
+        sh(&up, &["reset", "-q", "--hard", "HEAD~1"]);
+        let s = f.wt.join("s");
+        sh(&s, &["fetch", "-q", "origin", "pull/7/head"]);
+        sh(&s, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    }
+
+    #[tokio::test]
+    async fn a_reviewers_submodule_at_a_pushed_pr_head_is_no_work() {
+        for script in [Some("x.sh"), None] {
+            let f = fx();
+            at_pr_head(&f);
+            let plan = Plan {
+                script,
+                reviewer: true,
+                ..f.plan()
+            };
+            assert_eq!(
+                guarded(&plan, f.wt(), None, WAIT).await.unwrap().0,
+                Outcome::Retired,
+                "{script:?}"
+            );
+            assert!(!f.wt.exists());
+        }
+
+        // the same change in a non-reviewer's tree still refuses
+        let f = fx();
+        at_pr_head(&f);
+        let Outcome::Refused(why) = guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap().0 else {
+            panic!("not refused")
+        };
+        assert!(why.contains(" M s — work"), "{why}");
+        assert!(f.wt.exists());
+
+        // a reviewer's real file edit still refuses
+        let f = fx();
+        at_pr_head(&f);
+        f.dirty();
+        let plan = Plan {
+            reviewer: true,
+            ..f.plan()
+        };
+        let Outcome::Refused(why) = guarded(&plan, f.wt(), None, WAIT).await.unwrap().0 else {
+            panic!("not refused")
+        };
+        assert!(why.contains("a.txt — work"), "{why}");
+        assert!(!why.contains(" s —"), "{why}");
+
+        // a reviewer's submodule at a commit no remote has still refuses
+        let f = fx();
+        at_pr_head(&f);
+        sh(
+            &f.wt.join("s"),
+            &["commit", "-q", "--allow-empty", "-m", "local"],
+        );
+        let plan = Plan {
+            reviewer: true,
+            ..f.plan()
+        };
+        let Outcome::Refused(why) = guarded(&plan, f.wt(), None, WAIT).await.unwrap().0 else {
+            panic!("not refused")
+        };
+        assert!(why.contains(" M s — work"), "{why}");
     }
 
     #[tokio::test]

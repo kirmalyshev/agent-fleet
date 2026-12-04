@@ -1245,8 +1245,13 @@ new `READY` at the same sha does nothing and one at a new sha starts a new revie
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
 spawn the hub refused is asked again next tick. The generic
 brief has the reviewer check out the sha, post ONE PR comment whose last line is
-`REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, then `task done` its task
-and tell the lead `DONE`; `auto_retire` then retires it (every task it owns ended). Brief tokens:
+`REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, restore its tree (its own
+branch, `git submodule update --init --recursive`, `git status --short` empty), then `task done` its task
+and tell the lead `DONE`; `auto_retire` then retires it (every task it owns ended). A reviewer's tree
+holds no work: its retire (a spawn the host wrote whose `why` names the review profile) counts a
+moved submodule pointer as no change when the submodule is clean and its HEAD is advertised by
+one of its remotes (`git ls-remote`, so a PR head under `refs/pull/` counts) with nothing else
+unpushed; any other change still stops it. Brief tokens:
 `@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (the git remote to fetch the PR from) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
 still posts the deciding `VERDICT`; `merge` skips `REVIEW:` comments by an owner, member or collaborator. No `review` key, nothing
 changes.
