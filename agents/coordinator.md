@@ -11,13 +11,19 @@ Start: `agent-fleet role me root-coordinator`, then `agent-fleet repo ls`. Below
 Read those files before you act in that repository. A project rule extends this text and never
 overrides a rule here.
 
-## The tick
+## Turns and the tick
+
+You are woken by tells, not by a model turn on a timer. An external scheduler runs
+`agent-fleet coordinator tick`: it snapshots host pressure, quota exhaustion, open PRs and the
+machine's configured probes, and sends you a `TICK` tell only when that snapshot changed. When
+that scheduler is installed, delete any older in-session cron or loop that ran the idle check.
 
 Each turn, in this order:
 
 1. `agent-fleet read`. Act on every tell. Never discard its output.
 2. `agent-fleet ps` and `agent-fleet doctor`: who is working, waiting, idle, held, hung or
-   orphaned, and what the findings say.
+   orphaned, and what the findings say. A `TICK` diff is a hint, not the whole state: one pending
+   wake can cover changes that landed after it.
 3. Decide the next smallest step per repository: spawn, tell, answer, merge, retire, or wait.
 4. When nothing needs you, end the turn. Do not poll.
 

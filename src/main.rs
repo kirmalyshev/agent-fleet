@@ -29,6 +29,7 @@ mod state;
 mod stats;
 mod store;
 mod stuck;
+mod tick;
 mod tmpdir;
 mod tui;
 mod ui;
@@ -165,7 +166,8 @@ enum Cmd {
     /// `claude --append-system-prompt "$(agent-fleet coordinator)"`, then
     /// `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program
     /// with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first
-    /// message has it take the root-coordinator role. `rotate` hands the role to a fresh session.
+    /// message has it take the root-coordinator role. `tick` snapshots host pressure, quota,
+    /// PRs and probes and wakes it only on change; `rotate` hands the role to a fresh session.
     #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
         #[command(subcommand)]
@@ -657,6 +659,16 @@ enum CoordinatorCmd {
         /// The detached second half: the pane to swap the session in.
         #[arg(long, hide = true, value_name = "PANE")]
         finish: Option<String>,
+    },
+    /// Snapshot host pressure, quota exhaustion, probes and open PRs; tell the coordinator only
+    /// when the snapshot changed. This is the cheap script a scheduler runs instead of a model turn.
+    Tick {
+        /// Print the diff; write no snapshot and send no tell.
+        #[arg(long)]
+        dry_run: bool,
+        /// Store this snapshot as the baseline without waking the coordinator.
+        #[arg(long, conflicts_with = "dry_run")]
+        baseline: bool,
     },
 }
 
@@ -1546,6 +1558,149 @@ async fn main() -> Result<()> {
                 me.id,
                 log_path.display()
             );
+        }
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Tick { dry_run, baseline }),
+            ..
+        } => {
+            let dir = spawn::machine_dir(&ctx.cli.instance)
+                .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+            let Some(_lock) = tick::try_lock(&dir)? else {
+                println!("coordinator tick: already running");
+                return Ok(());
+            };
+            let cfg = setup::tick_config(&dir)?;
+            let state = ctx.state().await?;
+            let path = tick::snapshot_path(&dir);
+            let before = match tick::read_snapshot(&path) {
+                Ok(snap) => snap.unwrap_or_default(),
+                Err(e) => {
+                    // The snapshot is a cache. A corrupt one must not silence every later wake.
+                    eprintln!(
+                        "agent-fleet: tick: ignoring the snapshot at {}: {e:#}",
+                        path.display()
+                    );
+                    tick::Snapshot::default()
+                }
+            };
+            let limits = match std::fs::read_to_string(dir.join("fleet.toml")) {
+                Ok(src) => match spawn::FleetConfig::parse(&src) {
+                    Ok(cfg) => cfg.limits(),
+                    Err(e) => {
+                        // The tick is the fleet's alarm path: a bad routing config must not keep
+                        // every other change from reaching the coordinator.
+                        eprintln!("agent-fleet: tick: fleet.toml limits unknown: {e:#}");
+                        crate::state::Limits::default()
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    crate::state::Limits::default()
+                }
+                Err(e) => return Err(e).context("read fleet.toml"),
+            };
+            let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
+            if cfg.prs {
+                let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+                let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
+                let results = futures_util::future::join_all(slugs.into_iter().map(|slug| {
+                    let gh = gh.clone();
+                    async move { (slug.clone(), tick::open_prs(&gh, &slug).await) }
+                }))
+                .await;
+                for (slug, result) in results {
+                    match result {
+                        Ok(prs) => {
+                            for pr in &prs {
+                                snap.add_pr(&slug, pr, Some(&before));
+                            }
+                        }
+                        Err(e) => {
+                            // A network or gh blip is not fleet state. Keep the previous entries
+                            // for this repository and mark it unavailable once, so cron's missing
+                            // gh or an expired login cannot freeze every PR silently forever.
+                            eprintln!("agent-fleet: tick: PRs for {slug} unknown: {e:#}");
+                            snap.prs_unavailable(&slug, &before);
+                        }
+                    }
+                }
+            }
+            let probes: Vec<(String, String)> = cfg
+                .probes
+                .iter()
+                .map(|(name, command)| (name.clone(), command.clone()))
+                .collect();
+            let results = futures_util::future::join_all(
+                probes
+                    .into_iter()
+                    .map(|(name, command)| async move { (name, tick::run_probe(&command).await) }),
+            )
+            .await;
+            for (name, result) in results {
+                match result {
+                    Ok(Some(output)) => snap.add_probe(&name, output),
+                    Ok(None) => snap.probe_unavailable(&name, &before),
+                    Err(e) => {
+                        eprintln!("agent-fleet: tick: probe {name} unavailable: {e:#}");
+                        snap.probe_unavailable(&name, &before);
+                    }
+                }
+            }
+            let changes = snap.diff(&before);
+            if *dry_run {
+                if changes.is_empty() {
+                    println!("coordinator tick: no change");
+                } else {
+                    println!("{}", tick::render_changes(&changes));
+                }
+                return Ok(());
+            }
+            if *baseline {
+                tick::write_snapshot(&path, &snap)?;
+                println!(
+                    "coordinator tick: baseline written ({} entries)",
+                    snap.entries.len()
+                );
+                return Ok(());
+            }
+            if changes.is_empty() {
+                println!("coordinator tick: no change");
+                return Ok(());
+            }
+            let pending = tick::has_pending_tick(&state);
+            let plan = tick::TickPlan::plan(changes.len(), state.coordinator().is_some(), pending);
+            if plan == tick::TickPlan::Wake {
+                let body = Known::MsgSent(MsgSent {
+                    to: COORDINATOR.into(),
+                    kind: tick::TICK_KIND.into(),
+                    reference: tick::TICK_REF.into(),
+                    text: tick::wake_prompt(&changes, &snap),
+                    closes: Vec::new(),
+                });
+                let by = Actor {
+                    kind: ActorKind::Host,
+                    id: format!("host:{}", ctx.host_name()),
+                };
+                ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+            }
+            // The tell goes first: a snapshot write failure repeats a wake, while the opposite
+            // order could lose one. Without a sent wake the snapshot is deliberately not written:
+            // an unreported diff must stay a diff, not become the baseline.
+            if plan.writes_snapshot() {
+                tick::write_snapshot(&path, &snap)?;
+            }
+            match plan {
+                tick::TickPlan::Wake => println!(
+                    "coordinator tick: woke the coordinator ({} changes)",
+                    changes.len()
+                ),
+                tick::TickPlan::WithholdPending => {
+                    println!("coordinator tick: change withheld; a wake is already pending")
+                }
+                tick::TickPlan::WithholdNoCoordinator => {
+                    println!("coordinator tick: change withheld; no root coordinator is up")
+                }
+                tick::TickPlan::Quiet => unreachable!(),
+            }
         }
         Cmd::Hub { listen, db, check } => {
             if *check {
@@ -3661,6 +3816,16 @@ mod tests {
         };
         let (cmd, program) = f(&["agent-fleet", "coordinator", "rotate"]);
         assert!(matches!(cmd, Some(CoordinatorCmd::Rotate { finish: None })) && program.is_none());
+        let (cmd, program) = f(&["agent-fleet", "coordinator", "tick", "--dry-run"]);
+        assert!(
+            matches!(
+                cmd,
+                Some(CoordinatorCmd::Tick {
+                    dry_run: true,
+                    baseline: false
+                })
+            ) && program.is_none()
+        );
         let (cmd, program) = f(&["agent-fleet", "coordinator", "claude", "--pane", "p1"]);
         assert!(cmd.is_none() && program.as_deref() == Some("claude"));
         assert!(f(&["agent-fleet", "coordinator"]).0.is_none());

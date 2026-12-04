@@ -9,14 +9,18 @@ use serde::Deserialize;
 
 use crate::state::State;
 
-/// An open PR, as `gh pr list --json number,title,headRefName,url,mergeable,statusCheckRollup`
-/// gives it.
+/// An open PR, as `gh pr list --json number,title,headRefName,headRefOid,isDraft,url,mergeable,
+/// statusCheckRollup` gives it.
 #[derive(Debug, Deserialize)]
 pub struct OpenPr {
     pub number: u64,
     pub title: String,
     #[serde(rename = "headRefName")]
     pub branch: String,
+    #[serde(rename = "headRefOid")]
+    pub head: String,
+    #[serde(rename = "isDraft")]
+    pub draft: bool,
     pub url: String,
     /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN`.
     #[serde(default)]
@@ -118,7 +122,7 @@ pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
     ])
     .args([
         "--json",
-        "number,title,headRefName,url,mergeable,statusCheckRollup",
+        "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup",
     ]);
     if mine {
         c.args(["--author", "@me"]);
@@ -255,7 +259,7 @@ mod tests {
 
     fn pr(n: u64, branch: &str, mergeable: &str, checks: &str) -> OpenPr {
         serde_json::from_str(&format!(
-            r#"{{"number":{n},"title":"t{n}","headRefName":"{branch}",
+            r#"{{"number":{n},"title":"t{n}","headRefName":"{branch}","headRefOid":"abc","isDraft":false,
                "url":"https://github.com/o/r/pull/{n}","mergeable":"{mergeable}",
                "statusCheckRollup":{checks}}}"#
         ))

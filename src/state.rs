@@ -991,11 +991,13 @@ impl State {
     }
 
     /// Whether a tell is a relay the coordinator digest may hold. A human's answer, a forced
-    /// report, a standing lead's ASK/BUG and the host's ROTATE nudge (acked by kind when the
-    /// coordinator rotates, #414) always go direct; the digest itself never nests.
+    /// report, a standing lead's ASK/BUG, the host's ROTATE nudge (acked by kind when the
+    /// coordinator rotates, #414) and the scheduler's TICK wake (its pending kind is the
+    /// dedupe) always go direct; the digest itself never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
         if m.kind == TELL_DIGEST
             || m.kind == crate::rotate::NUDGE_KIND
+            || m.kind == crate::tick::TICK_KIND
             || m.from.starts_with("human:")
             || m.text.contains("[forced past ")
         {
@@ -4732,6 +4734,37 @@ mod tests {
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert!(plan.held.is_empty(), "{plan:?}");
         assert!(plan.digest.is_none());
+    }
+
+    /// The scheduler's wake is itself the wake: folded into a digest it lived under the
+    /// digest's id, and the next tick no longer saw it as pending.
+    #[test]
+    fn a_tick_wake_never_joins_a_digest() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        for (id, kind, secs) in [
+            ("done", "DONE", 4),
+            ("tick", crate::tick::TICK_KIND, 3),
+            ("ready", "READY", 2),
+        ] {
+            let from = if id == "tick" {
+                "host:h"
+            } else {
+                "agent:h/s/worker"
+            };
+            let (id, m) = relay(
+                id,
+                from,
+                kind,
+                "state changed",
+                now - chrono::Duration::minutes(secs),
+            );
+            s.msgs.insert(id, m);
+        }
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(!plan.held.contains("tick"), "{plan:?}");
+        let (ids, _) = plan.digest.expect("READY flushes the digest now");
+        assert_eq!(ids, vec!["done", "ready"]);
     }
 
     #[test]
