@@ -1004,9 +1004,10 @@ impl State {
         !(standing_lead && ["ASK", "BUG"].contains(&m.kind.as_str()))
     }
 
-    /// Relayed tells to the root coordinator held for one digest. A lone tell to an idle
-    /// coordinator goes direct; a busy coordinator, or a backlog of several, batches. Calm kinds
-    /// wait out `window`; anything else flushes the batch now. The digest lists sender, kind,
+    /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
+    /// per window, not once per tell. Calm kinds wait out `window`, even a lone one to an idle
+    /// coordinator; anything else flushes the batch now, and a lone urgent tell to an idle
+    /// coordinator goes direct. The digest lists sender, kind,
     /// ref, text and event id, oldest first, and `closes` every tell it represents.
     pub fn tell_digest(
         &self,
@@ -1036,17 +1037,14 @@ impl State {
             .agents
             .get(root)
             .is_some_and(|a| a.state == AgentState::Working);
-        if batch.len() < 2 && !busy {
-            return plan;
-        }
-        plan.held = batch.iter().map(|(id, _)| (*id).clone()).collect();
-        if batch.is_empty() {
-            return plan;
-        }
-        batch.sort_by_key(|(id, m)| (m.since, *id));
         let urgent = batch
             .iter()
             .any(|(_, m)| !DIGEST_CALM_KINDS.contains(&m.kind.as_str()));
+        if batch.is_empty() || (batch.len() == 1 && urgent && !busy) {
+            return plan;
+        }
+        plan.held = batch.iter().map(|(id, _)| (*id).clone()).collect();
+        batch.sort_by_key(|(id, m)| (m.since, *id));
         let oldest = batch.first().map(|(_, m)| m.since);
         if !urgent && oldest.is_none_or(|since| now - since < window) {
             return plan;
@@ -4712,19 +4710,59 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_relay_to_an_idle_coordinator_is_not_held() {
+    fn a_lone_calm_relay_to_an_idle_coordinator_waits_out_the_window() {
         let now = Utc::now();
         let mut s = digesting_state(now, "idle");
         let (id, m) = relay(
             "one",
             "agent:h/s/worker",
-            "INFO",
+            "DONE",
             "one",
             now - chrono::Duration::seconds(10),
         );
         s.msgs.insert(id, m);
+        let window = chrono::Duration::seconds(120);
+        let plan = s.tell_digest("h", now, window);
+        assert_eq!(plan.held, BTreeSet::from(["one".to_string()]));
+        assert!(plan.digest.is_none(), "inside the window");
+        let plan = s.tell_digest("h", now + chrono::Duration::seconds(111), window);
+        let (ids, digest) = plan.digest.expect("the window is up");
+        assert_eq!(ids, vec!["one"]);
+        assert!(digest.text.starts_with("1 relayed tell:"), "{digest:?}");
+    }
+
+    #[test]
+    fn a_lone_urgent_relay_to_an_idle_coordinator_goes_direct() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        for kind in ["BLOCKED", "URGENT"] {
+            s.msgs.clear();
+            let (id, m) = relay(
+                "one",
+                "agent:h/s/worker",
+                kind,
+                "stuck",
+                now - chrono::Duration::seconds(10),
+            );
+            s.msgs.insert(id, m);
+            let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+            assert!(plan.held.is_empty(), "{kind}: {plan:?}");
+            assert!(plan.digest.is_none(), "{kind}");
+        }
+        let mut s = digesting_state(now, "working");
+        let (id, m) = relay(
+            "one",
+            "agent:h/s/worker",
+            "BLOCKED",
+            "stuck",
+            now - chrono::Duration::seconds(10),
+        );
+        s.msgs.insert(id, m);
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        assert!(plan.held.is_empty());
+        let (ids, _) = plan
+            .digest
+            .expect("a busy coordinator gets it as a digest now");
+        assert_eq!(ids, vec!["one"]);
     }
 
     #[test]
