@@ -41,6 +41,37 @@ pub fn made(sp: &crate::state::Spawn) -> bool {
     sp.by.starts_with("host:") && sp.request.why.contains(MADE)
 }
 
+/// The deterministic task id `serve` gives the reviewer spawn.
+pub fn task_of(sp: &crate::state::Spawn) -> String {
+    format!(
+        "task:{}/{}",
+        task_project(&sp.request.repo),
+        sp.request.name
+    )
+}
+
+/// This host's reviewers whose task is open and has no owner, as `TaskAssigned` to write: an
+/// assignment that failed after its spawn and task were written (hub down, spool not empty) is
+/// asked again each tick until the hub takes it.
+pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssigned)> {
+    s.spawns
+        .values()
+        .filter(|sp| made(sp) && sp.request.host == host && sp.request.session == session)
+        .filter_map(|sp| {
+            let task = task_of(sp);
+            let t = s.tasks.get(&task)?;
+            (t.owner.is_none() && !t.state.is_terminal()).then(|| {
+                let a = TaskAssigned {
+                    expect: None,
+                    agent: sp.request.agent.clone(),
+                    lead: sp.request.lead.clone(),
+                };
+                (task, a)
+            })
+        })
+        .collect()
+}
+
 /// What `due` asks for: the reviewer's task, and the spawn that starts it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Want {
@@ -355,9 +386,21 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
                 .await;
         if !task_ok {
             eprintln!(
-                "agent-fleet host: review: {agent} has no task {}: auto_retire will not retire it; its lead retires it",
+                "agent-fleet host: review: {agent}: task {} not written; asked again next tick",
                 w.task
             );
+        }
+    }
+    for (task, a) in unassigned(state, &host.cfg.host, &host.cfg.session) {
+        let project = task
+            .trim_start_matches("task:")
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        let agent = a.agent.clone();
+        let e = crate::event::Envelope::new(host.actor(), project, Known::TaskAssigned(a));
+        if host.publish(e.task(&task)).await {
+            eprintln!("agent-fleet host: review: {task} assigned to {agent} on retry");
         }
     }
 }
@@ -505,6 +548,53 @@ mod tests {
         let got = oks(&s, &r);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].request.name, "s-rv12-abcdef12");
+    }
+
+    #[test]
+    fn a_reviewer_task_left_without_an_owner_is_assigned_again_until_it_has_one() {
+        let mut s = worker("devin");
+        let r = repos(TOML, None);
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let w = oks(&s, &r).remove(0);
+        let (agent, lead) = (w.request.agent.clone(), w.request.lead.clone());
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::SpawnRequested(Box::new(w.request)),
+        );
+        assert!(
+            unassigned(&s, "h", "s").is_empty(),
+            "no task yet: due asks for it"
+        );
+        let host_ev = |body| {
+            let e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                body,
+            );
+            e.task(&w.task).into_event()
+        };
+        s.apply(&host_ev(Known::TaskCreated(TaskCreated {
+            title: w.title.clone(),
+            url: None,
+        })));
+        let got = unassigned(&s, "h", "s");
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].0.as_str(), &got[0].1.agent),
+            (w.task.as_str(), &agent)
+        );
+        assert_eq!(got[0].1.lead, lead);
+        assert!(
+            unassigned(&s, "other", "s").is_empty(),
+            "another host's reviewer"
+        );
+        s.apply(&host_ev(Known::TaskAssigned(got[0].1.clone())));
+        assert!(unassigned(&s, "h", "s").is_empty(), "assigned");
     }
 
     #[test]
