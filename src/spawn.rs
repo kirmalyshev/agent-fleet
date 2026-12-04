@@ -7484,6 +7484,98 @@ profile = "devin"
         .await;
     }
 
+    /// A codex agent that worked, which herdr calls `done`, on `screen`; no signal recorded.
+    async fn done_codex(screen: &str) -> (Arc<Host>, Option<(crate::stuck::Cause, String)>) {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.cx]\nkind = \"codex\"\non_quota = \"dv\"\nprefix = \"cx-\"\n[profiles.dv]\nkind = \"devin\"\nprefix = \"dv-\"\n[[rules]]\nprofile = \"cx\"\n",
+        )
+        .unwrap();
+        std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+        let (host, _stub) = run_act(
+            dir.path(),
+            &[("agent.read", vec![json!({"result": {"text": screen}})])],
+        )
+        .await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.stuck.clear();
+        {
+            let a = s.agents.get_mut("agent:h/s/a").unwrap();
+            a.kind = Some("codex".into());
+            a.state = AgentState::Done;
+            a.since = Utc::now() - chrono::Duration::minutes(1);
+        }
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        r.profile = "cx".into();
+        r.issue = None;
+        r.worktree = Some("/w/a".into());
+        s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        let a = s.agents["agent:h/s/a"].clone();
+        let got = crate::stuck::check(
+            &host,
+            &s,
+            &[],
+            &mut Default::default(),
+            &HashSet::new(),
+            "agent:h/s/a",
+            &a,
+            Utc::now(),
+        )
+        .await;
+        (host, got)
+    }
+
+    fn codex_pane(above: &str) -> String {
+        format!(
+            "› TASK 7: go\n\n\n{above}\n\n\n› Ask Codex to do anything\n\n  gpt medium · ~/w/x-1 · Ready · 5h 0% left\n  ← for agents · ? for shortcuts\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_worked_codex_herdr_calls_done_at_its_usage_limit_is_on_quota() {
+        // #381: herdr calls codex `done` when its turn ends, at its usage-limit notice too.
+        let reset = chrono::Local::now() + chrono::Duration::hours(3);
+        let at = reset.format("%-I:%M %p");
+        let screen = codex_pane(&format!(
+            "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at {at}."
+        ));
+        let (host, got) = done_codex(&screen).await;
+        let (cause, _) = got.expect("a stuck record");
+        assert_eq!(cause.kind, StuckCause::Quota);
+        let until = cause.until.expect("the notice's reset");
+        assert!(
+            (until - reset.with_timezone(&Utc)).num_minutes().abs() <= 1,
+            "{until} vs {reset}"
+        );
+        let handoffs = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(
+                |e| matches!(&e.body, Body::Known(Known::SpawnRequested(sp)) if sp.profile == "dv"),
+            )
+            .count();
+        assert_eq!(handoffs, 1, "a far reset hands off to the fallback");
+    }
+
+    #[tokio::test]
+    async fn a_worked_codex_herdr_calls_done_at_its_prompt_is_not_stuck() {
+        let (host, got) = done_codex(&codex_pane("• Done: the PR is open.")).await;
+        assert!(got.is_none(), "{:?}", got.map(|(c, _)| c.detail));
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(!evs.iter().any(|e| matches!(
+            &e.body,
+            Body::Known(Known::AgentStuck(_) | Known::MsgSent(_))
+        )));
+    }
+
     async fn quota_hands_off(kind: &str, state: AgentState, detail: &str) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
