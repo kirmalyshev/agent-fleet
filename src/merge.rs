@@ -503,15 +503,6 @@ fn sha8(s: &str) -> &str {
     &s[..8.min(s.len())]
 }
 
-/// The deterministic task id `review::serve` gives the reviewer spawn.
-fn reviewer_task_id(sp: &crate::state::Spawn) -> String {
-    format!(
-        "task:{}/{}",
-        crate::spawn::task_project(&sp.request.repo),
-        sp.request.name
-    )
-}
-
 /// Whether a `review::serve` spawn is for this PR at this sha: its own `why` or its task's
 /// title names both (`<repo>#<pr>` and the sha's 8-char prefix).
 fn reviewer_spawn_matches(
@@ -526,7 +517,7 @@ fn reviewer_spawn_matches(
     }
     let title = state
         .tasks
-        .get(&reviewer_task_id(sp))
+        .get(&crate::review::task_of(sp))
         .map(|t| t.title.as_str())
         .unwrap_or_default();
     let text = format!("{}\n{}", sp.request.why, title).to_ascii_lowercase();
@@ -585,7 +576,7 @@ fn review_due(
         }
         if state
             .tasks
-            .get(&reviewer_task_id(sp))
+            .get(&crate::review::task_of(sp))
             .is_some_and(|t| t.state.is_terminal())
         {
             return Some(ReviewDue::Gone {

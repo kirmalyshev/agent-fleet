@@ -1073,9 +1073,18 @@ impl Host {
     /// Writes to the hub (or the spool) and to the local replica, so this host sees its own
     /// writes even while the hub is down. Copies merge by id, so the later echo is a no-op.
     /// Returns whether the event was written. One that was not stays out of the replica.
+    /// `task.assigned` is exclusive: it goes through the sequencer, never the spool.
     pub(crate) async fn publish(&self, e: Envelope<Known>) -> bool {
         let ty = e.body.type_name();
-        match self.client.write(&e).await {
+        let sent = match e.body {
+            Known::TaskAssigned(_) => self
+                .client
+                .write_exclusive(&e)
+                .await
+                .map(|duplicate| Sent::Accepted { duplicate }),
+            _ => self.client.write(&e).await,
+        };
+        match sent {
             Ok(Sent::Spooled(why)) => {
                 bump(&self.n.spooled);
                 eprintln!("agent-fleet host: {ty} spooled ({why})");
@@ -5335,6 +5344,62 @@ mod tests {
         let host = Host::new(cfg, client, replica);
         let _ = tokio::time::timeout(Duration::from_secs(1), host.sync_once()).await;
         assert_eq!(host.replica.lock().unwrap().len().unwrap(), 2);
+    }
+
+    /// A reviewer's task, as `review::serve` writes it: `task.created` then `task.assigned`
+    /// through `publish`, against a real hub. A second assignment is the hub's 409, which proves
+    /// the first one reached it.
+    #[tokio::test]
+    async fn publish_writes_a_task_assignment_to_a_real_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(
+            crate::hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "t".into(),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            herdr_socket: dir.path().join("none.sock"),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let client = Client::new(&base, "t".into(), dir.path().join("spool.jsonl"));
+        let replica = Store::open(&cfg.replica).unwrap();
+        let host = Host::new(cfg, client, replica);
+        let task = "task:r/s-rv12-01234567";
+        let ev = |body| Envelope::new(host.actor(), "r", body).task(task);
+        let assign = |agent: &str| {
+            ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: agent.into(),
+                lead: Some("agent:h/s/lead".into()),
+            }))
+        };
+        let created = ev(Known::TaskCreated(TaskCreated {
+            title: "review".into(),
+            url: None,
+        }));
+        assert!(host.publish(created).await);
+        assert!(host.publish(assign("agent:h/s/s-rv12-01234567")).await);
+        assert_eq!(
+            host.replica.lock().unwrap().len().unwrap(),
+            2,
+            "both in the replica"
+        );
+        assert!(
+            !host.publish(assign("agent:h/s/other")).await,
+            "the hub holds the first assignment"
+        );
     }
 
     #[test]
