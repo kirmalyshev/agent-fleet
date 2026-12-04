@@ -166,8 +166,8 @@ enum Cmd {
     /// `claude --append-system-prompt "$(agent-fleet coordinator)"`, then
     /// `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program
     /// with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first
-    /// message has it take the root-coordinator role. `tick` snapshots state and wakes it only
-    /// on change; `rotate` hands the role to a fresh session.
+    /// message has it take the root-coordinator role. `tick` snapshots host pressure, quota,
+    /// PRs and probes and wakes it only on change; `rotate` hands the role to a fresh session.
     #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
         #[command(subcommand)]
@@ -660,8 +660,8 @@ enum CoordinatorCmd {
         #[arg(long, hide = true, value_name = "PANE")]
         finish: Option<String>,
     },
-    /// Snapshot fleet state, configured probes and open PRs; tell the coordinator only when the
-    /// snapshot changed. This is the cheap script a scheduler runs instead of waking a model turn.
+    /// Snapshot host pressure, quota exhaustion, probes and open PRs; tell the coordinator only
+    /// when the snapshot changed. This is the cheap script a scheduler runs instead of a model turn.
     Tick {
         /// Print the diff; write no snapshot and send no tell.
         #[arg(long)]
@@ -1611,19 +1611,15 @@ async fn main() -> Result<()> {
                     match result {
                         Ok(prs) => {
                             for pr in &prs {
-                                snap.add_pr(&slug, pr);
+                                snap.add_pr(&slug, pr, Some(&before));
                             }
                         }
                         Err(e) => {
                             // A network or gh blip is not fleet state. Keep the previous entries
-                            // for this repository so one failed collection cannot flap the tick.
+                            // for this repository and mark it unavailable once, so cron's missing
+                            // gh or an expired login cannot freeze every PR silently forever.
                             eprintln!("agent-fleet: tick: PRs for {slug} unknown: {e:#}");
-                            let prefix = format!("pr.{slug}#");
-                            for (key, value) in &before.entries {
-                                if key.starts_with(&prefix) {
-                                    snap.entries.insert(key.clone(), value.clone());
-                                }
-                            }
+                            snap.prs_unavailable(&slug, &before);
                         }
                     }
                 }
@@ -1640,11 +1636,14 @@ async fn main() -> Result<()> {
             )
             .await;
             for (name, result) in results {
-                let output = match result {
-                    Ok(output) => output,
-                    Err(e) => format!("error: {e:#}"),
-                };
-                snap.add_probe(&name, output);
+                match result {
+                    Ok(Some(output)) => snap.add_probe(&name, output),
+                    Ok(None) => snap.probe_unavailable(&name, &before),
+                    Err(e) => {
+                        eprintln!("agent-fleet: tick: probe {name} unavailable: {e:#}");
+                        snap.probe_unavailable(&name, &before);
+                    }
+                }
             }
             let changes = snap.diff(&before);
             if *dry_run {
@@ -1668,8 +1667,8 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let pending = tick::has_pending_tick(&state);
-            let woke = state.coordinator().is_some() && !pending;
-            if woke {
+            let plan = tick::TickPlan::plan(changes.len(), state.coordinator().is_some(), pending);
+            if plan == tick::TickPlan::Wake {
                 let body = Known::MsgSent(MsgSent {
                     to: COORDINATOR.into(),
                     kind: tick::TICK_KIND.into(),
@@ -1684,18 +1683,23 @@ async fn main() -> Result<()> {
                 ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
             }
             // The tell goes first: a snapshot write failure repeats a wake, while the opposite
-            // order could lose one. An already pending wake is not duplicated; the coordinator
-            // reads live state when it starts.
-            tick::write_snapshot(&path, &snap)?;
-            match (woke, pending) {
-                (true, _) => println!(
+            // order could lose one. Without a sent wake the snapshot is deliberately not written:
+            // an unreported diff must stay a diff, not become the baseline.
+            if plan.writes_snapshot() {
+                tick::write_snapshot(&path, &snap)?;
+            }
+            match plan {
+                tick::TickPlan::Wake => println!(
                     "coordinator tick: woke the coordinator ({} changes)",
                     changes.len()
                 ),
-                (false, true) => {
-                    println!("coordinator tick: change recorded; a wake is already pending")
+                tick::TickPlan::WithholdPending => {
+                    println!("coordinator tick: change withheld; a wake is already pending")
                 }
-                _ => println!("coordinator tick: change recorded; no root coordinator is up"),
+                tick::TickPlan::WithholdNoCoordinator => {
+                    println!("coordinator tick: change withheld; no root coordinator is up")
+                }
+                tick::TickPlan::Quiet => unreachable!(),
             }
         }
         Cmd::Hub { listen, db, check } => {

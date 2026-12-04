@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The `ref` and kind of the tell a tick injects. A later tick ignores only the exact ref, so it
-/// cannot rewake itself forever, while every other doorbell still counts as state the coordinator
-/// has not read.
+/// The `ref` and kind of the tell a tick injects. The exact ref is the pending-wake dedupe, so
+/// the scheduler never queues a second copy of the same inspection prompt.
 pub const TICK_REF: &str = "coordinator.tick";
 pub const TICK_KIND: &str = "TICK";
 
@@ -16,9 +15,9 @@ pub fn snapshot_path(dir: &Path) -> PathBuf {
     dir.join("coordinator-tick.json")
 }
 
-/// A stable semantic snapshot of the state the coordinator's idle turn would inspect. Wall-clock
-/// ages and report timestamps are deliberately absent: they move every minute without giving the
-/// coordinator anything new to decide.
+/// A stable semantic snapshot of the external facts the coordinator's idle turn used to poll.
+/// Wall-clock ages and volatile measurements are deliberately absent: they move every minute
+/// without giving the coordinator anything new to decide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Snapshot {
     pub entries: BTreeMap<String, String>,
@@ -50,13 +49,6 @@ impl Change {
     }
 }
 
-fn json_word<T: Serialize>(v: &T) -> String {
-    serde_json::to_value(v)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "unknown".into())
-}
-
 /// One line, so a snapshot value cannot corrupt the key/value diff or carry terminal control
 /// sequences into the coordinator prompt.
 fn one_line(s: &str) -> String {
@@ -78,107 +70,17 @@ fn short(s: &str, max: usize) -> String {
 }
 
 impl Snapshot {
-    /// What the coordinator would see in fleet state, under the machine pressure limits spawns
-    /// actually use. Values are semantic facts; volatile measurements are bucketed or omitted so
-    /// the diff means "there is a decision to make", not merely "time passed".
+    /// The fleet facts only the scheduler can usefully watch. Host pressure and quota exhaustion
+    /// are stable decision states; their noisy measurements are deliberately absent, and fleet
+    /// mail or process findings are already the host's ringing path rather than a tick input.
     pub fn fleet_with_limits(s: &crate::state::State, limits: &crate::state::Limits) -> Self {
         let mut entries = BTreeMap::new();
-        for (id, a) in &s.agents {
-            let role = s.roles.get(id);
-            let stuck = s
-                .stuck
-                .get(id)
-                .map(|x| x.cause.name().to_string())
-                .unwrap_or_else(|| "-".into());
-            let tasks = s
-                .tasks
-                .iter()
-                .filter(|(_, t)| t.owner.as_deref() == Some(id))
-                .map(|(tid, t)| format!("{tid}:{}", json_word(&t.state)))
-                .collect::<Vec<_>>()
-                .join(",");
-            // The observer's own idle/working oscillation is the wake mechanism at work, not a
-            // fact for the observer to act on. Other agents keep their exact state.
-            let state = if s.coordinator() == Some(id.as_str()) {
-                "-".into()
-            } else {
-                json_word(&a.state)
-            };
-            entries.insert(
-                format!("agent.{id}"),
-                format!(
-                    "state={} kind={} level={} lead={} stuck={} tasks={}",
-                    state,
-                    a.kind.as_deref().unwrap_or("-"),
-                    role.map(|r| json_word(&r.level))
-                        .unwrap_or_else(|| "-".into()),
-                    role.and_then(|r| r.lead.as_deref()).unwrap_or("-"),
-                    stuck,
-                    tasks,
-                ),
-            );
-        }
-        for (id, t) in &s.tasks {
-            entries.insert(
-                format!("task.{id}"),
-                format!(
-                    "state={} owner={} lead={} blocked_by={} title={}",
-                    json_word(&t.state),
-                    t.owner.as_deref().unwrap_or("-"),
-                    t.lead.as_deref().unwrap_or("-"),
-                    t.blocked_by.iter().cloned().collect::<Vec<_>>().join(","),
-                    one_line(&t.title),
-                ),
-            );
-        }
-        for (id, b) in &s.blockers {
-            entries.insert(
-                format!("blocker.{id}"),
-                format!(
-                    "task={} owner={} pid={} what={} unblocks={}",
-                    b.task.as_deref().unwrap_or("-"),
-                    b.owner.as_deref().unwrap_or("-"),
-                    b.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-                    one_line(&b.what),
-                    one_line(b.unblocks_when.as_deref().unwrap_or("-")),
-                ),
-            );
-        }
-        for (id, q) in &s.asks {
-            entries.insert(
-                format!("decision.open.{id}"),
-                format!(
-                    "project={} task={} by={} question={}",
-                    q.project,
-                    q.task.as_deref().unwrap_or("-"),
-                    q.by,
-                    one_line(&q.question),
-                ),
-            );
-        }
-        if let Some(root) = s.coordinator() {
-            for (id, m) in &s.msgs {
-                if s.recipient(&m.to) == Some(root) && m.reference != TICK_REF {
-                    entries.insert(format!("mail.undelivered.{id}"), mail_value(m));
-                }
-            }
-            for (id, u) in &s.unread {
-                if s.recipient(&u.msg.to) == Some(root) && u.msg.reference != TICK_REF {
-                    entries.insert(format!("mail.unread.{id}"), mail_value(&u.msg));
-                }
-            }
-        }
         for (host, h) in &s.hosts {
-            // Disk noise is quantized to whole GB. The coordinator needs a capacity step, not a
-            // wake because a compiler wrote twenty megabytes since the previous tick.
-            let free_gib = h.disk_free.div_ceil(1_000_000_000);
             let pressure = h.pressure(limits);
             entries.insert(
                 format!("host.{host}"),
                 format!(
-                    "free_gib={} total_gib={} pressure={} commit={} behind={}",
-                    free_gib,
-                    h.disk_total / 1_000_000_000,
+                    "pressure={}",
                     if pressure.is_empty() {
                         "-".into()
                     } else {
@@ -188,79 +90,34 @@ impl Snapshot {
                             .collect::<Vec<_>>()
                             .join(",")
                     },
-                    h.commit.as_deref().unwrap_or("-"),
-                    h.behind_since.is_some(),
                 ),
             );
         }
         for (program, q) in &s.quotas {
-            let windows = q
-                .windows
-                .iter()
-                .map(|w| format!("{}:{:.0}", w.name, (w.used_pct / 10.0).floor() * 10.0))
-                .collect::<Vec<_>>()
-                .join(",");
             entries.insert(
                 format!("quota.{program}"),
-                format!("exhausted={} windows={}", q.exhausted, windows),
-            );
-        }
-        for (id, q) in &s.queued {
-            entries.insert(
-                format!("spawn.queued.{id}"),
-                format!(
-                    "target={} host={} reason={}",
-                    q.request.target,
-                    q.request.host,
-                    one_line(&q.request.reason)
-                ),
-            );
-        }
-        for (key, r) in &s.resources {
-            entries.insert(
-                format!("resource.{key}"),
-                format!(
-                    "holder={} waiting={}",
-                    r.holder
-                        .as_ref()
-                        .map(|h| h.pid.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    r.waiting.len(),
-                ),
-            );
-        }
-        for (key, u) in &s.unmanaged {
-            entries.insert(
-                format!("finding.unmanaged.{key}"),
-                format!("program={}", u.program),
-            );
-        }
-        for (key, o) in &s.orphans {
-            entries.insert(
-                format!("finding.orphan.{key}"),
-                format!("why={}", one_line(&o.why)),
-            );
-        }
-        for (key, h) in &s.hung {
-            entries.insert(
-                format!("finding.hung.{key}"),
-                format!(
-                    "agent={} pids={}",
-                    h.agent.as_deref().unwrap_or("-"),
-                    h.pids.len()
-                ),
+                format!("exhausted={}", q.exhausted),
             );
         }
         Self { entries }
     }
 
     /// Add one open PR. PR health is outside hub state because GitHub is authoritative, but it is
-    /// exactly the sort of externally changing fact the idle prompt used to poll.
-    pub fn add_pr(&mut self, slug: &str, pr: &crate::prs::OpenPr) {
+    /// exactly the sort of externally changing fact the idle prompt used to poll. GitHub answers
+    /// mergeability UNKNOWN while it recomputes; that transitional read keeps the previous value,
+    /// so one recomputation is not two wakes.
+    pub fn add_pr(&mut self, slug: &str, pr: &crate::prs::OpenPr, before: Option<&Snapshot>) {
+        let key = format!("pr.{slug}#{}", pr.number);
+        if pr.mergeable == "UNKNOWN"
+            && let Some(old) = before.and_then(|b| b.entries.get(&key))
+        {
+            self.entries.insert(key, old.clone());
+            return;
+        }
         let health = format!("{:?}", crate::prs::health(pr)).to_lowercase();
         let mergeable = pr.mergeable.to_lowercase();
         self.entries.insert(
-            format!("pr.{slug}#{}", pr.number),
+            key,
             format!(
                 "branch={} head={} draft={} mergeable={} health={} title={}",
                 pr.branch,
@@ -273,10 +130,34 @@ impl Snapshot {
         );
     }
 
+    /// PR collection failed. Keep what was last known and add one stable marker, so the outage
+    /// wakes once instead of silently freezing every PR in its old state.
+    pub fn prs_unavailable(&mut self, slug: &str, before: &Snapshot) {
+        let prefix = format!("pr.{slug}#");
+        for (key, value) in &before.entries {
+            if key.starts_with(&prefix) {
+                self.entries.insert(key.clone(), value.clone());
+            }
+        }
+        self.entries
+            .insert(format!("prs.{slug}"), "unavailable".into());
+    }
+
     /// A probe's complete output is semantic state. It changes when the external decision store or
     /// product surface changes, not when the tick's own runtime or timings do.
     pub fn add_probe(&mut self, name: &str, output: String) {
         self.entries.insert(format!("probe.{name}"), output);
+    }
+
+    /// A failed probe keeps its last value and gets one stable marker. The failure wakes once;
+    /// repeating it does not rewrite the snapshot with error text or timings.
+    pub fn probe_unavailable(&mut self, name: &str, before: &Snapshot) {
+        let key = format!("probe.{name}");
+        if let Some(old) = before.entries.get(&key) {
+            self.entries.insert(key, old.clone());
+        }
+        self.entries
+            .insert(format!("probes.{name}"), "unavailable".into());
     }
 
     /// Entries in `self` that differ from `before`, in deterministic key order.
@@ -297,10 +178,7 @@ impl Snapshot {
             }
         }
         for (key, old) in &before.entries {
-            // A mail removal is normally the coordinator reading the wake it already has. The
-            // replacement case (dead letter, digest) adds its own entry, so the removal alone is
-            // never new information worth another model turn.
-            if !self.entries.contains_key(key) && !key.starts_with("mail.") {
+            if !self.entries.contains_key(key) {
                 out.push(Change::Removed {
                     key: key.clone(),
                     old: old.clone(),
@@ -312,14 +190,33 @@ impl Snapshot {
     }
 }
 
-fn mail_value(m: &crate::state::Msg) -> String {
-    format!(
-        "from={} kind={} ref={} text={}",
-        m.from,
-        m.kind,
-        m.reference,
-        one_line(&short(&m.text, 160)),
-    )
+/// What one scheduler run does with a nonempty diff. The snapshot is written only after a wake
+/// is sent: while a wake is pending, or while no coordinator exists to receive one, the diff must
+/// survive as the next run's diff instead of becoming the baseline unreported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickPlan {
+    Quiet,
+    Wake,
+    WithholdPending,
+    WithholdNoCoordinator,
+}
+
+impl TickPlan {
+    pub fn plan(changes: usize, coordinator_up: bool, pending: bool) -> Self {
+        if changes == 0 {
+            Self::Quiet
+        } else if pending {
+            Self::WithholdPending
+        } else if !coordinator_up {
+            Self::WithholdNoCoordinator
+        } else {
+            Self::Wake
+        }
+    }
+
+    pub fn writes_snapshot(self) -> bool {
+        self == Self::Wake
+    }
 }
 
 /// Any already-queued tick wake. If one exists, writing another only duplicates work.
@@ -471,36 +368,28 @@ pub async fn open_prs(gh: &str, slug: &str) -> Result<Vec<crate::prs::OpenPr>> {
 }
 
 /// Run one configured shell probe to completion, with the same process-group timeout discipline
-/// as every other external command in the binary. Output is trimmed and bounded; failures are
-/// stable text too, so a probe going red wakes once rather than vanishing silently.
-pub async fn run_probe(command: &str) -> Result<String> {
+/// as every other external command in the binary. Output is trimmed and bounded. `None` means the
+/// probe failed; the caller keeps the previous value and marks it unavailable instead.
+pub async fn run_probe(command: &str) -> Result<Option<String>> {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(command);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
-    let stdout = one_line(&String::from_utf8_lossy(&out.stdout));
-    let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
-    let text = if out.status.success() {
-        stdout
-    } else {
-        let code = out
-            .status
-            .code()
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "signal".into());
-        if stderr.is_empty() {
-            format!("exit {code}: {stdout}")
-        } else {
-            format!("exit {code}: {stderr}")
+    if !out.status.success() {
+        let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
+        if !stderr.is_empty() {
+            eprintln!("agent-fleet: tick: probe failed: {stderr}");
         }
-    };
-    Ok(short(&text, 4096))
+        return Ok(None);
+    }
+    let stdout = one_line(&String::from_utf8_lossy(&out.stdout));
+    Ok(Some(short(&stdout, 4096)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{AgentState, Level, TaskState};
-    use crate::state::{Agent, Ask, Host, Msg, Task, Unread};
+    use crate::event::{AgentState, Level, QuotaWindow};
+    use crate::state::{Agent, Host, Msg, Quota};
     use chrono::{DateTime, Utc};
     use std::collections::BTreeMap;
 
@@ -508,26 +397,21 @@ mod tests {
         "2026-12-04T12:00:00Z".parse().unwrap()
     }
 
-    fn agent(id: &str, state: AgentState) -> (String, Agent) {
-        (
-            id.into(),
+    fn base_state() -> crate::state::State {
+        let mut s = crate::state::State::default();
+        s.agents.insert(
+            "agent:h/s/root".into(),
             Agent {
                 host: "h".into(),
                 kind: Some("claude".into()),
                 pane: None,
-                state,
+                state: AgentState::Idle,
                 since: at(),
                 worked: None,
                 finished: None,
                 usage: None,
             },
-        )
-    }
-
-    fn base_state() -> crate::state::State {
-        let mut s = crate::state::State::default();
-        let (id, a) = agent("agent:h/s/root", AgentState::Idle);
-        s.agents.insert(id, a);
+        );
         s.roles.insert(
             "agent:h/s/root".into(),
             crate::state::Role {
@@ -556,271 +440,182 @@ mod tests {
         s
     }
 
-    #[test]
-    fn the_same_semantic_state_has_no_changes() {
-        let s = base_state();
-        let a = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        let b = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        assert!(a.diff(&b).is_empty());
+    fn snap(s: &crate::state::State) -> Snapshot {
+        Snapshot::fleet_with_limits(s, &crate::state::Limits::default())
     }
 
     #[test]
-    fn an_agent_state_change_is_a_change() {
+    fn the_tick_snapshot_is_only_host_pressure_and_quota_exhaustion() {
         let mut s = base_state();
-        let before = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        let (id, a) = agent("agent:h/s/worker", AgentState::Working);
-        s.agents.insert(id, a);
-        let after = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        let diff = after.diff(&before);
-        assert_eq!(diff.len(), 1);
-        assert!(render_changes(&diff).contains("agent.agent:h/s/worker"));
-    }
-
-    #[test]
-    fn tiny_disk_noise_does_not_wake_but_a_gigabyte_step_does() {
-        let mut s = base_state();
-        let before = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        s.hosts.get_mut("h").unwrap().disk_free -= 20_000_000;
-        assert!(
-            Snapshot::fleet_with_limits(&s, &crate::state::Limits::default())
-                .diff(&before)
-                .is_empty()
-        );
-        s.hosts.get_mut("h").unwrap().disk_free -= 1_000_000_000;
-        assert!(
-            !Snapshot::fleet_with_limits(&s, &crate::state::Limits::default())
-                .diff(&before)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn open_decisions_and_coordinator_mail_are_snapshot_state() {
-        let mut s = base_state();
-        let before = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        s.asks.insert(
-            "ask1".into(),
-            Ask {
-                project: "p".into(),
-                task: None,
-                by: "agent:h/s/root".into(),
-                question: "ship?".into(),
-                options: vec!["yes".into()],
-                recommendation: None,
-                context: None,
+        s.msgs.insert(
+            "m1".into(),
+            Msg {
+                from: "agent:h/s/worker".into(),
+                to: "coordinator".into(),
+                kind: "READY".into(),
+                reference: "owner/repo#1".into(),
+                text: "ready".into(),
                 since: at(),
             },
         );
-        s.unread.insert(
-            "m1".into(),
-            Unread {
-                msg: Msg {
-                    from: "agent:h/s/worker".into(),
-                    to: "coordinator".into(),
-                    kind: "READY".into(),
-                    reference: "owner/repo#1".into(),
-                    text: "ready".into(),
-                    since: at(),
-                },
-                delivered: at(),
-                rings: 1,
-            },
-        );
-        let text = render_changes(
-            &Snapshot::fleet_with_limits(&s, &crate::state::Limits::default()).diff(&before),
-        );
-        assert!(text.contains("decision.open.ask1"), "{text}");
-        assert!(text.contains("mail.unread.m1"), "{text}");
+        let got = snap(&s);
+        assert_eq!(got.entries.len(), 1, "{got:?}");
+        assert!(got.entries.contains_key("host.h"), "{got:?}");
+        assert!(!got.entries.get("host.h").unwrap().contains("free_gib"));
     }
 
     #[test]
-    fn tick_tells_do_not_rewake_themselves() {
+    fn disk_noise_does_not_wake_but_crossing_the_pressure_limit_does() {
         let mut s = base_state();
-        for (id, reference) in [("m1", TICK_REF), ("m2", "other")] {
+        let limits = crate::state::Limits::default();
+        s.hosts.get_mut("h").unwrap().disk_free = limits.min_disk_free + 2_000_000_000;
+        let before = Snapshot::fleet_with_limits(&s, &limits);
+        s.hosts.get_mut("h").unwrap().disk_free -= 1_000_000_000;
+        assert!(
+            Snapshot::fleet_with_limits(&s, &limits)
+                .diff(&before)
+                .is_empty()
+        );
+        s.hosts.get_mut("h").unwrap().disk_free = limits.min_disk_free - 1;
+        let diff = Snapshot::fleet_with_limits(&s, &limits).diff(&before);
+        assert!(
+            render_changes(&diff).contains("pressure=disk"),
+            "{}",
+            render_changes(&diff)
+        );
+    }
+
+    #[test]
+    fn quota_noise_does_not_wake_but_exhaustion_does() {
+        let mut s = base_state();
+        let quota = |pct: f64, exhausted: bool| Quota {
+            windows: vec![QuotaWindow {
+                name: "5h".into(),
+                used_pct: pct,
+                resets_at: None,
+            }],
+            plan: None,
+            exhausted,
+            read_at: at(),
+            ts: at(),
+            exhausted_since: None,
+        };
+        s.quotas.insert("h:claude".into(), quota(20.0, false));
+        let before = snap(&s);
+        s.quotas.insert("h:claude".into(), quota(90.0, false));
+        assert!(snap(&s).diff(&before).is_empty());
+        s.quotas.insert("h:claude".into(), quota(90.0, true));
+        let diff = snap(&s).diff(&before);
+        assert!(
+            render_changes(&diff).contains("exhausted=true"),
+            "{}",
+            render_changes(&diff)
+        );
+    }
+
+    #[test]
+    fn an_unsent_change_is_not_written_as_the_new_baseline() {
+        assert_eq!(TickPlan::plan(0, false, false), TickPlan::Quiet);
+        assert_eq!(TickPlan::plan(1, true, false), TickPlan::Wake);
+        assert_eq!(TickPlan::plan(1, true, true), TickPlan::WithholdPending);
+        assert_eq!(
+            TickPlan::plan(1, false, false),
+            TickPlan::WithholdNoCoordinator
+        );
+        assert!(TickPlan::Wake.writes_snapshot());
+        assert!(!TickPlan::WithholdPending.writes_snapshot());
+        assert!(!TickPlan::WithholdNoCoordinator.writes_snapshot());
+    }
+
+    #[test]
+    fn a_pending_tick_counts_undelivered_unread_and_dead_lettered_wakes() {
+        let mut s = base_state();
+        for (id, kind) in [("plain", TICK_KIND), ("dead", crate::state::DEADLETTER)] {
             s.msgs.insert(
                 id.into(),
                 Msg {
                     from: "host:h".into(),
                     to: "coordinator".into(),
-                    kind: TICK_KIND.into(),
-                    reference: reference.into(),
+                    kind: kind.into(),
+                    reference: TICK_REF.into(),
                     text: "wake".into(),
                     since: at(),
                 },
             );
+            assert!(has_pending_tick(&s), "{kind}");
+            s.msgs.remove(id);
         }
-        let snap = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        assert!(!snap.entries.keys().any(|k| k.contains("m1")));
-        assert!(snap.entries.keys().any(|k| k.contains("m2")));
-        assert!(has_pending_tick(&s));
+        assert!(!has_pending_tick(&s));
+    }
+
+    fn pr(head: &str, draft: bool, mergeable: &str) -> crate::prs::OpenPr {
+        serde_json::from_str(&format!(
+            r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"{head}","isDraft":{draft},"url":"u","mergeable":"{mergeable}","statusCheckRollup":[]}}"#
+        ))
+        .unwrap()
     }
 
     #[test]
-    fn a_pending_tick_is_no_snapshot_change_at_all() {
-        let mut s = base_state();
-        let before = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        s.msgs.insert(
-            "tick1".into(),
-            Msg {
-                from: "host:h".into(),
-                to: "coordinator".into(),
-                kind: TICK_KIND.into(),
-                reference: TICK_REF.into(),
-                text: "wake".into(),
-                since: at(),
-            },
+    fn a_pr_head_or_draft_change_is_a_change() {
+        let mut before = Snapshot::default();
+        before.add_pr(
+            "owner/repo",
+            &pr(
+                "1111111111111111111111111111111111111111",
+                true,
+                "MERGEABLE",
+            ),
+            None,
         );
-        let (id, a) = agent("agent:h/s/root", AgentState::Working);
-        s.agents.insert(id, a);
-        let after = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
+        let mut after = Snapshot::default();
+        after.add_pr(
+            "owner/repo",
+            &pr(
+                "2222222222222222222222222222222222222222",
+                false,
+                "MERGEABLE",
+            ),
+            None,
+        );
+        let text = render_changes(&after.diff(&before));
+        assert!(text.contains("head=222222"), "{text}");
+        assert!(text.contains("draft=false"), "{text}");
+    }
+
+    #[test]
+    fn a_pr_whose_mergeability_is_unknown_keeps_its_previous_value() {
+        let mut before = Snapshot::default();
+        before.add_pr("owner/repo", &pr("abc", false, "MERGEABLE"), None);
+        let mut after = Snapshot::default();
+        after.add_pr("owner/repo", &pr("abc", false, "UNKNOWN"), Some(&before));
         assert!(
             after.diff(&before).is_empty(),
             "{}",
             render_changes(&after.diff(&before))
         );
+        let mut first = Snapshot::default();
+        first.add_pr("owner/repo", &pr("abc", false, "UNKNOWN"), None);
+        assert!(first.entries["pr.owner/repo#2"].contains("mergeable=unknown"));
     }
 
     #[test]
-    fn a_dead_lettered_tick_is_still_a_pending_tick_wake() {
-        let mut s = base_state();
-        s.msgs.insert(
-            "dead1".into(),
-            Msg {
-                from: "host:h".into(),
-                to: "coordinator".into(),
-                kind: crate::state::DEADLETTER.into(),
-                reference: TICK_REF.into(),
-                text: "expired tick".into(),
-                since: at(),
-            },
-        );
-        assert!(has_pending_tick(&s));
-    }
-
-    #[test]
-    fn reading_coordinator_mail_does_not_rewake_it() {
-        let mut s = base_state();
-        s.unread.insert(
-            "m1".into(),
-            Unread {
-                msg: Msg {
-                    from: "agent:h/s/worker".into(),
-                    to: "coordinator".into(),
-                    kind: "READY".into(),
-                    reference: "owner/repo#1".into(),
-                    text: "ready".into(),
-                    since: at(),
-                },
-                delivered: at(),
-                rings: 1,
-            },
-        );
-        let before = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        s.unread.remove("m1");
-        let after = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        assert!(after.diff(&before).is_empty());
-    }
-
-    #[test]
-    fn mail_for_another_agent_is_not_the_coordinators_read_probe() {
-        let mut s = base_state();
-        s.msgs.insert(
-            "m1".into(),
-            Msg {
-                from: "agent:h/s/a".into(),
-                to: "agent:h/s/b".into(),
-                kind: "INFO".into(),
-                reference: "x".into(),
-                text: "not root mail".into(),
-                since: at(),
-            },
-        );
-        assert!(
-            Snapshot::fleet_with_limits(&s, &crate::state::Limits::default())
-                .entries
-                .keys()
-                .all(|k| !k.starts_with("mail."))
-        );
-    }
-
-    #[test]
-    fn task_changes_include_owner_state_and_dependencies() {
-        let mut s = base_state();
-        let before = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
-        s.tasks.insert(
-            "task:p/1".into(),
-            Task {
-                project: "p".into(),
-                title: "one".into(),
-                url: None,
-                state: TaskState::Working,
-                since: at(),
-                owner: Some("agent:h/s/worker".into()),
-                lead: Some("agent:h/s/root".into()),
-                assigned_at: None,
-                expect: None,
-                blocked_by: ["task:p/0".into()].into_iter().collect(),
-                handoffs: Vec::new(),
-            },
-        );
-        let text = render_changes(
-            &Snapshot::fleet_with_limits(&s, &crate::state::Limits::default()).diff(&before),
-        );
-        assert!(text.contains("task.task:p/1"), "{text}");
-        assert!(text.contains("working"), "{text}");
-    }
-
-    #[test]
-    fn a_pr_head_change_is_a_change() {
-        let pr = |head: &str| {
-            serde_json::from_str::<crate::prs::OpenPr>(&format!(
-                r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"{head}","isDraft":false,"url":"u","mergeable":"MERGEABLE","statusCheckRollup":[]}}"#
-            ))
-            .unwrap()
-        };
+    fn a_pr_collection_failure_keeps_prs_and_marks_the_repo_unavailable() {
         let mut before = Snapshot::default();
-        before.add_pr(
-            "owner/repo",
-            &pr("1111111111111111111111111111111111111111"),
-        );
+        before.add_pr("owner/repo", &pr("abc", false, "MERGEABLE"), None);
         let mut after = Snapshot::default();
-        after.add_pr(
-            "owner/repo",
-            &pr("2222222222222222222222222222222222222222"),
+        after.prs_unavailable("owner/repo", &before);
+        assert_eq!(
+            after.entries["pr.owner/repo#2"],
+            before.entries["pr.owner/repo#2"]
         );
-        let diff = after.diff(&before);
-        assert!(
-            render_changes(&diff).contains("head=222222"),
-            "{}",
-            render_changes(&diff)
-        );
-    }
-
-    #[test]
-    fn a_pr_becoming_ready_for_review_is_a_change() {
-        let pr = |draft: bool| {
-            serde_json::from_str::<crate::prs::OpenPr>(&format!(
-                r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"abc","isDraft":{draft},"url":"u","mergeable":"MERGEABLE","statusCheckRollup":[]}}"#
-            ))
-            .unwrap()
-        };
-        let mut before = Snapshot::default();
-        before.add_pr("owner/repo", &pr(true));
-        let mut after = Snapshot::default();
-        after.add_pr("owner/repo", &pr(false));
-        let diff = after.diff(&before);
-        assert!(
-            render_changes(&diff).contains("draft=false"),
-            "{}",
-            render_changes(&diff)
-        );
+        assert_eq!(after.entries["prs.owner/repo"], "unavailable");
     }
 
     #[test]
     fn snapshots_round_trip_through_the_state_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tick.json");
-        let s = Snapshot::fleet_with_limits(&base_state(), &crate::state::Limits::default());
+        let s = snap(&base_state());
         assert!(read_snapshot(&path).unwrap().is_none());
         write_snapshot(&path, &s).unwrap();
         assert_eq!(read_snapshot(&path).unwrap(), Some(s));
@@ -835,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_output_is_trimmed_and_a_probe_failure_is_stable_state() {
+    fn probe_output_is_trimmed_and_a_failure_is_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("probe");
         crate::write_script(&script, "#!/bin/sh\nprintf ' answer \\n'\n");
@@ -843,16 +638,25 @@ mod tests {
         let got = rt
             .block_on(run_probe(&format!("{}", script.display())))
             .unwrap();
-        assert_eq!(got, "answer");
-        let err = rt.block_on(run_probe("exit 7")).unwrap();
-        assert!(err.contains("exit"), "{err}");
+        assert_eq!(got, Some("answer".into()));
+        assert_eq!(rt.block_on(run_probe("exit 7")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_probe_failure_keeps_its_value_and_marks_it_unavailable() {
+        let mut before = Snapshot::default();
+        before.add_probe("store", "open=2".into());
+        let mut after = Snapshot::default();
+        after.probe_unavailable("store", &before);
+        assert_eq!(after.entries["probe.store"], "open=2");
+        assert_eq!(after.entries["probes.store"], "unavailable");
     }
 
     #[test]
     fn the_prompt_names_changes_and_changed_probe_output_without_noise() {
         let mut entries = BTreeMap::new();
         entries.insert("probe.store".into(), "in review".into());
-        entries.insert("fleet.ok".into(), "1".into());
+        entries.insert("host.h".into(), "pressure=-".into());
         let before = Snapshot { entries };
         let mut after = before.clone();
         after
@@ -863,7 +667,7 @@ mod tests {
         assert!(prompt.contains("probe.store"), "{prompt}");
         assert!(prompt.contains("approved"), "{prompt}");
         assert!(prompt.contains("agent-fleet ps"), "{prompt}");
-        assert!(!prompt.contains("fleet.ok"), "{prompt}");
+        assert!(!prompt.contains("pressure=-"), "{prompt}");
     }
 
     #[test]

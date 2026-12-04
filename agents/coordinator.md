@@ -14,8 +14,9 @@ overrides a rule here.
 ## Turns and the tick
 
 You are woken by tells, not by a model turn on a timer. An external scheduler runs
-`agent-fleet coordinator tick`: it snapshots fleet state, open PRs and the machine's configured
-probes, and sends you a `TICK` tell only when that snapshot changed.
+`agent-fleet coordinator tick`: it snapshots host pressure, quota exhaustion, open PRs and the
+machine's configured probes, and sends you a `TICK` tell only when that snapshot changed. When
+that scheduler is installed, delete any older in-session cron or loop that ran the idle check.
 
 Each turn, in this order:
 
