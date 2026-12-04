@@ -1574,6 +1574,7 @@ pub(crate) async fn run_retire(
     base: &str,
     agent: &str,
     cache: &[PathBuf],
+    extra: &[PathBuf],
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
     let cmd = format!("agent-fleet retire {}", short(agent));
@@ -1584,6 +1585,8 @@ pub(crate) async fn run_retire(
         patches: &patches,
         decide_cmd: &cmd,
         cache,
+        extra,
+        merged: &crate::retire::none_merged,
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
@@ -1604,14 +1607,20 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
     let (cfg, _) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
     match &cfg.retire {
         Some(r) => {
-            // No view, no proof: the caches stay (doctor names them once the view is back).
-            let cache = match (crate::cache::root(), host.view()) {
-                (Some(root), Ok(v)) => {
-                    crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
-                }
-                _ => Vec::new(),
+            // No view, no proof: the caches and extra trees stay (doctor names them once the
+            // view is back).
+            let (cache, extra) = match host.view() {
+                Ok(v) => (
+                    crate::cache::root()
+                        .map(|root| {
+                            crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
+                        })
+                        .unwrap_or_default(),
+                    crate::retire::extras(&v.state, &checkout, worktree, agent),
+                ),
+                Err(_) => (Vec::new(), Vec::new()),
             };
-            run_retire(&checkout, worktree, r, &cfg.base, agent, &cache).await
+            run_retire(&checkout, worktree, r, &cfg.base, agent, &cache, &extra).await
         }
         None => Ok(()),
     }
@@ -4565,6 +4574,7 @@ profile = "devin"
             "origin/main",
             "agent:h/s/a",
             &[],
+            &[],
         )
         .await
         .unwrap();
@@ -4586,6 +4596,7 @@ profile = "devin"
             "origin/main",
             "agent:h/s/a",
             &[],
+            &[],
         )
         .await
         .unwrap_err()
@@ -4597,6 +4608,7 @@ profile = "devin"
             "missing.sh",
             "origin/main",
             "agent:h/s/a",
+            &[],
             &[],
         )
         .await
