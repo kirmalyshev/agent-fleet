@@ -392,18 +392,19 @@ kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:` and one line each, `
 <TYPE> <ref>: <text> (event <id>)`, oldest first. An urgent kind — `BLOCKED`, `READY`,
 `DEADLETTER` or anything not in the calm list — joins the same digest and flushes it at the next
 delivery pass inside the window. A lone urgent tell to an idle coordinator goes direct. A
-human's message, a forced tell (the `[forced past …]` text above) and a standing lead's
-`ASK` or `BUG` are never held, and a digest never nests. The digest's `closes` lists every tell it
-represents; the fold moves those tells to `digested`, only the digest is rung, and the
-coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
+human's message, a forced tell (the `[forced past …]` text above), a standing lead's
+`ASK` or `BUG` and the scheduler's `TICK` wake are never held, and a digest never nests.
+The digest's `closes` lists every tell it represents; the fold moves those tells to `digested`,
+only the digest is rung, and the coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
 set like a hand-over's, so a retry or second writer is the same event.
 
 A scheduler-run `agent-fleet coordinator tick` wakes the coordinator through an ordinary tell:
 the host actor writes `msg.sent` to `coordinator` with kind `TICK` and ref `coordinator.tick` when
 its machine-local snapshot differs from the previous run. The snapshot file is an execution detail,
 not protocol state; the tell is the whole wake. Because a pending tell carrying the
-`coordinator.tick` ref already makes the coordinator read live state, a later tick records the
-new snapshot without duplicating that wake.
+`coordinator.tick` ref already makes the coordinator read live state, a later tick records
+the new snapshot without duplicating that wake. `TICK` is never folded into a coordinator
+digest: the pending wake must stay visible under its own kind.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, or `read`; the board lists unread ones the same way. Read tells stay in the state for
