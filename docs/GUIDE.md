@@ -374,16 +374,16 @@ links to `agents/coordinator.md`.
 `agent-fleet tell coordinator …` then reaches it, and the host tells it about hung and orphaned
 processes.
 
-The idle check belongs outside the model. Schedule `agent-fleet coordinator tick` with cron,
-systemd or another machine scheduler: it snapshots the fleet state the coordinator would poll,
-the open PRs of every connected repository, and the shell probes configured in
-`[coordinator_tick.probes]` in the machine's `fleet.toml`. Only a diff sends the coordinator a
-`TICK` tell; an unchanged snapshot ends in one line and no model turn. `--baseline` stores the
-first snapshot without waking it, and `--dry-run` prints what would change. A probe command's
-trimmed output is the state being watched, so make it deterministic and exclude timings or other
-noise. Its output is stored in the machine config dir and, when it changes, quoted to the
-coordinator. A typical cron line for the default instance is
-`*/5 * * * * agent-fleet coordinator tick`; a named instance needs
+The idle check belongs outside the model. On one machine per instance, schedule
+`agent-fleet coordinator tick` with cron, systemd or another machine scheduler: it snapshots
+the fleet state the coordinator would poll, the open PRs of every connected repository,
+and the shell probes configured in `[coordinator_tick.probes]` in the machine's `fleet.toml`.
+Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in one line
+and no model turn. `--baseline` stores the first snapshot without waking it, and `--dry-run`
+prints what would change. A probe command's trimmed output is the state being watched, so
+make it deterministic and exclude timings or other noise. Its output is stored in the machine
+config dir and, when it changes, quoted to the coordinator. A typical cron line for the default
+instance is `*/5 * * * * agent-fleet coordinator tick`; a named instance needs
 `agent-fleet coordinator tick --instance <name>`.
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
