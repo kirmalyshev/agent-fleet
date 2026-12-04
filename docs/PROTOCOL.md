@@ -101,6 +101,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | | agent, host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error? | re = the request | host |
+| | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry | | agent, host |
+| | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the queued spawn leaves the queue; `dropped` only from its requester, the rest only from its host | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, text | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
@@ -1308,7 +1310,24 @@ host whose heartbeat omits machine numbers is not condemned for load; its disk n
 every heartbeat. A rule with one host (or an explicit `--host`) refuses with the exact pressure;
 a rule's ordered host list skips an over-limit host for another listed host under the limits, and
 the decision line says why. A low-disk reason includes the largest entries of the host's cached
-`dust` breakdown when it has one. A profile at `cap`
+`dust` breakdown when it has one. Such a refusal is queued, not lost (#374): `spawn` writes
+`spawn.queued` (the target, its `spawn` arguments, this host, the directory it ran in and the
+reason), prints `queued <target> (<id>, place <n>): <reason>` and exits 0 (the arguments keep
+`--instance` and `--project`); `--no-queue` exits 75
+instead. Every 2 min the host it ran on retries its queue oldest first, as the requester
+(`--as`), with `--no-queue --no-wait`, and starts at most one per pass so the next sees the load
+it adds: a start writes `spawn.unqueued` `started`; exit 75 keeps it queued; any other failure
+writes `failed` and tells the requester `SPAWN-FAILED`. One still queued after 2 h is `expired`
+and the requester is told the same way. `agent-fleet ps` lists the queue (place, age, requester,
+reason) and `agent-fleet unqueue <id>` lets the requester drop one; a drop while a retry runs
+does not stop that retry. A refusal is queued only when `agent-fleet host` is up on this host
+(a `host.health` in the last 3 min) and the target is an issue; the same target already queued on
+this host is named, not queued twice. The host stops a pass at the first refusal for the limits,
+so nothing younger jumps the queue, and a retry it could not run (or cut off at 60 s) stays
+queued. The `[chores.queue]` passes `--no-queue`: it has its own retry. The host runs an entry only in
+the shape `spawn` writes — `--instance`/`--project` with values, then `spawn <target>` with the
+entry's target, no `--as` — in a directory that exists; anything else is `failed` and told,
+never run. A profile at `cap`
 (live agents of the profile for this repo plus pending requests) has no seat: the spawn is
 refused, never moved to another profile. A profile whose kind's quota on the target host is
 exhausted — while a 100% window's reset is still ahead or the `exhausted` read is under 30 min

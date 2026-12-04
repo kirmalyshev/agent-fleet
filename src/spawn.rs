@@ -836,6 +836,19 @@ impl FleetConfig {
     }
 }
 
+/// A spawn refused because its host, and every host its rule allows, is over the load, disk,
+/// memory or swap limits: `agent-fleet spawn` queues it rather than failing (#374).
+#[derive(Debug)]
+pub struct OverLimits(pub String);
+
+impl std::fmt::Display for OverLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverLimits {}
+
 fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
     state
         .hosts
@@ -875,7 +888,7 @@ fn choose_host(
         }
     }
     if matches!(rule, HostRule::Strict(_)) {
-        bail!(detail);
+        return Err(OverLimits(detail).into());
     }
     let HostRule::Open { allowed, .. } = rule else {
         unreachable!()
@@ -916,7 +929,7 @@ fn choose_host(
         ));
         return Ok(host);
     }
-    bail!("{detail}; no allowed host can take it")
+    Err(OverLimits(format!("{detail}; no allowed host can take it")).into())
 }
 
 /// Pick the rule (or the `--profile` override), then walk fallbacks past a profile at `cap` or
@@ -3431,6 +3444,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut merge_seen: HashSet<String> = HashSet::new();
     let mut review_warned: HashSet<String> = HashSet::new();
     let mut chores_seen = crate::chores::Seen::default();
+    let mut queued_seen = crate::queued::Seen::default();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         // A self-update restart is waiting for the work in flight: start none.
@@ -3476,6 +3490,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         slow(&host, state, events).await;
         crate::review::serve(&host, state, &mut review_warned).await;
         crate::chores::serve(&host, state, &mut chores_seen).await;
+        crate::queued::serve(&host, state, &mut queued_seen).await;
     }
 }
 
@@ -3881,10 +3896,11 @@ default_expect = 30
         s.hosts
             .insert("backup".into(), host(1.0, 8, 50_000_000_000));
 
-        // The default rule names no other host: an overloaded local host refuses.
-        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "laptop")
-            .unwrap_err()
-            .to_string();
+        // The default rule names no other host: an overloaded local host refuses, and says it
+        // is a refusal for the limits, which `spawn` queues (#374).
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+        let e = e.to_string();
         assert!(e.contains("host laptop is over its spawn limits"), "{e}");
 
         // A rule's host list permits the reroute: first choice first, then the others by load.
@@ -4006,9 +4022,12 @@ min_disk_free_gb = 0.5
         s.hosts
             .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
         s.hosts.get_mut("backup").unwrap().repos = vec!["o/other".into()];
-        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop")
-            .unwrap_err()
-            .to_string();
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(
+            e.downcast_ref::<OverLimits>().is_some(),
+            "queued too: {e:#}"
+        );
+        let e = e.to_string();
         assert!(e.contains("no allowed host can take it"), "{e}");
     }
 

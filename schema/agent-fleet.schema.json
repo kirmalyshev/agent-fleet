@@ -1495,6 +1495,43 @@
           ],
           "type": "object"
         },
+        "SpawnQueued": {
+          "additionalProperties": false,
+          "description": "A spawn refused because its host is over its load, disk, memory or swap limit, kept for the\nhost it was asked on to start once the limits allow (`queued::serve`). The actor is the\nrequester: the start is written as it, and its lead hears of one that cannot start.",
+          "properties": {
+            "args": {
+              "description": "The `agent-fleet spawn` arguments that start it, the target first.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "dir": {
+              "description": "The directory `spawn` ran in, where the retry runs too.",
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that retries it: the one `spawn` ran on.",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why it was refused.",
+              "type": "string"
+            },
+            "target": {
+              "description": "`owner/repo#N`, or `owner/repo` for work with no issue.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "args",
+            "host",
+            "dir",
+            "reason"
+          ],
+          "type": "object"
+        },
         "SpawnRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet spawn` (or `handoff`) asks the host agent on `host` to create a worktree (or a\nworkspace in an existing one), start the agent and give it the brief. The requester and the\nhost may be on different machines.",
@@ -1636,6 +1673,23 @@
           "required": [
             "agent",
             "ok"
+          ],
+          "type": "object"
+        },
+        "SpawnUnqueued": {
+          "additionalProperties": false,
+          "description": "The `spawn.queued` named by `re` leaves the queue.",
+          "properties": {
+            "detail": {
+              "description": "What the retry printed, or why it was dropped.",
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/Unqueued"
+            }
+          },
+          "required": [
+            "outcome"
           ],
           "type": "object"
         },
@@ -1834,6 +1888,31 @@
             "text"
           ],
           "type": "object"
+        },
+        "Unqueued": {
+          "description": "How a queued spawn left the queue.",
+          "oneOf": [
+            {
+              "const": "started",
+              "description": "`spawn.requested` was written.",
+              "type": "string"
+            },
+            {
+              "const": "dropped",
+              "description": "The requester took it out (`agent-fleet unqueue`).",
+              "type": "string"
+            },
+            {
+              "const": "expired",
+              "description": "It could not start within `queued::MAX_WAIT`; its lead was told.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "The retry failed for a reason other than the limits; its lead was told.",
+              "type": "string"
+            }
+          ]
         },
         "UpdateRequested": {
           "additionalProperties": false,
@@ -2549,6 +2628,38 @@
             },
             "type": {
               "const": "spawn.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SpawnQueued"
+            },
+            "type": {
+              "const": "spawn.queued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SpawnUnqueued"
+            },
+            "type": {
+              "const": "spawn.unqueued",
               "type": "string"
             }
           },
@@ -3749,6 +3860,33 @@
           ],
           "type": "object"
         },
+        "Queued": {
+          "description": "A `spawn.queued` not yet answered by `spawn.unqueued`.",
+          "properties": {
+            "by": {
+              "description": "Who asked (the request's actor id): the retry is written as it.",
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/SpawnQueued"
+            },
+            "since": {
+              "description": "The request's `ts`.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "by",
+            "project",
+            "since"
+          ],
+          "type": "object"
+        },
         "Quota": {
           "description": "A program's usage quota on one host, as its last `agent.quota` reported it.",
           "properties": {
@@ -4218,6 +4356,43 @@
             "by",
             "project",
             "since"
+          ],
+          "type": "object"
+        },
+        "SpawnQueued": {
+          "additionalProperties": false,
+          "description": "A spawn refused because its host is over its load, disk, memory or swap limit, kept for the\nhost it was asked on to start once the limits allow (`queued::serve`). The actor is the\nrequester: the start is written as it, and its lead hears of one that cannot start.",
+          "properties": {
+            "args": {
+              "description": "The `agent-fleet spawn` arguments that start it, the target first.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "dir": {
+              "description": "The directory `spawn` ran in, where the retry runs too.",
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that retries it: the one `spawn` ran on.",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why it was refused.",
+              "type": "string"
+            },
+            "target": {
+              "description": "`owner/repo#N`, or `owner/repo` for work with no issue.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "args",
+            "host",
+            "dir",
+            "reason"
           ],
           "type": "object"
         },
@@ -5168,6 +5343,14 @@
           },
           "default": {},
           "description": "Processes each host proved orphaned, keyed `<host>:<pid>`.",
+          "type": "object"
+        },
+        "queued": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Queued"
+          },
+          "default": {},
+          "description": "Spawns refused for machine pressure and waiting to start, by their `spawn.queued` id.",
           "type": "object"
         },
         "quotas": {

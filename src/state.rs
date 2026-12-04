@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
     MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, RetireRequested,
-    RetireResult, SpawnRequested, SpawnResult, StuckCause, TYPE_VERSION, TaskState, TreesRequested,
-    TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
+    RetireResult, SpawnQueued, SpawnRequested, SpawnResult, StuckCause, TYPE_VERSION, TaskState,
+    TreesRequested, TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -98,6 +98,9 @@ pub struct State {
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
+    /// Spawns refused for machine pressure and waiting to start, by their `spawn.queued` id.
+    #[serde(default)]
+    pub queued: BTreeMap<String, Queued>,
     /// Every agent a spawn answered `ok`, kept after the request itself prunes: the compact,
     /// indefinite proof cache attribution uses without retaining briefs and worktree details.
     #[serde(default)]
@@ -630,6 +633,17 @@ pub struct Merge {
     pub project: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<MergeResult>,
+    /// The request's `ts`.
+    pub since: DateTime<Utc>,
+}
+
+/// A `spawn.queued` not yet answered by `spawn.unqueued`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Queued {
+    pub request: SpawnQueued,
+    /// Who asked (the request's actor id): the retry is written as it.
+    pub by: String,
+    pub project: String,
     /// The request's `ts`.
     pub since: DateTime<Utc>,
 }
@@ -1758,6 +1772,29 @@ impl State {
                         answered: None,
                     },
                 );
+            }
+            Known::SpawnQueued(d) => {
+                self.queued.insert(
+                    e.id.clone(),
+                    Queued {
+                        request: d.clone(),
+                        by: e.actor.id.clone(),
+                        project: e.project.clone(),
+                        since: ts,
+                    },
+                );
+            }
+            // The requester drops its own; every other outcome is the retrying host's.
+            Known::SpawnUnqueued(d) => {
+                if let Some(re) = &e.re
+                    && let Some(q) = self.queued.get(re)
+                    && match d.outcome {
+                        crate::event::Unqueued::Dropped => e.actor.id == q.by,
+                        _ => e.actor.id == format!("host:{}", q.request.host),
+                    }
+                {
+                    self.queued.remove(re);
+                }
             }
             Known::AgentUnmanaged(d) => {
                 let key = format!("{}:{}", d.host, d.pid);
@@ -5437,6 +5474,52 @@ mod tests {
             id: id.into(),
         };
         Envelope::new(actor, "p", body)
+    }
+
+    #[test]
+    fn a_queued_spawn_waits_until_its_host_starts_it_or_its_requester_drops_it() {
+        let q = || {
+            Known::SpawnQueued(SpawnQueued {
+                target: "o/r#7".into(),
+                args: vec!["o/r#7".into()],
+                host: "box".into(),
+                dir: "/w".into(),
+                reason: "host box is over its spawn limits: load".into(),
+            })
+        };
+        let out = |o: Unqueued| {
+            Known::SpawnUnqueued(SpawnUnqueued {
+                outcome: o,
+                detail: String::new(),
+            })
+        };
+        let mut s = State::default();
+        let (a, b) = (by("agent:box/s/lead", q()), by("agent:box/s/lead", q()));
+        let (ia, ib) = (a.id.clone(), b.id.clone());
+        s.apply(&a.into_event());
+        s.apply(&b.into_event());
+        assert_eq!(s.queued[&ia].by, "agent:box/s/lead");
+        assert_eq!(s.queued.len(), 2);
+        // Only its host starts it; only its requester drops it.
+        s.apply(
+            &by("host:other", out(Unqueued::Started))
+                .re(&ia)
+                .into_event(),
+        );
+        s.apply(
+            &by("agent:box/s/x", out(Unqueued::Dropped))
+                .re(&ia)
+                .into_event(),
+        );
+        s.apply(&by("host:box", out(Unqueued::Dropped)).re(&ib).into_event());
+        assert_eq!(s.queued.len(), 2, "{:?}", s.queued.keys());
+        s.apply(&by("host:box", out(Unqueued::Started)).re(&ia).into_event());
+        s.apply(
+            &by("agent:box/s/lead", out(Unqueued::Dropped))
+                .re(&ib)
+                .into_event(),
+        );
+        assert!(s.queued.is_empty());
     }
 
     fn update_result(host: &str, commit: &str) -> Known {

@@ -633,9 +633,17 @@ async fn issue_closed(e: &Entry) -> Option<bool> {
 
 /// The arguments of the `agent-fleet spawn` that takes one queue entry.
 fn spawn_args(e: &Entry, cfg: &QueueCfg) -> Vec<String> {
-    let mut a: Vec<String> = ["spawn", &e.target, "--no-wait", "--profile", &cfg.profile]
-        .map(String::from)
-        .into();
+    // The queue has its own retry and cooldown: a refusal for the limits stays its own.
+    let mut a: Vec<String> = [
+        "spawn",
+        &e.target,
+        "--no-wait",
+        "--no-queue",
+        "--profile",
+        &cfg.profile,
+    ]
+    .map(String::from)
+    .into();
     if let Some(sc) = &e.scope {
         a.extend(["--scope".into(), sc.clone()]);
     }
@@ -1000,6 +1008,7 @@ mod tests {
             "spawn",
             "o/r#5",
             "--no-wait",
+            "--no-queue",
             "--profile",
             "d",
             "--scope",
