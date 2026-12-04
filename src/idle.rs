@@ -385,6 +385,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "OPEN".into(),
+                reference: String::new(),
                 text: "PR 7".into(),
                 since: t0(),
             },
@@ -558,6 +559,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "audit".into(),
                 since: t0(),
             },
@@ -607,6 +609,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -649,6 +652,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -664,6 +668,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "#5".into(),
                 since: t0(),
             },
@@ -712,6 +717,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "DONE".into(),
+                reference: String::new(),
                 text: "test:pg ran".into(),
                 since: t0(),
             },
@@ -735,6 +741,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "#5".into(),
                 since: t0(),
             },
@@ -1079,6 +1086,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1129,6 +1137,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1191,6 +1200,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1226,6 +1236,7 @@ mod tests {
             "agent:h/s/a".into(),
             Report {
                 kind: "MERGED".into(),
+                reference: String::new(),
                 text: "x".into(),
                 since: t0(),
             },
