@@ -17,7 +17,7 @@ pub struct Config {
     /// Minutes an agent may sit not working before its lead is rung `IDLE`/`HELD`; rung again
     /// every twice that while it stays so (`HELD` with unchanged text backs off, see `HELD_CAP`).
     pub stale_min: u64,
-    /// Retire an agent that reported DONE/MERGED (or whose task ended) and idled `RETIRE_AFTER`.
+    /// Retire an agent that reported MERGED (or whose tasks all ended) and idled `RETIRE_AFTER`.
     pub auto_retire: bool,
     /// Agents never rung or retired: a name, or the basename of the worktree they work in.
     pub exempt: Vec<String>,
@@ -110,8 +110,9 @@ pub fn due(
             .values()
             .filter(|t| t.owner.as_deref() == Some(id))
             .collect();
-        // Every task it owns ended, or it reported DONE/MERGED since it last worked.
-        // A tell from its lead since then is new work: the DONE no longer stands.
+        // Every task it owns ended, or it reported MERGED since it last worked. A DONE alone is
+        // not enough: agents send it for one step of a job (#352). A tell from its lead since
+        // then is new work: the report no longer stands.
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
@@ -120,7 +121,7 @@ pub fn due(
             .get(id)
             .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since));
         let finished = !told
-            && (report.is_some_and(|r| ["DONE", "MERGED"].contains(&r.kind.as_str()))
+            && (report.is_some_and(|r| r.kind == "MERGED")
                 || (!mine.is_empty() && mine.iter().all(|t| t.state.is_terminal())));
         // A retire is asked once per stretch since it last worked, not per state flip.
         if c.auto_retire
@@ -546,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tell_from_the_lead_after_the_done_cancels_the_retire() {
+    fn a_tell_from_the_lead_after_the_merged_cancels_the_retire() {
         let on = Config {
             auto_retire: true,
             ..Config::default()
@@ -556,16 +557,16 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "audit".into(),
                 since: t0(),
             },
         );
-        // told before the DONE: still finished
+        // told before the MERGED: still finished
         s.told
             .insert("agent:h/s/a".into(), t0() - Duration::minutes(1));
         assert_eq!(acts(&s, 10, on.clone())[0].1, Act::Retire);
-        // told after it (new work): not finished, so no retire; the ring still quotes the DONE
+        // told after it (new work): not finished, so no retire; the ring still quotes the MERGED
         s.told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(2));
         assert!(
@@ -573,7 +574,7 @@ mod tests {
                 .iter()
                 .any(|(_, a)| *a == Act::Retire)
         );
-        // the same when it finished by its tasks ending, with no DONE at all
+        // the same when it finished by its tasks ending, with no report at all
         s.reports.clear();
         s.tasks.insert(
             "t1".into(),
@@ -605,7 +606,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -633,21 +634,21 @@ mod tests {
     }
 
     #[test]
-    fn a_done_after_the_leads_tell_answers_it() {
+    fn a_merged_after_the_leads_tell_answers_it() {
         let on = Config {
             auto_retire: true,
             ..Config::default()
         };
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        // worked, was told, then reported DONE without being seen working again
+        // worked, was told, then reported MERGED without being seen working again
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(t0() - Duration::minutes(5));
         s.told
             .insert("agent:h/s/a".into(), t0() - Duration::minutes(1));
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -684,6 +685,49 @@ mod tests {
                 .iter()
                 .any(|(_, a)| *a == Act::Retire)
         );
+    }
+
+    #[test]
+    fn a_done_alone_does_not_finish_an_agent_for_auto_retire() {
+        // #352: DONE is free text, sent for one step of a job; only MERGED or every owned task
+        // ending finishes the agent.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        let task = |state| crate::state::Task {
+            project: "p".into(),
+            title: "T".into(),
+            url: None,
+            state,
+            since: t0(),
+            owner: Some("agent:h/s/a".into()),
+            lead: None,
+            assigned_at: None,
+            expect: None,
+            blocked_by: Default::default(),
+            handoffs: vec![],
+        };
+        s.tasks
+            .insert("t1".into(), task(crate::event::TaskState::Working));
+        s.reports.insert(
+            "agent:h/s/a".into(),
+            Report {
+                kind: "DONE".into(),
+                text: "test:pg ran".into(),
+                since: t0(),
+            },
+        );
+        // not retired; its lead is rung IDLE instead
+        let got = acts(&s, 30, retiring());
+        assert!(!is_retire(&got));
+        assert!(matches!(&got[..], [(_, Act::Ring { kind: "IDLE", .. })]));
+        // MERGED finishes it
+        merged(&mut s);
+        assert_eq!(acts(&s, 10, retiring())[0].1, Act::Retire);
+        // so does every task it owns ending, with no report
+        s.reports.clear();
+        s.tasks
+            .insert("t1".into(), task(crate::event::TaskState::Completed));
+        assert_eq!(acts(&s, 10, retiring())[0].1, Act::Retire);
     }
 
     fn merged(s: &mut State) {
@@ -1034,7 +1078,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1084,7 +1128,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1146,7 +1190,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1181,7 +1225,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },

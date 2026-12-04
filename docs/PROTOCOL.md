@@ -694,9 +694,10 @@ goes), so a lead that cannot read gets one copy, not one per gap. "Its lead" is 
 `role` lead. When that lead went down (`agent.down`) or was retired, the lead's own lead is
 used, and so on up the chain; then the newest up root coordinator. Notices from the watch use
 the same lookup. A lead the log never saw up is still addressed. With `auto_retire`, an agent that reported
-`DONE`/`MERGED` after it last worked (or whose task ended) and has idled 10 min gets a host
+`MERGED` after it last worked (or every task it owns ended) and has idled 10 min gets a host
 `retire.requested` (`rule: idle.auto_retire`), asked once per idle stretch: the same locked retire, which stops on
-uncommitted work and rings the lead. A tell from its lead after that `DONE` (new work; the reducer's
+uncommitted work and rings the lead. A `DONE` alone does not finish it: agents send `DONE` for one step
+of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from its lead after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
 lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record (started by hand)
 gets one `UNMANAGED` ring and is listed by `doctor` as `unmanaged`; it is never auto-retired —

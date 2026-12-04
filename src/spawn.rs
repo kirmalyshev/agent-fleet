@@ -8285,7 +8285,7 @@ profile = "devin"
         s.reports.insert(
             a,
             crate::state::Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "shipped".into(),
                 since: Utc::now() - chrono::Duration::minutes(40),
             },
@@ -8349,7 +8349,7 @@ profile = "devin"
         s.reports.insert(
             a.into(),
             crate::state::Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "shipped".into(),
                 since: Utc::now() - chrono::Duration::minutes(12),
             },
@@ -8459,7 +8459,7 @@ profile = "devin"
         s.reports.insert(
             a,
             crate::state::Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "shipped".into(),
                 since: Utc::now() - chrono::Duration::minutes(40),
             },

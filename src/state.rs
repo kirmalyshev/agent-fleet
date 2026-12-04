@@ -42,10 +42,10 @@ pub struct State {
     /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
     #[serde(default)]
     pub waiting: BTreeMap<String, Waiting>,
-    /// Each up agent's last `msg.sent`, what `IDLE` quotes and `auto_retire` reads (`DONE`/`MERGED`).
+    /// Each up agent's last `msg.sent`, what `IDLE` quotes and `auto_retire` reads (`MERGED`).
     #[serde(default)]
     pub reports: BTreeMap<String, Report>,
-    /// When each agent's lead last told it anything: new work after a `DONE`, so `auto_retire`
+    /// When each agent's lead last told it anything: new work after a `MERGED`, so `auto_retire`
     /// waits for a fresh one. Gone when the agent goes down.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
