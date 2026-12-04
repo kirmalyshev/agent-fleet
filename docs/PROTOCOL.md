@@ -1512,7 +1512,9 @@ because the pulled commits do not change the binary, or failed with the cause.
 
 **Tools.** The watch tick finds `lsof` at `/usr/sbin/lsof` (where macOS keeps it) or
 `/usr/bin/lsof` before falling back to `PATH`: a supervisor's `PATH` (launchd's default) lacks
-`/usr/sbin`.
+`/usr/sbin`. At start the host appends each of `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`,
+`/sbin` that its `PATH` lacks, so every hook it spawns (`ready`, `retire`, the merge gate) finds
+`lsof` (#353). Existing entries keep their order.
 
 ## The operator's screen
 

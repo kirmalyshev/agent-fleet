@@ -3166,6 +3166,12 @@ pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, i
 /// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
 /// looks healthy and no longer syncs or delivers.
 pub async fn run(cfg: Config, client: Client) -> Result<()> {
+    // Every hook this host spawns (ready, retire, the merge gate) inherits this PATH, so one place
+    // covers them all (#353). Runs before any task is spawned below.
+    let path = path_with_system_dirs(&std::env::var_os("PATH").unwrap_or_default());
+    // SAFETY: called once at the top of the host run, before the sync, scan and spawn tasks start,
+    // so no other thread reads or writes the environment concurrently.
+    unsafe { std::env::set_var("PATH", path) };
     let replica = Store::open(&cfg.replica)?;
     eprintln!(
         "agent-fleet host: host={} session={} herdr={} replica={} ({} events)",
@@ -3189,10 +3195,61 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
     }
 }
 
+/// The system dirs a host's hooks need (`lsof` lives in `/usr/sbin`), appended to `PATH` once.
+const SYSTEM_DIRS: [&str; 5] = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// `path` with each missing system dir appended, in `SYSTEM_DIRS` order. Existing entries keep
+/// their order and are never dropped.
+pub fn path_with_system_dirs(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = if path.is_empty() {
+        vec![]
+    } else {
+        std::env::split_paths(path).collect()
+    };
+    for dir in SYSTEM_DIRS {
+        if !dirs.iter().any(|d| d == Path::new(dir)) {
+            dirs.push(dir.into());
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn path_gains_missing_system_dirs_at_the_end() {
+        let got = path_with_system_dirs(std::ffi::OsStr::new("/opt/x/bin:/usr/bin"));
+        assert_eq!(
+            got,
+            std::ffi::OsStr::new("/opt/x/bin:/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin")
+        );
+    }
+
+    #[test]
+    fn path_keeps_its_order_and_adds_each_dir_once() {
+        let once = path_with_system_dirs(std::ffi::OsStr::new("/sbin:/a:/usr/sbin"));
+        let twice = path_with_system_dirs(&once);
+        assert_eq!(once, twice, "a second pass adds nothing");
+        let s = once.to_string_lossy().to_string();
+        assert!(s.starts_with("/sbin:/a:/usr/sbin:"), "{s}");
+        assert_eq!(
+            s.matches("/sbin").count(),
+            2,
+            "/sbin once, /usr/sbin once: {s}"
+        );
+    }
+
+    #[test]
+    fn unset_path_gets_the_system_dirs() {
+        let got = path_with_system_dirs(std::ffi::OsStr::new(""));
+        assert_eq!(
+            got,
+            std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        );
+    }
 
     #[test]
     fn the_breakdown_opens_only_worktrees_and_declared_caches() {
