@@ -1894,7 +1894,7 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
 /// prompt with a wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting
 /// in the box — and only an agent still not working or blocked gets one re-send (`done` is where
 /// it rested before the brief, so it proves nothing). A brief never lands twice.
-async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
+async fn brief_send(host: &Host, r: &SpawnRequested, kind: &str, pane: &str) -> Result<()> {
     let sock = &host.cfg.herdr_socket;
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
@@ -1917,6 +1917,16 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
     wait(&["idle", "done"], 120_000)
         .await
         .context("the agent never went idle or done")?;
+    // A blocking startup screen takes keys as answers: the brief must never land on it, so a
+    // screen that cannot be read is no go either.
+    if kind == "codex" {
+        let screen = screen_text(sock, pane)
+            .await
+            .context("cannot read the screen before the brief")?;
+        if blocking_screen(Some(kind), &screen).is_some() {
+            bail!("a blocking startup screen holds the agent");
+        }
+    }
     if prompt(30_000).await.is_ok() {
         return Ok(());
     }
@@ -1942,17 +1952,8 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
 async fn screen_tail(sock: &Path, pane: &str) -> String {
     const LINES: usize = 15;
     const BYTES: usize = 2048;
-    match herdr_call(
-        sock,
-        "pane.read",
-        json!({ "pane_id": pane, "source": "visible", "strip_ansi": true }),
-    )
-    .await
-    {
-        Ok(v) => {
-            let Some(text) = v["read"]["text"].as_str() else {
-                return "(unreadable: no read.text in herdr's reply)".into();
-            };
+    match screen_text(sock, pane).await {
+        Ok(text) => {
             let lines: Vec<&str> = text
                 .lines()
                 .map(str::trim_end)
@@ -1971,6 +1972,20 @@ async fn screen_tail(sock: &Path, pane: &str) -> String {
     }
 }
 
+/// The pane's whole visible screen, plain text; an error when herdr cannot read it.
+async fn screen_text(sock: &Path, pane: &str) -> Result<String> {
+    let v = herdr_call(
+        sock,
+        "pane.read",
+        json!({ "pane_id": pane, "source": "visible", "strip_ansi": true }),
+    )
+    .await?;
+    v["read"]["text"]
+        .as_str()
+        .map(str::to_string)
+        .context("no read.text in herdr's reply")
+}
+
 /// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
 /// worktree never is: the brief would land on the dialog. Trust the worktree for this run only;
 /// an inline table keys the path whole, where a dotted `-c` key splits it at its dots. The table
@@ -1983,6 +1998,49 @@ fn codex_trust_args(worktree: &str) -> [String; 2] {
         .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
         .collect();
     ["-c".into(), format!("projects={{{}}}", table.join(","))]
+}
+
+/// Why codex's unreviewed-hook startup screen blocks an agent (#368).
+pub(crate) const HOOK_REVIEW_CAUSE: &str = "codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or remove the hook)";
+
+/// Startup screens that hold an agent before its brief, beside the trust dialog above: for each
+/// entry, every phrase set must show together on one of the screen's last lines (case ignored),
+/// and its cause names who must act. Answering one is a security decision for the operator: the
+/// fleet never types into it — no brief, no `t`, no Enter.
+const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
+    (
+        &[
+            &["⚠", "hook", "review before"],
+            &["t trust all", "enter review"],
+        ],
+        HOOK_REVIEW_CAUSE,
+    ),
+    // codex 0.172's first startup dialog for a new or changed hook.
+    (
+        &[
+            &["hooks need review"],
+            &["trust all and continue"],
+            &["continue without trusting"],
+        ],
+        HOOK_REVIEW_CAUSE,
+    ),
+];
+
+/// The cause of a known blocking startup screen on a `kind` agent's `screen`, if one shows.
+/// Every known screen is codex's: another program's pane quoting the words is never one.
+pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'static str> {
+    if kind != Some("codex") {
+        return None;
+    }
+    let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
+    let tail = &lines[lines.len().saturating_sub(15)..];
+    BLOCKING_SCREENS
+        .iter()
+        .find(|(sets, _)| {
+            sets.iter()
+                .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
+        })
+        .map(|(_, cause)| *cause)
 }
 
 /// Wire fields that reach git or a shell must not look like flags; `branch` must be a ref.
@@ -2245,8 +2303,14 @@ async fn run_spawn(
     )
     .await?;
     let pane = made.pane.as_deref().unwrap_or_default();
-    if let Err(e) = brief_send(host, r).await {
-        let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
+    let sent = brief_send(host, r, &prof.kind, pane).await;
+    // Read after the brief either way: an agent the brief reached may still sit on a startup
+    // screen that never lets it run.
+    let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
+    if let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
+        bail!("{cause}; the screen:\n{screen}");
+    }
+    if let Err(e) = sent {
         bail!("{e:#}; the screen:\n{screen}");
     }
     Ok(Done {
@@ -4293,7 +4357,10 @@ profile = ["devin", "codex", "agy"]
                         .push((m.clone(), req["params"].clone()));
                     let reply = {
                         let mut sc = f.script.lock().unwrap();
-                        let q = sc.entry(m).or_insert_with(|| vec![json!({})]);
+                        let blank = json!({"result": {"type": "pane_read", "read": {"text": ""}}});
+                        let q = sc.entry(m.clone()).or_insert_with(|| {
+                            vec![if m == "pane.read" { blank } else { json!({}) }]
+                        });
                         if q.len() > 1 {
                             q.remove(0)
                         } else {
@@ -4830,7 +4897,8 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
-                "agent.prompt"
+                "agent.prompt",
+                "pane.read"
             ]
         );
         let r = result(&host).unwrap();
@@ -5014,7 +5082,8 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
-                "agent.prompt"
+                "agent.prompt",
+                "pane.read"
             ]
         );
         assert!(result(&host).unwrap().ok);
@@ -5071,7 +5140,8 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
-                "agent.prompt"
+                "agent.prompt",
+                "pane.read"
             ]
         );
         assert!(result(&host).unwrap().ok);
@@ -5131,7 +5201,8 @@ profile = "devin"
                 "agent.wait",
                 "agent.prompt",
                 "agent.send_keys",
-                "agent.wait"
+                "agent.wait",
+                "pane.read"
             ]
         );
         let keys = stub
@@ -5145,6 +5216,252 @@ profile = "devin"
             .clone();
         assert_eq!(keys["keys"], json!(["enter"]));
         assert!(result(&host).unwrap().ok);
+    }
+
+    /// codex's startup screen for a hook it has not reviewed (#368).
+    const HOOK_REVIEW: &str = "  ⚠ 1 hook needs review before it can run\n\n  (SessionStart: 3 installed, 1 needs review)   t trust all · enter review\n";
+
+    /// codex 0.172's first startup dialog for a new or changed hook (#368).
+    const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
+
+    #[test]
+    fn only_a_known_startup_screen_blocks() {
+        let codex = Some("codex");
+        assert_eq!(blocking_screen(codex, HOOK_REVIEW), Some(HOOK_REVIEW_CAUSE));
+        assert_eq!(
+            blocking_screen(codex, HOOKS_DIALOG),
+            Some(HOOK_REVIEW_CAUSE)
+        );
+        assert_eq!(blocking_screen(Some("claude"), HOOKS_DIALOG), None);
+        // Only codex shows it: another program's pane quoting the words is prose.
+        assert_eq!(blocking_screen(Some("claude"), HOOK_REVIEW), None);
+        assert_eq!(blocking_screen(None, HOOK_REVIEW), None);
+        // The words scattered over prose lines are no screen.
+        let prose = "  A hook can wait for review before it runs;\n  do not trust all of them.\n";
+        assert_eq!(blocking_screen(codex, prose), None);
+        let prompt = "╭──────────────────────────────╮\n│ >_ OpenAI Codex (v0.172.0) │\n╰──────────────────────────────╯\n\n  Tip: trust all your tests\n\n› Explain this codebase\n\n  ? for shortcuts                100% context left\n";
+        assert_eq!(blocking_screen(codex, prompt), None);
+        assert_eq!(blocking_screen(codex, ""), None);
+    }
+
+    #[tokio::test]
+    async fn a_hook_review_screen_fails_the_spawn_without_a_key() {
+        let (calls, r) = codex_spawn(&[("pane.read", vec![pane_read(HOOK_REVIEW)])]).await;
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.starts_with(HOOK_REVIEW_CAUSE), "{e}");
+        assert!(
+            e.ends_with("1 needs review)   t trust all · enter review"),
+            "{e}"
+        );
+        let calls: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        // Trusting a hook is the operator's call: neither the brief nor a key reaches it.
+        assert!(!calls.contains(&"agent.prompt"), "{calls:?}");
+        assert!(!calls.contains(&"agent.send_keys"), "{calls:?}");
+        assert!(calls.contains(&"pane.close"), "{calls:?}");
+    }
+
+    fn pane_read(text: &str) -> Value {
+        json!({"result": {"type": "pane_read", "read": {"text": text}}})
+    }
+
+    #[tokio::test]
+    async fn the_hooks_dialog_fails_the_spawn_without_a_key() {
+        let (calls, r) = codex_spawn(&[("pane.read", vec![pane_read(HOOKS_DIALOG)])]).await;
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.starts_with(HOOK_REVIEW_CAUSE), "{e}");
+        assert!(e.ends_with("enter confirm · esc skip"), "{e}");
+        let calls: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!calls.contains(&"agent.prompt"), "{calls:?}");
+        assert!(!calls.contains(&"agent.send_keys"), "{calls:?}");
+        assert!(calls.contains(&"pane.close"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hook_review_screen_after_the_brief_fails_the_spawn() {
+        let (calls, r) = codex_spawn(&[(
+            "pane.read",
+            vec![
+                pane_read("› Explain this codebase\n"),
+                pane_read(HOOK_REVIEW),
+            ],
+        )])
+        .await;
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.starts_with(HOOK_REVIEW_CAUSE), "{e}");
+        assert!(e.ends_with("t trust all · enter review"), "{e}");
+        let calls: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(calls.iter().filter(|m| **m == "agent.prompt").count(), 1);
+        assert!(calls.contains(&"pane.close"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_screen_before_the_brief_sends_no_brief() {
+        let (calls, r) = codex_spawn(&[("pane.read", vec![err("pane_read_failed")])]).await;
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.contains("cannot read the screen before the brief"), "{e}");
+        let calls: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!calls.contains(&"agent.prompt"), "{calls:?}");
+        assert!(!calls.contains(&"agent.send_keys"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_normal_codex_spawn_still_succeeds() {
+        let (_, r) =
+            codex_spawn(&[("pane.read", vec![pane_read("› Explain this codebase\n")])]).await;
+        assert!(r.ok, "{r:?}");
+    }
+
+    /// A fresh codex agent in `state` on the hook-review screen, with a lead.
+    fn hook_screen_state(state: AgentState) -> State {
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.stuck.clear();
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.kind = Some("codex".into());
+        a.state = state;
+        a.since = Utc::now();
+        a.worked = None;
+        s
+    }
+
+    async fn check_twice(host: &Arc<Host>, s: &State) -> crate::stuck::Cause {
+        let a = s.agents["agent:h/s/a"].clone();
+        let mut eps = Default::default();
+        let mut last = None;
+        for _ in 0..2 {
+            last = crate::stuck::check(
+                host,
+                s,
+                &[],
+                &mut eps,
+                &HashSet::new(),
+                "agent:h/s/a",
+                &a,
+                Utc::now(),
+            )
+            .await;
+        }
+        last.unwrap().0
+    }
+
+    fn tells(host: &Host) -> Vec<MsgSent> {
+        host.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_hook_review_screen_is_a_permission_wait_at_once() {
+        // herdr may call the screen idle, blocked, or done (as it does codex's fresh screen).
+        for state in [AgentState::Idle, AgentState::Blocked, AgentState::Done] {
+            let dir = tempfile::tempdir().unwrap();
+            let _co = checkout(dir.path());
+            let (host, _stub) = run(
+                dir.path(),
+                &[("agent.read", vec![json!({"result": {"text": HOOK_REVIEW}})])],
+            )
+            .await;
+            let c = check_twice(&host, &hook_screen_state(state)).await;
+            assert_eq!(c.kind, StuckCause::Permission, "{state:?}");
+            assert_eq!(c.detail, HOOK_REVIEW_CAUSE);
+            let t = tells(&host);
+            assert_eq!(t.len(), 1, "{state:?}: {t:?}");
+            assert_eq!(t[0].to, "agent:h/s/lead");
+            assert_eq!(t[0].kind, "PERMISSION");
+            assert!(t[0].text.contains(HOOK_REVIEW_CAUSE), "{}", t[0].text);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_agent_on_the_hook_screen_stays_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![json!({"result": {"text": HOOK_REVIEW}})])],
+        )
+        .await;
+        let mut s = hook_screen_state(AgentState::Idle);
+        s.tasks.insert(
+            "task:p/1".into(),
+            crate::state::Task {
+                project: "p".into(),
+                title: "t".into(),
+                url: None,
+                state: TaskState::Working,
+                since: Utc::now(),
+                owner: Some("agent:h/s/a".into()),
+                lead: None,
+                assigned_at: None,
+                expect: None,
+                blocked_by: Default::default(),
+                handoffs: vec![],
+            },
+        );
+        s.blockers.insert(
+            "b1".into(),
+            crate::state::Blocker {
+                task: Some("task:p/1".into()),
+                what: "waits on purpose".into(),
+                owner: None,
+                unblocks_when: None,
+                pid: None,
+                started: None,
+                by: "agent:h/s/x".into(),
+                since: Utc::now(),
+            },
+        );
+        assert_eq!(check_twice(&host, &s).await.kind, StuckCause::Held);
+        assert!(tells(&host).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_normal_codex_prompt_is_no_permission_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let screen =
+            "› Explain this codebase\n\n  ? for shortcuts                100% context left\n";
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![json!({"result": {"text": screen}})])],
+        )
+        .await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.stuck.clear();
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.kind = Some("codex".into());
+        a.since = Utc::now();
+        a.worked = None;
+        let a = a.clone();
+        let got = crate::stuck::check(
+            &host,
+            &s,
+            &[],
+            &mut Default::default(),
+            &HashSet::new(),
+            "agent:h/s/a",
+            &a,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(got.0.kind, StuckCause::Permission);
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::MsgSent(_))))
+        );
     }
 
     #[tokio::test]
@@ -6251,7 +6568,8 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
-                "agent.prompt"
+                "agent.prompt",
+                "pane.read"
             ]
         );
         let got = stub.calls.lock().unwrap().clone();
