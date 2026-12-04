@@ -920,8 +920,10 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 return None;
             }
             ep.fired = true;
-            // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved.
-            let far = cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
+            // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved. codex's
+            // model-switch picker (#385) holds the agent until someone answers it: handed off too.
+            let picker = cause.detail == crate::spawn::SWITCH_PICKER_CAUSE;
+            let far = picker || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
             let until = cause
                 .until
                 .map(|u| crate::ui::at(now, u))
@@ -935,12 +937,16 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                     ),
                 });
             }
-            tell(
-                s,
-                id,
-                cause.kind,
-                format!("{} is out of quota until {until}", crate::host::short(id)),
-            )
+            let text = if picker {
+                format!(
+                    "{}: {} (no on_quota fallback)",
+                    crate::host::short(id),
+                    cause.detail
+                )
+            } else {
+                format!("{} is out of quota until {until}", crate::host::short(id))
+            };
+            tell(s, id, cause.kind, text)
         }
         StuckCause::RateLimit => {
             // The lead hears once per episode when it lifts; the agent is not lost.
@@ -1353,11 +1359,12 @@ pub async fn check(
                 && sc.signal == "quota"
                 && sc.until.is_none_or(|u| now < u)
         });
-    if !eligible
-        && notice.is_none()
-        && (a.worked.is_some()
-            || crate::spawn::blocking_screen(a.kind.as_deref(), &screen).is_none())
-    {
+    // codex's pre-limit model-switch picker (#385) shows mid-run too, on a worked agent: unlike a
+    // startup screen it reads as quota, handed off at once, never answered.
+    let on_screen = crate::spawn::blocking_screen(a.kind.as_deref(), &screen);
+    let picker = on_screen == Some(crate::spawn::SWITCH_PICKER_CAUSE);
+    let startup = on_screen.filter(|_| !picker);
+    if !eligible && notice.is_none() && !picker && (a.worked.is_some() || startup.is_none()) {
         not_stuck(host, s, eps, id).await;
         return None;
     }
@@ -1375,7 +1382,7 @@ pub async fn check(
     // Only an agent that never worked can sit at a startup screen; one that worked and printed
     // the words is showing prose. The screen names only an otherwise unexplained stop: a
     // hold, a quota or any other signalled cause keeps its own handling.
-    let blocked = crate::spawn::blocking_screen(a.kind.as_deref(), &screen).filter(|_| {
+    let blocked = startup.filter(|_| {
         a.worked.is_none()
             && matches!(
                 cause.kind,
@@ -1394,6 +1401,16 @@ pub async fn check(
             detail: "the program's usage-limit notice is on screen".into(),
             until: sc.until,
         };
+    }
+    // It outranks a quota signal too: a near reset would only be told, and the picker does not
+    // lift at the reset.
+    if picker
+        && matches!(
+            cause.kind,
+            StuckCause::Waiting | StuckCause::Unknown | StuckCause::Permission | StuckCause::Quota
+        )
+    {
+        cause = Cause::simple(StuckCause::Quota, crate::spawn::SWITCH_PICKER_CAUSE);
     }
     if let Some((_, d)) = &deaf
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
@@ -1441,6 +1458,7 @@ pub async fn check(
     // the issue parked.
     let immediate = cause.kind == StuckCause::Quota
         && (notice.is_some()
+            || picker
             || matches!(a.kind.as_deref(), Some("agy" | "codex"))
                 && s.signals.get(id).is_some_and(|sig| {
                     sig.signal == "quota" && a.worked.is_none_or(|w| sig.since >= w)
