@@ -382,16 +382,17 @@ first. `tell --force` sends it anyway, with `[forced past <n> unread tell(s): <T
 tells `agent-fleet read` shows (expired and stale ones do not count) and is skipped (with a
 note) when the hub is unreachable. `--force` goes before the text.
 
-Relayed tells to the root coordinator are coalesced. While the coordinator is `working`, or
-several are queued, its host holds each relayed calm tell — `ACK`, `INFO`, `FYI`, `REPORT`,
-`OPEN`, `DONE`, `IDLE`, `HELD`, `UNMANAGED`, `MERGED`, `RETIRE`, `FIX`, `DIGEST` and `orphan-pr` —
-whether still pending or already delivered and unread, rather than ringing it by itself. Once the
-oldest is `[tells] digest_sec` old (the machine's fleet.toml; default 120 seconds) the host writes
-one `msg.sent` to `coordinator` with kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:`
-and one line each, `- <sender> <TYPE> <ref>: <text> (event <id>)`, oldest first. An urgent kind —
-`BLOCKED`, `READY`, `DEADLETTER` or anything not in the calm list — joins the same digest and
-flushes it at the next delivery pass inside the window. A lone tell to an idle coordinator goes
-direct. A human's message, a forced tell (the `[forced past …]` text above) and a standing lead's
+Relayed tells to the root coordinator are coalesced, so it wakes once per window rather than
+once per tell. Its host holds each relayed calm tell — `ACK`, `INFO`, `FYI`, `REPORT`, `OPEN`,
+`DONE`, `IDLE`, `HELD`, `UNMANAGED`, `MERGED`, `RETIRE`, `FIX`, `DIGEST` and `orphan-pr` —
+whether still pending or already delivered and unread, and even a lone one to an idle
+coordinator, rather than ringing it by itself. Once the oldest is `[tells] digest_sec` old (the
+machine's fleet.toml; default 120 seconds) the host writes one `msg.sent` to `coordinator` with
+kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:` and one line each, `- <sender>
+<TYPE> <ref>: <text> (event <id>)`, oldest first. An urgent kind — `BLOCKED`, `READY`,
+`DEADLETTER` or anything not in the calm list — joins the same digest and flushes it at the next
+delivery pass inside the window. A lone urgent tell to an idle coordinator goes direct. A
+human's message, a forced tell (the `[forced past …]` text above) and a standing lead's
 `ASK` or `BUG` are never held, and a digest never nests. The digest's `closes` lists every tell it
 represents; the fold moves those tells to `digested`, only the digest is rung, and the
 coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
