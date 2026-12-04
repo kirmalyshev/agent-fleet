@@ -111,11 +111,14 @@ pub struct Waits {
     pub exit: Duration,
     /// Between tries of the start.
     pub retry: Duration,
+    /// For herdr to see the new session in a pane a try found busy with it.
+    pub seen: Duration,
 }
 
 pub const WAITS: Waits = Waits {
     exit: Duration::from_secs(60 * 60),
     retry: Duration::from_secs(5),
+    seen: Duration::from_secs(120),
 };
 const START_TRIES: usize = 3;
 const REST_TRIES: usize = 5;
@@ -263,7 +266,11 @@ async fn swap(sock: &Path, pane: &str, name: &str, start: &[String], w: &Waits) 
         bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
     }
     // From here the old session is gone: every failure says so and how to start the new one.
+    // herdr can answer `timeout` while the session is still starting, and a retry then
+    // `agent_pane_busy` (#411): after each failed try, an agent in the pane is the start that
+    // worked.
     let mut last = String::new();
+    let mut probe = Ok(false);
     for _ in 0..START_TRIES {
         match tokio::process::Command::new(&start[0])
             .args(&start[1..])
@@ -282,27 +289,64 @@ async fn swap(sock: &Path, pane: &str, name: &str, start: &[String], w: &Waits) 
             Err(e) => last = format!("run {}: {e}", start[0]),
         }
         tokio::time::sleep(w.retry).await;
-        // herdr can answer `timeout` while the session is still starting, and a retry then
-        // `agent_pane_busy` (#411): an agent in the pane is the start that worked.
-        match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
-            Ok(got) if running_agent(&got).is_some() => {
+        // A busy pane is no shell to start in: another try only answers busy again, so wait for
+        // herdr to see what runs there.
+        let busy = last.contains("agent_pane_busy");
+        let deadline = tokio::time::Instant::now() + if busy { w.seen } else { Duration::ZERO };
+        loop {
+            probe = holds_agent(sock, pane).await;
+            if let Ok(true) = probe {
                 eprintln!(
                     "agent-fleet: rotate: the start answered {last}, but {pane} holds the new session"
                 );
                 return named(sock, pane, name).await;
             }
-            Ok(_) => {}
-            Err(e) if format!("{e:#}").contains("agent_not_found") => {}
-            Err(e) => eprintln!("agent-fleet: rotate: read {pane}: {e:#}"),
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(w.retry).await;
+        }
+        if busy {
+            bail!(AtShell(format!(
+                "{} answered {last}, and herdr sees no agent in {pane} after {}s{}; do not start another session there: look at the pane, and if the coordinator runs in it, name it with: herdr agent rename {pane} {name}",
+                start[0],
+                w.seen.as_secs(),
+                unread(&probe),
+            )));
         }
     }
     let cmd: Vec<_> = start.iter().map(|a| sh_quote(a)).collect();
+    let state = match &probe {
+        Ok(_) => format!("{pane} is at its shell with no coordinator"),
+        Err(_) => format!("{pane}'s state is unknown{}", unread(&probe)),
+    };
     Err(AtShell(format!(
-        "{} failed {START_TRIES} times ({last}); {pane} is at its shell with no coordinator; start it with: {} && herdr agent rename {pane} {name}",
+        "{} failed {START_TRIES} times ({last}); {state}; start it with: {} && herdr agent rename {pane} {name}",
         start[0],
         cmd.join(" ")
     ))
     .into())
+}
+
+/// Whether herdr describes an agent in `pane`; a pane at its shell is `agent_not_found` or, when
+/// named, described with no agent in it.
+async fn holds_agent(sock: &Path, pane: &str) -> Result<bool> {
+    match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
+        Ok(got) if got.get("agent").is_none() => {
+            bail!("herdr described {pane} without its agent: {got}")
+        }
+        Ok(got) => Ok(running_agent(&got).is_some()),
+        Err(e) if format!("{e:#}").contains("agent_not_found") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The last failed read of the pane, for the error that reports its state.
+fn unread(probe: &Result<bool>) -> String {
+    match probe {
+        Err(e) => format!(" (herdr could not read it: {e:#})"),
+        Ok(_) => String::new(),
+    }
 }
 
 /// herdr starts the agent unnamed in a pane at its shell (#402): name it, or its tells are
@@ -620,6 +664,8 @@ mod tests {
         /// Reads after the start that still find the pane at its shell: herdr has not seen
         /// the new session yet.
         unseen: Mutex<usize>,
+        /// Every read after the start fails.
+        blind: bool,
     }
 
     impl Pane {
@@ -632,6 +678,9 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .is_some_and(|f| f.exists());
+            if up && self.blind {
+                return json!({ "error": { "code": "busy", "message": "try again" } });
+            }
             let mut unseen = self.unseen.lock().unwrap();
             if up && *unseen == 0 {
                 return json!({ "agent": { "agent": "claude", "agent_status": "working", "pane_id": "w:1" } });
@@ -845,6 +894,7 @@ mod tests {
     const FAST: Waits = Waits {
         exit: Duration::from_millis(1500),
         retry: Duration::from_millis(10),
+        seen: Duration::from_millis(300),
     };
 
     /// A fake pane, a taken handover, and a start command that appends a line to `started` and
@@ -915,6 +965,43 @@ mod tests {
         );
         assert_eq!(fake.renames.lock().unwrap().len(), 1);
         assert!(lock.with_extension("used").exists());
+    }
+
+    #[tokio::test]
+    async fn a_busy_pane_herdr_never_shows_an_agent_in_gets_no_start_command() {
+        let unseen = Pane {
+            unseen: Mutex::new(usize::MAX),
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig_slow_start(unseen).await;
+        let lock = rotating_path(d.path());
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<AtShell>().is_some(), "{err:#}");
+        let err = format!("{err:#}");
+        assert_eq!(starts(d.path()), 2, "no third try into a busy pane");
+        assert!(err.contains("agent_pane_busy"), "{err}");
+        assert!(err.contains("do not start another session"), "{err}");
+        assert!(!err.contains("at its shell"), "{err}");
+        assert!(!err.contains("start it with"), "{err}");
+        assert!(handover_path(d.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_pane_herdr_cannot_read_after_the_start_is_reported_with_the_read_error() {
+        let blind = Pane {
+            blind: true,
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig_slow_start(blind).await;
+        let lock = rotating_path(d.path());
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("herdr could not read it"), "{err}");
+        assert!(err.contains("try again"), "{err}");
     }
 
     fn starts(d: &Path) -> usize {
