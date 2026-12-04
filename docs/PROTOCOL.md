@@ -1397,22 +1397,29 @@ A spawned agent would inherit every MCP server of the operator's agent config, b
 included, and open tabs in the operator's own Chrome nobody can attribute. A profile's
 `browser` key, default `false`, decides. With `browser = false` the host, before `agent.start`:
 
-- **claude**: reads the servers claude would load from `~/.claude.json` (user scope, and the
-  local scope of the agent's worktree), drops every browser server, writes the rest as
-  `{"mcpServers": …}` to `mcp.json` in the agent's scratch dir (mode 0600: a server's `env` may
-  hold tokens), and appends `--no-chrome --strict-mcp-config --mcp-config <file>`. A checkout's
-  `.mcp.json` is not carried over (claude asks before running those, and `--mcp-config` would
-  skip the ask), and plugin servers do not load under `--strict-mcp-config`.
-- **codex**: appends `-c mcp_servers.<name>.enabled=false` for each browser server in
-  `~/.codex/config.toml`.
+- **claude**: reads the servers claude would load from its `.claude.json` (user scope, and the
+  local scope of the agent's worktree; local wins a name), drops every browser server, writes
+  the rest as `{"mcpServers": …}` to `mcp.json` in the agent's scratch dir (mode 0600: a
+  server's `env` may hold tokens), and appends `--no-chrome --strict-mcp-config --mcp-config
+  <file>`. A checkout's `.mcp.json` is not carried over (claude asks before running those, and
+  `--mcp-config` would skip the ask), and plugin servers do not load under
+  `--strict-mcp-config`.
+- **codex**: appends `-c mcp_servers.<name>.enabled=false` for each browser server in its
+  `config.toml`. codex splits a `-c` key at every dot and reads no quotes in it, so a browser
+  server whose name is not made of letters, digits, `_` and `-` fails the spawn with its name.
 - other programs start unchanged.
 
-A browser server is one whose name, `command`, `args` or `url` holds `chrome-devtools`,
-`claude-in-chrome`, `playwright`, `puppeteer` or `browser`, in any case. A config file that
-exists but does not parse, or a host with no home or scratch dir, fails the spawn rather than
-starting the agent with no servers at all; a missing file is no servers. For claude and codex
-the brief ends with the line `browser tools: off (profile)`. `browser = true` starts the agent as
-before, with no line.
+The file is the one the pane's agent reads: `$CLAUDE_CONFIG_DIR/.claude.json` and
+`$CODEX_HOME/config.toml` when the host has the variable and the profile does not `unset_env`
+it, else `~/.claude.json` and `~/.codex/config.toml`. A browser server is one whose name,
+`command`, `args` or `url` holds `chrome-devtools`, `claude-in-chrome`, `playwright`,
+`puppeteer` or `browser`, in any case; the host logs the dropped ones by name. A config file
+that exists but does not parse, or a host with no home or scratch dir, fails the spawn rather
+than starting the agent with no servers at all; a missing file is no servers. A profile
+without `browser = true` may not pass the switches the host sets (claude's `--mcp-config`,
+`--strict-mcp-config`, `--chrome`, `--no-chrome`; a codex `mcp_servers` override): fleet.toml
+fails to load, naming the profile. For claude and codex the brief ends with the line
+`browser tools: off (profile)`. `browser = true` starts the agent as before, with no line.
 
 ## Merging
 
