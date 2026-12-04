@@ -341,10 +341,19 @@ pub fn render_changes(changes: &[Change]) -> String {
     changes
         .iter()
         .map(|c| match c {
-            Change::Added { key, new } => format!("+ {key} = {}", short(new, 240)),
-            Change::Removed { key, old } => format!("- {key} = {}", short(old, 240)),
+            Change::Added { key, new } => {
+                format!("+ {} = {}", one_line(key), short(&one_line(new), 240))
+            }
+            Change::Removed { key, old } => {
+                format!("- {} = {}", one_line(key), short(&one_line(old), 240))
+            }
             Change::Changed { key, old, new } => {
-                format!("~ {key}: {} -> {}", short(old, 120), short(new, 120))
+                format!(
+                    "~ {}: {} -> {}",
+                    one_line(key),
+                    short(&one_line(old), 120),
+                    short(&one_line(new), 120)
+                )
             }
         })
         .collect::<Vec<_>>()
@@ -372,7 +381,7 @@ pub fn wake_prompt(changes: &[Change], snap: &Snapshot) -> String {
     if !changed_probes.is_empty() {
         out.push_str("\n\nChanged probe output:");
         for (key, value) in changed_probes {
-            out.push_str(&format!("\n[{key}]\n{}", short(value, 2000)));
+            out.push_str(&format!("\n[{}]\n{}", one_line(key), short(value, 2000)));
         }
     }
     if out.chars().count() > 12_000 {
@@ -883,6 +892,16 @@ printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"headRefOid\"
             .unwrap();
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 2);
+    }
+
+    #[test]
+    fn rendered_keys_strip_terminal_control_characters() {
+        let changes = vec![Change::Added {
+            key: "agent.bad\x1b[2J".into(),
+            new: "state=working".into(),
+        }];
+        let text = render_changes(&changes);
+        assert!(!text.chars().any(char::is_control), "{text:?}");
     }
 
     #[test]
