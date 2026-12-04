@@ -1402,10 +1402,12 @@ pub async fn check(
             until: sc.until,
         };
     }
+    // It outranks a quota signal too: a near reset would only be told, and the picker does not
+    // lift at the reset.
     if picker
         && matches!(
             cause.kind,
-            StuckCause::Waiting | StuckCause::Unknown | StuckCause::Permission
+            StuckCause::Waiting | StuckCause::Unknown | StuckCause::Permission | StuckCause::Quota
         )
     {
         cause = Cause::simple(StuckCause::Quota, crate::spawn::SWITCH_PICKER_CAUSE);

@@ -2259,7 +2259,6 @@ pub(crate) const SWITCH_PICKER_CAUSE: &str = "codex asks to switch models before
 
 /// Startup screens that hold an agent before its brief, beside the trust dialog above: for each
 /// entry, every phrase set must show together on one of the screen's last lines (case ignored),
-/// the sets in order, each on its own line,
 /// and its cause names who must act. Answering one is a security decision for the operator: the
 /// fleet never types into it — no brief, no `t`, no Enter.
 const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
@@ -2279,12 +2278,6 @@ const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
         ],
         HOOK_REVIEW_CAUSE,
     ),
-    // codex 0.172's pre-limit model-switch picker (#385): a spawn fails on it, and the watch
-    // reads it as quota (see `stuck::check`), never as a hook-style permission wait.
-    (
-        &[&["approaching rate limits"], &["keep current model"]],
-        SWITCH_PICKER_CAUSE,
-    ),
 ];
 
 /// The cause of a known blocking startup screen on a `kind` agent's `screen`, if one shows.
@@ -2295,16 +2288,32 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
     }
     let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
     let tail = &lines[lines.len().saturating_sub(15)..];
+    if switch_picker(tail) {
+        return Some(SWITCH_PICKER_CAUSE);
+    }
     BLOCKING_SCREENS
         .iter()
         .find(|(sets, _)| {
-            // In order, each set on a later line than the one before: prose naming every
-            // phrase on one line is no screen.
-            let mut lines = tail.iter();
             sets.iter()
-                .all(|set| lines.any(|l| set.iter().all(|p| l.contains(p))))
+                .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
         })
         .map(|(_, cause)| *cause)
+}
+
+/// codex 0.172's pre-limit model-switch picker (#385), a blocking screen too: its title alone on
+/// a line, then a numbered `Keep current model` option. It shows mid-run as well, on an agent
+/// that worked, so it is anchored to its layout: a worker's prose naming it, wrapped or not,
+/// is no picker. The watch reads it as quota (`stuck::check`), not a permission wait.
+fn switch_picker(tail: &[String]) -> bool {
+    let mut lines = tail.iter().map(|l| l.trim_start_matches(['›', '>']).trim());
+    lines.any(|l| l == "approaching rate limits")
+        && lines.any(|l| {
+            l.split_once(". ").is_some_and(|(n, rest)| {
+                !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && rest.starts_with("keep current model")
+            })
+        })
 }
 
 /// Wire fields that reach git or a shell must not look like flags; `branch` must be a ref.
@@ -7525,30 +7534,49 @@ profile = "devin"
         screen: &str,
         stopped: DateTime<Utc>,
     ) -> (Arc<Host>, Option<(crate::stuck::Cause, String)>) {
-        agent_at(kind, AgentState::Done, worked, screen, stopped).await
+        let (host, got, _) = agent_at(
+            kind,
+            AgentState::Done,
+            worked,
+            screen,
+            stopped,
+            &At::default(),
+        )
+        .await;
+        (host, got)
     }
 
-    /// As `done_agent`, in herdr state `state`.
+    /// What `agent_at` sets beside the screen: no `on_quota` fallback, a `quota` signal detail.
+    #[derive(Default)]
+    struct At {
+        no_fallback: bool,
+        quota_signal: Option<&'static str>,
+    }
+
+    /// As `done_agent`, in herdr state `state`, checked twice with the same episodes; also the
+    /// herdr calls made.
     async fn agent_at(
         kind: &str,
         state: AgentState,
         worked: bool,
         screen: &str,
         stopped: DateTime<Utc>,
-    ) -> (Arc<Host>, Option<(crate::stuck::Cause, String)>) {
+        at: &At,
+    ) -> (
+        Arc<Host>,
+        Option<(crate::stuck::Cause, String)>,
+        Vec<String>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         std::fs::write(
             co.join(".agent-fleet/fleet.toml"),
-            format!("session = \"s\"\nbrief = \"b.md\"\n[profiles.cx]\nkind = \"{kind}\"\non_quota = \"cl\"\nprefix = \"cx-\"\n[profiles.cl]\nkind = \"claude\"\nprefix = \"cl-\"\n[[rules]]\nprofile = \"cx\"\n"),
+            format!("session = \"s\"\nbrief = \"b.md\"\n[profiles.cx]\nkind = \"{kind}\"\n{}prefix = \"cx-\"\n[profiles.cl]\nkind = \"claude\"\nprefix = \"cl-\"\n[[rules]]\nprofile = \"cx\"\n", if at.no_fallback { "" } else { "on_quota = \"cl\"\n" }),
         )
         .unwrap();
         std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
-        let (host, _stub) = run_act(
-            dir.path(),
-            &[("agent.read", vec![json!({"result": {"text": screen}})])],
-        )
-        .await;
+        let read = json!({"result": {"text": screen}});
+        let (host, stub) = run_act(dir.path(), &[("agent.read", vec![read.clone(), read])]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.stuck.clear();
         {
@@ -7567,19 +7595,38 @@ profile = "devin"
         r.issue = None;
         r.worktree = Some("/w/a".into());
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        if let Some(d) = at.quota_signal {
+            s.apply(
+                &Envelope::new(
+                    actor(),
+                    "p",
+                    Known::AgentSignal(AgentSignal {
+                        agent: "agent:h/s/a".into(),
+                        program: kind.into(),
+                        signal: "quota".into(),
+                        detail: Some(d.into()),
+                    }),
+                )
+                .into_event(),
+            );
+        }
         let a = s.agents["agent:h/s/a"].clone();
-        let got = crate::stuck::check(
-            &host,
-            &s,
-            &[],
-            &mut Default::default(),
-            &HashSet::new(),
-            "agent:h/s/a",
-            &a,
-            Utc::now(),
-        )
-        .await;
-        (host, got)
+        let mut eps = Default::default();
+        let mut got = None;
+        for _ in 0..2 {
+            got = crate::stuck::check(
+                &host,
+                &s,
+                &[],
+                &mut eps,
+                &HashSet::new(),
+                "agent:h/s/a",
+                &a,
+                Utc::now(),
+            )
+            .await;
+        }
+        (host, got, stub.calls())
     }
 
     fn codex_pane(above: &str) -> String {
@@ -7658,9 +7705,19 @@ profile = "devin"
             Some(SWITCH_PICKER_CAUSE)
         );
         assert_eq!(blocking_screen(Some("claude"), SWITCH_PICKER), None);
-        // The words in prose, not each on its own line, are no picker.
-        let prose = codex_pane("• Approaching rate limits? I will keep current model settings.");
-        assert_eq!(blocking_screen(Some("codex"), &prose), None);
+        // The words in prose are no picker: on one line, wrapped over two, or out of order.
+        for above in [
+            "• Approaching rate limits? I will keep current model settings.",
+            "• Handled the \"Approaching rate limits\"\n  picker; the agent picked \"Keep current model\".",
+            "• Approaching rate limits\n  then picked: 2. keep current model",
+            "  2. Keep current model\n  Approaching rate limits",
+        ] {
+            assert_eq!(
+                blocking_screen(Some("codex"), &codex_pane(above)),
+                None,
+                "{above}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7679,12 +7736,13 @@ profile = "devin"
         // herdr may call it idle, blocked or done; it shows on a fresh agent and mid-run.
         for state in [AgentState::Idle, AgentState::Blocked, AgentState::Done] {
             for worked in [true, false] {
-                let (host, got) = agent_at(
+                let (host, got, calls) = agent_at(
                     "codex",
                     state,
                     worked,
                     SWITCH_PICKER,
                     Utc::now() - chrono::Duration::minutes(1),
+                    &At::default(),
                 )
                 .await;
                 let why = format!("{state:?}, worked {worked}");
@@ -7693,10 +7751,58 @@ profile = "devin"
                 assert_eq!(cause.detail, SWITCH_PICKER_CAUSE, "{why}");
                 // At once, without the stall grace.
                 assert_eq!(handoffs_to_cl(&host), 1, "{why}");
-                // Nothing is typed into the picker: no message to the agent itself.
+                // Nothing is typed into the picker: no message to the agent itself, no key.
                 assert!(!msgs(&host).iter().any(|m| m.to == "agent:h/s/a"), "{why}");
+                assert_eq!(calls, ["agent.read", "agent.read"], "{why}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_codex_at_the_switch_picker_without_a_fallback_tells_its_lead_once() {
+        for worked in [true, false] {
+            let (host, got, calls) = agent_at(
+                "codex",
+                AgentState::Done,
+                worked,
+                SWITCH_PICKER,
+                Utc::now() - chrono::Duration::minutes(1),
+                &At {
+                    no_fallback: true,
+                    ..At::default()
+                },
+            )
+            .await;
+            assert_eq!(got.expect("a stuck record").0.kind, StuckCause::Quota);
+            assert_eq!(handoffs_to_cl(&host), 0);
+            // Two passes, one tell.
+            let t = quota_tells(&host);
+            assert_eq!(t.len(), 1, "worked {worked}: {t:?}");
+            assert_eq!(t[0].to, "agent:h/s/lead");
+            assert!(t[0].text.contains(SWITCH_PICKER_CAUSE), "{}", t[0].text);
+            assert!(!msgs(&host).iter().any(|m| m.to == "agent:h/s/a"));
+            assert_eq!(calls, ["agent.read", "agent.read"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_switch_picker_outranks_a_near_quota_signal() {
+        // A near reset would only be told: the picker does not lift at the reset.
+        let (host, got, _) = agent_at(
+            "codex",
+            AgentState::Idle,
+            true,
+            SWITCH_PICKER,
+            Utc::now() - chrono::Duration::minutes(1),
+            &At {
+                quota_signal: Some("usage limit, resets in 10m"),
+                ..At::default()
+            },
+        )
+        .await;
+        let (cause, _) = got.expect("a stuck record");
+        assert_eq!(cause.detail, SWITCH_PICKER_CAUSE);
+        assert_eq!(handoffs_to_cl(&host), 1);
     }
 
     #[tokio::test]
