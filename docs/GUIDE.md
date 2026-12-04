@@ -391,7 +391,8 @@ up its own schedule. The role and the unread tells belong to the name, so both c
 progress goes to `coordinator-rotate.log` in the config dir. While a rotation runs, the handover
 is `coordinator-handover.md.rotating` and a second rotate is refused; once the swap is done it
 becomes `coordinator-handover.md.used`. When the swap fails (the session never rests or never
-leaves, or the new one does not start after three tries), the handover goes back to
+leaves, or the new one does not start after three tries; a try herdr times out on, or a retry
+that finds the pane busy, counts as started once the pane holds an agent), the handover goes back to
 `coordinator-handover.md`, and a `BLOCKED` tell to `coordinator` says why and how to restart by
 hand, with the tail of the pane's screen when the old session did not leave; a dialog still up then
 gets `esc`, so the pane takes prompts again. That tell waits for the next holder of the role.
