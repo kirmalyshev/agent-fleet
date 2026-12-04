@@ -272,12 +272,48 @@ impl TellsConfig {
     }
 }
 
+/// `[coordinator]` in the machine's fleet.toml: the root coordinator's own upkeep. The trigger
+/// is fleet-wide, not per project, so only the machine's file sets it; everything is off unless set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorConfig {
+    /// Context tokens at which the host tells the coordinator to rotate. Off when absent: the
+    /// coordinator prompt still asks for a rotation at about 150k, but nothing enforces it.
+    #[serde(default)]
+    pub rotate_at_tokens: Option<u64>,
+}
+
+impl CoordinatorConfig {
+    pub fn check(&self) -> Result<()> {
+        if self.rotate_at_tokens == Some(0) {
+            bail!("coordinator.rotate_at_tokens must be positive");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct Machine {
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
     tells: TellsConfig,
+    #[serde(default)]
+    coordinator: CoordinatorConfig,
+}
+
+/// The machine's coordinator rotation threshold in context tokens, when `[coordinator]`
+/// sets one; no fleet.toml or no section is off.
+pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.coordinator.check()?;
+    Ok(m.coordinator.rotate_at_tokens)
 }
 
 /// The machine's coordinator tell digest window, or its default when there is no fleet.toml.
@@ -664,6 +700,34 @@ pub fn skills_report(found: &[(&'static str, PathBuf, &'static str)]) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_coordinator_rotation_threshold_is_off_unless_the_machine_sets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(coordinator_rotate_at_tokens(dir.path()).unwrap(), None);
+        std::fs::write(dir.path().join("fleet.toml"), "").unwrap();
+        assert_eq!(coordinator_rotate_at_tokens(dir.path()).unwrap(), None);
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[coordinator]\nrotate_at_tokens = 150000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            coordinator_rotate_at_tokens(dir.path()).unwrap(),
+            Some(150_000)
+        );
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[coordinator]\nrotate_at_tokens = 0\n",
+        )
+        .unwrap();
+        assert!(
+            coordinator_rotate_at_tokens(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("coordinator.rotate_at_tokens")
+        );
+    }
 
     #[test]
     fn the_machine_tell_digest_window_defaults_parses_and_must_be_positive() {

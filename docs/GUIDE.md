@@ -375,7 +375,11 @@ links to `agents/coordinator.md`.
 processes.
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
-role to a fresh session in the same herdr pane under the same name. The coordinator first writes
+role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
+sets `[coordinator] rotate_at_tokens` (off unless set), the host watches the context size the
+claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold —
+once per claude session, so a coordinator that stays put is not nagged again, and the fresh session
+the rotation starts may trigger anew when its own turn comes. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to
 `coordinator-handover.md` in the config dir; rotate refuses one that is missing, empty or over 30
 minutes old, any caller that does not hold the role, and a coordinator with no herdr name

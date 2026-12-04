@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use serde_json::json;
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
 
-use crate::event::Level;
+use crate::event::{Level, MsgSent};
 use crate::host::{herdr_call, running_agent};
 use crate::state::State;
 use crate::stuck::read_visible;
@@ -358,6 +359,128 @@ async fn keys(sock: &Path, pane: &str, ks: &[&str]) -> Result<serde_json::Value>
         json!({ "target": pane, "keys": ks }),
     )
     .await
+}
+
+// ---------- the context-driven rotation trigger ----------
+
+/// One claude session's context size, dropped by `hook statusline` for the host to read.
+/// Keyed by agent id: a rotation keeps the name, so the fresh session's smaller snapshot
+/// replaces the old one in place.
+pub struct ContextSnapshot {
+    pub session: String,
+    pub tokens: u64,
+    pub read_at: DateTime<Utc>,
+}
+
+/// A snapshot older than this is a dead hook's or a closed pane's, not a context size.
+const SNAPSHOT_FRESH: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Agent ids hold `:` and `/`; the snapshot file name may not.
+fn safe_name(agent: &str) -> String {
+    agent
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn context_file(data_dir: &Path, agent: &str) -> PathBuf {
+    data_dir
+        .join("claude-context")
+        .join(format!("{}.json", safe_name(agent)))
+}
+
+/// The context window's live input size in a statusline input: fresh input, cache writes and
+/// cache reads of the last API response. `0` before the first response means "no data".
+pub fn context_tokens(input: &Value) -> Option<u64> {
+    input["context_window"]["total_input_tokens"]
+        .as_u64()
+        .filter(|t| *t > 0)
+}
+
+/// Drop the hooked session's context snapshot for the host, whole or not at all. Best effort:
+/// a statusline never fails over the fleet.
+pub fn store_context(data_dir: &Path, agent: &str, input: &Value) {
+    let (Some(session), Some(tokens)) = (input["session_id"].as_str(), context_tokens(input))
+    else {
+        return;
+    };
+    let file = context_file(data_dir, agent);
+    let Some(dir) = file.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let body =
+        json!({ "read_at": Utc::now(), "session": session, "context_tokens": tokens }).to_string();
+    let tmp = file.with_extension("tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, file);
+    }
+}
+
+/// The session's latest snapshot, if the hook ever wrote one.
+pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
+    let text = std::fs::read_to_string(context_file(data_dir, agent)).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some(ContextSnapshot {
+        session: v["session"].as_str()?.to_string(),
+        tokens: v["context_tokens"].as_u64()?,
+        read_at: serde_json::from_value(v["read_at"].clone()).ok()?,
+    })
+}
+
+/// A rotation the host should nudge: which coordinator, in which claude session, at how many
+/// context tokens.
+pub struct Due {
+    pub agent: String,
+    pub session: String,
+    pub tokens: u64,
+}
+
+/// The root coordinator on `host` whose context snapshot reached `threshold`, if any. Only a
+/// claude coordinator rotates; the role holder on another host is that host's business.
+pub fn due(
+    state: &State,
+    host: &str,
+    data_dir: &Path,
+    threshold: u64,
+    now: DateTime<Utc>,
+) -> Option<Due> {
+    let coord = state.coordinator()?;
+    let a = state.agents.get(coord)?;
+    if a.host != host || a.kind.as_deref() != Some("claude") {
+        return None;
+    }
+    let snap = read_context(data_dir, coord)?;
+    if now - snap.read_at > SNAPSHOT_FRESH {
+        return None;
+    }
+    (snap.tokens >= threshold).then(|| Due {
+        agent: coord.to_string(),
+        session: snap.session,
+        tokens: snap.tokens,
+    })
+}
+
+/// The one tell the host sends the coordinator at the threshold: write the handover, rotate,
+/// end the turn. The kind is not a calm one, so a busy coordinator is rung now rather than
+/// after the digest window.
+pub fn nudge_tell(due: &Due, threshold: u64) -> MsgSent {
+    MsgSent {
+        to: due.agent.clone(),
+        kind: "ROTATE".into(),
+        reference: "coordinator-rotate".into(),
+        text: format!(
+            "Your context is at {} tokens, past the fleet.toml threshold of {threshold}.              Write the handover (open asks, in-flight work, decisions pending, standing leads),              run `agent-fleet coordinator rotate`, and end the turn.",
+            due.tokens
+        ),
+        closes: vec![],
+    }
 }
 
 #[cfg(test)]
@@ -915,5 +1038,143 @@ mod tests {
             handover_path(d.path()).exists(),
             "the refused one is left alone"
         );
+    }
+    fn coordinator_state(host: &str, kind: Option<&str>) -> State {
+        let ev = |body| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/coordinator".into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&ev(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/coordinator".into(),
+            host: host.into(),
+            kind: kind.map(str::to_string),
+            state: AgentState::Working,
+            pane: Some("w:1".into()),
+        })));
+        s.apply(&ev(Known::AgentRole(AgentRole {
+            agent: "agent:h/s/coordinator".into(),
+            level: Some(Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        })));
+        s
+    }
+
+    fn snapshot(dir: &Path, agent: &str, session: &str, tokens: u64) {
+        store_context(
+            dir,
+            agent,
+            &json!({
+                "session_id": session,
+                "context_window": { "total_input_tokens": tokens }
+            }),
+        );
+    }
+
+    #[test]
+    fn a_statusline_snapshot_is_stored_keyed_by_agent_and_read_back() {
+        let d = tempfile::tempdir().unwrap();
+        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 151_000);
+        let snap = read_context(d.path(), "agent:h/s/coordinator").unwrap();
+        assert_eq!(snap.tokens, 151_000);
+        assert_eq!(snap.session, "sess-1");
+        // No first response yet (a zero count) stores nothing.
+        snapshot(d.path(), "agent:h/s/lead", "sess-2", 0);
+        assert!(read_context(d.path(), "agent:h/s/lead").is_none());
+        // A newer write replaces the older one, so a rotated session reads low again.
+        snapshot(d.path(), "agent:h/s/coordinator", "sess-2", 4_000);
+        let snap = read_context(d.path(), "agent:h/s/coordinator").unwrap();
+        assert_eq!(snap.tokens, 4_000);
+        assert_eq!(snap.session, "sess-2");
+    }
+
+    #[test]
+    fn the_rotation_is_due_only_for_this_hosts_claude_coordinator_over_the_threshold() {
+        let d = tempfile::tempdir().unwrap();
+        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 151_000);
+        let s = coordinator_state("h", Some("claude"));
+        let found =
+            due(&s, "h", d.path(), 150_000, Utc::now()).expect("over the threshold on this host");
+        assert_eq!(found.agent, "agent:h/s/coordinator");
+        assert_eq!(found.session, "sess-1");
+        assert_eq!(found.tokens, 151_000);
+        assert!(
+            due(&s, "h", d.path(), 151_001, Utc::now()).is_none(),
+            "under the threshold"
+        );
+        assert!(
+            due(&s, "other", d.path(), 150_000, Utc::now()).is_none(),
+            "another host's coordinator"
+        );
+        let not_claude = coordinator_state("h", Some("codex"));
+        assert!(due(&not_claude, "h", d.path(), 150_000, Utc::now()).is_none());
+        let mut no_role = coordinator_state("h", Some("claude"));
+        no_role.roles.clear();
+        assert!(due(&no_role, "h", d.path(), 150_000, Utc::now()).is_none());
+        let empty = tempfile::tempdir().unwrap();
+        assert!(
+            due(&s, "h", empty.path(), 150_000, Utc::now()).is_none(),
+            "no snapshot, nothing due"
+        );
+        // A snapshot the hook stopped refreshing is a dead pane's, not a context size.
+        let stale = Utc::now() + chrono::Duration::minutes(11);
+        assert!(due(&s, "h", d.path(), 150_000, stale).is_none(), "stale");
+    }
+
+    #[test]
+    fn the_nudge_tell_goes_to_the_coordinator_with_the_rotation_steps() {
+        let nudge = nudge_tell(
+            &Due {
+                agent: "agent:h/s/coordinator".into(),
+                session: "sess-1".into(),
+                tokens: 151_234,
+            },
+            150_000,
+        );
+        assert_eq!(nudge.to, "agent:h/s/coordinator");
+        assert!(
+            ![
+                "ACK",
+                "INFO",
+                "FYI",
+                "REPORT",
+                "OPEN",
+                "DONE",
+                "IDLE",
+                "HELD",
+                "UNMANAGED",
+                "MERGED",
+                "RETIRE",
+                "FIX",
+                "DIGEST",
+                "orphan-pr"
+            ]
+            .contains(&nudge.kind.as_str()),
+            "an urgent kind rings a busy coordinator now, not after the digest window"
+        );
+        assert!(
+            nudge.text.contains("agent-fleet coordinator rotate"),
+            "{nudge:?}"
+        );
+        assert!(nudge.text.contains("handover"), "{nudge:?}");
+        assert!(nudge.text.contains("151234"), "the token count: {nudge:?}");
+    }
+
+    #[test]
+    fn a_nudged_session_is_not_nudged_again() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("nudged.json");
+        assert!(!crate::signal::reported(&file, "sess-1"));
+        crate::signal::remember(&file, "sess-1");
+        assert!(crate::signal::reported(&file, "sess-1"));
+        assert!(!crate::signal::reported(&file, "sess-2"));
     }
 }

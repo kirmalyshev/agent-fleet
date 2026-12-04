@@ -29,6 +29,10 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # [tells]                        # host-wide doorbell delivery; only this machine file sets it
 # digest_sec = 120               # seconds a calm relayed tell to the coordinator may batch
 
+# [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
+# rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
+#                                # (once per claude session); off when absent
+
 # [slow]                         # ring SLOW when an open task outlives its expected duration
 # k = [1, 1.5, 2]                # owner, owner's lead, root thresholds as multiples of expect
 # default_expect = 60            # minutes when neither --expect nor the profile's 14d p90 says
