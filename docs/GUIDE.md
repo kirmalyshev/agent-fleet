@@ -374,6 +374,16 @@ links to `agents/coordinator.md`.
 `agent-fleet tell coordinator …` then reaches it, and the host tells it about hung and orphaned
 processes.
 
+The idle check belongs outside the model. Schedule `agent-fleet coordinator tick` with cron,
+systemd or another machine scheduler: it snapshots the fleet state the coordinator would poll,
+the open PRs of every connected repository, and the shell probes configured in
+`[coordinator_tick.probes]` in the machine's `fleet.toml`. Only a diff sends the coordinator a
+`TICK` tell; an unchanged snapshot ends in one line and no model turn. `--baseline` stores the
+first snapshot without waking it, and `--dry-run` prints what would change. A probe command's
+trimmed output is the state being watched, so make it deterministic and exclude timings or other
+noise. Its output is stored in the machine config dir and, when it changes, quoted to the
+coordinator. A typical cron line is `*/5 * * * * agent-fleet coordinator tick`.
+
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
 sets `[coordinator] rotate_at_tokens` (off unless set), the host watches the context size the
@@ -386,8 +396,9 @@ minutes old, any caller that does not hold the role, and a coordinator with no h
 (`agent-fleet adopt <pane> coordinator` names it). Then the coordinator ends its turn. Once
 it is idle it gets `/exit`, and a new session starts in the pane with the coordinator prompt plus
 the handover. If claude answers `/exit` with its "Background work is running" dialog (a scheduled
-task or a background job is alive), rotate picks option 1, exit and stop tasks: the new session sets
-up its own schedule. The role and the unread tells belong to the name, so both carry over; the swap's
+task or a background job is alive), rotate picks option 1, exit and stop tasks: the tick probe runs
+outside the session, so there is no in-session schedule to rebuild. The role and the unread
+tells belong to the name, so both carry over; the swap's
 progress goes to `coordinator-rotate.log` in the config dir. While a rotation runs, the handover
 is `coordinator-handover.md.rotating` and a second rotate is refused; once the swap is done it
 becomes `coordinator-handover.md.used`. When the swap fails (the session never rests or never
@@ -649,7 +660,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `self-update` | Every host that is up pulls `main` in the clone its binary was built from, rebuilds and restarts when the pulled commits change the binary, and prints the commit each one then runs. A dirty clone or one not on `main` refuses |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
-| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. Start the one coordinator with it, e.g. `claude --append-system-prompt "$(agent-fleet coordinator)"`, then `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first message has it take the root-coordinator role. `rotate` hands the role to a fresh session |
+| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. Start the one coordinator with it, e.g. `claude --append-system-prompt "$(agent-fleet coordinator)"`, then `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first message has it take the root-coordinator role. `tick` snapshots state and wakes it only on change; `rotate` hands the role to a fresh session |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
 | `tui` | The fleet on one screen, live: agents, hosts, worktrees, tasks, findings, resources, asks; `:` runs any command from it. `--all`: every instance on this machine |

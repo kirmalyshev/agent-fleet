@@ -292,6 +292,48 @@ impl CoordinatorConfig {
     }
 }
 
+/// `[coordinator_tick]` in the machine's fleet.toml: the cheap scheduled probe. `prs` asks
+/// GitHub about open PRs in every connected repository; each probe is a shell command whose
+/// output is part of the state diff. Project-specific checks belong here, never in the binary.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TickConfig {
+    #[serde(default = "default_tick_prs")]
+    pub prs: bool,
+    #[serde(default)]
+    pub probes: BTreeMap<String, String>,
+}
+
+fn default_tick_prs() -> bool {
+    true
+}
+
+impl Default for TickConfig {
+    fn default() -> Self {
+        Self {
+            prs: default_tick_prs(),
+            probes: BTreeMap::new(),
+        }
+    }
+}
+
+impl TickConfig {
+    pub fn check(&self) -> Result<()> {
+        for (name, command) in &self.probes {
+            if name.trim().is_empty() {
+                bail!("coordinator_tick probes need non-empty names");
+            }
+            if name.chars().any(|c| c.is_whitespace() || c == '.') {
+                bail!("coordinator_tick probe name {name:?}: no whitespace or dots");
+            }
+            if command.trim().is_empty() {
+                bail!("coordinator_tick probe {name}: empty command");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct Machine {
     #[serde(default)]
@@ -300,6 +342,8 @@ struct Machine {
     tells: TellsConfig,
     #[serde(default)]
     coordinator: CoordinatorConfig,
+    #[serde(default)]
+    coordinator_tick: TickConfig,
 }
 
 /// The machine's coordinator rotation threshold in context tokens, when `[coordinator]`
@@ -314,6 +358,19 @@ pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
     let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
     m.coordinator.check()?;
     Ok(m.coordinator.rotate_at_tokens)
+}
+
+/// The machine's coordinator tick configuration, or its default when there is no fleet.toml.
+pub fn tick_config(dir: &Path) -> Result<TickConfig> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TickConfig::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.coordinator_tick.check()?;
+    Ok(m.coordinator_tick)
 }
 
 /// The machine's coordinator tell digest window, or its default when there is no fleet.toml.
@@ -1469,5 +1526,51 @@ digest_sec = 0
             project_skill_dirs(Path::new("/co"))[0].1,
             Path::new("/co/.claude/skills")
         );
+    }
+
+    #[test]
+    fn coordinator_tick_config_defaults_to_prs_without_probes() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(tick_config(d.path()).unwrap(), TickConfig::default());
+        std::fs::write(
+            d.path().join("fleet.toml"),
+            "[coordinator_tick]\nprs = false\n[coordinator_tick.probes]\ndecisions = \"bin/watermark\"\n",
+        )
+        .unwrap();
+        let c = tick_config(d.path()).unwrap();
+        assert!(!c.prs);
+        assert_eq!(c.probes["decisions"], "bin/watermark");
+    }
+
+    #[test]
+    fn the_tick_table_keeps_the_machine_fleet_config_spawnable() {
+        let d = tempfile::tempdir().unwrap();
+        init(d.path(), &["claude"]).unwrap();
+        let p = d.path().join("fleet.toml");
+        let src = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(
+            &p,
+            format!("{src}\n[coordinator_tick]\nprs = false\n[coordinator_tick.probes]\ndecisions = \"true\"\n"),
+        )
+        .unwrap();
+        crate::spawn::FleetConfig::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn coordinator_tick_probe_names_and_commands_must_be_usable() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, command, error) in [
+            ("bad name", "true", "no whitespace"),
+            ("bad.name", "true", "no whitespace"),
+            ("ok", "", "empty command"),
+        ] {
+            std::fs::write(
+                d.path().join("fleet.toml"),
+                format!("[coordinator_tick.probes]\n{name:?} = {command:?}\n"),
+            )
+            .unwrap();
+            let e = tick_config(d.path()).unwrap_err().to_string();
+            assert!(e.contains(error), "{e}");
+        }
     }
 }

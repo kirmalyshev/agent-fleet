@@ -33,6 +33,11 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
 #                                # (once per claude session); off when absent
 
+# [coordinator_tick]             # the scheduler-run probe that wakes the coordinator only on change
+# prs = true                     # include open PR state for every connected repository
+# [coordinator_tick.probes]      # project-specific checks: name = shell command, output diffed verbatim
+# decisions = "~/bin/decisions-watermark"   # keep project logic here, never in agent-fleet itself
+
 # [slow]                         # ring SLOW when an open task outlives its expected duration
 # k = [1, 1.5, 2]                # owner, owner's lead, root thresholds as multiples of expect
 # default_expect = 60            # minutes when neither --expect nor the profile's 14d p90 says

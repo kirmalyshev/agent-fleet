@@ -94,6 +94,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub coordinator: crate::setup::CoordinatorConfig,
+    /// `[coordinator_tick]`: the machine's scheduler-run coordinator probe. Ignored in a
+    /// checkout's own fleet.toml, but accepted so the machine file remains a valid fleet config.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub coordinator_tick: crate::setup::TickConfig,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
     /// `setup::registered`, which needs no valid rules.

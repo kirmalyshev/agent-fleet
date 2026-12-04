@@ -398,6 +398,12 @@ represents; the fold moves those tells to `digested`, only the digest is rung, a
 coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
 set like a hand-over's, so a retry or second writer is the same event.
 
+A scheduler-run `agent-fleet coordinator tick` wakes the coordinator through an ordinary tell:
+the host actor writes `msg.sent` to `coordinator` with kind `TICK` and ref `coordinator.tick` when
+its machine-local snapshot differs from the previous run. The snapshot file is an execution detail,
+not protocol state; the tell is the whole wake. Because a pending `TICK` already makes the
+coordinator read live state, a later tick records the new snapshot without duplicating that tell.
+
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, or `read`; the board lists unread ones the same way. Read tells stay in the state for
 24 h after the read.
