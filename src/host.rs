@@ -3715,9 +3715,12 @@ mod tests {
                                 .unwrap()
                                 .push(req["params"]["target"].as_str().unwrap().into());
                             let text = fake.screen.lock().unwrap().clone();
-                            wr.write_all(reply(json!({ "text": text })).as_bytes())
-                                .await
-                                .unwrap();
+                            wr.write_all(
+                                reply(json!({ "type": "pane_read", "read": { "text": text } }))
+                                    .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
                         }
                         "agent.prompt" => {
                             let text: String = req["params"]["text"].as_str().unwrap().into();

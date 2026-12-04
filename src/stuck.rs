@@ -939,7 +939,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             }
             let text = if picker {
                 format!(
-                    "{}: {} (no on_quota fallback)",
+                    "{}: {}, out of quota until {until} (no on_quota fallback)",
                     crate::host::short(id),
                     cause.detail
                 )
@@ -1025,7 +1025,7 @@ pub(crate) async fn screen(host: &Host, id: &str) -> Option<String> {
 }
 
 /// As `screen`, for a herdr target: a pane id names one agent, a short name may be missing or
-/// shared.
+/// shared. herdr answers `{type, read: {text, …}}`, as `pane.read` does (#393).
 pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
     herdr_call(
         &host.cfg.herdr_socket,
@@ -1033,7 +1033,7 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
         json!({ "target": target, "source": "visible", "strip_ansi": true }),
     )
     .await
-    .ok()?["text"]
+    .ok()?["read"]["text"]
         .as_str()
         .map(str::to_string)
 }
@@ -1410,7 +1410,17 @@ pub async fn check(
             StuckCause::Waiting | StuckCause::Unknown | StuckCause::Permission | StuckCause::Quota
         )
     {
-        cause = Cause::simple(StuckCause::Quota, crate::spawn::SWITCH_PICKER_CAUSE);
+        // codex shows the picker below its usage-limit notice too (#393): its reset rides along.
+        let until = screen.rfind('■').and_then(|i| {
+            let notice = screen[i..].split("\n\n").next().unwrap_or_default();
+            let notice = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+            try_again_at(&notice, a.since, *chrono::Local::now().offset())
+        });
+        cause = Cause {
+            kind: StuckCause::Quota,
+            detail: crate::spawn::SWITCH_PICKER_CAUSE.into(),
+            until: until.filter(|u| now < *u),
+        };
     }
     if let Some((_, d)) = &deaf
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
