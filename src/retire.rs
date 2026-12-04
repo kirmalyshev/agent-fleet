@@ -556,22 +556,15 @@ pub fn none_merged(_: &str) -> bool {
     false
 }
 
-/// The agent's own extra linked worktrees of `checkout`'s repository, beside the tree its spawn
-/// made (`own`): each linked worktree whose directory name `cache::tree_claims` for the agent's
-/// name (`<name>-check`, `<cache>/<name>-gates`, `<repo>-check-<name>`), that no spawn records as
-/// an agent's tree and no other up agent's name claims too. Nothing while a respawn under the id
-/// is in flight.
-// ponytail: the connected checkout's worktrees only; a second clone of the repo is not looked at.
-pub fn extras(s: &crate::state::State, checkout: &Path, own: &str, agent: &str) -> Vec<PathBuf> {
-    let Some(name) = crate::cache::name_of(agent) else {
-        return Vec::new();
-    };
-    if crate::cache::respawning(s, agent) {
+/// The agent's own extra linked worktrees, beside the tree its spawn made (`own`): each linked
+/// worktree of any of `clones` (every clone of the repository the host knows, `clones`) whose
+/// directory name `cache::tree_owner` gives to `agent` (`<name>-check`, `<cache>/<name>-gates`,
+/// `<repo>-check-<name>`, `/tmp/<compact name>-check-<sha>`), that no spawn records as an agent's
+/// tree. Nothing while a respawn under the id is in flight.
+pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &str) -> Vec<PathBuf> {
+    if crate::cache::name_of(agent).is_none() || crate::cache::respawning(s, agent) {
         return Vec::new();
     }
-    let Some(list) = git(checkout, &["worktree", "list", "--porcelain"]) else {
-        return Vec::new();
-    };
     let own = crate::scan::real(own);
     let recorded: std::collections::HashSet<String> = s
         .spawns
@@ -579,38 +572,113 @@ pub fn extras(s: &crate::state::State, checkout: &Path, own: &str, agent: &str) 
         .filter_map(|sp| sp.result.as_ref()?.worktree.as_deref())
         .map(crate::scan::real)
         .collect();
-    // Every other agent the log knows on any host, up or down, spawned or in flight: a tree
-    // one of their names claims too is nobody's to take (`dv-1` vs `dv-1-shots`).
-    let others: Vec<&str> = s
-        .spawns
-        .values()
-        .map(|sp| sp.request.agent.as_str())
-        .chain(s.spawned.iter().map(String::as_str))
-        .chain(s.agents.keys().map(String::as_str))
-        .filter(|id| *id != agent)
-        .filter_map(crate::cache::name_of)
+    let mains: Vec<String> = clones
+        .iter()
+        .map(|c| crate::scan::real(&c.to_string_lossy()))
         .collect();
-    let main = crate::scan::real(&checkout.to_string_lossy());
-    crate::scan::parse_worktrees(&list)
-        .into_iter()
-        .map(|(p, _, _)| p)
-        .filter(|p| {
-            let r = crate::scan::real(p);
-            r != own && r != main && !recorded.contains(&r)
-        })
-        // The marker a spawn left names the agent the tree was made for.
-        .filter(|p| crate::scan::marked_agent(p).is_none_or(|m| m == agent))
-        .filter(|p| {
-            Path::new(p)
+    let mut out: Vec<PathBuf> = Vec::new();
+    for c in clones {
+        let Some(list) = git(c, &["worktree", "list", "--porcelain"]) else {
+            continue;
+        };
+        for (p, _, _) in crate::scan::parse_worktrees(&list) {
+            let r = crate::scan::real(&p);
+            if r == own || mains.contains(&r) || recorded.contains(&r) {
+                continue;
+            }
+            // The marker a spawn left names the agent the tree was made for.
+            if crate::scan::marked_agent(&p).is_some_and(|m| m != agent) {
+                continue;
+            }
+            let mine = Path::new(&p)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|d| {
-                    crate::cache::tree_claims(d, name)
-                        && !others.iter().any(|o| crate::cache::tree_claims(d, o))
-                })
-        })
-        .map(PathBuf::from)
-        .collect()
+                .is_some_and(|d| crate::cache::tree_owner(s, d).as_deref() == Some(agent));
+            if mine
+                && !out
+                    .iter()
+                    .any(|o| crate::scan::real(&o.to_string_lossy()) == r)
+            {
+                out.push(PathBuf::from(p));
+            }
+        }
+    }
+    out
+}
+
+/// Every clone of `checkout`'s repository this host knows: the checkout itself, then each main
+/// checkout the host's worktree reports name on `host` (a second clone a gate ran in) whose
+/// `origin` is the same repository.
+pub fn clones(s: &crate::state::State, host: &str, checkout: &Path) -> Vec<PathBuf> {
+    let slug = crate::spawn::slug_of(checkout);
+    let mut out = vec![checkout.to_path_buf()];
+    let known: std::collections::BTreeSet<&str> = s
+        .worktrees
+        .values()
+        .filter(|w| w.state.host == host)
+        .map(|w| w.state.repo.as_str())
+        .collect();
+    for repo in known {
+        let p = PathBuf::from(repo);
+        if crate::scan::real(repo) != crate::scan::real(&checkout.to_string_lossy())
+            && p.exists()
+            && slug.is_some()
+            && crate::spawn::slug_of(&p) == slug
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A `trees.requested` on this host: take `agent`'s trees in `clones` (`extras`) with
+/// `take_extra`'s guards, deciding no dirt, and say what went and what stayed (a tree in use
+/// names its pids; nothing is killed).
+pub async fn sweep(
+    s: &crate::state::State,
+    clones: &[PathBuf],
+    agent: &str,
+    merged: &(dyn Fn(&str) -> bool + Sync),
+) -> String {
+    let Some(first) = clones.first() else {
+        return "no clone of the repository here".into();
+    };
+    let found = extras(s, clones, "", agent);
+    if found.is_empty() {
+        return "none of its trees here".into();
+    }
+    let patches = PathBuf::new(); // unused: no decision is made here
+    let plan = Plan {
+        checkout: first,
+        base: "origin/main",
+        script: None,
+        patches: &patches,
+        decide_cmd: "",
+        cache: &[],
+        extra: &found,
+        merged,
+    };
+    let mut clean = Clean::default();
+    for x in &found {
+        match take_extra(&plan, x, None).await {
+            Ok((bytes, _)) => {
+                clean.extra_freed += bytes;
+                clean.extra_taken.push(x.display().to_string());
+            }
+            Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
+        }
+    }
+    clean.text()
+}
+
+/// The main checkout of the repository a linked worktree belongs to.
+fn main_of(tree: &Path) -> Option<PathBuf> {
+    let common = git(
+        tree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = PathBuf::from(common.trim());
+    (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
 }
 
 /// Take one extra tree: Ok(bytes freed, the patch a stash wrote), Err(why it stays). A process inside, commits on no
@@ -655,9 +723,11 @@ async fn take_extra(
     }
     let bytes = crate::tmpdir::size(x);
     let p = x.to_string_lossy();
-    git(plan.checkout, &["worktree", "remove", "--force", &p])
+    // Its own repository's: the tree may be a second clone's.
+    let main = main_of(x).unwrap_or_else(|| plan.checkout.to_path_buf());
+    git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
-    let _ = git(plan.checkout, &["worktree", "prune"]);
+    let _ = git(&main, &["worktree", "prune"]);
     Ok((bytes, stashed))
 }
 
@@ -1085,7 +1155,12 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     let cache = crate::cache::root()
         .map(|root| crate::cache::owned_by(h.state, h.host, &root, &sp.request.agent, true))
         .unwrap_or_default();
-    let extra = extras(h.state, &checkout, &wt, &sp.request.agent);
+    let extra = extras(
+        h.state,
+        &clones(h.state, h.host, &checkout),
+        &wt,
+        &sp.request.agent,
+    );
     let merged = |sha: &str| merged_head(&repo, sha);
     let cmd = format!("agent-fleet retire {agent}");
     let plan = Plan {
@@ -1303,7 +1378,7 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
     };
     let extra = marked
         .as_deref()
-        .map(|agent| extras(h.state, &repo, &wt, agent))
+        .map(|agent| extras(h.state, &clones(h.state, h.host, &repo), &wt, agent))
         .unwrap_or_default();
     let slug = crate::spawn::slug_of(&repo);
     let merged = |sha: &str| slug.as_deref().is_some_and(|r| merged_head(r, sha));
@@ -1336,6 +1411,110 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         Outcome::Gone => done(true, format!("{wt} was already retired")),
         Outcome::Refused(why) => done(false, why),
     })
+}
+
+/// After `agent` retired on `here`: one `trees.requested` for each other host up (a
+/// `host.health` in the last 3 minutes), to take the trees the agent left there.
+pub fn sweep_requests(
+    s: &crate::state::State,
+    agent: &str,
+    repo: &str,
+    here: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<crate::event::TreesRequested> {
+    s.hosts
+        .iter()
+        .filter(|(h, x)| h.as_str() != here && now - x.ts <= chrono::Duration::minutes(3))
+        .map(|(h, _)| crate::event::TreesRequested {
+            agent: agent.to_string(),
+            host: h.clone(),
+            repo: repo.to_string(),
+        })
+        .collect()
+}
+
+/// Each asked host's answer to its `trees.requested` (`asked`: host, request id), as
+/// `on <host>: <text>`, waiting up to 30 s; a host that has not answered by then is named so.
+pub async fn wait_sweeps(
+    client: &crate::client::Client,
+    asked: &[(String, String)],
+) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let s = client.state().await.ok();
+        let answer = |id: &str| s.as_ref()?.sweeps.get(id)?.result.clone();
+        if asked.iter().all(|(_, id)| answer(id).is_some())
+            || tokio::time::Instant::now() >= deadline
+        {
+            return asked
+                .iter()
+                .map(|(h, id)| match answer(id) {
+                    Some(r) => format!("on {h}: {}", r.text),
+                    None => format!("on {h}: no answer within 30 s (trees.requested {id})"),
+                })
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The host's side of `trees.requested`: each asked of this host, unanswered and young, once.
+/// Its clones of the repository are its connected checkout and every main checkout its worktree
+/// reports name (`clones`); an answer says what went and what stayed.
+pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections::HashSet<String>) {
+    let Ok(view) = host.view() else { return };
+    let state = &view.state;
+    let now = chrono::Utc::now();
+    seen.retain(|id| state.sweeps.get(id).is_some_and(|w| w.result.is_none()));
+    let due: Vec<(String, crate::event::TreesRequested)> = state
+        .sweeps
+        .iter()
+        .filter(|(id, w)| {
+            w.request.host == host.cfg.host
+                && w.result.is_none()
+                && now - w.since <= crate::spawn::REQUEST_MAX_AGE
+                && seen.insert((*id).clone())
+        })
+        .map(|(id, w)| (id.clone(), w.request.clone()))
+        .collect();
+    for (id, req) in due {
+        let Some(_busy) = host.busy_guard(format!("tree sweep of {}", req.agent)) else {
+            continue;
+        };
+        let connected = host
+            .cfg
+            .checkouts_now()
+            .ok()
+            .and_then(|mut c| c.remove(&req.repo));
+        // No connected checkout: a clone the host's worktree reports name for the repository.
+        let start = connected.or_else(|| {
+            state
+                .worktrees
+                .values()
+                .filter(|w| w.state.host == host.cfg.host)
+                .map(|w| PathBuf::from(&w.state.repo))
+                .find(|p| crate::spawn::slug_of(p).as_deref() == Some(req.repo.as_str()))
+        });
+        let (ok, text) = match start {
+            None => (false, format!("no clone of {} on this host", req.repo)),
+            Some(c) => {
+                let clones = clones(state, &host.cfg.host, &c);
+                let merged = |sha: &str| merged_head(&req.repo, sha);
+                (true, sweep(state, &clones, &req.agent, &merged).await)
+            }
+        };
+        host.publish(
+            host.presence(crate::event::Known::TreesResult(
+                crate::event::TreesResult {
+                    agent: req.agent.clone(),
+                    ok,
+                    text,
+                },
+            ))
+            .re(&id),
+        )
+        .await;
+    }
 }
 
 /// Follows the hub until the request's `retire.result` arrives. A retire waits on locks (90 s)
@@ -1452,6 +1631,20 @@ pub async fn serve(host: &crate::host::Host, seen: &mut std::collections::HashSe
                 crate::event::Known::MsgSent(body),
             ))
             .await;
+        }
+        if done.ok {
+            for r in sweep_requests(
+                state,
+                &req.request.agent,
+                &crate::spawn::find_spawn(state, &req.request.agent)
+                    .map(|sp| sp.request.repo.clone())
+                    .unwrap_or_default(),
+                &host.cfg.host,
+                chrono::Utc::now(),
+            ) {
+                host.publish(host.presence(crate::event::Known::TreesRequested(r)))
+                    .await;
+            }
         }
         host.publish(
             host.presence(crate::event::Known::RetireResult(
@@ -1919,6 +2112,7 @@ mod tests {
             extra_tree(&f, r);
         }
         let mut s = crate::state::State::default();
+        s.spawned.insert("agent:h/s/dv-1".into());
         // An up agent whose name also claims `dv-1-x-check`, and whose own tree is `dv-1-x`.
         s.agents.insert(
             "agent:h/s/dv-1-x".into(),
@@ -1933,7 +2127,7 @@ mod tests {
                 usage: None,
             },
         );
-        let mut got = extras(&s, &f.co, f.wt(), "agent:h/s/dv-1");
+        let mut got = extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1");
         got.sort();
         let mut want = mine.to_vec();
         want.sort();
@@ -2027,6 +2221,7 @@ mod tests {
         let check = extra_tree(&f, "dv-1-check");
         let other = extra_tree(&f, "x-dv-1");
         let mut s = crate::state::State::default();
+        s.spawned.insert("agent:h/s/dv-1".into());
         let mut sp: crate::state::Spawn = serde_json::from_value(serde_json::json!({
             "request": {"name": "x-dv-1", "agent": "agent:h/s/x-dv-1", "host": "h",
                 "session": "s", "repo": "o/r", "branch": "b", "profile": "p", "brief": "x",
@@ -2038,12 +2233,18 @@ mod tests {
         .unwrap();
         s.spawns.insert("a".into(), sp.clone());
         assert_eq!(
-            extras(&s, &f.co, f.wt(), "agent:h/s/dv-1"),
+            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1"),
             std::slice::from_ref(&check),
             "another agent's recorded tree is never an extra"
         );
         assert!(
-            extras(&s, &f.co, check.to_str().unwrap(), "agent:h/s/dv-1").is_empty(),
+            extras(
+                &s,
+                std::slice::from_ref(&f.co),
+                check.to_str().unwrap(),
+                "agent:h/s/dv-1"
+            )
+            .is_empty(),
             "the agent's own tree is not an extra of itself"
         );
         // A tree a spawn marker gives to another agent, and one a down agent's longer name
@@ -2054,7 +2255,7 @@ mod tests {
         extra_tree(&f, "dv-1-shots-check");
         s.spawned.insert("agent:h/s/dv-1-shots".into());
         assert_eq!(
-            extras(&s, &f.co, f.wt(), "agent:h/s/dv-1"),
+            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1"),
             std::slice::from_ref(&check),
             "another agent's marked tree, or one a down agent's name claims too"
         );
@@ -2062,7 +2263,7 @@ mod tests {
         sp.result = None;
         s.spawns.insert("b".into(), sp);
         assert!(
-            extras(&s, &f.co, f.wt(), "agent:h/s/dv-1").is_empty(),
+            extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1").is_empty(),
             "a respawn in flight reuses them"
         );
     }
@@ -2425,6 +2626,150 @@ mod tests {
         );
         sh(&f.wt, &["commit", "-qm", "sub"]);
     }
+    /// A second clone of `f.co` (its `origin`) beside it, as a gate host's own clone is.
+    fn second_clone(f: &Fx) -> PathBuf {
+        let root = f.co.parent().unwrap();
+        sh(root, &["clone", "-q", f.co.to_str().unwrap(), "co2"]);
+        root.join("co2")
+    }
+    /// A linked worktree of `clone` at `rel` under the temp root, detached at its HEAD.
+    fn tree_of(clone: &Path, rel: &str) -> PathBuf {
+        let p = clone.parent().unwrap().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        sh(
+            clone,
+            &["worktree", "add", "-q", "--detach", p.to_str().unwrap()],
+        );
+        p
+    }
+    fn knows(agent: &str) -> crate::state::State {
+        let mut s = crate::state::State::default();
+        s.spawned.insert(agent.into());
+        s
+    }
+
+    #[test]
+    fn a_retire_asks_every_other_up_host_to_sweep() {
+        let now = chrono::Utc::now();
+        let mut s = crate::state::State::default();
+        for (h, ago) in [("a", 0), ("b", 1), ("c", 10)] {
+            s.hosts.insert(
+                h.into(),
+                crate::state::Host {
+                    disk_free: 0,
+                    disk_total: 0,
+                    agents: 0,
+                    machine: None,
+                    disk: None,
+                    repos: Vec::new(),
+                    commit: None,
+                    behind_since: None,
+                    ts: now - chrono::Duration::minutes(ago),
+                    started: None,
+                },
+            );
+        }
+        let got = sweep_requests(&s, "agent:a/s/dv-1", "o/r", "a", now);
+        assert_eq!(
+            got,
+            [crate::event::TreesRequested {
+                agent: "agent:a/s/dv-1".into(),
+                host: "b".into(),
+                repo: "o/r".into(),
+            }],
+            "not its own host, not a silent one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sweep_takes_the_agents_tree_from_a_second_clone_and_keeps_a_held_one() {
+        let f = fx();
+        let co2 = second_clone(&f);
+        // The live case: a compact-named gate tree under /tmp, a linked worktree of a second
+        // clone; and one a process still works in.
+        let gone = tree_of(&co2, "tmp/dv1050-check-1a2b3c4d");
+        let held = tree_of(&co2, "tmp/dv-1050-held");
+        let stranger = tree_of(&co2, "tmp/dv1051-check");
+        let mut sleeper = Command::new("sleep")
+            .arg("30")
+            .current_dir(&held)
+            .spawn()
+            .unwrap();
+        let s = knows("agent:a/s/dv-1050");
+        let clones = [f.co.clone(), co2.clone()];
+        let text = sweep(&s, &clones, "agent:a/s/dv-1050", &none_merged).await;
+        let pid = sleeper.id();
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        assert!(!gone.exists(), "{text}");
+        assert!(held.exists() && stranger.exists(), "{text}");
+        assert!(
+            text.contains(&format!("worktrees taken: {}", gone.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{} (in use by pid {pid}", held.display())),
+            "{text}"
+        );
+        let list = git(&co2, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!list.contains("dv1050-check"), "pruned: {list}");
+    }
+
+    #[tokio::test]
+    async fn a_sweep_takes_a_tree_with_a_clean_pushed_submodule_and_keeps_one_with_work() {
+        let f = fx();
+        let co2 = second_clone(&f);
+        let up = f.co.parent().unwrap().join("up");
+        std::fs::create_dir(&up).unwrap();
+        sh(&up, &["init", "-q", "-b", "main"]);
+        sh(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        let [clean, work] = ["tmp/dv1050-check-a", "tmp/dv1050-check-b"].map(|r| {
+            let t = tree_of(&co2, r);
+            let url = up.to_str().unwrap();
+            sh(
+                &t,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    url,
+                    "s",
+                ],
+            );
+            sh(&t, &["commit", "-qm", "sub"]);
+            // Pushed: no commit of the tree's own is on no remote.
+            let b = format!(
+                "HEAD:refs/heads/{}",
+                t.file_name().unwrap().to_str().unwrap()
+            );
+            sh(&t, &["push", "-q", "origin", &b]);
+            t
+        });
+        let sub = work.join("s");
+        sh(&sub, &["checkout", "-qb", "side"]);
+        sh(&sub, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        sh(&sub, &["checkout", "-q", "-"]);
+        let s = knows("agent:a/s/dv-1050");
+        let text = sweep(
+            &s,
+            std::slice::from_ref(&co2),
+            "agent:a/s/dv-1050",
+            &none_merged,
+        )
+        .await;
+        assert!(!clean.exists(), "{text}");
+        assert!(work.join("s").exists(), "{text}");
+        assert!(
+            text.contains(&format!(
+                "{} (a submodule with uncommitted or unpushed work)",
+                work.display()
+            )),
+            "{text}"
+        );
+    }
+
     fn no_hook(f: &Fx) -> Plan<'_> {
         Plan {
             script: None,

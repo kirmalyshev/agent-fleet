@@ -1839,6 +1839,19 @@ impl Host {
         let known = &state.worktrees;
         let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
         repos.extend(known.values().filter(mine).map(|w| w.state.repo.clone()));
+        // A gate run here over ssh leaves an agent-named linked tree of a second clone under
+        // /tmp or the cache root: its clone joins, so doctor and a retire's sweep see the tree.
+        for root in agent_tree_roots() {
+            for path in scan::linked_worktrees_under(&root) {
+                let named = Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|d| crate::cache::tree_owner(state, d).is_some());
+                if named && let Some(repo) = scan::repo_of(&path).await {
+                    repos.insert(repo);
+                }
+            }
+        }
         let mut all = Vec::new();
         let mut unanswered: HashSet<String> = HashSet::new();
         let herdr = scan::herdr_worktrees();
@@ -3212,6 +3225,14 @@ pub fn path_with_system_dirs(path: &std::ffi::OsStr) -> std::ffi::OsString {
         }
     }
     std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Where a gate run over ssh leaves an agent's extra tree: /tmp, the temp dir, the cache root.
+fn agent_tree_roots() -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("/tmp"), std::env::temp_dir()];
+    out.extend(crate::cache::root());
+    out.dedup();
+    out
 }
 
 #[cfg(test)]
