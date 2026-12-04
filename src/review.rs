@@ -28,7 +28,7 @@ You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR
 2. Review the diff at @@SHA@@ against its merge base: correctness, tests, what the issue asks, the repository's rules.
 3. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
 4. Never write a `VERDICT`, never push, never merge, never edit the repository: the lead decides.
-5. Restore the tree: `git checkout @@NAME@@ && git submodule update --init --recursive` (a PR in a submodule: also `git checkout --detach` back wherever you moved it first). `git status --short` must print nothing.
+5. Restore the tree: `git checkout @@NAME@@ && git submodule update --init --recursive`. `git status --short` must print nothing.
 6. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
 ";
 

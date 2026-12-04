@@ -165,43 +165,61 @@ fn clean_pointer(wt: &Path, line: &str, reviewer: bool) -> bool {
 
 /// A submodule checkout with nothing that lives only there: clean, every commit on a remote.
 /// For a `reviewer` a HEAD its remote advertises counts as on it too: a PR head fetched from
-/// `pull/<n>/head` sits under no `refs/remotes`.
+/// `pull/<n>/head` sits under no `refs/remotes`. The remote is asked only when that decides it.
 fn pushed_clean(inner: &Path, reviewer: bool) -> bool {
-    let mut args = vec!["rev-list", "--count", "--all", "--not", "--remotes"];
-    if reviewer && head_advertised(inner) {
-        args.push("HEAD");
-    }
+    const AHEAD: [&str; 5] = ["rev-list", "--count", "--all", "--not", "--remotes"];
+    let none = |a: &[&str]| git(inner, a).is_some_and(|n| n.trim() == "0");
     status(inner).is_some_and(|s| s.trim().is_empty())
-        && git(inner, &args).is_some_and(|n| n.trim() == "0")
+        && (none(&AHEAD)
+            || reviewer && head_advertised(inner) && none(&[&AHEAD[..], &["HEAD"]].concat()))
 }
 
 /// Whether one of `inner`'s remotes advertises its HEAD commit under some ref (`git ls-remote`).
-// ponytail: no timeout of its own; a remote that hangs holds the retire until git gives up.
+/// No prompt waits: no terminal credential ask, and ssh in batch mode with a connect timeout
+/// unless the operator set an ssh command. A remote that cannot be asked is logged, and is no.
+// ponytail: no overall timeout; a remote that stalls mid-transfer holds the retire until git gives up.
 fn head_advertised(inner: &Path) -> bool {
     let Some(head) = git(inner, &["rev-parse", "HEAD"]) else {
         return false;
     };
     let head = head.trim();
+    let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || git(inner, &["config", "core.sshCommand"]).is_some();
     git(inner, &["remote"])
         .unwrap_or_default()
         .lines()
         .any(|r| {
-            Command::new("git")
-                .args(["-c", "core.fsmonitor=false", "-C"])
+            let mut c = Command::new("git");
+            c.args(["-c", "core.fsmonitor=false", "-C"])
                 .arg(inner)
                 .args(["ls-remote", "--", r])
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .is_some_and(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .any(|l| l.split('\t').next() == Some(head))
-                })
+                .env_remove("GIT_INDEX_FILE");
+            if !own_ssh {
+                c.env(
+                    "GIT_SSH_COMMAND",
+                    "ssh -o BatchMode=yes -o ConnectTimeout=15",
+                );
+            }
+            match c.output() {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(head)),
+                Ok(o) => {
+                    eprintln!(
+                        "agent-fleet: retire: {} could not ask its remote {r} for {head}: {}",
+                        inner.display(),
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    );
+                    false
+                }
+                Err(e) => {
+                    eprintln!("agent-fleet: retire: git ls-remote {r}: {e}");
+                    false
+                }
+            }
         })
 }
 
@@ -1439,12 +1457,13 @@ async fn try_path(h: &PathArgs<'_>) -> Result<Done> {
         .state
         .spawns
         .values()
-        .find(|s| {
+        .filter(|s| {
             s.result
                 .as_ref()
                 .and_then(|r| r.worktree.as_deref())
                 .is_some_and(|w| crate::scan::real(w) == wt)
         })
+        .max_by_key(|s| s.since)
         .or_else(|| {
             marked
                 .as_deref()
@@ -2552,6 +2571,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retire_by_worktree_path_reads_a_reviewer_from_its_spawn_record() {
+        // (who wrote the spawn, its why, retired?)
+        for (by, why, retired) in [
+            (
+                "host:h",
+                "dv-7 READY o/s#7 at 01234567; profile p has review = \"rv\"",
+                true,
+            ),
+            ("host:h", "a lead asked", false),
+        ] {
+            let f = fx();
+            at_pr_head(&f);
+            let mut s = crate::state::State::default();
+            let agent = "agent:h/s/t-rv7-01234567".to_string();
+            s.spawns.insert(
+                "e1".into(),
+                crate::state::Spawn {
+                    request: crate::event::SpawnRequested {
+                        expect: None,
+                        name: "t-rv7-01234567".into(),
+                        agent: agent.clone(),
+                        host: "h".into(),
+                        session: "s".into(),
+                        repo: "o/r".into(),
+                        issue: None,
+                        branch: "feat".into(),
+                        profile: "rv".into(),
+                        brief: String::new(),
+                        level: None,
+                        lead: None,
+                        worktree: None,
+                        in_place: false,
+                        replaces: None,
+                        why: why.into(),
+                    },
+                    by: by.into(),
+                    project: "p".into(),
+                    result: Some(crate::event::SpawnResult {
+                        agent,
+                        ok: false,
+                        pane: None,
+                        worktree: Some(f.wt().to_string()),
+                        error: Some("boom".into()),
+                    }),
+                    since: chrono::Utc::now(),
+                    answered: None,
+                },
+            );
+            let done = run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+            })
+            .await;
+            assert_eq!(done.ok, retired, "{why}: {}", done.text);
+            assert_eq!(f.wt.exists(), !retired, "{why}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_retire_by_worktree_path_refuses_a_main_checkout_and_a_dirty_tree() {
         let f = fx();
         f.mark("agent:h/s/t-1");
@@ -2976,6 +3058,48 @@ mod tests {
             &f.wt.join("s"),
             &["commit", "-q", "--allow-empty", "-m", "local"],
         );
+        let plan = Plan {
+            reviewer: true,
+            ..f.plan()
+        };
+        let Outcome::Refused(why) = guarded(&plan, f.wt(), None, WAIT).await.unwrap().0 else {
+            panic!("not refused")
+        };
+        assert!(why.contains(" M s — work"), "{why}");
+
+        // a reviewer's submodule with work beside the PR head still refuses, hook or none:
+        // commits on a side branch, an untracked file
+        for script in [Some("x.sh"), None] {
+            for side in [true, false] {
+                let f = fx();
+                at_pr_head(&f);
+                let s = f.wt.join("s");
+                if side {
+                    sh(&s, &["checkout", "-qb", "side"]);
+                    sh(&s, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+                    sh(&s, &["checkout", "-q", "--detach", "HEAD~1"]);
+                } else {
+                    std::fs::write(s.join("x.txt"), "work\n").unwrap();
+                }
+                let plan = Plan {
+                    script,
+                    reviewer: true,
+                    ..f.plan()
+                };
+                let Outcome::Refused(why) = guarded(&plan, f.wt(), None, WAIT).await.unwrap().0
+                else {
+                    panic!("not refused: {script:?} side={side}")
+                };
+                assert!(why.contains(" M s — work"), "{why}");
+                assert!(f.wt.exists());
+            }
+        }
+
+        // a reviewer's submodule whose remote cannot be asked still refuses
+        let f = fx();
+        at_pr_head(&f);
+        let s = f.wt.join("s");
+        sh(&s, &["remote", "set-url", "origin", "/nonexistent/up"]);
         let plan = Plan {
             reviewer: true,
             ..f.plan()
