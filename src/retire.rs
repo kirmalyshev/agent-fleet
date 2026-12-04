@@ -579,21 +579,27 @@ pub fn extras(s: &crate::state::State, checkout: &Path, own: &str, agent: &str) 
         .filter_map(|sp| sp.result.as_ref()?.worktree.as_deref())
         .map(crate::scan::real)
         .collect();
+    // Every other agent the log knows on any host, up or down, spawned or in flight: a tree
+    // one of their names claims too is nobody's to take (`dv-1` vs `dv-1-shots`).
     let others: Vec<&str> = s
-        .agents
-        .keys()
+        .spawns
+        .values()
+        .map(|sp| sp.request.agent.as_str())
+        .chain(s.spawned.iter().map(String::as_str))
+        .chain(s.agents.keys().map(String::as_str))
         .filter(|id| *id != agent)
-        .filter_map(|id| crate::cache::name_of(id))
+        .filter_map(crate::cache::name_of)
         .collect();
-    // The first entry is the main working tree.
+    let main = crate::scan::real(&checkout.to_string_lossy());
     crate::scan::parse_worktrees(&list)
         .into_iter()
-        .skip(1)
         .map(|(p, _, _)| p)
         .filter(|p| {
             let r = crate::scan::real(p);
-            r != own && !recorded.contains(&r)
+            r != own && r != main && !recorded.contains(&r)
         })
+        // The marker a spawn left names the agent the tree was made for.
+        .filter(|p| crate::scan::marked_agent(p).is_none_or(|m| m == agent))
         .filter(|p| {
             Path::new(p)
                 .file_name()
@@ -607,16 +613,16 @@ pub fn extras(s: &crate::state::State, checkout: &Path, own: &str, agent: &str) 
         .collect()
 }
 
-/// Take one extra tree: Ok(bytes freed), Err(why it stays). A process inside, commits on no
+/// Take one extra tree: Ok(bytes freed, the patch a stash wrote), Err(why it stays). A process inside, commits on no
 /// remote (unless HEAD is a merged PR's head), dirt written since `assess` without a decision, or
 /// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
     x: &Path,
     decide: Option<Decide>,
-) -> std::result::Result<u64, String> {
+) -> std::result::Result<(u64, Option<PathBuf>), String> {
     if !x.exists() {
-        return Ok(0);
+        return Ok((0, None));
     }
     let probe = crate::scan::open_in(x).await?;
     if !probe.holders.is_empty() {
@@ -632,12 +638,14 @@ async fn take_extra(
         return Err(format!("{ahead} commit{s} on no remote"));
     }
     let found = changes(x, plan.base, &branch_of(x)).map_err(|e| format!("{e:#}"))?;
+    let mut stashed = None;
     if !found.is_empty() {
         match decide {
             None | Some(Decide::Keep) => return Err("uncommitted changes".into()),
             Some(Decide::Stash) => {
                 let name = x.file_name().unwrap_or_default().to_string_lossy();
-                save_patch(x, plan.patches, &name, &found).map_err(|e| format!("{e:#}"))?;
+                stashed =
+                    Some(save_patch(x, plan.patches, &name, &found).map_err(|e| format!("{e:#}"))?);
             }
             Some(Decide::Delete) => {}
         }
@@ -650,7 +658,7 @@ async fn take_extra(
     git(plan.checkout, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
     let _ = git(plan.checkout, &["worktree", "prune"]);
-    Ok(bytes)
+    Ok((bytes, stashed))
 }
 
 /// Under the locks, before anything irreversible: may this retire go on?
@@ -708,24 +716,30 @@ pub fn assess(plan: &Plan<'_>, wt: &str, decide: Option<Decide>) -> Ready {
     if decide == Some(Decide::Keep) {
         return Ready::Kept;
     }
-    match read(plan, tree) {
-        Err(e) => Ready::Refused(format!("{e:#}; nothing removed")),
-        Ok(found) if !found.is_empty() && decide.is_none() => {
-            Ready::Refused(report(tree, &found, plan.decide_cmd))
+    let found = match read(plan, tree) {
+        Err(e) => return Ready::Refused(format!("{e:#}; nothing removed")),
+        Ok(f) => f,
+    };
+    if decide.is_some() {
+        return Ready::Go;
+    }
+    // Every tree's dirt in one refusal, the extra trees' too: a `--decide` then covers only
+    // what its reader was shown.
+    let mut dirt = Vec::new();
+    if !found.is_empty() {
+        dirt.push(report(tree, &found, plan.decide_cmd));
+    }
+    for x in plan.extra.iter().filter(|x| x.exists()) {
+        match changes(x, plan.base, &branch_of(x)) {
+            Err(e) => return Ready::Refused(format!("{e:#}; nothing removed")),
+            Ok(f) if !f.is_empty() => dirt.push(report(x, &f, plan.decide_cmd)),
+            Ok(_) => {}
         }
-        Ok(_) if decide.is_some() => Ready::Go,
-        Ok(_) => {
-            for x in plan.extra.iter().filter(|x| x.exists()) {
-                match changes(x, plan.base, &branch_of(x)) {
-                    Err(e) => return Ready::Refused(format!("{e:#}; nothing removed")),
-                    Ok(f) if !f.is_empty() => {
-                        return Ready::Refused(report(x, &f, plan.decide_cmd));
-                    }
-                    Ok(_) => {}
-                }
-            }
-            Ready::Go
-        }
+    }
+    if dirt.is_empty() {
+        Ready::Go
+    } else {
+        Ready::Refused(dirt.join("\n"))
     }
 }
 
@@ -901,17 +915,30 @@ pub async fn finish(
     }
     clean.freed = crate::scan::dir_bytes_wait(tree).await;
     run_hook(plan.checkout, wt, plan.script, &extra, b).await?;
+    // Resolved before the extra trees go: a gone path no longer canonicalizes.
+    let extra_real: Vec<String> = plan
+        .extra
+        .iter()
+        .map(|x| crate::scan::real(&x.to_string_lossy()))
+        .collect();
     for x in plan.extra {
         match take_extra(plan, x, decide).await {
-            Ok(bytes) => {
+            Ok((bytes, stashed)) => {
                 clean.extra_freed += bytes;
-                clean.extra_taken.push(x.display().to_string());
+                clean.extra_taken.push(match stashed {
+                    Some(f) => format!("{} (changes stashed in {})", x.display(), f.display()),
+                    None => x.display().to_string(),
+                });
             }
             Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
         }
     }
     // A cache dir that is one of the extra trees went (or stayed) with them, never bare.
-    for dir in plan.cache.iter().filter(|d| !plan.extra.contains(d)) {
+    for dir in plan
+        .cache
+        .iter()
+        .filter(|d| !extra_real.contains(&crate::scan::real(&d.to_string_lossy())))
+    {
         match crate::cache::remove_unused(dir).await {
             Ok(Some(f)) => {
                 clean.cache_freed += f.bytes;
@@ -1992,6 +2019,119 @@ mod tests {
             "{why}"
         );
         assert!(f.wt.exists() && check.exists(), "nothing removed");
+    }
+
+    #[test]
+    fn extras_never_claim_the_agents_own_tree_a_spawned_tree_or_during_a_respawn() {
+        let f = fx();
+        let check = extra_tree(&f, "dv-1-check");
+        let other = extra_tree(&f, "x-dv-1");
+        let mut s = crate::state::State::default();
+        let mut sp: crate::state::Spawn = serde_json::from_value(serde_json::json!({
+            "request": {"name": "x-dv-1", "agent": "agent:h/s/x-dv-1", "host": "h",
+                "session": "s", "repo": "o/r", "branch": "b", "profile": "p", "brief": "x",
+                "why": "t"},
+            "by": "x", "project": "p", "since": chrono::Utc::now(),
+            "result": {"agent": "agent:h/s/x-dv-1", "ok": true,
+                "worktree": other.to_str().unwrap()}
+        }))
+        .unwrap();
+        s.spawns.insert("a".into(), sp.clone());
+        assert_eq!(
+            extras(&s, &f.co, f.wt(), "agent:h/s/dv-1"),
+            std::slice::from_ref(&check),
+            "another agent's recorded tree is never an extra"
+        );
+        assert!(
+            extras(&s, &f.co, check.to_str().unwrap(), "agent:h/s/dv-1").is_empty(),
+            "the agent's own tree is not an extra of itself"
+        );
+        // A tree a spawn marker gives to another agent, and one a down agent's longer name
+        // (`dv-1-shots`, known only by its compact spawn proof) claims too.
+        let marked = extra_tree(&f, "dv-1-marked");
+        let gd = crate::scan::worktree_gitdir(marked.to_str().unwrap()).unwrap();
+        std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/zz-9").unwrap();
+        extra_tree(&f, "dv-1-shots-check");
+        s.spawned.insert("agent:h/s/dv-1-shots".into());
+        assert_eq!(
+            extras(&s, &f.co, f.wt(), "agent:h/s/dv-1"),
+            std::slice::from_ref(&check),
+            "another agent's marked tree, or one a down agent's name claims too"
+        );
+        sp.request.agent = "agent:h/s/dv-1".into();
+        sp.result = None;
+        s.spawns.insert("b".into(), sp);
+        assert!(
+            extras(&s, &f.co, f.wt(), "agent:h/s/dv-1").is_empty(),
+            "a respawn in flight reuses them"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decision_covers_a_dirty_extra_tree_it_was_shown() {
+        for decide in [Decide::Delete, Decide::Stash, Decide::Keep] {
+            let f = fx();
+            with_origin(&f);
+            f.dirty();
+            let check = extra_tree(&f, "dv-1-check");
+            std::fs::write(check.join("new.txt"), "work\n").unwrap();
+            let trees = [check.clone()];
+            let mut plan = no_hook(&f);
+            plan.extra = &trees;
+            let Outcome::Refused(why) = guarded(&plan, f.wt(), None, WAIT).await.unwrap().0 else {
+                panic!("dirt stops it")
+            };
+            assert!(
+                why.contains(f.wt()) && why.contains(&check.display().to_string()),
+                "both trees' dirt in one refusal: {why}"
+            );
+            let (outcome, clean) = guarded(&plan, f.wt(), Some(decide), WAIT).await.unwrap();
+            match decide {
+                Decide::Keep => {
+                    assert_eq!(outcome, Outcome::Kept);
+                    assert!(check.join("new.txt").exists());
+                }
+                Decide::Delete => {
+                    assert_eq!(outcome, Outcome::Retired);
+                    assert!(!check.exists() && !listed(&f, &check), "{clean:?}");
+                }
+                Decide::Stash => {
+                    assert!(matches!(outcome, Outcome::Stashed(_)), "{outcome:?}");
+                    assert!(!check.exists(), "{clean:?}");
+                    let patch = std::fs::read_dir(&f.patches)
+                        .unwrap()
+                        .flatten()
+                        .find(|e| e.file_name().to_string_lossy().starts_with("dv-1-check"))
+                        .expect("the extra tree's patch");
+                    let text = std::fs::read_to_string(patch.path()).unwrap();
+                    assert!(text.contains("new.txt"), "{text}");
+                    assert!(
+                        clean.text().contains(&format!(
+                            "{} (changes stashed in {})",
+                            check.display(),
+                            patch.path().display()
+                        )),
+                        "{}",
+                        clean.text()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extra_tree_that_is_also_a_cache_dir_goes_once_as_a_worktree() {
+        let f = fx();
+        with_origin(&f);
+        let gates = extra_tree(&f, "cache/dv-1-gates");
+        let trees = [gates.clone()];
+        let mut plan = no_hook(&f);
+        plan.extra = &trees;
+        plan.cache = &trees;
+        let (_, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert!(!gates.exists() && !listed(&f, &gates));
+        assert!(clean.cache_notes.is_empty(), "{clean:?}");
+        assert_eq!(clean.extra_taken, [gates.display().to_string()]);
     }
 
     #[tokio::test]

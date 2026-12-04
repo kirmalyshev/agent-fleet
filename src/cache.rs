@@ -309,6 +309,8 @@ pub fn owned_in(s: &State, host: &str, root: &Path) -> Vec<Owned> {
     direct_dirs(root)
         .into_iter()
         .filter(|path| !base.as_deref().is_some_and(|b| b.starts_with(path)))
+        // A linked worktree (`<name>-gates`) is a retire's extra tree, never a cache dir.
+        .filter(|path| !path.join(".git").is_file())
         .filter(|path| {
             path.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
@@ -816,5 +818,20 @@ mod tests {
             .expect_err("a linked worktree is not a cache dir to delete");
         assert!(err.contains("linked git worktree"), "{err}");
         assert!(tree.join(".git").exists());
+    }
+
+    #[test]
+    fn a_linked_worktree_under_the_cache_root_is_no_agents_cache_dir() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("dv-1-gates")).unwrap();
+        std::fs::write(d.path().join("dv-1-gates/.git"), "gitdir: /x\n").unwrap();
+        std::fs::create_dir(d.path().join("dv-1-shots")).unwrap();
+        let mut s = State::default();
+        s.spawned.insert("agent:h/one/dv-1".into());
+        let got: Vec<_> = owned_in(&s, "h", d.path())
+            .into_iter()
+            .map(|o| o.path)
+            .collect();
+        assert_eq!(got, [d.path().join("dv-1-shots")]);
     }
 }

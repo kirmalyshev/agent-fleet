@@ -333,6 +333,13 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
         .filter(|(k, w)| {
             w.state.host == host && w.state.path != w.state.repo && !workers.contains_key(*k)
         })
+        // A spawn's own tree (recorded, or marked in its git dir) is the `forgotten` rule's,
+        // with its waits.
+        .filter(|(_, w)| {
+            !s.spawns.values().any(|sp| {
+                sp.result.as_ref().and_then(|r| r.worktree.as_deref()) == Some(&w.state.path)
+            }) && crate::scan::marked_agent(&w.state.path).is_none()
+        })
         .filter_map(|(k, w)| {
             let path = std::path::Path::new(&w.state.path);
             let dir = path.file_name()?.to_str()?;
@@ -1596,6 +1603,20 @@ mod tests {
             "{f:#?}"
         );
         assert!(extra_findings(&s, "mac").is_empty(), "another host's trees");
+        // A main checkout whose name looks like one is somebody's own.
+        let main = d.path().join("dv-1-main");
+        std::fs::create_dir(&main).unwrap();
+        let mut w = tree("/x", &[], 0, 0, now);
+        w.state.path = main.to_string_lossy().into_owned();
+        w.state.repo = w.state.path.clone();
+        s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        assert_eq!(extra_findings(&s, "h").len(), 1, "not the main checkout");
+        // A respawn of dv-1 in flight reuses its trees: not forgotten.
+        let mut again = successful_cache_spawn("agent:mac/s/dv-1", now);
+        again.request.host = "mac".into();
+        again.result = None;
+        s.spawns.insert("c".into(), again);
+        assert!(extra_findings(&s, "h").is_empty(), "respawning");
     }
 
     #[tokio::test]
