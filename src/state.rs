@@ -5809,6 +5809,7 @@ mod tests {
                 sha: "abcdef1".into(),
                 host: "box".into(),
                 allow_pin_rewind: None,
+                skip_review: None,
             }),
         );
         let id = req.id.clone();
@@ -5843,6 +5844,7 @@ mod tests {
                     pr: 7,
                     sha: "a".repeat(40),
                     commit: None,
+                    skip_review: None,
                 }),
             )
             .into_event(),

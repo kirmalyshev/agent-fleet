@@ -423,6 +423,9 @@ enum Cmd {
         /// Let a submodule pin move backwards, with the reason printed.
         #[arg(long, value_name = "REASON")]
         allow_pin_rewind: Option<String>,
+        /// Merge without a due independent review, with the reason printed, posted and logged.
+        #[arg(long, value_name = "REASON")]
+        skip_review: Option<String>,
     },
     /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
     Tell {
@@ -2905,6 +2908,7 @@ async fn main() -> Result<()> {
             target,
             sha,
             allow_pin_rewind,
+            skip_review,
         } => {
             let (repo, Some(pr)) = spawn::parse_target(target)? else {
                 bail!("not <owner/repo>#<pr>: {target}");
@@ -2919,6 +2923,7 @@ async fn main() -> Result<()> {
                     sha: sha.clone(),
                     host: there.clone(),
                     allow_pin_rewind: allow_pin_rewind.clone(),
+                    skip_review: skip_review.clone(),
                 });
                 let id = ctx
                     .write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
@@ -2936,12 +2941,15 @@ async fn main() -> Result<()> {
             let machine = spawn::machine_dir(&ctx.cli.instance);
             let here = git_toplevel().ok().map(PathBuf::from);
             let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
+            let hub = ctx.state().await.ok();
             let ask = merge::Ask {
                 gh: &gh,
                 repo: &repo,
                 pr,
                 sha,
                 allow_pin_rewind: allow_pin_rewind.as_deref(),
+                skip_review: skip_review.as_deref(),
+                hub: hub.as_ref(),
                 checkout: &co,
                 tick: std::time::Duration::from_secs(1),
             };
@@ -2949,7 +2957,7 @@ async fn main() -> Result<()> {
                 Ok(m) if m.already => println!("{}", merge::merged_line(&repo, pr, &m)),
                 Ok(m) => {
                     println!("{}", merge::merged_line(&repo, pr, &m));
-                    let body = Known::MergeDone(merge::done(&repo, pr, m));
+                    let body = Known::MergeDone(merge::done(&repo, pr, m, skip_review.as_deref()));
                     if let Err(e) = async {
                         ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
                             .await

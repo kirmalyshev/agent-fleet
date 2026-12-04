@@ -60,7 +60,7 @@ const PUNCT: &[char] = &[',', '.', ';', ':', '(', ')', '[', ']', '`', '"', '\'',
 
 /// The first `<owner>/<repo>#<n>` word in `ref`, then in `text`: any repository's, since a
 /// worker may open its PR in another one (a submodule's, say).
-fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
+pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
     let part = |p: &str| {
         !p.is_empty()
             && p.chars()
@@ -79,7 +79,7 @@ fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
 
 /// The last word of `text` that is a full commit sha (40 hex digits), lowercased. A short sha
 /// would give the same commit a second reviewer name; `merge` needs the full one anyway.
-fn sha_of(text: &str) -> Option<String> {
+pub(crate) fn sha_of(text: &str) -> Option<String> {
     text.split_whitespace()
         .map(|w| w.trim_matches(PUNCT))
         .rfind(|w| w.len() == 40 && w.chars().all(|c| c.is_ascii_hexdigit()))

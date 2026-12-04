@@ -896,6 +896,13 @@
             "sha": {
               "description": "The approved head that was merged.",
               "type": "string"
+            },
+            "skip_review": {
+              "description": "`--skip-review`: why a due independent review was missing, when it was overridden.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -932,6 +939,13 @@
             "sha": {
               "description": "The approved head sha, or a prefix of it (7 to 40 hex digits).",
               "type": "string"
+            },
+            "skip_review": {
+              "description": "`--skip-review`: why a due independent review may be missing.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -3635,6 +3649,13 @@
             "sha": {
               "description": "The approved head sha, or a prefix of it (7 to 40 hex digits).",
               "type": "string"
+            },
+            "skip_review": {
+              "description": "`--skip-review`: why a due independent review may be missing.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

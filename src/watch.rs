@@ -2923,6 +2923,7 @@ mod tests {
                 sha: sha.into(),
                 host: "m".into(),
                 allow_pin_rewind: None,
+                skip_review: None,
             },
             by: by.into(),
             project: "p".into(),
