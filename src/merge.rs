@@ -4,10 +4,12 @@
 //! checks must pass; then `gh pr merge --squash --match-head-commit`, never `--admin`, and
 //! `merge.done` in the log.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -24,6 +26,35 @@ pub struct Config {
     /// The fleet host that runs the merge (and so the gate). Absent: the host the CLI runs on.
     #[serde(default)]
     pub host: Option<String>,
+}
+
+/// The profiles' review routing in fleet.toml, parsed without validating the rest of the file:
+/// a worker profile's `review`, and the reviewer profile's prefix and host pin for naming the
+/// reviewer a fresh READY is about to spawn.
+#[derive(Debug, Clone, Default)]
+struct ReviewConfig {
+    profiles: BTreeMap<String, ReviewProfile>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ReviewProfile {
+    #[serde(default)]
+    review: Option<String>,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    host: Option<String>,
+}
+
+fn review_config_of(src: &str) -> Result<ReviewConfig> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        profiles: BTreeMap<String, ReviewProfile>,
+    }
+    Ok(ReviewConfig {
+        profiles: toml::from_str::<File>(src)?.profiles,
+    })
 }
 
 /// The `[merge]` table of a fleet.toml's text; the rest of the file is not this command's.
@@ -160,6 +191,10 @@ pub struct Ask<'a> {
     pub pr: u64,
     pub sha: &'a str,
     pub allow_pin_rewind: Option<&'a str>,
+    /// `--skip-review`: why a due independent review may be missing.
+    pub skip_review: Option<&'a str>,
+    /// The hub's state, when it is available: reviewer spawns and the READYs that cause them.
+    pub hub: Option<&'a crate::state::State>,
     /// This machine's checkout of `repo`, asked for when a gate is configured or a READY
     /// must be carried across merges of the base.
     pub checkout: &'a (dyn Fn() -> Result<PathBuf> + Sync),
@@ -261,8 +296,8 @@ async fn pr_view(a: &Ask<'_>) -> Result<Pr> {
     Ok(pr)
 }
 
-/// fleet.toml's `[merge]` on the PR's base branch; none when the file is not there.
-pub async fn config(gh_bin: &str, repo: &str, base: &str) -> Result<Config> {
+/// fleet.toml on the PR's base branch; `None` only when GitHub says it is not there.
+async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<String>> {
     let path = format!(
         "repos/{repo}/contents/.agent-fleet/fleet.toml?ref={}",
         enc(base)
@@ -279,12 +314,38 @@ pub async fn config(gh_bin: &str, repo: &str, base: &str) -> Result<Config> {
     )
     .await
     {
-        Ok(src) => {
-            config_of(&src).with_context(|| format!("{repo}'s .agent-fleet/fleet.toml on {base}"))
-        }
-        Err(e) if not_found(&e) => Ok(Config::default()),
+        Ok(src) => Ok(Some(src)),
+        Err(e) if not_found(&e) => Ok(None),
         Err(e) => Err(e.context(format!("read {repo}'s fleet.toml on {base}"))),
     }
+}
+
+/// fleet.toml's `[merge]` on the PR's base branch; none when the file is not there.
+pub async fn config(gh_bin: &str, repo: &str, base: &str) -> Result<Config> {
+    match fleet_toml(gh_bin, repo, base).await? {
+        Some(src) => {
+            config_of(&src).with_context(|| format!("{repo}'s .agent-fleet/fleet.toml on {base}"))
+        }
+        None => Ok(Config::default()),
+    }
+}
+
+/// What one read of the base fleet.toml tells a merge: its merge config and review routing.
+#[derive(Default)]
+struct BaseConfig {
+    merge: Config,
+    review: ReviewConfig,
+}
+
+async fn base_config(gh_bin: &str, repo: &str, base: &str) -> Result<BaseConfig> {
+    let Some(src) = fleet_toml(gh_bin, repo, base).await? else {
+        return Ok(BaseConfig::default());
+    };
+    let at = || format!("{repo}'s .agent-fleet/fleet.toml on {base}");
+    Ok(BaseConfig {
+        merge: config_of(&src).with_context(at)?,
+        review: review_config_of(&src).with_context(at)?,
+    })
 }
 
 /// The PR's base branch and its `[merge]`: where `agent-fleet merge` decides which host runs.
@@ -308,11 +369,9 @@ pub async fn plan(gh_bin: &str, repo: &str, pr: u64) -> Result<Config> {
 /// public repository is.
 const REVIEWERS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 
-/// The PR's last issue comment (not a review) and its author's association, skipping comments
-/// whose last line is a reviewer's `REVIEW: <sha> <n findings>` (#369) by an owner, member or
-/// collaborator: they are no verdict and
-/// must not hide one. Unreadable refuses: failing open would merge an unreviewed head.
-async fn last_comment(a: &Ask<'_>) -> Result<Option<(String, String)>> {
+/// The PR's issue comments, oldest first, as `(body, author association)`. Unreadable refuses:
+/// failing open would merge an unreviewed head.
+async fn comment_rows(a: &Ask<'_>) -> Result<Vec<(String, String)>> {
     let path = format!("repos/{}/issues/{}/comments", a.repo, a.pr);
     let out = gh(
         a.gh,
@@ -327,16 +386,24 @@ async fn last_comment(a: &Ask<'_>) -> Result<Option<(String, String)>> {
     )
     .await
     .context("the verdict is unreadable")?;
-    // One line per comment, oldest first.
-    for l in out.lines().rev().filter(|l| !l.trim().is_empty()) {
+    let mut comments = Vec::new();
+    for l in out.lines().filter(|l| !l.trim().is_empty()) {
         let c: Option<(String, String)> =
             serde_json::from_str(l).context("the verdict is unreadable")?;
-        match c {
-            Some((body, who)) if is_review(&body) && REVIEWERS.contains(&who.as_str()) => continue,
-            c => return Ok(c),
+        if let Some(c) = c {
+            comments.push(c);
         }
     }
-    Ok(None)
+    Ok(comments)
+}
+
+/// The last issue comment that is not a reviewer's `REVIEW: <sha> <n findings>` (#369) by an
+/// owner, member or collaborator: those are no verdict and must not hide one.
+fn last_comment(comments: &[(String, String)]) -> Option<&(String, String)> {
+    comments
+        .iter()
+        .rev()
+        .find(|(body, who)| !(is_review(body) && REVIEWERS.contains(&who.as_str())))
 }
 
 /// A reviewer's comment: its last non-blank line starts `REVIEW:`.
@@ -348,13 +415,48 @@ fn is_review(body: &str) -> bool {
         .is_some_and(|l| l.starts_with("REVIEW:"))
 }
 
+/// The sha a strict `REVIEW: <sha> <n> findings` last line names, and its findings count.
+/// Prefixes are 7 to 40 hex digits of `sha`, the same rule as the merge's approved sha.
+fn review_at(body: &str, sha: &str) -> Option<u64> {
+    let last = body
+        .lines()
+        .rev()
+        .map(|l| l.trim_matches(|ch: char| ch.is_whitespace() || ch == '*' || ch == '`'))
+        .find(|l| !l.is_empty())?;
+    let rest = last.strip_prefix("REVIEW: ")?;
+    let mut parts = rest.split_whitespace();
+    let at = parts.next()?.to_ascii_lowercase();
+    let n = parts.next()?.parse::<u64>().ok()?;
+    if !matches!(parts.next(), Some("finding" | "findings")) || parts.next().is_some() {
+        return None;
+    }
+    if !(7..=40).contains(&at.len()) || !at.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    sha.to_ascii_lowercase().starts_with(&at).then_some(n)
+}
+
+/// The newest owner/member/collaborator review comment at `sha`, if one is there.
+fn review_findings(comments: &[(String, String)], sha: &str) -> Option<u64> {
+    comments.iter().rev().find_map(|(body, who)| {
+        REVIEWERS
+            .contains(&who.as_str())
+            .then(|| review_at(body, sha))
+            .flatten()
+    })
+}
+
+/// The verdict check. Ok is the sha the READY named — the head itself, or the ancestor a clean
+/// base-merge chain carried it from — plus the comments already read, so the review gate does
+/// not ask GitHub for them again.
 async fn approved(
     a: &Ask<'_>,
     base: &str,
     head: &str,
     say: &(dyn Fn(String) + Sync),
-) -> Result<()> {
-    let last = last_comment(a).await?;
+) -> Result<(String, Vec<(String, String)>)> {
+    let comments = comment_rows(a).await?;
+    let last = last_comment(&comments);
     if let Some((_, who)) = &last
         && !REVIEWERS.contains(&who.as_str())
     {
@@ -363,12 +465,15 @@ async fn approved(
             a.pr
         );
     }
-    let body = last.as_ref().map(|(b, _)| b.as_str());
+    let body = last.map(|(b, _)| b.as_str());
     match verdict(body, head) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok((head.to_string(), comments)),
         Err(e) => match ready_at_other(body, head) {
             // A READY still counts when the head only moved by clean merges of the base.
-            Some(x) => carried(a, base, head, &x, say).await,
+            Some(x) => {
+                carried(a, base, head, &x, say).await?;
+                Ok((x, comments))
+            }
             None => Err(anyhow!("#{}: {e}", a.pr)),
         },
     }
@@ -390,6 +495,211 @@ fn ready_at_other(body: Option<&str>, head: &str) -> Option<String> {
 /// The first 9 chars of a sha, for messages.
 fn short(s: &str) -> &str {
     &s[..9.min(s.len())]
+}
+
+/// The first 8 chars of a sha, as reviewer names and titles use it.
+fn sha8(s: &str) -> &str {
+    &s[..8.min(s.len())]
+}
+
+/// The deterministic task id `review::serve` gives the reviewer spawn.
+fn reviewer_task_id(sp: &crate::state::Spawn) -> String {
+    format!(
+        "task:{}/{}",
+        crate::spawn::task_project(&sp.request.repo),
+        sp.request.name
+    )
+}
+
+/// Whether a `review::serve` spawn is for this PR at this sha: its own `why` or its task's
+/// title names both (`<repo>#<pr>` and the sha's 8-char prefix).
+fn reviewer_spawn_matches(
+    sp: &crate::state::Spawn,
+    state: &crate::state::State,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+) -> bool {
+    if !crate::review::made(sp) {
+        return false;
+    }
+    let title = state
+        .tasks
+        .get(&reviewer_task_id(sp))
+        .map(|t| t.title.as_str())
+        .unwrap_or_default();
+    let text = format!("{}\n{}", sp.request.why, title).to_ascii_lowercase();
+    text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()))
+        && text.contains(&sha8(sha).to_ascii_lowercase())
+}
+
+/// A due review's state once the hub evidence is read.
+#[derive(Debug, PartialEq)]
+enum ReviewDue {
+    /// The reviewer is still accountable for the review: its agent and when the run began.
+    Waiting { agent: String, since: DateTime<Utc> },
+    /// The reviewer is gone without posting one, with why.
+    Gone { why: String },
+}
+
+/// The independent review due for `<repo>#<pr>` at `sha`, if the hub shows one. A reviewer
+/// spawn is the durable evidence; before it lands, a fresh READY at the same sha from a worker
+/// whose profile names `review` is enough. A failed spawn, retired reviewer or closed reviewer
+/// task is gone, not pending.
+fn review_due(
+    state: &crate::state::State,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    cfg: &ReviewConfig,
+    now: DateTime<Utc>,
+) -> Option<ReviewDue> {
+    let sp = state
+        .spawns
+        .values()
+        .filter(|sp| reviewer_spawn_matches(sp, state, repo, pr, sha))
+        .max_by_key(|sp| sp.since);
+    if let Some(sp) = sp {
+        if let Some(result) = &sp.result
+            && !result.ok
+        {
+            let error = result
+                .error
+                .as_deref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            return Some(ReviewDue::Gone {
+                why: format!("its spawn failed{error}"),
+            });
+        }
+        let retired = state.retires.values().any(|r| {
+            r.result
+                .as_ref()
+                .is_some_and(|result| result.ok && result.agent == sp.request.agent)
+        });
+        if retired {
+            return Some(ReviewDue::Gone {
+                why: "its agent is retired".into(),
+            });
+        }
+        if state
+            .tasks
+            .get(&reviewer_task_id(sp))
+            .is_some_and(|t| t.state.is_terminal())
+        {
+            return Some(ReviewDue::Gone {
+                why: "its task is closed".into(),
+            });
+        }
+        return Some(ReviewDue::Waiting {
+            agent: sp.request.agent.clone(),
+            since: sp.answered.unwrap_or(sp.since),
+        });
+    }
+
+    // The host writes the reviewer on its next tick. Until that spawn is in the replica, the
+    // READY itself is the only evidence, so only a fresh one counts.
+    let mut due: Option<ReviewDue> = None;
+    for (worker_id, report) in &state.reports {
+        if !report.kind.eq_ignore_ascii_case("READY") || now - report.since > crate::review::FRESH {
+            continue;
+        }
+        let Some((slug, n)) = crate::review::pr_of(&report.reference, &report.text) else {
+            continue;
+        };
+        let Some(ready_sha) = crate::review::sha_of(&report.text) else {
+            continue;
+        };
+        if n != pr || !slug.eq_ignore_ascii_case(repo) || !ready_sha.eq_ignore_ascii_case(sha) {
+            continue;
+        }
+        let Some(worker) = crate::spawn::find_spawn(state, worker_id) else {
+            continue;
+        };
+        let Some(profile) = cfg.profiles.get(&worker.request.profile) else {
+            continue;
+        };
+        let Some(reviewer_profile) = &profile.review else {
+            continue;
+        };
+        let reviewer = cfg.profiles.get(reviewer_profile);
+        let name = format!(
+            "{}rv{pr}-{}",
+            reviewer.map(|p| p.prefix.as_str()).unwrap_or_default(),
+            sha8(sha)
+        );
+        let host = reviewer
+            .and_then(|p| p.host.clone())
+            .unwrap_or_else(|| worker.request.host.clone());
+        let agent = format!("agent:{host}/{}/{name}", worker.request.session);
+        let candidate = ReviewDue::Waiting {
+            agent,
+            since: report.since,
+        };
+        let replace = match (&due, &candidate) {
+            (None, _) => true,
+            (
+                Some(ReviewDue::Waiting { since: old, .. }),
+                ReviewDue::Waiting { since: new, .. },
+            ) => new > old,
+            _ => false,
+        };
+        if replace {
+            due = Some(candidate);
+        }
+    }
+    due
+}
+
+/// `7m`, `1h2m` or `45s`: how long a review has run, compact enough for a refusal line.
+fn ran_for(now: DateTime<Utc>, since: DateTime<Utc>) -> String {
+    let secs = (now - since).num_seconds().max(0);
+    if secs >= 3600 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// The independent-review gate. `sha` is the sha the READY named, which is the merge head except
+/// when the verdict carried across clean base merges. Nothing changes when the hub shows neither
+/// a reviewer nor a fresh READY from a profile with `review`.
+fn review_gate(
+    a: &Ask<'_>,
+    sha: &str,
+    comments: &[(String, String)],
+    cfg: &ReviewConfig,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<()> {
+    let at = sha8(sha);
+    if let Some(reason) = a.skip_review {
+        say(format!("#{p}: review skipped at {at}: {reason}", p = a.pr));
+        return Ok(());
+    }
+    let Some(state) = a.hub else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    let Some(due) = review_due(state, a.repo, a.pr, sha, cfg, now) else {
+        return Ok(());
+    };
+    if let Some(n) = review_findings(comments, sha) {
+        say(format!("#{p}: review at {at}: {n} findings", p = a.pr));
+        return Ok(());
+    }
+    match due {
+        ReviewDue::Gone { why } => {
+            say(format!("#{p}: review missing at {at}: {why}", p = a.pr));
+            Ok(())
+        }
+        ReviewDue::Waiting { agent, since } => bail!(
+            "#{p}: review at {at} is due from {agent} (running {ran}); wait for its REVIEW comment or use --skip-review <reason>",
+            p = a.pr,
+            ran = ran_for(now, since)
+        ),
+    }
 }
 
 /// A READY at `x` still counts at `head` when every commit on head's first-parent chain down
@@ -1068,6 +1378,25 @@ async fn rerun_unrun(
     Ok(true)
 }
 
+/// Post the `--skip-review` reason on the PR. This is part of the override's audit trail, so a
+/// failure refuses the merge rather than silently losing it.
+async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
+    let path = format!("repos/{}/issues/{}/comments", a.repo, a.pr);
+    let body = format!(
+        "agent-fleet merge: review at {} skipped: {}",
+        sha8(sha),
+        reason
+    );
+    gh(
+        a.gh,
+        &["api", "-X", "POST", &path, "-f", &format!("body={body}")],
+        &[],
+    )
+    .await
+    .with_context(|| format!("#{}: could not post the skip-review reason", a.pr))?;
+    Ok(())
+}
+
 /// Every check, then `gh pr merge`. Err is the refusal, as `agent-fleet merge` prints it.
 pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     let n = a.pr;
@@ -1085,8 +1414,9 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     }
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
     let head = pr.head;
-    let cfg = config(a.gh, a.repo, &pr.base).await?;
-    approved(a, &pr.base, &head, say).await?;
+    let cfg = base_config(a.gh, a.repo, &pr.base).await?;
+    let (approved_sha, comments) = approved(a, &pr.base, &head, say).await?;
+    review_gate(a, &approved_sha, &comments, &cfg.review, say)?;
     pins(a, &pr.base, say).await?;
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
@@ -1099,7 +1429,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     if mergeable == "CONFLICTING" {
         bail!("#{n} CONFLICTS with {}", pr.base);
     }
-    match &cfg.gate {
+    match &cfg.merge.gate {
         Some(g) => run_gate(a, g, &pr.base, &head, say).await?,
         None => required_checks(a, say).await?,
     }
@@ -1112,7 +1442,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
             now.head
         );
     }
-    approved(a, &pr.base, &head, say).await?;
+    let (approved_sha, _) = approved(a, &pr.base, &head, say).await?;
     let nn = n.to_string();
     gh(
         a.gh,
@@ -1134,6 +1464,13 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         tokio::time::sleep(a.tick * 3).await;
         match pr_view(a).await {
             Ok(p) if p.state == "MERGED" => {
+                if let Some(reason) = a.skip_review
+                    && let Err(e) = post_skip_review(a, &approved_sha, reason).await
+                {
+                    say(format!(
+                        "#{n}: merged, but the skip-review reason was not posted: {e:#}"
+                    ));
+                }
                 return Ok(Merged {
                     head,
                     commit: p.commit,
@@ -1147,6 +1484,13 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     say(format!(
         "#{n}: gh pr merge answered, but the PR is not MERGED after 15 s (a merge queue, or GitHub lagging): check it"
     ));
+    if let Some(reason) = a.skip_review
+        && let Err(e) = post_skip_review(a, &approved_sha, reason).await
+    {
+        say(format!(
+            "#{n}: merge issued, but the skip-review reason was not posted: {e:#}"
+        ));
+    }
     Ok(Merged {
         head,
         commit: None,
@@ -1167,12 +1511,13 @@ pub fn merged_line(repo: &str, pr: u64, m: &Merged) -> String {
 }
 
 /// The `merge.done` of a merged PR.
-pub fn done(repo: &str, pr: u64, m: Merged) -> crate::event::MergeDone {
+pub fn done(repo: &str, pr: u64, m: Merged, skip_review: Option<&str>) -> crate::event::MergeDone {
     crate::event::MergeDone {
         repo: repo.into(),
         pr,
         sha: m.head,
         commit: m.commit,
+        skip_review: skip_review.map(str::to_string),
     }
 }
 
@@ -1282,6 +1627,8 @@ pub fn serve(
                 pr: r.pr,
                 sha: &r.sha,
                 allow_pin_rewind: None,
+                skip_review: None,
+                hub: None,
                 checkout: &none,
                 tick: Duration::from_secs(1),
             };
@@ -1311,6 +1658,7 @@ pub fn serve(
             continue;
         };
         let host = host.clone();
+        let view = view.clone();
         tokio::spawn(async move {
             let r = &m.request;
             // A self-update drain waits for this: a restart mid-gate would kill it half done.
@@ -1333,6 +1681,8 @@ pub fn serve(
                 pr: r.pr,
                 sha: &r.sha,
                 allow_pin_rewind: r.allow_pin_rewind.as_deref(),
+                skip_review: r.skip_review.as_deref(),
+                hub: Some(&view.state),
                 checkout: &co,
                 tick: Duration::from_secs(1),
             };
@@ -1345,7 +1695,12 @@ pub fn serve(
                         host.publish(Envelope::new(
                             host.actor(),
                             &m.project,
-                            crate::event::Known::MergeDone(done(&r.repo, r.pr, merged)),
+                            crate::event::Known::MergeDone(done(
+                                &r.repo,
+                                r.pr,
+                                merged,
+                                r.skip_review.as_deref(),
+                            )),
                         ))
                         .await;
                     }
@@ -1414,6 +1769,7 @@ case "$*" in
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
   "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
+  "api -X POST repos/o/r/issues/7/comments"*) echo "$*" >> $d/comment_posts; echo '{{}}' ;;
   "pr merge 7"*) touch $d/merged; echo merged ;;
   *) echo "fake gh: unexpected $*" >&2; exit 3 ;;
 esac
@@ -1445,6 +1801,16 @@ esac
             std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
         }
         async fn run(&self, sha: &str, allow: Option<&str>) -> (Result<Merged>, Vec<String>) {
+            self.run_review(sha, allow, None, None).await
+        }
+
+        async fn run_review(
+            &self,
+            sha: &str,
+            allow: Option<&str>,
+            skip_review: Option<&str>,
+            hub: Option<&crate::state::State>,
+        ) -> (Result<Merged>, Vec<String>) {
             let gh = self.dir.path().join("gh").display().to_string();
             let checkout = self.dir.path().join("checkout");
             let said = std::sync::Mutex::new(vec![]);
@@ -1455,6 +1821,8 @@ esac
                 pr: 7,
                 sha,
                 allow_pin_rewind: allow,
+                skip_review,
+                hub,
                 checkout: &co,
                 tick: Duration::ZERO,
             };
@@ -1484,6 +1852,7 @@ esac
                         sha: H.into(),
                         host: host.into(),
                         allow_pin_rewind: None,
+                        skip_review: None,
                     },
                     by: "agent:mac/s/me".into(),
                     project: "p".into(),
@@ -1566,6 +1935,175 @@ esac
         f.comments(&[(&ready, "OWNER"), (&review, "NONE")]);
         let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
         assert!(e.contains("not an owner, member or collaborator"), "{e}");
+    }
+
+    /// A spawn as `review::serve` writes it for this PR at `sha`.
+    fn reviewer_spawn(sha: &str, result: Option<crate::event::SpawnResult>) -> crate::state::Spawn {
+        let sha8 = &sha[..8];
+        let name = format!("s-rv7-{sha8}");
+        let agent = format!("agent:h/s/{name}");
+        crate::state::Spawn {
+            request: crate::event::SpawnRequested {
+                name: name.clone(),
+                agent,
+                host: "h".into(),
+                session: "s".into(),
+                repo: "o/r".into(),
+                issue: None,
+                branch: name,
+                profile: "sonnet".into(),
+                brief: String::new(),
+                level: None,
+                lead: None,
+                worktree: None,
+                in_place: false,
+                replaces: None,
+                expect: None,
+                why: format!(
+                    "agent:h/s/dv-7 READY o/r#7 at {sha8}; profile devin has review = \"sonnet\""
+                ),
+            },
+            by: "host:h".into(),
+            project: "r".into(),
+            result,
+            since: chrono::Utc::now() - chrono::Duration::minutes(7),
+            answered: None,
+        }
+    }
+
+    fn with_spawn(sp: crate::state::Spawn) -> crate::state::State {
+        let mut state = crate::state::State::default();
+        state.spawns.insert("sp".into(), sp);
+        state
+    }
+
+    #[tokio::test]
+    async fn a_due_review_without_its_comment_refuses_and_names_the_reviewer() {
+        let f = Fake::new();
+        let state = with_spawn(reviewer_spawn(H, None));
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("agent:h/s/s-rv7-01234567"), "{e}");
+        assert!(e.contains("7m"), "{e}");
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    #[tokio::test]
+    async fn a_review_at_the_head_merges_and_prints_its_findings() {
+        let f = Fake::new();
+        let state = with_spawn(reviewer_spawn(H, None));
+        let ready = format!("ok\nVERDICT: READY {H}");
+        let review = format!("1. nit\n\nREVIEW: {} 3 findings", &H[..8]);
+        f.comments(&[(&ready, "OWNER"), (&review, "MEMBER")]);
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("review at 01234567: 3 findings")),
+            "{said:?}"
+        );
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    #[tokio::test]
+    async fn a_failed_reviewer_spawn_merges_with_the_missing_note() {
+        let f = Fake::new();
+        let mut sp = reviewer_spawn(H, None);
+        sp.result = Some(crate::event::SpawnResult {
+            agent: sp.request.agent.clone(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("no pane".into()),
+        });
+        let state = with_spawn(sp);
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("review missing") && l.contains("spawn failed")),
+            "{said:?}"
+        );
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    #[tokio::test]
+    async fn skip_review_merges_posts_the_reason_and_logs_it_on_merge_done() {
+        let f = Fake::new();
+        let state = with_spawn(reviewer_spawn(H, None));
+        let (r, said) = f
+            .run_review(H, None, Some("lead reviewed it by hand"), Some(&state))
+            .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("review skipped") && l.contains("lead reviewed it by hand")),
+            "{said:?}"
+        );
+        let posts = std::fs::read_to_string(f.dir.path().join("comment_posts")).unwrap();
+        assert!(posts.contains("lead reviewed it by hand"), "{posts}");
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+        let done = done(
+            "o/r",
+            7,
+            Merged {
+                head: H.into(),
+                commit: Some("m1".into()),
+                already: false,
+            },
+            Some("lead reviewed it by hand"),
+        );
+        assert_eq!(
+            done.skip_review.as_deref(),
+            Some("lead reviewed it by hand")
+        );
+    }
+
+    /// A worker spawn and its fresh READY in the hub state.
+    fn worker_ready_state(profile_toml: &str) -> (Fake, crate::state::State) {
+        let f = Fake::new();
+        f.put("fleet.toml", profile_toml);
+        let worker = "agent:h/s/dv-7";
+        let mut state = crate::state::State::default();
+        state.reports.insert(
+            worker.into(),
+            crate::state::Report {
+                kind: "READY".into(),
+                reference: "o/r#7".into(),
+                text: format!("gates green at {H}"),
+                since: chrono::Utc::now() - chrono::Duration::minutes(2),
+            },
+        );
+        let mut sp = reviewer_spawn(H, None);
+        sp.by = "agent:h/s/lead".into();
+        sp.request.name = "dv-7".into();
+        sp.request.agent = worker.into();
+        sp.request.profile = "devin".into();
+        sp.request.why = "routed".into();
+        state.spawns.insert("worker".into(), sp);
+        (f, state)
+    }
+
+    #[tokio::test]
+    async fn a_fresh_ready_whose_reviewer_spawn_is_not_written_yet_refuses() {
+        let (f, state) = worker_ready_state(
+            "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        );
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("agent:h/s/s-rv7-01234567"), "{e}");
+        assert!(e.contains("2m"), "{e}");
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    #[tokio::test]
+    async fn a_fresh_ready_from_a_profile_without_review_changes_nothing() {
+        let (f, state) = worker_ready_state(
+            "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\n",
+        );
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
     }
 
     #[tokio::test]
@@ -1770,24 +2308,33 @@ esac
             sh(co, &["checkout", "-q", "main"]);
             f.put("head", &h);
             f.comment(&format!("ok\nVERDICT: READY {x}"), "OWNER");
-            h
+            (h, x)
         };
 
         // A READY at X counts at a head that is only X plus a clean merge of main.
         let f = Fake::new();
         let co = pair(&f);
-        let h = approved_at_x(&f, &co, &|co| {
+        let (h, x) = approved_at_x(&f, &co, &|co| {
             sh(co, &["merge", "-q", "--no-edit", "main"]);
         });
-        let (r, said) = f.run(&h, None).await;
+        let state = with_spawn(reviewer_spawn(&x, None));
+        let ready = format!("ok\nVERDICT: READY {x}");
+        let review = format!("looks good\nREVIEW: {x} 0 findings");
+        f.comments(&[(&ready, "OWNER"), (&review, "OWNER")]);
+        let (r, said) = f.run_review(&h, None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(said.iter().any(|l| l.contains("carried")), "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains(&format!("review at {}: 0 findings", &x[..8]))),
+            "{said:?}"
+        );
         assert!(f.calls().contains("pr merge"));
 
         // ... and across a chain of them.
         let f = Fake::new();
         let co = pair(&f);
-        let h = approved_at_x(&f, &co, &|co| {
+        let (h, _) = approved_at_x(&f, &co, &|co| {
             for _ in 0..3 {
                 sh(co, &["merge", "-q", "--no-edit", "main"]);
                 sh(co, &["checkout", "-q", "main"]);
@@ -1803,7 +2350,7 @@ esac
         // A hand-edited merge (its tree is not merge-tree's) does not carry.
         let f = Fake::new();
         let co = pair(&f);
-        let h = approved_at_x(&f, &co, &|co| {
+        let (h, _) = approved_at_x(&f, &co, &|co| {
             sh(co, &["merge", "-q", "--no-commit", "main"]);
             std::fs::write(co.join("edited"), "by hand").unwrap();
             sh(co, &["add", "edited"]);
@@ -1819,7 +2366,7 @@ esac
         // A plain commit on top of X is not a merge to carry over.
         let f = Fake::new();
         let co = pair(&f);
-        let h = approved_at_x(&f, &co, &|co| {
+        let (h, _) = approved_at_x(&f, &co, &|co| {
             sh(co, &["commit", "-q", "--allow-empty", "-m", "not a merge"]);
         });
         let (r, _) = f.run(&h, None).await;
@@ -1831,7 +2378,7 @@ esac
         // A merge whose other parent never landed on the base does not carry.
         let f = Fake::new();
         let co = pair(&f);
-        let h = approved_at_x(&f, &co, &|co| {
+        let (h, _) = approved_at_x(&f, &co, &|co| {
             sh(co, &["checkout", "-q", "-b", "topic"]);
             sh(co, &["commit", "-q", "--allow-empty", "-m", "topic"]);
             sh(co, &["checkout", "-q", "feat"]);
@@ -1856,7 +2403,7 @@ esac
         // More than 50 commits between the verdict and the head refuse to be walked.
         let f = Fake::new();
         let co = pair(&f);
-        let h = approved_at_x(&f, &co, &|co| {
+        let (h, _) = approved_at_x(&f, &co, &|co| {
             for _ in 0..51 {
                 sh(co, &["checkout", "-q", "main"]);
                 sh(co, &["commit", "-q", "--allow-empty", "-m", "m"]);
@@ -1874,7 +2421,7 @@ esac
         // A BLOCK as the last comment is never carried past.
         let f = Fake::new();
         let co = pair(&f);
-        let h = approved_at_x(&f, &co, &|co| {
+        let (h, _) = approved_at_x(&f, &co, &|co| {
             sh(co, &["merge", "-q", "--no-edit", "main"]);
         });
         f.comment(&format!("VERDICT: BLOCK {h} flaky"), "OWNER");

@@ -1134,6 +1134,9 @@ pub struct MergeRequested {
     /// `--allow-pin-rewind`: the reason a submodule pin may move backwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_pin_rewind: Option<String>,
+    /// `--skip-review`: why a due independent review may be missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_review: Option<String>,
 }
 
 /// The `merge.requested` named by `re`, answered by the host that ran it.
@@ -1158,6 +1161,9 @@ pub struct MergeDone {
     /// The merge commit on the base branch, when `gh` reported it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// `--skip-review`: why a due independent review was missing, when it was overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_review: Option<String>,
 }
 
 /// `agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and

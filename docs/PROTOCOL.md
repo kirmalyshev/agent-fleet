@@ -107,9 +107,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `retire.result` | agent, ok, text | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
-| | `merge.requested` | repo, pr, sha, host, allow_pin_rewind? — `[merge] host` runs `merge` itself | | agent, host |
+| | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
 | | `merge.result` | ok, text | re = the request | host |
-| | `merge.done` | repo, pr, sha, commit? — a PR `merge` merged; a record, the state keeps nothing | | agent, host |
+| | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged; a record, the state keeps nothing | | agent, host |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since? — no `why` clears the report | | host |
 | | `proc.kept` | host, pid, agent, why, until?, started — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional; for a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Folded from an agent actor of that host, or from one of another host (a job it started there over ssh, #328) only while the owner is up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing | | agent |
@@ -1257,7 +1257,7 @@ moved submodule pointer as no change when the submodule is clean and its HEAD is
 one of its remotes (`git ls-remote`, so a PR head under `refs/pull/` counts) with nothing else
 unpushed; any other change still stops it. Brief tokens:
 `@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (the git remote to fetch the PR from) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
-still posts the deciding `VERDICT`; `merge` skips `REVIEW:` comments by an owner, member or collaborator. No `review` key, nothing
+still posts the deciding `VERDICT`; `merge` skips `REVIEW:` comments by an owner, member or collaborator when it reads the verdict, and waits for the reviewer's own `REVIEW` before merging. No `review` key, nothing
 changes.
 
 A rule's `profile` is one name or a list (`profile = ["devin", "codex", "agy"]`). With a list, `spawn`
@@ -1504,7 +1504,7 @@ fails to load, naming the profile. For claude and codex the brief ends with the 
 
 ## Merging
 
-`agent-fleet merge <owner/repo>#<pr> <sha> [--allow-pin-rewind=<reason>]` is the one way an
+`agent-fleet merge <owner/repo>#<pr> <sha> [--allow-pin-rewind=<reason>] [--skip-review=<reason>]` is the one way an
 approved PR merges, its author's own included. Any failure refuses with nothing merged.
 
 1. The base branch's `.agent-fleet/fleet.toml` (read through `gh api`, so a PR cannot change its
@@ -1525,14 +1525,25 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    "carried" — when every commit on the head's first-parent chain down to that sha is a clean
    two-parent merge: the other parent an ancestor of `origin/<base>` and the merge's tree equal
    to `git merge-tree --write-tree`'s own answer, so the verdict covered exactly this content.
-   Up to 50 merges, proved in this machine's checkout (step 7's); anything else refuses.
-5. Every submodule pin the PR moves (a `Subproject commit` change in its file list) moves forward
+   Up to 50 merges, proved in this machine's checkout (step 8's); anything else refuses.
+5. When the worker's profile names `review`, the independent review at the READY's sha must be
+   accounted for before the merge. It is due when the hub has a `review::serve` spawn whose task
+   title or spawn `why` names `<owner/repo>#<pr>` and the sha's 8-char prefix, or when a fresh
+   READY (under 1 h) at that sha from such a worker is there before its reviewer spawn. A PR
+   comment by an owner, member or collaborator whose last line is `REVIEW: <sha or prefix>
+   <n> findings` satisfies it, and merge prints `review at <sha8>: <n> findings`. A reviewer gone
+   without one does not block: its spawn failed, its agent was retired, or its task is terminal;
+   merge prints `review missing at <sha8>` with why. Otherwise the merge refuses, naming the
+   reviewer agent and how long it has run. `--skip-review=<reason>` overrides; the reason is
+   printed, carried on `merge.requested`/`merge.done`, and posted on the PR once the merge is
+   issued. A carried READY (step 4's) uses the sha the READY named, not the new merge head.
+6. Every submodule pin the PR moves (a `Subproject commit` change in its file list) moves forward
    from the base branch's: GitHub's compare says the PR's pin is `ahead` of (or `identical` to) the
    base's. A pin off GitHub, missing on the base branch, or one compare cannot prove is refused
    like a rewind; `--allow-pin-rewind=<reason>` lets it through with the reason printed.
-6. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
+7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself).
-7. With a `gate`: this machine's checkout (the connected one, `agent-fleet repo add`, else the
+8. With a `gate`: this machine's checkout (the connected one, `agent-fleet repo add`, else the
    current one, or a host's `--repo`, when its `origin` is the repository) is only the source of
    the repository's objects and locks. When that checkout is itself on `<base>`, it must be at a
    commit on a freshly fetched `origin/<base>` with the script unmodified. On any other branch
@@ -1546,7 +1557,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    own process group; exit 0 passes, 60 min kills the group. Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
    one must pass; anything else refuses.
-8. The head and the verdict are read again (a push or a later comment during the gate refuses),
+9. The head and the verdict are read again (a push or a later comment during the gate refuses),
    then `gh pr merge --squash --match-head-commit <head>`, never `--admin`, and `merge.done`.
    Not seen `MERGED` within 15 s (a merge queue): reported as issued, `commit` absent.
 
