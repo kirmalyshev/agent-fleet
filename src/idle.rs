@@ -1078,7 +1078,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1128,7 +1128,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1190,7 +1190,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
@@ -1225,7 +1225,7 @@ mod tests {
         s.reports.insert(
             "agent:h/s/a".into(),
             Report {
-                kind: "DONE".into(),
+                kind: "MERGED".into(),
                 text: "x".into(),
                 since: t0(),
             },
