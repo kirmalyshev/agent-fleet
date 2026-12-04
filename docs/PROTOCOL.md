@@ -441,7 +441,9 @@ retries with backoff instead of misreading events; replica sync and delivery kee
   limit; `esc to interrupt` above the box is `working`; anything else at an empty box is `idle`. A
   `blocked` agent with a quota (or rate-limit) cause is not read as a permission prompt, and a
   Codex quota signal acts without the stall grace, as agy's does: `ps` shows QUOTA and the
-  profile's `on_quota` handoff runs as for any quota. Each program's reader is one entry of the
+  profile's `on_quota` handoff runs as for any quota. The stuck check reads a `done` agent's
+  screen too, worked or not (#381): that notice on it is the quota cause, with its reset, even
+  before the signal lands; a `done` agent without it is not stuck. Each program's reader is one entry of the
   host's per-kind screen classifier.
 
 If any of the host agent's loops stops (a panic, a poisoned lock), the process exits, so a

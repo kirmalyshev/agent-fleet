@@ -1332,16 +1332,32 @@ pub async fn check(
     let eligible = matches!(a.state, AgentState::Idle | AgentState::Blocked)
         || deaf.is_some()
         || (a.state == AgentState::Working && crate::doctor::hung(s, id, a, now).is_some());
-    // herdr reports codex's fresh screen as `done` (#305): a codex agent that never worked is
-    // read too, and stopped only on a blocking startup screen (#368).
-    let fresh_codex =
-        a.state == AgentState::Done && a.worked.is_none() && a.kind.as_deref() == Some("codex");
-    if !eligible && !fresh_codex {
+    // herdr reports codex `done` on its fresh screen (#305) and when a turn ends, at its
+    // usage-limit notice too (#381): a `done` agent whose program has a screen reader is read
+    // too, and stopped only on a blocking startup screen (#368) or that quota notice.
+    let reader = a.kind.as_deref().and_then(screen_reader);
+    let done_read = a.state == AgentState::Done && reader.is_some();
+    if !eligible && !done_read {
         not_stuck(host, s, eps, id).await;
         return None;
     }
     let screen = screen(host, id).await.unwrap_or_default();
-    if !eligible && crate::spawn::blocking_screen(a.kind.as_deref(), &screen).is_none() {
+    // The program's own quota notice on a `done` agent's screen, with the reset it names. A
+    // bare clock time is read as of when the agent stopped: read against `now`, a notice left
+    // on screen long past its reset would name tomorrow's and start a new episode.
+    let notice = reader
+        .filter(|_| !eligible)
+        .and_then(|r| r(&screen, a.since, *chrono::Local::now().offset()))
+        .filter(|sc| {
+            sc.state == AgentState::Blocked
+                && sc.signal == "quota"
+                && sc.until.is_none_or(|u| now < u)
+        });
+    if !eligible
+        && notice.is_none()
+        && (a.worked.is_some()
+            || crate::spawn::blocking_screen(a.kind.as_deref(), &screen).is_none())
+    {
         not_stuck(host, s, eps, id).await;
         return None;
     }
@@ -1368,6 +1384,16 @@ pub async fn check(
     });
     if let Some(why) = blocked {
         cause = Cause::simple(StuckCause::Permission, why);
+    }
+    // Without the host's `quota` signal (#335), the notice itself names the cause.
+    if let Some(sc) = &notice
+        && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
+    {
+        cause = Cause {
+            kind: StuckCause::Quota,
+            detail: "the program's usage-limit notice is on screen".into(),
+            until: sc.until,
+        };
     }
     if let Some((_, d)) = &deaf
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
@@ -1414,10 +1440,11 @@ pub async fn check(
     // answer for the turn: unlike a screen hint, waiting out the usual stall grace only leaves
     // the issue parked.
     let immediate = cause.kind == StuckCause::Quota
-        && matches!(a.kind.as_deref(), Some("agy" | "codex"))
-        && s.signals
-            .get(id)
-            .is_some_and(|sig| sig.signal == "quota" && a.worked.is_none_or(|w| sig.since >= w))
+        && (notice.is_some()
+            || matches!(a.kind.as_deref(), Some("agy" | "codex"))
+                && s.signals.get(id).is_some_and(|sig| {
+                    sig.signal == "quota" && a.worked.is_none_or(|w| sig.since >= w)
+                }))
         // Devin's rate limit is read off its own notice and lasts minutes: the grace would
         // outlast it.
         || (cause.kind == StuckCause::RateLimit && a.kind.as_deref() == Some("devin"));
