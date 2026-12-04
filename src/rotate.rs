@@ -22,6 +22,8 @@ pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
 /// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
 /// session's, and the next one, under the same name, must never be rung with it (#414).
 pub const NUDGE_KIND: &str = "ROTATE";
+/// The claude sessions the host nudged to rotate, or that rotated: never nudged again.
+pub const NUDGED: &str = "claude-rotate-nudged.json";
 /// A handover older than this is a previous rotation's, not this one's.
 const FRESH: Duration = Duration::from_secs(30 * 60);
 
@@ -485,6 +487,14 @@ pub fn store_context(data_dir: &Path, agent: &str, input: &Value) {
     let tmp = file.with_extension("tmp");
     if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, file);
+    }
+}
+
+/// The rotating session is done: its snapshot, which outlives it until the fresh session's
+/// first statusline, must never nudge that fresh session (#414).
+pub fn retire_session(data_dir: &Path, agent: &str) {
+    if let Some(snap) = read_context(data_dir, agent) {
+        crate::signal::remember(&data_dir.join(NUDGED), &snap.session);
     }
 }
 

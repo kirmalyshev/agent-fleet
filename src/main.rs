@@ -1509,7 +1509,8 @@ async fn main() -> Result<()> {
                 }
                 return Err(e);
             }
-            rotate::refuse_unless_coordinator(&ctx.state().await?, &me.id)?;
+            let state = ctx.state().await?;
+            rotate::refuse_unless_coordinator(&state, &me.id)?;
             rotate::name_of(&me.id, &pane)?;
             rotate::read_handover(&dir, std::time::SystemTime::now())?;
             let lock = rotate::take_handover(&dir, &log_path)?;
@@ -1532,8 +1533,10 @@ async fn main() -> Result<()> {
                 std::fs::rename(&lock, rotate::handover_path(&dir))?;
                 return Err(anyhow::Error::new(e).context("start the rotation"));
             }
-            // The nudge is this session's: acked now, never typed into the next one (#414).
-            for ack in rotate_acks(&ctx.state().await?, &me, &ctx.cli.project, Utc::now()) {
+            // The nudge is this session's: acked now, never typed into the next one, and its
+            // snapshot never nudges that one (#414).
+            rotate::retire_session(&ctx.paths.dir, &me.id);
+            for ack in rotate_acks(&state, &me, &ctx.cli.project, Utc::now()) {
                 if let Err(e) = ctx.write(ack).await {
                     eprintln!("agent-fleet: rotate: ack the ROTATE nudge: {e:#}");
                 }

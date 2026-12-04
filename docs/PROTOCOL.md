@@ -894,11 +894,14 @@ snapshot is fresh (written in the last 10 minutes) and at or over the threshold 
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
 rotate`. Once per claude session — the nudged session ids are kept in
 `claude-rotate-nudged.json` in the data dir — so a coordinator that stays put is not nagged
-again, while the fresh session a rotation starts may trigger anew. `ROTATE` is not a calm kind,
-so the tell rings a busy coordinator at once rather than waiting out the digest window.
-`agent-fleet coordinator rotate` writes a `msg.read` for each `ROTATE` tell to the rotating
-agent that is still unread: the nudge belongs to the session that rotates, so the host never
-retransmits it into the fresh session under the same name. Other unread tells carry over.
+again, while the fresh session a rotation starts may trigger anew. `ROTATE` is never folded into a
+coordinator digest: the tell rings even a busy coordinator at once, under its own id.
+`agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
+`ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
+`claude-rotate-nudged.json`. A nudge belongs to the session that rotates: it is never
+retransmitted into the fresh session under the same name, and the old session's snapshot, which
+stays until the fresh session's first statusline, never nudges the fresh one. Other unread
+tells carry over.
 
 ## Killing processes
 
