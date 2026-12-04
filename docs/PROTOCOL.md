@@ -992,6 +992,22 @@ its caches. `doctor --apply` removes a down agent's attributed cache directory o
 process probe proves no live process has its cwd or an open file under it, twice: once in place,
 then again after the directory is moved aside under a dot-name, so nothing that opens it between
 the two looks is lost; a busy or unproven one is moved back, left and reported.
+A cache directory that is a linked git worktree (its `.git` is a file) is no cache finding and is
+never deleted bare: the bare delete would leave it registered in its repository.
+
+`retire` also takes the agent's own extra linked worktrees: each linked worktree of the connected
+checkout, other than the agent's tree, whose directory name is the agent's name, the name plus
+`-` or `.` and a suffix, or ends in `-<name>` (`<name>-check`, `<cache>/<name>-gates`,
+`<repo>-check-<name>`), that no spawn records or marks as another agent's tree and no other
+agent's name the log knows (up or down, on any host) claims too. Uncommitted changes in any of them
+stop the retire before anything is removed and are shown with the tree's, in one refusal; `--decide`
+covers them too (a stash writes one patch per tree and the retire line names it). One a process has its cwd or a file in, or with commits
+on no remote (unless its HEAD is the head of one of your merged PRs), stays. Each taken one goes
+by `git worktree remove --force` and `git worktree prune`. The retire line names what was taken,
+with the bytes freed, and each one left with the reason.
+`doctor` lists such a worktree on its host (not a spawn's own tree), as `forgotten` with its size, when no agent claims it
+and the agent its name is attributed to, through successful spawn records on any host (an agent
+runs gates on another host over ssh), is down.
 
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
 `[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch and that has had no

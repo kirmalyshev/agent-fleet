@@ -92,6 +92,12 @@ pub fn matches(dir_name: &str, name: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
 }
 
+/// Whether a linked worktree's directory name is agent `name`'s own: `matches`, or one that ends
+/// `-<name>` (`<repo>-check-<name>`). A name without a `-` claims nothing (`spawn_names`).
+pub fn tree_claims(dir_name: &str, name: &str) -> bool {
+    name.contains('-') && (matches(dir_name, name) || dir_name.ends_with(&format!("-{name}")))
+}
+
 fn direct_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(root)
         .into_iter()
@@ -154,6 +160,13 @@ async fn remove_unused_with(
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(format!("{} is not a real directory", dir.display()));
     }
+    // A linked worktree's `.git` is a file: deleted bare, it would stay registered.
+    if dir.join(".git").is_file() {
+        return Err(format!(
+            "{} is a linked git worktree, never deleted bare",
+            dir.display()
+        ));
+    }
     // lsof escapes non-ASCII and control bytes in the names it prints: such a path could never
     // match its table, so "nobody has it open" would be unproven.
     let plain = dir
@@ -206,10 +219,24 @@ async fn remove_unused_with(
 /// A name without a `-` claims nothing: `go`, `uv` or `node` would otherwise own the shared
 /// `go-build`, `uv` or `node-gyp` tool caches.
 pub fn spawn_names(s: &State, host: &str) -> BTreeMap<String, Option<String>> {
+    names_on(s, Some(host))
+}
+
+/// `spawn_names` over every host's spawns and agents: an agent may leave a tree on another host
+/// (gates run there over ssh). A short name two hosts share is attributed to neither.
+pub fn fleet_names(s: &State) -> BTreeMap<String, Option<String>> {
+    names_on(s, None)
+}
+
+fn names_on(s: &State, host: Option<&str>) -> BTreeMap<String, Option<String>> {
     let mut claims: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut proven: BTreeSet<&str> = BTreeSet::new();
-    let on_host = |id: &str| crate::state::agent_host(id) == Some(host);
-    for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
+    let on_host = |id: &str| host.is_none_or(|h| crate::state::agent_host(id) == Some(h));
+    for sp in s
+        .spawns
+        .values()
+        .filter(|sp| host.is_none_or(|h| sp.request.host == h))
+    {
         match &sp.result {
             Some(r) if !r.ok => continue,
             Some(_) => {
@@ -250,7 +277,7 @@ pub fn in_use(s: &State, agent: &str) -> bool {
     s.agents.contains_key(agent) || respawning(s, agent)
 }
 
-fn respawning(s: &State, agent: &str) -> bool {
+pub fn respawning(s: &State, agent: &str) -> bool {
     s.spawns
         .values()
         .any(|sp| sp.request.agent == agent && sp.result.is_none())
@@ -282,6 +309,8 @@ pub fn owned_in(s: &State, host: &str, root: &Path) -> Vec<Owned> {
     direct_dirs(root)
         .into_iter()
         .filter(|path| !base.as_deref().is_some_and(|b| b.starts_with(path)))
+        // A linked worktree (`<name>-gates`) is a retire's extra tree, never a cache dir.
+        .filter(|path| !path.join(".git").is_file())
         .filter(|path| {
             path.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
@@ -770,5 +799,39 @@ mod tests {
             assert!(p.exists());
         }
         assert!(real.join("x").exists());
+    }
+
+    #[tokio::test]
+    async fn remove_unused_never_bare_deletes_a_linked_worktree() {
+        // `~/.cache/<name>-gates` can be a linked worktree: a bare delete leaves it registered
+        // in its repository. A retire takes it with `git worktree remove` (`retire::extras`).
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("dv-1-gates");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(
+            tree.join(".git"),
+            "gitdir: /elsewhere/.git/worktrees/dv-1-gates\n",
+        )
+        .unwrap();
+        let err = remove_unused_with(&tree, async |_: &Path| Ok(crate::scan::Probe::default()))
+            .await
+            .expect_err("a linked worktree is not a cache dir to delete");
+        assert!(err.contains("linked git worktree"), "{err}");
+        assert!(tree.join(".git").exists());
+    }
+
+    #[test]
+    fn a_linked_worktree_under_the_cache_root_is_no_agents_cache_dir() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("dv-1-gates")).unwrap();
+        std::fs::write(d.path().join("dv-1-gates/.git"), "gitdir: /x\n").unwrap();
+        std::fs::create_dir(d.path().join("dv-1-shots")).unwrap();
+        let mut s = State::default();
+        s.spawned.insert("agent:h/one/dv-1".into());
+        let got: Vec<_> = owned_in(&s, "h", d.path())
+            .into_iter()
+            .map(|o| o.path)
+            .collect();
+        assert_eq!(got, [d.path().join("dv-1-shots")]);
     }
 }

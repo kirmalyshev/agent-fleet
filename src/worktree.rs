@@ -194,7 +194,7 @@ fn ancestor(dir: &Path, tip: &str, of: &str) -> bool {
 }
 
 /// Your PRs in `slug`: one `gh pr list`. `AGENT_FLEET_GH` names the binary.
-fn prs(slug: &str) -> Result<Vec<Pr>> {
+pub fn prs(slug: &str) -> Result<Vec<Pr>> {
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     let out = std::process::Command::new(&gh)
         .args([

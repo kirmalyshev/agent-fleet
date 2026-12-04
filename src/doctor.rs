@@ -314,6 +314,56 @@ pub fn cache_findings(s: &State, host: &str, root: &std::path::Path) -> Vec<Find
         .collect()
 }
 
+/// `forgotten`: a linked worktree on `host` that is no agent's assigned tree, whose directory
+/// name an agent's own extra tree would carry (`cache::tree_claims`: `<name>-check`,
+/// `<name>-gates`, `<repo>-check-<name>`), attributed through successful spawn records on ANY
+/// host (an agent runs gates on another host over ssh), whose agent is down and that no up
+/// agent's name claims: what a retire left behind, with its size. `retire` takes these with the
+/// tree; this is the backstop.
+pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
+    let names = crate::cache::fleet_names(s);
+    let workers = workers(s);
+    let up: Vec<&str> = s
+        .agents
+        .keys()
+        .filter_map(|id| crate::cache::name_of(id))
+        .collect();
+    s.worktrees
+        .iter()
+        .filter(|(k, w)| {
+            w.state.host == host && w.state.path != w.state.repo && !workers.contains_key(*k)
+        })
+        // A spawn's own tree (recorded, or marked in its git dir) is the `forgotten` rule's,
+        // with its waits.
+        .filter(|(_, w)| {
+            !s.spawns.values().any(|sp| {
+                sp.result.as_ref().and_then(|r| r.worktree.as_deref()) == Some(&w.state.path)
+            }) && crate::scan::marked_agent(&w.state.path).is_none()
+        })
+        .filter_map(|(k, w)| {
+            let path = std::path::Path::new(&w.state.path);
+            let dir = path.file_name()?.to_str()?;
+            let mut claim = names.keys().filter(|n| crate::cache::tree_claims(dir, n));
+            let name = claim.next()?;
+            if claim.next().is_some() || up.iter().any(|n| crate::cache::tree_claims(dir, n)) {
+                return None;
+            }
+            let agent = names[name].as_deref()?;
+            if crate::cache::in_use(s, agent) {
+                return None;
+            }
+            Some(finding(
+                "forgotten",
+                k,
+                format!(
+                    "{}, {agent}'s own worktree; agent down: `git worktree remove` it",
+                    mb(crate::tmpdir::size(path) / 1024)
+                ),
+            ))
+        })
+        .collect()
+}
+
 /// `doctor --apply`'s cache step: remove each down agent's attributed cache directory only
 /// after the process probe proves nothing has it open; report what happened in the finding.
 pub async fn cache_apply(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
@@ -1514,6 +1564,59 @@ mod tests {
                     && x.detail.ends_with("dv-1.old; agent down")),
             "{f:#?}"
         );
+    }
+
+    #[test]
+    fn an_extra_worktree_left_by_a_down_agent_of_any_host_is_forgotten_with_its_size() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        // dv-1 ran on another host and ran its gates here over ssh (the cause of #361's
+        // surviving `<cache>/<name>-gates`): no spawn on this host names it.
+        let mut sp = successful_cache_spawn("agent:mac/s/dv-1", now);
+        sp.request.host = "mac".into();
+        s.spawns.insert("a".into(), sp);
+        s.spawns
+            .insert("b".into(), successful_cache_spawn("agent:h/s/dv-2", now));
+        s.agents.insert(
+            "agent:h/s/dv-2".into(),
+            agent(AgentState::Working, now, "/w/dv-2", 0, 0),
+        );
+        for (dir, bytes) in [("co-check-dv-1", 2usize << 20), ("dv-2-check", 1 << 20)] {
+            let p = d.path().join(dir);
+            std::fs::create_dir(&p).unwrap();
+            std::fs::write(p.join("x"), vec![0u8; bytes]).unwrap();
+            let mut w = tree("/x", &[], 0, 0, now);
+            w.state.path = p.to_string_lossy().into_owned();
+            s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        }
+        let f = extra_findings(&s, "h");
+        let gone = d.path().join("co-check-dv-1");
+        assert_eq!(
+            kinds(&f),
+            [("forgotten", format!("h:{}", gone.display()).as_str())],
+            "only the down agent's tree: {f:#?}"
+        );
+        assert!(
+            f[0].detail
+                .starts_with("2 MB, agent:mac/s/dv-1's own worktree; agent down"),
+            "{f:#?}"
+        );
+        assert!(extra_findings(&s, "mac").is_empty(), "another host's trees");
+        // A main checkout whose name looks like one is somebody's own.
+        let main = d.path().join("dv-1-main");
+        std::fs::create_dir(&main).unwrap();
+        let mut w = tree("/x", &[], 0, 0, now);
+        w.state.path = main.to_string_lossy().into_owned();
+        w.state.repo = w.state.path.clone();
+        s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        assert_eq!(extra_findings(&s, "h").len(), 1, "not the main checkout");
+        // A respawn of dv-1 in flight reuses its trees: not forgotten.
+        let mut again = successful_cache_spawn("agent:mac/s/dv-1", now);
+        again.request.host = "mac".into();
+        again.result = None;
+        s.spawns.insert("c".into(), again);
+        assert!(extra_findings(&s, "h").is_empty(), "respawning");
     }
 
     #[tokio::test]
