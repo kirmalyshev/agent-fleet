@@ -238,10 +238,59 @@ pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
     Ok(out)
 }
 
+/// `[tells]` in the machine's fleet.toml: host-wide doorbell delivery. The coordinator digest
+/// is fleet-wide, not per project, so only the machine's file sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TellsConfig {
+    /// Seconds a calm relayed tell to the coordinator may wait for its digest batch.
+    #[serde(default = "default_tell_digest_sec")]
+    pub digest_sec: u64,
+}
+
+/// The coordinator tell digest window when `[tells]` is absent.
+pub const DEFAULT_TELL_DIGEST_SEC: u64 = 120;
+
+fn default_tell_digest_sec() -> u64 {
+    DEFAULT_TELL_DIGEST_SEC
+}
+
+impl Default for TellsConfig {
+    fn default() -> Self {
+        Self {
+            digest_sec: default_tell_digest_sec(),
+        }
+    }
+}
+
+impl TellsConfig {
+    pub fn check(&self) -> Result<()> {
+        if self.digest_sec == 0 {
+            bail!("tells.digest_sec must be positive");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct Machine {
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    tells: TellsConfig,
+}
+
+/// The machine's coordinator tell digest window, or its default when there is no fleet.toml.
+pub fn tell_digest_sec(dir: &Path) -> Result<u64> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DEFAULT_TELL_DIGEST_SEC),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.tells.check()?;
+    Ok(m.tells.digest_sec)
 }
 
 fn repos_of(src: &str) -> Result<BTreeMap<String, PathBuf>> {
@@ -590,6 +639,36 @@ pub fn skills_report(found: &[(&'static str, PathBuf, &'static str)]) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_machine_tell_digest_window_defaults_parses_and_must_be_positive() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            tell_digest_sec(dir.path()).unwrap(),
+            DEFAULT_TELL_DIGEST_SEC
+        );
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[tells]
+digest_sec = 30
+",
+        )
+        .unwrap();
+        assert_eq!(tell_digest_sec(dir.path()).unwrap(), 30);
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[tells]
+digest_sec = 0
+",
+        )
+        .unwrap();
+        assert!(
+            tell_digest_sec(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("tells.digest_sec")
+        );
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let ok = std::process::Command::new("git")

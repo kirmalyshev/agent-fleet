@@ -3191,6 +3191,44 @@
           ],
           "type": "object"
         },
+        "Digested": {
+          "description": "A relayed tell represented by a coordinator digest. It stays here, rather than in `msgs` or\n`unread`, so the recipient sees and acks the digest alone while the sender's own tell still\nturns `read` when the digest is read.",
+          "properties": {
+            "digest": {
+              "description": "The digest's `msg.sent` id.",
+              "type": "string"
+            },
+            "from": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "kind",
+            "ref",
+            "text",
+            "since",
+            "digest"
+          ],
+          "type": "object"
+        },
         "DiskEntry": {
           "additionalProperties": false,
           "description": "One large directory in a host's cached disk-use breakdown.",
@@ -5202,6 +5240,14 @@
             "$ref": "#/$defs/Blocker"
           },
           "description": "Open blockers by the id of their `blocker.raised`.",
+          "type": "object"
+        },
+        "digested": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Digested"
+          },
+          "default": {},
+          "description": "Relayed tells folded into a coordinator digest, by their own `msg.sent` id, until the\ndigest is read or handed over as a dead letter.",
           "type": "object"
         },
         "escalated": {

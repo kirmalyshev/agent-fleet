@@ -68,6 +68,10 @@ pub struct State {
     /// Delivered doorbells their recipient has not read (`msg.read`) yet: retransmitted until it does.
     #[serde(default)]
     pub unread: BTreeMap<String, Unread>,
+    /// Relayed tells folded into a coordinator digest, by their own `msg.sent` id, until the
+    /// digest is read or handed over as a dead letter.
+    #[serde(default)]
+    pub digested: BTreeMap<String, Digested>,
     /// When each agent that is not up went down (`agent.down`), kept 24 h: a tell to it goes to
     /// the coordinator `GONE_AFTER` later, never on a listing flap.
     #[serde(default)]
@@ -714,6 +718,17 @@ pub struct Unread {
     pub rings: u32,
 }
 
+/// A relayed tell represented by a coordinator digest. It stays here, rather than in `msgs` or
+/// `unread`, so the recipient sees and acks the digest alone while the sender's own tell still
+/// turns `read` when the digest is read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Digested {
+    #[serde(flatten)]
+    pub msg: Msg,
+    /// The digest's `msg.sent` id.
+    pub digest: String,
+}
+
 /// A doorbell its recipient read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Read {
@@ -776,6 +791,36 @@ impl Msg {
 
 /// The kind of the tell that hands an expired or orphaned tell to the coordinator.
 pub const DEADLETTER: &str = "DEADLETTER";
+
+/// The kind of the host-written tell that represents a batch of relayed tells to the coordinator.
+pub const TELL_DIGEST: &str = "TELL-DIGEST";
+
+/// Relayed kinds that may wait for the digest window. Anything else is treated as urgent and
+/// flushes the batch at the next delivery pass: a kind not listed here must never wait unnoticed.
+const DIGEST_CALM_KINDS: [&str; 14] = [
+    "ACK",
+    "INFO",
+    "FYI",
+    "REPORT",
+    "OPEN",
+    "DONE",
+    "IDLE",
+    "HELD",
+    "UNMANAGED",
+    "MERGED",
+    "RETIRE",
+    "FIX",
+    "DIGEST",
+    "orphan-pr",
+];
+
+/// What the delivery loop must do with relayed tells to the coordinator. `held` are not rung on
+/// their own; once `digest` is `Some`, the digest represents every id it lists.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TellDigestPlan {
+    pub held: BTreeSet<String>,
+    pub digest: Option<(Vec<String>, MsgSent)>,
+}
 
 /// The kind of the tell that tells a sender its tell to a working agent is still unread.
 pub const UNREAD: &str = "UNREAD";
@@ -945,6 +990,89 @@ impl State {
             .is_some_and(|c| c.host == host)
     }
 
+    /// Whether a tell is a relay the coordinator digest may hold. A human's answer, a forced
+    /// report, and a standing lead's ASK/BUG always go direct; the digest itself never nests.
+    fn tell_digestible(&self, m: &Msg) -> bool {
+        if m.kind == TELL_DIGEST || m.from.starts_with("human:") || m.text.contains("[forced past ")
+        {
+            return false;
+        }
+        let standing_lead = self
+            .roles
+            .get(&m.from)
+            .is_some_and(|r| matches!(r.level, Level::DomainLead | Level::RootCoordinator));
+        !(standing_lead && ["ASK", "BUG"].contains(&m.kind.as_str()))
+    }
+
+    /// Relayed tells to the root coordinator held for one digest. A lone tell to an idle
+    /// coordinator goes direct; a busy coordinator, or a backlog of several, batches. Calm kinds
+    /// wait out `window`; anything else flushes the batch now. The digest lists sender, kind,
+    /// ref, text and event id, oldest first, and `closes` every tell it represents.
+    pub fn tell_digest(
+        &self,
+        host: &str,
+        now: DateTime<Utc>,
+        window: chrono::Duration,
+    ) -> TellDigestPlan {
+        let mut plan = TellDigestPlan::default();
+        let Some(root) = self.coordinator() else {
+            return plan;
+        };
+        if agent_host(root) != Some(host) {
+            return plan;
+        }
+        let mut batch: Vec<(&String, &Msg)> = self
+            .msgs
+            .iter()
+            .chain(self.unread.iter().map(|(id, u)| (id, &u.msg)))
+            .filter(|(_, m)| {
+                self.recipient(&m.to) == Some(root)
+                    && self.tell_digestible(m)
+                    && !m.expired(now)
+                    && m.stale(now).is_none()
+            })
+            .collect();
+        let busy = self
+            .agents
+            .get(root)
+            .is_some_and(|a| a.state == AgentState::Working);
+        if batch.len() < 2 && !busy {
+            return plan;
+        }
+        plan.held = batch.iter().map(|(id, _)| (*id).clone()).collect();
+        if batch.is_empty() {
+            return plan;
+        }
+        batch.sort_by_key(|(id, m)| (m.since, *id));
+        let urgent = batch
+            .iter()
+            .any(|(_, m)| !DIGEST_CALM_KINDS.contains(&m.kind.as_str()));
+        let oldest = batch.first().map(|(_, m)| m.since);
+        if !urgent && oldest.is_none_or(|since| now - since < window) {
+            return plan;
+        }
+        let n = batch.len();
+        let mut text = format!("{n} relayed tell{}:", if n == 1 { "" } else { "s" });
+        for (id, m) in &batch {
+            text.push_str(&format!(
+                "\n- {} {} {}: {} (event {})",
+                m.from, m.kind, m.reference, m.text, id
+            ));
+        }
+        let ids: Vec<String> = batch.iter().map(|(id, _)| (*id).clone()).collect();
+        plan.digest = Some((
+            ids.clone(),
+            MsgSent {
+                to: COORDINATOR.into(),
+                kind: TELL_DIGEST.into(),
+                reference: "digest".into(),
+                text,
+                closes: ids,
+            },
+        ));
+        plan
+    }
+
     /// Status reports (`Msg::stale`) still undelivered to an agent on `host`, oldest first, as
     /// one `DEADLETTER` digest to the coordinator: a count, then one line each. `None` with none.
     /// A long absence costs the coordinator one message per sweep, never one per report.
@@ -1021,6 +1149,19 @@ impl State {
                     .iter()
                     .filter(|(_, u)| u.msg.from == me)
                     .map(|(id, u)| (id, u.msg.to.as_str(), u.msg.since, MailStatus::Delivered)),
+            )
+            .chain(
+                self.digested
+                    .iter()
+                    .filter(|(_, x)| x.msg.from == me)
+                    .map(|(id, x)| {
+                        let status = if self.unread.contains_key(&x.digest) {
+                            MailStatus::Delivered
+                        } else {
+                            MailStatus::Sent
+                        };
+                        (id, x.msg.to.as_str(), x.msg.since, status)
+                    }),
             )
             .chain(
                 self.read
@@ -1667,6 +1808,31 @@ impl State {
                     }
                     _ => {}
                 }
+                // A host's coordinator digest moves every tell it names into `digested`: the
+                // recipient sees the digest alone, and reading it below acks them all. A digest
+                // whose tells are all gone already (a host's view lagging) is dropped.
+                if d.kind == TELL_DIGEST && e.actor.kind == ActorKind::Host {
+                    let mut open = false;
+                    for id in &d.closes {
+                        let msg = self
+                            .msgs
+                            .remove(id)
+                            .or_else(|| self.unread.remove(id).map(|u| u.msg));
+                        if let Some(msg) = msg {
+                            open = true;
+                            self.digested.insert(
+                                id.clone(),
+                                Digested {
+                                    msg,
+                                    digest: e.id.clone(),
+                                },
+                            );
+                        }
+                    }
+                    if !open {
+                        return;
+                    }
+                }
                 // A host's dead letter takes the tell it names (`re`) off the recipient's queue.
                 // One for a tell already read or handed over (a host's view lagging) is dropped.
                 // A digest hands over every tell in `closes`.
@@ -1674,6 +1840,7 @@ impl State {
                     let mut open = false;
                     for id in e.re.iter().chain(&d.closes) {
                         open |= self.msgs.remove(id).is_some() | self.unread.remove(id).is_some();
+                        self.digested.retain(|_, x| x.digest != *id);
                     }
                     if !open {
                         return;
@@ -1741,6 +1908,7 @@ impl State {
                         && (m.to == e.actor.id
                             || self.recipient(&m.to) == Some(e.actor.id.as_str()))
                     {
+                        let digest = m.kind == TELL_DIGEST;
                         let read = Read {
                             from: m.from.clone(),
                             to: m.to.clone(),
@@ -1751,6 +1919,28 @@ impl State {
                         self.msgs.remove(re);
                         self.unread.remove(re);
                         self.read.insert(re.clone(), read);
+                        if digest {
+                            let ids: Vec<String> = self
+                                .digested
+                                .iter()
+                                .filter(|(_, x)| x.digest == *re)
+                                .map(|(id, _)| id.clone())
+                                .collect();
+                            for id in ids {
+                                if let Some(x) = self.digested.remove(&id) {
+                                    self.read.insert(
+                                        id,
+                                        Read {
+                                            from: x.msg.from,
+                                            to: x.msg.to,
+                                            by: e.actor.id.clone(),
+                                            since: x.msg.since,
+                                            at: ts,
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4356,6 +4546,234 @@ mod tests {
         assert!(!s.msgs.contains_key("01A") && !s.msgs.contains_key("01B"));
         assert!(s.msgs.contains_key("01C") && s.msgs.contains_key("01D"));
         assert!(s.report_digest("h", now).is_none(), "handed over once");
+    }
+
+    fn digesting_state(now: DateTime<Utc>, state: &str) -> State {
+        let mut s = State::default();
+        let root = "agent:h/s/root";
+        s.agents.insert(
+            root.into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "h", "state": state, "since": now
+            }))
+            .unwrap(),
+        );
+        s.roles.insert(
+            root.into(),
+            Role {
+                level: Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: root.into(),
+                since: now,
+            },
+        );
+        s
+    }
+
+    fn relay(id: &str, from: &str, kind: &str, text: &str, since: DateTime<Utc>) -> (String, Msg) {
+        (
+            id.into(),
+            Msg {
+                from: from.into(),
+                to: COORDINATOR.into(),
+                kind: kind.into(),
+                reference: "owner/repo#1".into(),
+                text: text.into(),
+                since,
+            },
+        )
+    }
+
+    #[test]
+    fn relayed_tells_to_a_busy_coordinator_batch_into_one_digest() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        for (id, secs, text) in [
+            ("z-last", 20, "fifth"),
+            ("a-first", 100, "first"),
+            ("m-third", 60, "third"),
+            ("b-second", 80, "second"),
+            ("y-fourth", 40, "fourth"),
+        ] {
+            let (id, m) = relay(
+                id,
+                "agent:h/s/worker",
+                "INFO",
+                text,
+                now - chrono::Duration::seconds(secs),
+            );
+            s.msgs.insert(id, m);
+        }
+        let window = chrono::Duration::seconds(120);
+        let plan = s.tell_digest("h", now, window);
+        assert_eq!(plan.held.len(), 5);
+        assert!(plan.digest.is_none(), "inside the window");
+
+        let remote = s.tell_digest("elsewhere", now + chrono::Duration::seconds(21), window);
+        assert!(
+            remote.held.is_empty(),
+            "only the coordinator's host digests"
+        );
+        let plan = s.tell_digest("h", now + chrono::Duration::seconds(21), window);
+        let (ids, digest) = plan.digest.expect("oldest crossed the window");
+        assert_eq!(
+            ids,
+            vec!["a-first", "b-second", "m-third", "y-fourth", "z-last"]
+        );
+        assert_eq!(digest.to, COORDINATOR);
+        assert_eq!(digest.kind, TELL_DIGEST);
+        assert_eq!(digest.reference, "digest");
+        assert_eq!(digest.closes, ids);
+        let lines: Vec<&str> = digest.text.lines().collect();
+        assert_eq!(lines[0], "5 relayed tells:");
+        assert_eq!(
+            lines[1],
+            "- agent:h/s/worker INFO owner/repo#1: first (event a-first)"
+        );
+        assert!(lines[5].ends_with("fifth (event z-last)"), "{lines:?}");
+    }
+
+    #[test]
+    fn an_urgent_relay_flushes_the_digest_inside_the_window() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        for (id, kind, secs) in [("i1", "INFO", 30), ("r1", "READY", 10)] {
+            let (id, m) = relay(
+                id,
+                "agent:h/s/worker",
+                kind,
+                "ready for review",
+                now - chrono::Duration::seconds(secs),
+            );
+            s.msgs.insert(id, m);
+        }
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let (ids, _) = plan.digest.expect("READY flushes now");
+        assert_eq!(ids, vec!["i1", "r1"]);
+    }
+
+    #[test]
+    fn a_relayed_tell_already_unread_joins_the_digest_instead_of_ringing_again() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        let (id, m) = relay(
+            "u1",
+            "agent:h/s/worker",
+            "INFO",
+            "already rung once",
+            now - chrono::Duration::minutes(3),
+        );
+        s.unread.insert(
+            id,
+            Unread {
+                msg: m,
+                delivered: now - chrono::Duration::minutes(2),
+                rings: 1,
+            },
+        );
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let (ids, _) = plan.digest.expect("the unread relay batches");
+        assert_eq!(ids, vec!["u1"]);
+    }
+
+    #[test]
+    fn digesting_never_holds_a_human_a_forced_report_or_a_standing_leads_ask_or_bug() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        let lead = "agent:h/s/lead";
+        s.roles.insert(
+            lead.into(),
+            Role {
+                level: Level::DomainLead,
+                lead: Some("agent:h/s/root".into()),
+                domain: None,
+                by: lead.into(),
+                since: now,
+            },
+        );
+        for (id, from, kind, text) in [
+            ("human", "human:board", "ANSWER", "picked"),
+            (
+                "forced",
+                "agent:h/s/worker",
+                "DONE",
+                "done [forced past 1 unread tell: ASK r from lead]",
+            ),
+            ("ask", lead, "ASK", "please confirm"),
+            ("bug", lead, "BUG", "this is wrong"),
+        ] {
+            let (id, m) = relay(id, from, kind, text, now - chrono::Duration::minutes(3));
+            s.msgs.insert(id, m);
+        }
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(plan.held.is_empty(), "{plan:?}");
+        assert!(plan.digest.is_none());
+    }
+
+    #[test]
+    fn a_lone_relay_to_an_idle_coordinator_is_not_held() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let (id, m) = relay(
+            "one",
+            "agent:h/s/worker",
+            "INFO",
+            "one",
+            now - chrono::Duration::seconds(10),
+        );
+        s.msgs.insert(id, m);
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(plan.held.is_empty());
+    }
+
+    #[test]
+    fn reading_a_tell_digest_acks_every_batched_tell() {
+        let now = Utc::now();
+        let root = "agent:h/s/root";
+        let mut s = digesting_state(now, "working");
+        for (id, text) in [("t1", "first"), ("t2", "second")] {
+            let (id, m) = relay(id, "agent:h/s/worker", "INFO", text, now);
+            s.msgs.insert(id, m);
+        }
+        let digest = MsgSent {
+            to: COORDINATOR.into(),
+            kind: TELL_DIGEST.into(),
+            reference: "digest".into(),
+            text: "2 relayed tells:
+- agent:h/s/worker INFO owner/repo#1: first (event t1)
+- agent:h/s/worker INFO owner/repo#1: second (event t2)"
+                .into(),
+            closes: vec!["t1".into(), "t2".into()],
+        };
+        let mut sent = ev(ActorKind::Host, Known::MsgSent(digest)).into_event();
+        sent.id = "d1".into();
+        s.apply(&sent);
+        assert!(!s.msgs.contains_key("t1") && !s.msgs.contains_key("t2"));
+        assert!(s.msgs.contains_key("d1"));
+        assert_eq!(s.digested.len(), 2);
+        assert_eq!(s.unread_for(root, now).len(), 1, "only the digest shows");
+
+        let read = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: root.into(),
+            },
+            "p",
+            Known::MsgRead(MsgRead {}),
+        )
+        .re("d1")
+        .into_event();
+        s.apply(&read);
+        assert!(s.digested.is_empty());
+        for id in ["d1", "t1", "t2"] {
+            assert_eq!(s.mail_status(id), Some(MailStatus::Read), "{id}");
+        }
+        assert!(
+            s.outbox("agent:h/s/worker")
+                .iter()
+                .all(|(_, _, _, status)| *status == MailStatus::Read)
+        );
     }
 
     #[test]

@@ -26,6 +26,9 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                       # closed pane leaves its tree
 # retire_patches = "~/retired-patches"  # where `agent-fleet retire --decide=stash` writes (default: data dir)
 
+# [tells]                        # host-wide doorbell delivery; only this machine file sets it
+# digest_sec = 120               # seconds a calm relayed tell to the coordinator may batch
+
 # [slow]                         # ring SLOW when an open task outlives its expected duration
 # k = [1, 1.5, 2]                # owner, owner's lead, root thresholds as multiples of expect
 # default_expect = 60            # minutes when neither --expect nor the profile's 14d p90 says
