@@ -4749,6 +4749,20 @@ mod tests {
             assert!(plan.held.is_empty(), "{kind}: {plan:?}");
             assert!(plan.digest.is_none(), "{kind}");
         }
+        let mut s = digesting_state(now, "working");
+        let (id, m) = relay(
+            "one",
+            "agent:h/s/worker",
+            "BLOCKED",
+            "stuck",
+            now - chrono::Duration::seconds(10),
+        );
+        s.msgs.insert(id, m);
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        let (ids, _) = plan
+            .digest
+            .expect("a busy coordinator gets it as a digest now");
+        assert_eq!(ids, vec!["one"]);
     }
 
     #[test]
