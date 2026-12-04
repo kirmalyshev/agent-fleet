@@ -2027,7 +2027,7 @@ impl Host {
         ) else {
             return;
         };
-        let file = self.cfg.data_dir.join("claude-rotate-nudged.json");
+        let file = self.cfg.data_dir.join(crate::rotate::NUDGED);
         if crate::signal::reported(&file, &due.session) {
             return;
         }
@@ -5747,7 +5747,7 @@ pub(crate) mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|e| match e.body {
-                Body::Known(Known::MsgSent(m)) if m.kind == "ROTATE" => Some(m),
+                Body::Known(Known::MsgSent(m)) if m.kind == crate::rotate::NUDGE_KIND => Some(m),
                 _ => None,
             })
             .collect()
@@ -5813,6 +5813,53 @@ pub(crate) mod tests {
             rotate_nudges(&host).len(),
             2,
             "the rotated session may trigger anew"
+        );
+    }
+
+    /// #414: a session that rotated on its own, never nudged, leaves its snapshot over the
+    /// threshold behind; the host must not nudge the fresh session from it.
+    #[tokio::test]
+    async fn a_rotated_session_is_never_nudged_from_its_leftover_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(
+            cfgdir.join("fleet.toml"),
+            "[coordinator]\nrotate_at_tokens = 150000\n",
+        )
+        .unwrap();
+        let (host, _fake, _) =
+            fake_host_cfg(dir.path(), "working", "claude", ("> ", true), Some(cfgdir)).await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let at = |session: &str, pct: f64| {
+            crate::rotate::store_context(
+                dir.path(),
+                root,
+                &json!({
+                    "session_id": session,
+                    "context_window": { "used_percentage": pct, "context_window_size": 200_000 }
+                }),
+            )
+        };
+        at("sess-old", 85.0);
+        crate::rotate::retire_session(dir.path(), root);
+        let mut warned = false;
+        host.rotate_once(&mut warned).await;
+        assert!(
+            rotate_nudges(&host).is_empty(),
+            "the rotated session's snapshot"
+        );
+        at("sess-new", 76.0);
+        host.rotate_once(&mut warned).await;
+        assert_eq!(
+            rotate_nudges(&host).len(),
+            1,
+            "the fresh session may trigger"
         );
     }
 

@@ -1521,7 +1521,8 @@ async fn main() -> Result<()> {
                 }
                 return Err(e);
             }
-            rotate::refuse_unless_coordinator(&ctx.state().await?, &me.id)?;
+            let state = ctx.state().await?;
+            rotate::refuse_unless_coordinator(&state, &me.id)?;
             rotate::name_of(&me.id, &pane)?;
             rotate::read_handover(&dir, std::time::SystemTime::now())?;
             let lock = rotate::take_handover(&dir, &log_path)?;
@@ -1543,6 +1544,14 @@ async fn main() -> Result<()> {
             if let Err(e) = child {
                 std::fs::rename(&lock, rotate::handover_path(&dir))?;
                 return Err(anyhow::Error::new(e).context("start the rotation"));
+            }
+            // The nudge is this session's: acked now, never typed into the next one, and its
+            // snapshot never nudges that one (#414).
+            rotate::retire_session(&ctx.paths.dir, &me.id);
+            for ack in rotate_acks(&state, &me, &ctx.cli.project, Utc::now()) {
+                if let Err(e) = ctx.write(ack).await {
+                    eprintln!("agent-fleet: rotate: ack the ROTATE nudge: {e:#}");
+                }
             }
             println!(
                 "rotating {}: end this turn now. Once you are idle you get /exit and a fresh session starts in {pane} with the handover; progress in {}, a failure comes back as a tell",
@@ -3320,6 +3329,24 @@ fn read_acks(
         .collect()
 }
 
+/// `coordinator rotate`'s acks: the ROTATE nudges to `me` still unread, which this session
+/// acted on by rotating.
+fn rotate_acks(
+    s: &State,
+    me: &Actor,
+    project: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Envelope<Known>> {
+    read_acks(s, me, project, now)
+        .into_iter()
+        .filter(|a| {
+            a.re.as_ref()
+                .and_then(|id| s.unread.get(id).map(|u| &u.msg).or_else(|| s.msgs.get(id)))
+                .is_some_and(|m| m.kind == rotate::NUDGE_KIND)
+        })
+        .collect()
+}
+
 /// The top of the git checkout holding the current directory.
 fn git_toplevel() -> Result<String> {
     let out = std::process::Command::new("git")
@@ -3493,6 +3520,110 @@ mod tests {
         assert!(now - u.delivered >= host::retransmit_after(u.rings));
         // Another agent's read acks nothing of b's.
         assert!(read_acks(&s, &agent("agent:h/s/c"), "p", now).is_empty());
+    }
+
+    /// #414: the session that runs `coordinator rotate` acks its own ROTATE nudge, so the host
+    /// never types it into the next session; any other tell carries over to that session, and
+    /// its read there ends the retransmits.
+    #[test]
+    fn a_rotate_acks_its_nudge_and_the_next_session_reads_the_rest() {
+        let now = chrono::Utc::now();
+        let ev = |id: &str, actor: Actor, re: Option<&str>, mins: i64, body| {
+            let mut e = Envelope::new(actor, "p", body);
+            e.id = id.into();
+            e.re = re.map(str::to_string);
+            let mut e = e.into_event();
+            e.ts = now - chrono::Duration::minutes(mins);
+            e
+        };
+        let c = "agent:h/s/coordinator";
+        let agent = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let tell = |id: &str, kind: &str, mins| {
+            ev(
+                id,
+                host.clone(),
+                None,
+                mins,
+                Known::MsgSent(MsgSent {
+                    to: c.into(),
+                    kind: kind.into(),
+                    reference: "r".into(),
+                    text: id.into(),
+                    closes: Vec::new(),
+                }),
+            )
+        };
+        let delivered = |id: &str, re: &str, mins| {
+            ev(
+                id,
+                host.clone(),
+                Some(re),
+                mins,
+                Known::MsgDelivered(MsgDelivered {
+                    to: c.into(),
+                    observed: AgentState::Idle,
+                    rung: None,
+                    attempts: Some(1),
+                    ack: true,
+                }),
+            )
+        };
+        let up = |id: &str, mins| {
+            ev(
+                id,
+                host.clone(),
+                None,
+                mins,
+                Known::AgentUp(AgentUp {
+                    agent: c.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+        };
+        let mut s = State::fold(&[
+            up("u0", 60),
+            tell("rot", rotate::NUDGE_KIND, 40),
+            delivered("d1", "rot", 39),
+            tell("ask", "ASK", 38),
+            delivered("d2", "ask", 37),
+        ]);
+        let acks = rotate_acks(&s, &agent(c), "p", now);
+        assert_eq!(acks.len(), 1, "the nudge alone");
+        assert_eq!(acks[0].re.as_deref(), Some("rot"));
+        for a in acks {
+            s.apply(&a.into_event());
+        }
+        // The rotation: same name, a new session.
+        s.apply(&ev(
+            "down",
+            host.clone(),
+            None,
+            30,
+            Known::AgentDown(AgentDown {
+                agent: c.into(),
+                reason: Some("agent left the pane".into()),
+            }),
+        ));
+        s.apply(&up("u1", 29));
+        assert!(
+            !s.unread.contains_key("rot"),
+            "never rung into the next session"
+        );
+        assert!(s.unread.contains_key("ask"), "other tells carry over");
+        for a in read_acks(&s, &agent(c), "p", now) {
+            s.apply(&a.into_event());
+        }
+        assert!(s.unread.is_empty() && s.read.contains_key("ask"));
     }
 
     #[tokio::test]

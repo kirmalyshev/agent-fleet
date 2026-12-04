@@ -991,9 +991,13 @@ impl State {
     }
 
     /// Whether a tell is a relay the coordinator digest may hold. A human's answer, a forced
-    /// report, and a standing lead's ASK/BUG always go direct; the digest itself never nests.
+    /// report, a standing lead's ASK/BUG and the host's ROTATE nudge (acked by kind when the
+    /// coordinator rotates, #414) always go direct; the digest itself never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
-        if m.kind == TELL_DIGEST || m.from.starts_with("human:") || m.text.contains("[forced past ")
+        if m.kind == TELL_DIGEST
+            || m.kind == crate::rotate::NUDGE_KIND
+            || m.from.starts_with("human:")
+            || m.text.contains("[forced past ")
         {
             return false;
         }
@@ -4704,6 +4708,27 @@ mod tests {
             let (id, m) = relay(id, from, kind, text, now - chrono::Duration::minutes(3));
             s.msgs.insert(id, m);
         }
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(plan.held.is_empty(), "{plan:?}");
+        assert!(plan.digest.is_none());
+    }
+
+    /// #414: the host's own ROTATE nudge is no relay. Digested, it lived under the digest's
+    /// id, and the rotating session's ack of the nudge missed it.
+    #[test]
+    fn the_hosts_rotate_nudge_never_joins_a_digest() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        let root = s.coordinator().unwrap().to_string();
+        let (id, mut m) = relay(
+            "rot",
+            "host:h",
+            crate::rotate::NUDGE_KIND,
+            "rotate",
+            now - chrono::Duration::minutes(3),
+        );
+        m.to = root;
+        s.msgs.insert(id, m);
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert!(plan.held.is_empty(), "{plan:?}");
         assert!(plan.digest.is_none());

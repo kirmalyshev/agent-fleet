@@ -19,6 +19,11 @@ pub const HANDOVER: &str = "coordinator-handover.md";
 /// The rotated session's system prompt (the coordinator prompt and the handover), in the config
 /// dir.
 pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
+/// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
+/// session's, and the next one, under the same name, must never be rung with it (#414).
+pub const NUDGE_KIND: &str = "ROTATE";
+/// The claude sessions the host nudged to rotate, or that rotated: never nudged again.
+pub const NUDGED: &str = "claude-rotate-nudged.json";
 /// A handover older than this is a previous rotation's, not this one's.
 const FRESH: Duration = Duration::from_secs(30 * 60);
 
@@ -485,6 +490,14 @@ pub fn store_context(data_dir: &Path, agent: &str, input: &Value) {
     }
 }
 
+/// The rotating session is done: its snapshot, which outlives it until the fresh session's
+/// first statusline, must never nudge that fresh session (#414).
+pub fn retire_session(data_dir: &Path, agent: &str) {
+    if let Some(snap) = read_context(data_dir, agent) {
+        crate::signal::remember(&data_dir.join(NUDGED), &snap.session);
+    }
+}
+
 /// The session's latest snapshot, if the hook ever wrote one.
 pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
     let text = std::fs::read_to_string(context_file(data_dir, agent)).ok()?;
@@ -535,7 +548,7 @@ pub fn due(
 pub fn nudge_tell(due: &Due, threshold: u64) -> MsgSent {
     MsgSent {
         to: due.agent.clone(),
-        kind: "ROTATE".into(),
+        kind: NUDGE_KIND.into(),
         reference: "coordinator-rotate".into(),
         text: format!(
             "Your context is at {} tokens, past the fleet.toml threshold of {threshold}. \
