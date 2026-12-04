@@ -1371,7 +1371,6 @@ mod tests {
 
     impl Fake {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let d = dir.path().display();
             let script = format!(
@@ -1405,8 +1404,7 @@ esac
 "#
             );
             let gh = dir.path().join("gh");
-            std::fs::write(&gh, script).unwrap();
-            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::write_script(&gh, &script);
             let f = Self { dir };
             f.put("head", H);
             f.comment(&format!("ok\nVERDICT: READY {H}"), "OWNER");
@@ -1889,7 +1887,6 @@ esac
     #[tokio::test]
     async fn the_base_branchs_gate_runs_in_the_checkout_and_a_red_gate_or_a_push_during_it_refuses()
     {
-        use std::os::unix::fs::PermissionsExt;
         let git = |dir: &Path, args: &[&str]| {
             let ok = std::process::Command::new("git")
                 .arg("-C")
@@ -1906,15 +1903,13 @@ esac
             let co = f.dir.path().join("checkout");
             std::fs::create_dir(&co).unwrap();
             let g = co.join("gate.sh");
-            std::fs::write(
+            crate::write_script(
                 &g,
-                format!(
+                &format!(
                     "#!/bin/sh\necho \"gate $1 $AGENT_FLEET_MERGE_PR\"\ntouch {d}/gated\n[ -f {d}/comment2 ] && cp {d}/comment2 {d}/comment\nexit {exit}\n",
                     d = f.dir.path().display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             // A checkout on main whose origin is itself: its gate is the base branch's.
             git(&co, &["init", "-q", "-b", "main"]);
             git(
@@ -2045,7 +2040,6 @@ esac
 
     #[tokio::test]
     async fn a_non_main_base_is_judged_from_a_detached_base_worktree() {
-        use std::os::unix::fs::PermissionsExt;
         let f = Fake::new();
         f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
         f.put("base", "feat/calai-meals");
@@ -2056,9 +2050,7 @@ esac
         sh(dir, &["init", "-q", "--bare", "origin"]);
         sh(&co, &["init", "-q", "-b", "main"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
-        std::fs::write(co.join("gate.sh"), "#!/bin/sh\nexit 3\n").unwrap();
-        std::fs::set_permissions(co.join("gate.sh"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 3\n");
         sh(&co, &["add", "gate.sh"]);
         sh(&co, &["commit", "-qm", "main gate"]);
         sh(&co, &["push", "-q", "origin", "main"]);
@@ -2126,14 +2118,11 @@ esac
 
     #[tokio::test]
     async fn a_checkout_moved_under_another_gate_still_cannot_inject_its_gate() {
-        use std::os::unix::fs::PermissionsExt;
         let f = Fake::new();
         f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
         let co = f.dir.path().join("checkout");
         std::fs::create_dir(&co).unwrap();
-        std::fs::write(co.join("gate.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(co.join("gate.sh"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 0\n");
         let git = |args: &[&str]| {
             let ok = std::process::Command::new("git")
                 .arg("-C")
