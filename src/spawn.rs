@@ -1609,6 +1609,7 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
 /// as for `ready`), through `retire::guarded`: locked, and stopped before the script over real
 /// uncommitted changes. Err carries the reason — the changes and how to decide, or the script's
 /// own words: a refusal is a finding, not a retry. `agent` names the closed agent in that text.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_retire(
     checkout: &Path,
     worktree: &str,
@@ -1617,6 +1618,7 @@ pub(crate) async fn run_retire(
     agent: &str,
     cache: &[PathBuf],
     extra: &[PathBuf],
+    reviewer: bool,
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
     let cmd = format!("agent-fleet retire {}", short(agent));
@@ -1629,6 +1631,7 @@ pub(crate) async fn run_retire(
         cache,
         extra,
         merged: &crate::retire::none_merged,
+        reviewer,
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
@@ -1651,7 +1654,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
         Some(r) => {
             // No view, no proof: the caches and extra trees stay (doctor names them once the
             // view is back).
-            let (cache, extra) = match host.view() {
+            let (cache, extra, reviewer) = match host.view() {
                 Ok(v) => (
                     crate::cache::root()
                         .map(|root| {
@@ -1664,10 +1667,14 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                         worktree,
                         agent,
                     ),
+                    find_spawn(&v.state, agent).is_some_and(crate::review::made),
                 ),
-                Err(_) => (Vec::new(), Vec::new()),
+                Err(_) => (Vec::new(), Vec::new(), false),
             };
-            run_retire(&checkout, worktree, r, &cfg.base, agent, &cache, &extra).await
+            run_retire(
+                &checkout, worktree, r, &cfg.base, agent, &cache, &extra, reviewer,
+            )
+            .await
         }
         None => Ok(()),
     }
@@ -5186,6 +5193,7 @@ profile = "devin"
             "agent:h/s/a",
             &[],
             &[],
+            false,
         )
         .await
         .unwrap();
@@ -5208,6 +5216,7 @@ profile = "devin"
             "agent:h/s/a",
             &[],
             &[],
+            false,
         )
         .await
         .unwrap_err()
@@ -5221,6 +5230,7 @@ profile = "devin"
             "agent:h/s/a",
             &[],
             &[],
+            false,
         )
         .await
         .unwrap_err()
