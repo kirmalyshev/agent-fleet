@@ -1342,11 +1342,17 @@ pub async fn check(
         return None;
     }
     let screen = screen(host, id).await.unwrap_or_default();
-    // The program's own quota notice on a `done` agent's screen, with the reset it names.
+    // The program's own quota notice on a `done` agent's screen, with the reset it names. A
+    // bare clock time is read as of when the agent stopped: read against `now`, a notice left
+    // on screen long past its reset would name tomorrow's and start a new episode.
     let notice = reader
         .filter(|_| !eligible)
-        .and_then(|r| r(&screen, now, *chrono::Local::now().offset()))
-        .filter(|sc| sc.state == AgentState::Blocked && sc.signal == "quota");
+        .and_then(|r| r(&screen, a.since, *chrono::Local::now().offset()))
+        .filter(|sc| {
+            sc.state == AgentState::Blocked
+                && sc.signal == "quota"
+                && sc.until.is_none_or(|u| now < u)
+        });
     if !eligible
         && notice.is_none()
         && (a.worked.is_some()
