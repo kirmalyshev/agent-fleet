@@ -4,7 +4,7 @@
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), marks its task done and tells the worker's
 //! lead `DONE`; the lead still decides and merges, and `auto_retire` retires it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -79,15 +79,14 @@ fn sha_of(text: &str) -> Option<String> {
 /// The reviewers to spawn now for agents spawned on `host` in `session` (one host process per
 /// session, so only one of them asks): one per fresh `READY` from an
 /// agent whose profile names a `review` profile, unless that reviewer's task, agent or spawn
-/// already exists. `Err` says why a READY that should start one cannot. `repos` are the
-/// connected repositories with a `review` profile, `connected` all of them.
+/// already exists. `Err` says why a READY that should start one cannot. `repos`: every repository
+/// connected on this host, by slug.
 pub fn due(
     s: &State,
     host: &str,
     session: &str,
     now: DateTime<Utc>,
     repos: &BTreeMap<String, Repo>,
-    connected: &BTreeSet<String>,
 ) -> Vec<Result<Want, String>> {
     let mut out = Vec::new();
     for (id, r) in &s.reports {
@@ -118,7 +117,7 @@ pub fn due(
             )));
             continue;
         };
-        out.push(want(s, id, sp, repo, rv, (&slug, pr, &sha), connected));
+        out.push(want(s, id, sp, repos, rv, (&slug, pr, &sha)));
     }
     out.retain(|w| match w {
         Ok(w) => {
@@ -138,21 +137,28 @@ fn want(
     s: &State,
     worker: &str,
     sp: &crate::state::Spawn,
-    repo: &Repo,
+    repos: &BTreeMap<String, Repo>,
     rv: &str,
     (slug, pr, sha): (&str, u64, &str),
-    connected: &BTreeSet<String>,
 ) -> Result<Want, String> {
     let w = &sp.request;
-    // The reviewer's worktree is in the PR's repository when this host has it, else in the
-    // worker's, fetching the PR from its repository.
+    let repo = &repos[&w.repo];
+    // The reviewer's worktree is in the PR's repository when this host has it with the review
+    // profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there), else
+    // in the worker's, fetching the PR from its repository. Slugs compare as GitHub's do.
     // ponytail: "this host" even when the review profile pins another host.
-    let (spawn_repo, remote) = if slug == w.repo || connected.contains(slug) {
-        (slug.to_string(), "origin".to_string())
-    } else {
-        (w.repo.clone(), format!("https://github.com/{slug}.git"))
+    let at = repos
+        .iter()
+        .find(|(k, r)| k.eq_ignore_ascii_case(slug) && r.cfg.profiles.contains_key(rv));
+    let (spawn_repo, remote, cfg) = match at {
+        Some((k, r)) => (k.clone(), "origin".to_string(), &r.cfg),
+        None => (
+            w.repo.clone(),
+            format!("https://github.com/{slug}.git"),
+            &repo.cfg,
+        ),
     };
-    let prof = &repo.cfg.profiles[rv];
+    let prof = &cfg.profiles[rv];
     let sha8 = &sha[..sha.len().min(8)];
     let name = format!("{}rv{pr}-{sha8}", prof.prefix);
     if let Some(why) = name_problem(&name) {
@@ -214,14 +220,15 @@ fn want(
 /// else `origin/main`, as of the host's last fetch): the operator's checkout is often behind
 /// it, and `merge` reads its gate from there too. When the base branch has none, the working
 /// tree's (or the machine's); the note says so when the checkout has a fleet.toml of its own.
-/// `None`: no profile names a `review`.
-fn load(dir: &Path, machine: Option<&Path>) -> Result<(Option<Repo>, Option<String>)> {
+/// The spawn reads the reviewer profile from the working tree, so a base-branch `review` whose
+/// profile the working tree lacks is dropped, and the note says so.
+fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     let git = |args: &[&str]| crate::worktree::git(dir, args);
     let base =
         git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_else(|| "origin/main".into());
     let show = |f: &str| git(&["show", &format!("{base}:.agent-fleet/{f}")]);
     // `cfg_dir`: where the brief is read when the base branch has no fleet.toml.
-    let (cfg, cfg_dir, note) = match show("fleet.toml") {
+    let (mut cfg, cfg_dir, mut note) = match show("fleet.toml") {
         Some(src) => (
             FleetConfig::parse(&src).with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?,
             None,
@@ -238,10 +245,24 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Option<Repo>, Option<Stri
             (cfg, Some(cfg_dir), note)
         }
     };
-    if cfg.profiles.values().all(|p| p.review.is_none()) {
-        return Ok((None, note));
+    if cfg_dir.is_none() {
+        let here = load_in(dir, machine).map(|(c, _)| c).ok();
+        for (name, p) in cfg.profiles.iter_mut() {
+            let Some(rv) = p.review.clone() else {
+                continue;
+            };
+            if here.as_ref().is_some_and(|h| h.profiles.contains_key(&rv)) {
+                continue;
+            }
+            p.review = None;
+            note = Some(format!(
+                "review profile {rv:?} of {name:?} is on {base} but not in the working tree of {}: no reviewer until it is pulled",
+                dir.display()
+            ));
+        }
     }
     let brief = match (&cfg.review_brief, &cfg_dir) {
+        _ if cfg.profiles.values().all(|p| p.review.is_none()) => None,
         (None, _) => None,
         (Some(f), None) => {
             Some(show(f).ok_or_else(|| anyhow!("review_brief: git show {base}:.agent-fleet/{f}"))?)
@@ -251,7 +272,7 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Option<Repo>, Option<Stri
                 .with_context(|| format!("read review_brief {f:?}"))?,
         ),
     };
-    Ok((Some(Repo { cfg, brief }), note))
+    Ok((Repo { cfg, brief }, note))
 }
 
 /// The host's tick: reads each connected repository's fleet.toml, then writes each due
@@ -268,7 +289,6 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
         Ok(c) => c,
         Err(e) => return warn(format!("connected repositories unreadable: {e:#}")),
     };
-    let connected: BTreeSet<String> = checkouts.keys().cloned().collect();
     let mut repos = BTreeMap::new();
     for (slug, dir) in checkouts {
         match load(&dir, host.cfg.config_dir.as_deref()) {
@@ -276,22 +296,13 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
                 if let Some(n) = note {
                     warn(format!("{slug}: {n}"));
                 }
-                if let Some(r) = repo {
-                    repos.insert(slug, r);
-                }
+                repos.insert(slug, repo);
             }
             Err(e) => warn(format!("{slug}: fleet.toml: {e:#}")),
         }
     }
     let now = Utc::now();
-    for w in due(
-        state,
-        &host.cfg.host,
-        &host.cfg.session,
-        now,
-        &repos,
-        &connected,
-    ) {
+    for w in due(state, &host.cfg.host, &host.cfg.session, now, &repos) {
         let w = match w {
             Ok(w) => w,
             Err(e) => {
@@ -359,10 +370,6 @@ mod tests {
         )])
     }
 
-    fn conn(slugs: &[&str]) -> BTreeSet<String> {
-        slugs.iter().map(|s| s.to_string()).collect()
-    }
-
     fn apply(s: &mut State, kind: ActorKind, id: &str, body: Known) {
         let e = Envelope::new(
             Actor {
@@ -421,7 +428,7 @@ mod tests {
     }
 
     fn oks(s: &State, r: &BTreeMap<String, Repo>) -> Vec<Want> {
-        due(s, "h", "s", Utc::now(), r, &conn(&["o/r"]))
+        due(s, "h", "s", Utc::now(), r)
             .into_iter()
             .map(|w| w.unwrap())
             .collect()
@@ -523,45 +530,20 @@ mod tests {
         tell(&mut s, "OPEN", "o/r#12", SHA);
         assert!(oks(&s, &repos(TOML, None)).is_empty(), "not a READY");
         tell(&mut s, "READY", "o/r#12", SHA);
+        assert!(due(&s, "other", "s", Utc::now(), &repos(TOML, None)).is_empty());
         assert!(
-            due(
-                &s,
-                "other",
-                "s",
-                Utc::now(),
-                &repos(TOML, None),
-                &conn(&["o/r"])
-            )
-            .is_empty()
-        );
-        assert!(
-            due(
-                &s,
-                "h",
-                "s2",
-                Utc::now(),
-                &repos(TOML, None),
-                &conn(&["o/r"])
-            )
-            .is_empty(),
+            due(&s, "h", "s2", Utc::now(), &repos(TOML, None)).is_empty(),
             "another session's host process"
         );
         let later = Utc::now() + FRESH + Duration::minutes(1);
-        assert!(due(&s, "h", "s", later, &repos(TOML, None), &conn(&["o/r"])).is_empty());
+        assert!(due(&s, "h", "s", later, &repos(TOML, None)).is_empty());
     }
 
     #[test]
     fn a_ready_without_pr_or_sha_is_an_error_not_a_spawn() {
         let mut s = worker("devin");
         tell(&mut s, "READY", "dv-7", "all green");
-        let got = due(
-            &s,
-            "h",
-            "s",
-            Utc::now(),
-            &repos(TOML, None),
-            &conn(&["o/r"]),
-        );
+        let got = due(&s, "h", "s", Utc::now(), &repos(TOML, None));
         assert!(matches!(got.as_slice(), [Err(_)]), "{got:?}");
     }
 
@@ -617,12 +599,34 @@ mod tests {
             b.contains("git fetch https://github.com/other/repo.git pull/7/head"),
             "{b}"
         );
-        let w = due(&s, "h", "s", Utc::now(), &r, &conn(&["o/r", "other/repo"]))
-            .remove(0)
-            .unwrap();
-        assert_eq!(w.request.repo, "other/repo", "connected: its own worktree");
-        assert_eq!(w.task, "task:repo/s-rv7-01234567");
+        // Connected, with the reviewer profile: its own worktree, its own profile's prefix.
+        let mut r = repos(TOML, None);
+        let other = TOML.replace("prefix = \"s-\"", "prefix = \"x-\"");
+        r.extend(
+            repos(&other, None)
+                .into_values()
+                .map(|v| ("Other/Repo".to_string(), v)),
+        );
+        let w = due(&s, "h", "s", Utc::now(), &r).remove(0).unwrap();
+        assert_eq!(w.request.repo, "Other/Repo", "connected: its own worktree");
+        assert_eq!(w.request.name, "x-rv7-01234567");
+        assert_eq!(w.task, "task:Repo/x-rv7-01234567");
         assert!(w.request.brief.contains("git fetch origin pull/7/head"));
+        // Connected without the reviewer profile: the worker's repository, as if not connected.
+        let mut r = repos(TOML, None);
+        let none = "session = \"s\"\nbrief = \"b.md\"\n[profiles.codex]\nkind = \"codex\"\nprefix = \"c-\"\n[[rules]]\nprofile = \"codex\"\n";
+        r.extend(
+            repos(none, None)
+                .into_values()
+                .map(|v| ("other/repo".to_string(), v)),
+        );
+        let w = due(&s, "h", "s", Utc::now(), &r).remove(0).unwrap();
+        assert_eq!(w.request.repo, "o/r");
+        assert!(
+            w.request
+                .brief
+                .contains("https://github.com/other/repo.git")
+        );
     }
 
     #[test]
@@ -652,6 +656,7 @@ mod tests {
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .output()
             .unwrap();
@@ -683,7 +688,10 @@ mod tests {
         std::fs::write(co.join(".agent-fleet/rv.md"), "old").unwrap();
         let (repo, note) = load(&co, None).unwrap();
         assert_eq!(note, None);
-        let repo = repo.expect("the base branch's fleet.toml has a review profile");
+        assert!(
+            repo.cfg.profiles["devin"].review.is_some(),
+            "the base branch's"
+        );
         assert_eq!(repo.brief.as_deref(), Some("base @@SLUG@@"));
         let mut s = worker("devin");
         tell(&mut s, "READY", "o/r#12", SHA);
@@ -693,7 +701,32 @@ mod tests {
         // No base branch to read: the working tree, said once.
         sh(&co, &["remote", "remove", "origin"]);
         let (repo, note) = load(&co, None).unwrap();
-        assert!(repo.is_none(), "the working tree has no review");
+        assert!(
+            repo.cfg.profiles["devin"].review.is_none(),
+            "the working tree's"
+        );
         assert!(note.is_some_and(|n| n.contains("working tree")));
+    }
+
+    #[test]
+    fn a_base_branch_review_profile_the_working_tree_lacks_is_dropped_and_said() {
+        let d = tempfile::tempdir().unwrap();
+        let co = d.path().join("co");
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        let toml = TOML.replace("review = \"sonnet\"", "review = \"opus\"")
+            + "[profiles.opus]\nkind = \"claude\"\nprefix = \"o-\"\n";
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), &toml).unwrap();
+        sh(&co, &["add", "."]);
+        sh(&co, &["commit", "-q", "-m", "opus"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        // The working tree predates the opus profile: the host's spawn could not start it.
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), TOML).unwrap();
+        let (repo, note) = load(&co, None).unwrap();
+        assert!(repo.cfg.profiles["devin"].review.is_none());
+        let n = note.unwrap();
+        assert!(n.contains("\"opus\"") && n.contains("pull"), "{n}");
     }
 }
