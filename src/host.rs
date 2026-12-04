@@ -814,6 +814,37 @@ fn named_claims(
         .collect()
 }
 
+/// The trees under `root` the fleet did not make (no spawn record in `owners`, no marker) whose
+/// directory name `cache::tree_owner` gives to an agent that is up on any host, or whose lead
+/// (`State::chain`) is up: a tree an agent or its worker made by hand, over ssh too, is held
+/// while either lives (#366).
+fn up_named_claims(
+    all: &[(String, bool)],
+    root: &str,
+    state: &State,
+    owners: &HashMap<String, Vec<String>>,
+    marked: &dyn Fn(&str, Option<&str>) -> bool,
+) -> Vec<String> {
+    all.iter()
+        .filter(|(path, linked)| *linked && path != root && crate::scan::inside(path, root))
+        .filter(|(path, _)| !owners.contains_key(path) && !marked(path, None))
+        .filter(|(path, _)| {
+            Path::new(path)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|dir| crate::cache::tree_owner(state, dir))
+                .is_some_and(|id| {
+                    state.agents.contains_key(&id)
+                        || state
+                            .chain(&id)
+                            .iter()
+                            .any(|l| state.agents.contains_key(*l))
+                })
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 /// The worktrees dead to the fleet, split from the live ones: `retired` — linked (`all`'s
 /// flag) worktrees on disk — and `gone` — `recorded` worktrees no longer on disk. Either is a
 /// grave only when the fleet provably made it — a spawn record names it (`owners`), or the
@@ -2080,6 +2111,13 @@ impl Host {
                 &owners,
                 &scan::fleet_marked,
             ));
+            claimed.extend(up_named_claims(
+                &all,
+                root,
+                state,
+                &owners,
+                &scan::fleet_marked,
+            ));
         }
         let (retired, gone, live, unheld) = {
             let ground = Ground {
@@ -2124,14 +2162,15 @@ impl Host {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
         // A linked worktree under herdr's root that nothing holds — no live agent assigned, no
-        // spawn in flight — can no longer clean up after itself. The same proof there is killable.
+        // spawn in flight, no up agent or lead it is named for — can no longer clean up after
+        // itself. The same proof there is killable, once a busy stray is `UNHELD_MIN` old.
         for (pid, why) in scan::unheld_strays(
             &procs,
             &before,
             &unheld,
             &exclude,
             chrono::Utc::now(),
-            scan::ORPHAN_MIN,
+            scan::UNHELD_MIN,
         ) {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
@@ -5285,6 +5324,72 @@ mod tests {
         assert!(named_claims(&all, "/herdr", &["dv-3976"], &owners, &no_marker).is_empty());
         let marker = |_: &str, _: Option<&str>| true;
         assert!(named_claims(&all, "/herdr", &["dv-3976"], &HashMap::new(), &marker).is_empty());
+    }
+
+    #[test]
+    fn a_tree_named_for_an_up_agent_or_its_up_lead_is_held_on_any_host() {
+        // #366: a worker on host a made `book-<lead>` over ssh on host h: no spawn record.
+        let all = vec![
+            ("/herdr/repo/book-af-lead".to_string(), true),
+            ("/herdr/repo/s-366-check".to_string(), true),
+            ("/herdr/repo/fleet-made".to_string(), true),
+        ];
+        let ev = |known: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:a".into(),
+                },
+                "p",
+                known,
+            )
+            .into_event()
+        };
+        let up = |agent: &str| {
+            ev(Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "a".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Working,
+                pane: Some("w:1".into()),
+            }))
+        };
+        let down = |agent: &str| {
+            ev(Known::AgentDown(AgentDown {
+                agent: agent.into(),
+                reason: None,
+            }))
+        };
+        let (lead, worker) = ("agent:a/eait/af-lead", "agent:a/eait/s-366");
+        let role = ev(Known::AgentRole(AgentRole {
+            agent: worker.into(),
+            level: Some(Level::Implementer),
+            lead: Some(lead.into()),
+            domain: None,
+        }));
+        let owners = HashMap::from([(
+            "/herdr/repo/fleet-made".to_string(),
+            vec!["agent:a/eait/gone".to_string()],
+        )]);
+        let no_marker = |_: &str, _: Option<&str>| false;
+        let held = |events: &[Event]| {
+            let mut s = State::default();
+            for e in events {
+                s.apply(e);
+            }
+            up_named_claims(&all, "/herdr", &s, &owners, &no_marker)
+        };
+        assert_eq!(
+            held(&[up(lead), up(worker), role.clone()]),
+            vec!["/herdr/repo/book-af-lead", "/herdr/repo/s-366-check"]
+        );
+        // the worker down, its lead up: the worker's tree is still held
+        assert_eq!(
+            held(&[up(lead), up(worker), role.clone(), down(worker)]),
+            vec!["/herdr/repo/book-af-lead", "/herdr/repo/s-366-check"]
+        );
+        // both down: nothing holds either
+        assert!(held(&[up(lead), up(worker), role, down(worker), down(lead)]).is_empty());
     }
 
     #[test]

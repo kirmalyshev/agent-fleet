@@ -1734,6 +1734,11 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
 /// mid-`exec`, its leader gone for a breath, is not caught in the gap.
 pub const ORPHAN_MIN: chrono::Duration = STRAY_LEADER_MIN;
 
+/// The floor for `unheld_strays`: an unheld tree may be one a person or an agent made by hand
+/// (over ssh, say) and still runs a job in, so a busy stray there waits as long as the
+/// repository's own worktree sweep does (`--proc-age-min 10`) before it is proved (#366).
+pub const UNHELD_MIN: chrono::Duration = chrono::Duration::minutes(10);
+
 /// Where a leftover may prove an orphan, and where it may not. `retired` — linked worktrees
 /// on disk no up agent is assigned — and `gone` — recorded worktrees no longer on disk — are
 /// graves; `live` is every other known worktree (a live agent's, a main checkout, one no
@@ -3009,6 +3014,29 @@ mod tests {
         let exclude: HashSet<u32> = [44].into_iter().collect();
         let found = unheld_strays(&t, &before, &trees, &exclude, now, ORPHAN_MIN);
         assert_eq!(found, HashMap::from([(40, UNHELD_WHY)]));
+    }
+
+    #[test]
+    fn an_unheld_busy_stray_waits_unheld_min_not_orphan_min() {
+        // #366: a job someone may still be running over ssh is 3 min old, busy: no verdict.
+        let now = Utc::now();
+        let busy = |age: i64| {
+            let mut p = proc(1, 9, "/wt/free/x", false);
+            p.pgid = Some(40);
+            p.started = Some(now - chrono::Duration::minutes(age));
+            p
+        };
+        let trees = vec!["/wt/free".to_string()];
+        let found = |age: i64| {
+            let t = Procs(HashMap::from([(40, busy(age))]));
+            let mut was = busy(age);
+            was.cpu_ms = 0;
+            let before = Procs(HashMap::from([(40, was)]));
+            unheld_strays(&t, &before, &trees, &HashSet::new(), now, UNHELD_MIN)
+        };
+        assert!(UNHELD_MIN > ORPHAN_MIN);
+        assert!(found(3).is_empty(), "3 min old and busy: too young");
+        assert_eq!(found(11), HashMap::from([(40, UNHELD_WHY)]));
     }
 
     #[test]
