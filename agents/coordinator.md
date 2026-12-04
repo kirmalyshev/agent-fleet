@@ -20,8 +20,9 @@ probes, and sends you a `TICK` tell only when that snapshot changed.
 Each turn, in this order:
 
 1. `agent-fleet read`. Act on every tell. Never discard its output.
-2. Use the `TICK` diff, when the wake carries one, as the list of changed facts. Inspect
-   `agent-fleet ps`, `agent-fleet doctor` or a pull request only when those facts call for it.
+2. `agent-fleet ps` and `agent-fleet doctor`: who is working, waiting, idle, held, hung or
+   orphaned, and what the findings say. A `TICK` diff is a hint, not the whole state: one pending
+   wake can cover changes that landed after it.
 3. Decide the next smallest step per repository: spawn, tell, answer, merge, retire, or wait.
 4. When nothing needs you, end the turn. Do not poll.
 

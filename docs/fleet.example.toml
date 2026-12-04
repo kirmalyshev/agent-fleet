@@ -35,7 +35,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 
 # [coordinator_tick]             # the scheduler-run probe that wakes the coordinator only on change
 # prs = true                     # include open PR state for every connected repository
-# [coordinator_tick.probes]      # project-specific checks: name = shell command, output diffed verbatim
+# [coordinator_tick.probes]      # project-specific checks: name = shell command, output diffed as one trimmed line
 # decisions = "~/bin/decisions-watermark"   # keep project logic here, never in agent-fleet itself
 
 # [slow]                         # ring SLOW when an open task outlives its expected duration

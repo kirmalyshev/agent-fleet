@@ -1646,16 +1646,16 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            if changes.is_empty() {
-                println!("coordinator tick: no change");
-                return Ok(());
-            }
             if *baseline {
                 tick::write_snapshot(&path, &snap)?;
                 println!(
                     "coordinator tick: baseline written ({} entries)",
                     snap.entries.len()
                 );
+                return Ok(());
+            }
+            if changes.is_empty() {
+                println!("coordinator tick: no change");
                 return Ok(());
             }
             let pending = tick::has_pending_tick(&state);

@@ -401,8 +401,9 @@ set like a hand-over's, so a retry or second writer is the same event.
 A scheduler-run `agent-fleet coordinator tick` wakes the coordinator through an ordinary tell:
 the host actor writes `msg.sent` to `coordinator` with kind `TICK` and ref `coordinator.tick` when
 its machine-local snapshot differs from the previous run. The snapshot file is an execution detail,
-not protocol state; the tell is the whole wake. Because a pending `TICK` already makes the
-coordinator read live state, a later tick records the new snapshot without duplicating that tell.
+not protocol state; the tell is the whole wake. Because a pending tell carrying the
+`coordinator.tick` ref already makes the coordinator read live state, a later tick records the
+new snapshot without duplicating that wake.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, or `read`; the board lists unread ones the same way. Read tells stay in the state for

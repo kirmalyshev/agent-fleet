@@ -60,7 +60,10 @@ fn json_word<T: Serialize>(v: &T) -> String {
 /// One line, so a snapshot value cannot corrupt the key/value diff or carry terminal control
 /// sequences into the coordinator prompt.
 fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    s.split_whitespace()
+        .map(|part| part.chars().filter(|c| !c.is_control()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn short(s: &str, max: usize) -> String {
@@ -166,7 +169,7 @@ impl Snapshot {
             }
         }
         for (host, h) in &s.hosts {
-            // Disk noise is quantized to whole GiB. The coordinator needs a capacity step, not a
+            // Disk noise is quantized to whole GB. The coordinator needs a capacity step, not a
             // wake because a compiler wrote twenty megabytes since the previous tick.
             let free_gib = h.disk_free.div_ceil(1_000_000_000);
             let pressure = h.pressure(limits);
@@ -259,8 +262,10 @@ impl Snapshot {
         self.entries.insert(
             format!("pr.{slug}#{}", pr.number),
             format!(
-                "branch={} mergeable={} health={} title={}",
+                "branch={} head={} draft={} mergeable={} health={} title={}",
                 pr.branch,
+                pr.head,
+                pr.draft,
                 mergeable,
                 health,
                 one_line(&pr.title),
@@ -324,10 +329,10 @@ pub fn has_pending_tick(s: &crate::state::State) -> bool {
     };
     s.msgs
         .values()
-        .any(|m| m.kind == TICK_KIND && s.recipient(&m.to) == Some(root))
+        .any(|m| m.reference == TICK_REF && s.recipient(&m.to) == Some(root))
         || s.unread
             .values()
-            .any(|u| u.msg.kind == TICK_KIND && s.recipient(&u.msg.to) == Some(root))
+            .any(|u| u.msg.reference == TICK_REF && s.recipient(&u.msg.to) == Some(root))
 }
 
 /// Human-readable one-line diff. Keys are never truncated; values are because a probe may be a
@@ -346,14 +351,16 @@ pub fn render_changes(changes: &[Change]) -> String {
         .join("\n")
 }
 
-/// The prompt injected into the coordinator on a change. It points at `read` first, preserving
-/// the coordinator's existing turn contract, and carries only changed facts plus the full output
-/// of changed probes.
+/// The prompt injected into the coordinator on a change. It points at `read` and live state
+/// first: the diff is evidence for the wake, not a complete replacement for the coordinator's
+/// inspection, because later changes can fold into one already pending wake.
 pub fn wake_prompt(changes: &[Change], snap: &Snapshot) -> String {
     let mut out = String::from(
         "coordinator tick: state changed since the last snapshot\n\n\
-         Run `agent-fleet read` first. Act on what needs you, write any replies, and end the turn \
-         if nothing does. Do not poll in a loop.\n\n\
+         Run `agent-fleet read` first, then inspect live state with `agent-fleet ps` and \
+         `agent-fleet doctor`: this diff is a hint, and a wake already pending may cover later \
+         changes too. Act on what needs you, write any replies, and end the turn if nothing does. \
+         Do not poll in a loop.\n\n\
          Changed entries:\n",
     );
     out.push_str(&render_changes(changes));
@@ -445,7 +452,7 @@ pub async fn open_prs(gh: &str, slug: &str) -> Result<Vec<crate::prs::OpenPr>> {
         "--limit",
         "200",
         "--json",
-        "number,title,headRefName,url,mergeable,statusCheckRollup",
+        "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup",
     ]);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     if !out.status.success() {
@@ -561,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn tiny_disk_noise_does_not_wake_but_a_gibibyte_step_does() {
+    fn tiny_disk_noise_does_not_wake_but_a_gigabyte_step_does() {
         let mut s = base_state();
         let before = Snapshot::fleet_with_limits(&s, &crate::state::Limits::default());
         s.hosts.get_mut("h").unwrap().disk_free -= 20_000_000;
@@ -665,6 +672,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_lettered_tick_is_still_a_pending_tick_wake() {
+        let mut s = base_state();
+        s.msgs.insert(
+            "dead1".into(),
+            Msg {
+                from: "host:h".into(),
+                to: "coordinator".into(),
+                kind: crate::state::DEADLETTER.into(),
+                reference: TICK_REF.into(),
+                text: "expired tick".into(),
+                since: at(),
+            },
+        );
+        assert!(has_pending_tick(&s));
+    }
+
+    #[test]
     fn reading_coordinator_mail_does_not_rewake_it() {
         let mut s = base_state();
         s.unread.insert(
@@ -738,6 +762,52 @@ mod tests {
     }
 
     #[test]
+    fn a_pr_head_change_is_a_change() {
+        let pr = |head: &str| {
+            serde_json::from_str::<crate::prs::OpenPr>(&format!(
+                r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"{head}","isDraft":false,"url":"u","mergeable":"MERGEABLE","statusCheckRollup":[]}}"#
+            ))
+            .unwrap()
+        };
+        let mut before = Snapshot::default();
+        before.add_pr(
+            "owner/repo",
+            &pr("1111111111111111111111111111111111111111"),
+        );
+        let mut after = Snapshot::default();
+        after.add_pr(
+            "owner/repo",
+            &pr("2222222222222222222222222222222222222222"),
+        );
+        let diff = after.diff(&before);
+        assert!(
+            render_changes(&diff).contains("head=222222"),
+            "{}",
+            render_changes(&diff)
+        );
+    }
+
+    #[test]
+    fn a_pr_becoming_ready_for_review_is_a_change() {
+        let pr = |draft: bool| {
+            serde_json::from_str::<crate::prs::OpenPr>(&format!(
+                r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"abc","isDraft":{draft},"url":"u","mergeable":"MERGEABLE","statusCheckRollup":[]}}"#
+            ))
+            .unwrap()
+        };
+        let mut before = Snapshot::default();
+        before.add_pr("owner/repo", &pr(true));
+        let mut after = Snapshot::default();
+        after.add_pr("owner/repo", &pr(false));
+        let diff = after.diff(&before);
+        assert!(
+            render_changes(&diff).contains("draft=false"),
+            "{}",
+            render_changes(&diff)
+        );
+    }
+
+    #[test]
     fn snapshots_round_trip_through_the_state_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tick.json");
@@ -783,6 +853,7 @@ mod tests {
         let prompt = wake_prompt(&diff, &after);
         assert!(prompt.contains("probe.store"), "{prompt}");
         assert!(prompt.contains("approved"), "{prompt}");
+        assert!(prompt.contains("agent-fleet ps"), "{prompt}");
         assert!(!prompt.contains("fleet.ok"), "{prompt}");
     }
 
@@ -803,7 +874,7 @@ mod tests {
         crate::write_script(
             &gh,
             "#!/bin/sh
-printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"url\":\"u\",\"mergeable\":\"MERGEABLE\"}]'
+printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"headRefOid\":\"abc\",\"isDraft\":false,\"url\":\"u\",\"mergeable\":\"MERGEABLE\"}]'
 ",
         );
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -812,6 +883,13 @@ printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"url\":\"u\",
             .unwrap();
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 2);
+    }
+
+    #[test]
+    fn snapshot_lines_strip_terminal_control_characters() {
+        let clean = one_line("before\x1b[2J\x07 after\nnext");
+        assert_eq!(clean, "before[2J after next");
+        assert!(!clean.chars().any(char::is_control), "{clean:?}");
     }
 
     #[test]
