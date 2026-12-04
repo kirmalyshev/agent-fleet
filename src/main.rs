@@ -2352,12 +2352,31 @@ async fn main() -> Result<()> {
                         .me()
                         .await
                         .map_err(|m| anyhow::anyhow!("{e:#}; not queued: {m:#}"))?;
-                    let args =
-                        queued::kept_args(std::env::args().skip_while(|a| a != "spawn").skip(1));
                     let target_ref = match issue_n {
                         Some(n) => format!("{repo}#{n}"),
                         None => repo.clone(),
                     };
+                    match queued::admit(
+                        &state,
+                        &ctx.host_name(),
+                        &target_ref,
+                        issue_n.is_some(),
+                        Utc::now(),
+                    ) {
+                        Err(why) => bail!("{e:#}; not queued: {why}"),
+                        Ok(Some(id)) => {
+                            println!(
+                                "already queued {target_ref} ({id}): {e:#}; `agent-fleet unqueue {id}` drops it"
+                            );
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                    }
+                    let args = queued::kept_args(
+                        std::env::args().skip(1),
+                        &ctx.cli.instance,
+                        &ctx.cli.project,
+                    );
                     let dir = std::env::current_dir()?.display().to_string();
                     let reason = format!("{e:#}");
                     let body = Known::SpawnQueued(SpawnQueued {

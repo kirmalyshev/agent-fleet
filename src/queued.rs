@@ -62,9 +62,14 @@ pub fn place(s: &State, id: &str) -> Option<usize> {
     q.iter().position(|(i, _)| *i == id).map(|p| p + 1)
 }
 
-/// The `spawn` arguments a queued spawn keeps, from the command line after `spawn`: without
-/// what the retry sets itself (`--as`, `--no-wait`, `--no-queue`).
-pub fn kept_args(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+/// The command line a queued spawn keeps, from the arguments after the program: without what
+/// the retry sets itself (`--as`, `--no-wait`, `--no-queue`), and with `--instance` and
+/// `--project` pinned when they came from the environment, which the host does not share.
+pub fn kept_args(
+    raw: impl IntoIterator<Item = String>,
+    instance: &str,
+    project: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut raw = raw.into_iter();
     while let Some(a) = raw.next() {
@@ -77,12 +82,50 @@ pub fn kept_args(raw: impl IntoIterator<Item = String>) -> Vec<String> {
             _ => out.push(a),
         }
     }
-    out
+    let given = |flag: &str| {
+        out.iter()
+            .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+    };
+    let mut pin = Vec::new();
+    if !given("--instance") {
+        pin.extend(["--instance".to_string(), instance.to_string()]);
+    }
+    if !given("--project") {
+        pin.extend(["--project".to_string(), project.to_string()]);
+    }
+    pin.extend(out);
+    pin
+}
+
+/// Why a spawn refused for the limits is not queued (`Err`), or the queued spawn it repeats
+/// (`Ok(Some(id))`), or `Ok(None)`: queue it. Only a host that is up retries its queue, and work
+/// with no issue needs a waiting `spawn` to assign its task.
+pub fn admit(
+    s: &State,
+    host: &str,
+    target: &str,
+    has_issue: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, String> {
+    if !has_issue {
+        return Err("work with no issue is not queued".into());
+    }
+    if !s
+        .hosts
+        .get(host)
+        .is_some_and(|h| now - h.ts <= Duration::minutes(3))
+    {
+        return Err(format!("no `agent-fleet host` up on {host} to retry it"));
+    }
+    Ok(s.queued
+        .iter()
+        .find(|(_, q)| q.request.host == host && q.request.target == target)
+        .map(|(id, _)| id.clone()))
 }
 
 /// The arguments of the retry: the same spawn, written as its requester, never queued again.
 fn retry_args(q: &Queued) -> Vec<String> {
-    let mut a = vec!["--as".into(), q.by.clone(), "spawn".into()];
+    let mut a = vec!["--as".into(), q.by.clone()];
     a.extend(q.request.args.iter().cloned());
     a.extend(["--no-queue".into(), "--no-wait".into()]);
     a
@@ -103,7 +146,7 @@ async fn unqueue(host: &Host, id: &str, outcome: Unqueued, detail: String) {
     }
 }
 
-async fn tell(host: &Host, q: &Queued, text: String) {
+async fn tell(host: &Host, q: &Queued, text: String) -> bool {
     let to = if is_agent_id(&q.by) {
         q.by.clone()
     } else {
@@ -116,18 +159,19 @@ async fn tell(host: &Host, q: &Queued, text: String) {
         text,
         closes: Vec::new(),
     })))
-    .await;
+    .await
 }
 
-/// One pass: expire what waited too long, then retry the rest oldest first and start at most
-/// one, so the next sees the load that one adds.
+/// One pass: expire what waited too long, then retry the rest oldest first. It stops at the
+/// first start, so the next sees the load that one adds, and at the first refusal for the
+/// limits, so nothing younger jumps the queue.
 pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     let now = Utc::now();
     if seen.last.is_some_and(|t| now - t < EVERY) {
         return;
     }
     seen.last = Some(now);
-    let mut started = false;
+    let mut done = false;
     for step in due(s, &host.cfg.host, now) {
         match step {
             Step::Expire(id) => {
@@ -138,10 +182,12 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     (now - q.since).num_minutes(),
                     q.request.reason
                 );
-                tell(host, q, text.clone()).await;
-                unqueue(host, &id, Unqueued::Expired, text).await;
+                // Never dropped unheard: an unwritten tell keeps it for the next pass.
+                if tell(host, q, text.clone()).await {
+                    unqueue(host, &id, Unqueued::Expired, text).await;
+                }
             }
-            Step::Try(_) if started => {}
+            Step::Try(_) if done => {}
             Step::Try(id) => {
                 let q = &s.queued[&id];
                 let exe = match std::env::current_exe() {
@@ -155,7 +201,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 c.args(retry_args(q)).current_dir(&q.request.dir);
                 match crate::kill::limited(c, Wait::from_secs(60)).await {
                     Ok(o) if o.status.success() => {
-                        started = true;
+                        done = true;
                         let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
                         eprintln!(
                             "agent-fleet host: queued spawn {} started",
@@ -163,12 +209,18 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                         );
                         unqueue(host, &id, Unqueued::Started, out).await;
                     }
-                    Ok(o) if o.status.code() == Some(EXIT_OVER_LIMITS) => {}
-                    other => {
-                        let why = match other {
-                            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                            Err(e) => format!("{e:#}"),
-                        };
+                    Ok(o) if o.status.code() == Some(EXIT_OVER_LIMITS) => done = true,
+                    // Not run, or cut off at the timeout (it may have started): the next pass
+                    // looks again, and `MAX_WAIT` still bounds it.
+                    Err(e) => {
+                        done = true;
+                        eprintln!(
+                            "agent-fleet host: queued spawn {}: {e:#}; retry next pass",
+                            q.request.target
+                        );
+                    }
+                    Ok(o) => {
+                        let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         let text = format!("queued spawn of {} failed: {why}", q.request.target);
                         tell(host, q, text.clone()).await;
                         unqueue(host, &id, Unqueued::Failed, text).await;
@@ -188,7 +240,9 @@ mod tests {
         Queued {
             request: SpawnQueued {
                 target: "o/r#1".into(),
-                args: vec!["o/r#1".into(), "--scope".into(), "docs only".into()],
+                args: ["spawn", "o/r#1", "--scope", "docs only"]
+                    .map(String::from)
+                    .into(),
                 host: host.into(),
                 dir: "/w".into(),
                 reason: "load".into(),
@@ -227,6 +281,7 @@ mod tests {
     #[test]
     fn a_queued_spawn_keeps_its_arguments_but_not_the_ones_the_retry_sets() {
         let raw = [
+            "spawn",
             "o/r#1",
             "--as",
             "agent:h/s/l",
@@ -237,9 +292,52 @@ mod tests {
             "--no-queue",
         ];
         assert_eq!(
-            kept_args(raw.map(String::from)),
-            ["o/r#1", "--scope", "docs"].map(String::from)
+            kept_args(raw.map(String::from), "side", "p"),
+            [
+                "--instance",
+                "side",
+                "--project",
+                "p",
+                "spawn",
+                "o/r#1",
+                "--scope",
+                "docs"
+            ]
         );
+        // Flags given on the command line stay where they were, once.
+        let raw = ["--instance=x", "--project", "q", "spawn", "o/r#1"];
+        assert_eq!(kept_args(raw.map(String::from), "x", "q"), raw);
+    }
+
+    #[test]
+    fn only_an_up_host_queues_and_a_repeat_names_the_spawn_already_queued() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let e = admit(&s, "box", "o/r#1", true, now).unwrap_err();
+        assert!(e.contains("no `agent-fleet host` up on box"), "{e}");
+        s.hosts.insert(
+            "box".into(),
+            crate::state::Host {
+                disk_free: 1,
+                disk_total: 2,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: Vec::new(),
+                commit: None,
+                behind_since: None,
+                ts: now - Duration::minutes(5),
+                started: None,
+            },
+        );
+        assert!(admit(&s, "box", "o/r#1", true, now).is_err(), "stale host");
+        s.hosts.get_mut("box").unwrap().ts = now;
+        assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(None));
+        assert!(admit(&s, "box", "o/r", false, now).is_err(), "no issue");
+        s.queued
+            .insert("q1".into(), queued("box", "agent:box/s/l", 1, now));
+        assert_eq!(admit(&s, "box", "o/r#1", true, now), Ok(Some("q1".into())));
+        assert_eq!(admit(&s, "box", "o/r#2", true, now), Ok(None));
     }
 
     #[test]

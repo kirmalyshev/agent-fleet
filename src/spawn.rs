@@ -4022,9 +4022,12 @@ min_disk_free_gb = 0.5
         s.hosts
             .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
         s.hosts.get_mut("backup").unwrap().repos = vec!["o/other".into()];
-        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop")
-            .unwrap_err()
-            .to_string();
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(
+            e.downcast_ref::<OverLimits>().is_some(),
+            "queued too: {e:#}"
+        );
+        let e = e.to_string();
         assert!(e.contains("no allowed host can take it"), "{e}");
     }
 
