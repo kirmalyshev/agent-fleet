@@ -4504,6 +4504,11 @@ mod tests {
         s.apply(&at(7, up("w3:p1")));
         s.apply(&at(8, root("w3:p1")));
         assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w3:p1"));
+        // `coordinator rotate`: a fresh session under the same name in the same pane holds the
+        // role with no new declaration.
+        s.apply(&at(9, down("w3:p1")));
+        s.apply(&at(10, up("w3:p1")));
+        assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w3:p1"));
         // The queued message still names the role, not a pane.
         assert_eq!(s.msgs.values().next().unwrap().to, COORDINATOR);
         assert_eq!(s.recipient("agent:h/s/b"), Some("agent:h/s/b"));

@@ -83,6 +83,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/dev.rs` | `agent-fleet dev`: per-worktree slots and services from `.agent-fleet/dev.toml`. |
 | `src/kill.rs` | `agent-fleet kill`, `hook bash`, and `limited` — the process-group-timeout runner every timed hook and command goes through. |
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
+| `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, and the host's side of `merge.requested`. |
 | `src/doctor.rs` | Findings read off the state. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. |

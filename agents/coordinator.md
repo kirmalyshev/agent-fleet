@@ -57,6 +57,13 @@ Watch each profile's quota (`agent-fleet ps`, `agent-fleet doctor`). Near the li
 spawning on that profile, route new work to another, and let running agents finish. Say so in
 your report.
 
+## Your own context
+
+When your context passes about 150k tokens, rotate: write the handover (open asks, in-flight
+work, decisions pending, standing leads) to `coordinator-handover.md` in the config dir, run
+`agent-fleet coordinator rotate`, and end the turn. A fresh session takes your pane, your name
+and your role; unread tells wait for it.
+
 ## Releases
 
 A release has a scope. An item marked MUST blocks the submit: nothing ships until it is merged

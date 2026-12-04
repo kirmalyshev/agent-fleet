@@ -459,13 +459,19 @@ pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
 /// The first message a started coordinator gets: what to do before the tick loop.
 pub const COORDINATOR_OPENING: &str = "Run `agent-fleet role me root-coordinator`, then `agent-fleet repo ls`, then start your first tick.";
 
-/// The command that starts the coordinator on `program` with `prompt` as its system prompt: in
-/// the current terminal, or (with `pane`) typed into that herdr pane's shell prompt.
-pub fn coordinator_argv(program: &str, prompt: &str, pane: Option<&str>) -> Result<Vec<String>> {
+/// The command that starts the coordinator on `program` with `prompt` as its system prompt and
+/// `opening` as its first message: in the current terminal, or (with `pane`) typed into that herdr
+/// pane's shell prompt.
+pub fn coordinator_argv(
+    program: &str,
+    prompt: &str,
+    pane: Option<&str>,
+    opening: &str,
+) -> Result<Vec<String>> {
     if program != "claude" {
         bail!("coordinator: `{program}` is not supported yet; only `claude` takes a system prompt");
     }
-    let args = ["--append-system-prompt", prompt, COORDINATOR_OPENING].map(String::from);
+    let args = ["--append-system-prompt", prompt, opening].map(String::from);
     let mut argv: Vec<String> = match pane {
         Some(p) => [
             "herdr",
@@ -906,10 +912,10 @@ mod tests {
 
     #[test]
     fn coordinator_argv_starts_claude_with_the_prompt_and_in_a_pane_through_herdr() {
-        let a = coordinator_argv("claude", "RULES", None).unwrap();
+        let a = coordinator_argv("claude", "RULES", None, COORDINATOR_OPENING).unwrap();
         assert_eq!(a[..3], ["claude", "--append-system-prompt", "RULES"]);
         assert_eq!(a[3], COORDINATOR_OPENING);
-        let a = coordinator_argv("claude", "RULES", Some("p1")).unwrap();
+        let a = coordinator_argv("claude", "RULES", Some("p1"), "GO").unwrap();
         let head = [
             "herdr",
             "agent",
@@ -922,8 +928,8 @@ mod tests {
             "--",
         ];
         assert_eq!(a[..9], head);
-        assert_eq!(a[9..11], ["--append-system-prompt", "RULES"]);
-        assert!(coordinator_argv("codex", "RULES", None).is_err());
+        assert_eq!(a[9..], ["--append-system-prompt", "RULES", "GO"]);
+        assert!(coordinator_argv("codex", "RULES", None, "GO").is_err());
     }
 
     #[test]

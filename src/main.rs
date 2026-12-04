@@ -18,6 +18,7 @@ mod queued;
 mod quota;
 mod retire;
 mod review;
+mod rotate;
 mod scan;
 mod scorecard;
 mod setup;
@@ -164,8 +165,11 @@ enum Cmd {
     /// `claude --append-system-prompt "$(agent-fleet coordinator)"`, then
     /// `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program
     /// with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first
-    /// message has it take the root-coordinator role.
+    /// message has it take the root-coordinator role. `rotate` hands the role to a fresh session.
+    #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
+        #[command(subcommand)]
+        cmd: Option<CoordinatorCmd>,
         /// The agent program to start (only `claude`). Omit to print the prompt.
         program: Option<String>,
         /// Start it in this herdr pane (at a shell prompt) instead of this terminal.
@@ -636,6 +640,21 @@ fn parse_window(s: &str) -> Result<i64, String> {
 enum ApiCmd {
     /// Print the JSON Schema of events and state.
     Schema,
+}
+
+#[derive(Subcommand)]
+enum CoordinatorCmd {
+    /// Hand the root-coordinator role to a fresh session in this herdr pane, under the same
+    /// name, so its role and unread tells carry over. Run it as the coordinator, after writing
+    /// the handover (open asks, in-flight work, decisions pending, standing leads) to
+    /// `coordinator-handover.md` in the config dir. Then end the turn: once this session is
+    /// idle it gets `/exit`, and a new one starts in the pane with the coordinator prompt plus
+    /// the handover. The swap's progress goes to `coordinator-rotate.log` beside it.
+    Rotate {
+        /// The detached second half: the pane to swap the session in.
+        #[arg(long, hide = true, value_name = "PANE")]
+        finish: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1191,13 +1210,18 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
             let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
             print!("{}", setup::skills_report(&found));
         }
-        Cmd::Coordinator { program, pane } => {
+        Cmd::Coordinator { program, pane, .. } => {
             let prompt = setup::coordinator_prompt(&dir)?;
             let Some(program) = program else {
                 print!("{prompt}");
                 return Ok(());
             };
-            let argv = setup::coordinator_argv(program, &prompt, pane.as_deref())?;
+            let argv = setup::coordinator_argv(
+                program,
+                &prompt,
+                pane.as_deref(),
+                setup::COORDINATOR_OPENING,
+            )?;
             if setup::registered(&dir)?.is_empty() {
                 eprintln!(
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
@@ -1345,7 +1369,7 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if let Cmd::Init | Cmd::Coordinator { .. } | Cmd::Repo { .. } = &cli.cmd {
+    if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } | Cmd::Repo { .. } = &cli.cmd {
         return machine_config(&cli.cmd, &cli.instance);
     }
     if let Cmd::Dev { cmd } = &cli.cmd
@@ -1373,7 +1397,58 @@ async fn main() -> Result<()> {
     };
     let now = Utc::now();
     match &ctx.cli.cmd {
-        Cmd::Api { .. } | Cmd::Init | Cmd::Coordinator { .. } | Cmd::Repo { .. } => unreachable!(),
+        Cmd::Api { .. } | Cmd::Init | Cmd::Coordinator { cmd: None, .. } | Cmd::Repo { .. } => {
+            unreachable!()
+        }
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Rotate { finish }),
+            ..
+        } => {
+            let dir = spawn::machine_dir(&ctx.cli.instance)
+                .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+            let (Ok(pane), Some(sock)) = (
+                std::env::var("HERDR_PANE_ID"),
+                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
+            ) else {
+                bail!(
+                    "run rotate in the coordinator's herdr pane: HERDR_PANE_ID and HERDR_SOCKET_PATH are unset"
+                );
+            };
+            let handover = rotate::read_handover(&dir, std::time::SystemTime::now())?;
+            if let Some(pane) = finish {
+                let prompt = rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
+                let argv = setup::coordinator_argv(
+                    "claude",
+                    &prompt,
+                    Some(pane),
+                    rotate::ROTATED_OPENING,
+                )?;
+                rotate::finish(&sock, pane, &argv, &rotate::handover_path(&dir)).await?;
+                println!("rotated: a fresh coordinator session started in {pane}");
+                return Ok(());
+            }
+            let me = ctx.me().await?;
+            rotate::refuse_unless_coordinator(&ctx.state().await?, &me.id)?;
+            let log_path = dir.join("coordinator-rotate.log");
+            let log = std::fs::File::create(&log_path)
+                .with_context(|| format!("create {}", log_path.display()))?;
+            // Its own process group: the old session's exit must not take the swap with it.
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new(std::env::current_exe()?)
+                .args(["--instance", &ctx.cli.instance, "coordinator", "rotate"])
+                .args(["--finish", &pane])
+                .stdin(std::process::Stdio::null())
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .process_group(0)
+                .spawn()
+                .context("start the rotation")?;
+            println!(
+                "rotating {}: end this turn now. Once you are idle you get /exit and a fresh session starts in {pane} with the handover; progress in {}",
+                me.id,
+                log_path.display()
+            );
+        }
         Cmd::Hub { listen, db, check } => {
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
@@ -3351,6 +3426,19 @@ mod tests {
         ]);
         assert!(force && text == ["all", "done"]);
         assert!(!f(&["agent-fleet", "tell", "lead", "DONE", "r", "t"]).0);
+    }
+
+    #[test]
+    fn coordinator_rotate_is_a_subcommand_and_a_program_still_parses() {
+        let f = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Coordinator { cmd, program, .. } => (cmd, program),
+            _ => panic!("not coordinator"),
+        };
+        let (cmd, program) = f(&["agent-fleet", "coordinator", "rotate"]);
+        assert!(matches!(cmd, Some(CoordinatorCmd::Rotate { finish: None })) && program.is_none());
+        let (cmd, program) = f(&["agent-fleet", "coordinator", "claude", "--pane", "p1"]);
+        assert!(cmd.is_none() && program.as_deref() == Some("claude"));
+        assert!(f(&["agent-fleet", "coordinator"]).0.is_none());
     }
 
     #[test]
