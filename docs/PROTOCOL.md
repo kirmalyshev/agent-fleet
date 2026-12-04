@@ -633,7 +633,7 @@ state, `doctor` puts it in the `hung`/`stalled` detail, and the push names it to
 | `context_full` | `agent.signal` `context_full` (the statusline wrapper at ≥ 90% context) or `compacting`. |
 | `error` | `agent.signal` `error`. |
 | `account` | `agent.signal` `account` — billing, hold or auth; no retry cures it. |
-| `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. Also a known blocking startup screen (codex's hook review) on the screen: the one screen read that decides a cause; `detail` names who must act. |
+| `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. Also a known blocking startup screen (codex's hook review) on a codex agent that never worked, in place of `waiting`, `unknown` or a plain `permission`: the one screen read that decides a cause; `detail` names who must act. A never-worked codex agent herdr reports `done` (its fresh screen) is read for it too. |
 | `resource` | its worktree holds or queues for a resource: "waiting for sim behind the e2e run, ~21m". A legitimate wait, never `hung` or `stalled`. |
 | `held` | its open task is deliberately held: an open `blocker.raised` (with `what`/`owner`/`unblocks_when`) or an unfinished `task.dep`. |
 | `waiting` | idle after it worked, no signal (finished, or asked something) — also `agent.signal` `idle`. |
@@ -1240,8 +1240,9 @@ lines of the pane's visible screen.
 
 A startup screen the fleet must never answer fails the spawn instead: codex's "1 hook needs
 review before it can run" (`t trust all · enter review`) is the operator's security decision.
-The host reads the pane once the agent is idle or done, before the brief, and again after it;
-on such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
+For a codex agent the host reads the pane once it is idle or done, before the brief, and again
+after it; a screen it cannot read before the brief fails the spawn too, since the brief might
+land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
 remove the hook)`) and ends with the screen. The pane closes and the worktree retires as for
 any failed spawn. The known screens are one list in `src/spawn.rs`.

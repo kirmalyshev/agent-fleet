@@ -1332,20 +1332,19 @@ pub async fn check(
     let eligible = matches!(a.state, AgentState::Idle | AgentState::Blocked)
         || deaf.is_some()
         || (a.state == AgentState::Working && crate::doctor::hung(s, id, a, now).is_some());
-    if !eligible {
-        if s.stuck.contains_key(id) {
-            host.publish(host.presence(Known::AgentStuck(AgentStuck {
-                agent: id.to_string(),
-                cause: None,
-                detail: "back at work".into(),
-                until: None,
-            })))
-            .await;
-        }
-        eps.remove(id);
+    // herdr reports codex's fresh screen as `done` (#305): a codex agent that never worked is
+    // read too, and stopped only on a blocking startup screen (#368).
+    let fresh_codex =
+        a.state == AgentState::Done && a.worked.is_none() && a.kind.as_deref() == Some("codex");
+    if !eligible && !fresh_codex {
+        not_stuck(host, s, eps, id).await;
         return None;
     }
     let screen = screen(host, id).await.unwrap_or_default();
+    if !eligible && crate::spawn::blocking_screen(a.kind.as_deref(), &screen).is_none() {
+        not_stuck(host, s, eps, id).await;
+        return None;
+    }
     let quota = a
         .kind
         .as_deref()
@@ -1357,7 +1356,16 @@ pub async fn check(
     // A known blocking startup screen (#368) is the one screen read that decides the cause: the
     // agent cannot move until the operator answers it, so its lead hears at once, not after the
     // stall grace. An intentional hold still wins.
-    let blocked = crate::spawn::blocking_screen(&screen).filter(|_| cause.kind != StuckCause::Held);
+    // Only an agent that never worked can sit at a startup screen; one that worked and printed
+    // the words is showing prose. The screen names only an otherwise unexplained stop: a
+    // hold, a quota or any other signalled cause keeps its own handling.
+    let blocked = crate::spawn::blocking_screen(a.kind.as_deref(), &screen).filter(|_| {
+        a.worked.is_none()
+            && matches!(
+                cause.kind,
+                StuckCause::Waiting | StuckCause::Unknown | StuckCause::Permission
+            )
+    });
     if let Some(why) = blocked {
         cause = Cause::simple(StuckCause::Permission, why);
     }
@@ -1458,6 +1466,20 @@ pub async fn check(
         run(host, s, events, id, a, &cause, act).await;
     }
     Some((cause, tail))
+}
+
+/// The agent is not stopped: clear its `agent.stuck` record and its episode.
+async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episode>, id: &str) {
+    if s.stuck.contains_key(id) {
+        host.publish(host.presence(Known::AgentStuck(AgentStuck {
+            agent: id.to_string(),
+            cause: None,
+            detail: "back at work".into(),
+            until: None,
+        })))
+        .await;
+    }
+    eps.remove(id);
 }
 
 /// With `--stuck-act` off the host never types into an agent and never hands its work off:
