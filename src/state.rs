@@ -667,6 +667,9 @@ pub struct Waiting {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Report {
     pub kind: String,
+    /// The tell's `ref`, e.g. `owner/repo#12`: the PR a `READY` names (`review::due`).
+    #[serde(default, rename = "ref")]
+    pub reference: String,
     pub text: String,
     pub since: DateTime<Utc>,
 }
@@ -1580,6 +1583,7 @@ impl State {
                                 e.actor.id.clone(),
                                 Report {
                                     kind: d.kind.clone(),
+                                    reference: d.reference.clone(),
                                     text: d.text.clone(),
                                     since: ts,
                                 },

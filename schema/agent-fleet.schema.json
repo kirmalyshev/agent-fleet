@@ -3924,6 +3924,11 @@
             "kind": {
               "type": "string"
             },
+            "ref": {
+              "default": "",
+              "description": "The tell's `ref`, e.g. `owner/repo#12`: the PR a `READY` names (`review::due`).",
+              "type": "string"
+            },
             "since": {
               "format": "date-time",
               "type": "string"

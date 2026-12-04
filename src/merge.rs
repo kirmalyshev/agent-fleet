@@ -308,8 +308,9 @@ pub async fn plan(gh_bin: &str, repo: &str, pr: u64) -> Result<Config> {
 /// public repository is.
 const REVIEWERS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 
-/// The PR's last issue comment (not a review) and its author's association. Unreadable
-/// refuses: failing open would merge an unreviewed head.
+/// The PR's last issue comment (not a review) and its author's association, skipping comments
+/// whose last line is a reviewer's `REVIEW: <sha> <n findings>` (#369): they are no verdict and
+/// must not hide one. Unreadable refuses: failing open would merge an unreviewed head.
 async fn last_comment(a: &Ask<'_>) -> Result<Option<(String, String)>> {
     let path = format!("repos/{}/issues/{}/comments", a.repo, a.pr);
     let out = gh(
@@ -319,17 +320,31 @@ async fn last_comment(a: &Ask<'_>) -> Result<Option<(String, String)>> {
             "--paginate",
             &path,
             "--jq",
-            ".[-1] | if . == null then null else [.body, .author_association] end | @json",
+            ".[] | [.body, .author_association] | @json",
         ],
         &[],
     )
     .await
     .context("the verdict is unreadable")?;
-    // One line per page; the last page's last comment is the PR's.
-    match out.lines().rfind(|l| !l.trim().is_empty()) {
-        None => Ok(None),
-        Some(l) => serde_json::from_str(l).context("the verdict is unreadable"),
+    // One line per comment, oldest first.
+    for l in out.lines().rev().filter(|l| !l.trim().is_empty()) {
+        let c: Option<(String, String)> =
+            serde_json::from_str(l).context("the verdict is unreadable")?;
+        match c {
+            Some((body, _)) if is_review(&body) => continue,
+            c => return Ok(c),
+        }
     }
+    Ok(None)
+}
+
+/// A reviewer's comment: its last non-blank line starts `REVIEW:`.
+fn is_review(body: &str) -> bool {
+    body.lines()
+        .rev()
+        .map(|l| l.trim_matches(|ch: char| ch.is_whitespace() || ch == '*' || ch == '`'))
+        .find(|l| !l.is_empty())
+        .is_some_and(|l| l.starts_with("REVIEW:"))
 }
 
 async fn approved(
@@ -1511,6 +1526,21 @@ esac
             "{calls}"
         );
         assert!(!calls.contains("--admin"), "{calls}");
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_comment_ending_review_after_the_verdict_is_skipped() {
+        let f = Fake::new();
+        let ready = format!("ok\nVERDICT: READY {H}");
+        let review = format!("1. nit\n\n`REVIEW: {H} 1 findings`\n");
+        f.comments(&[(&ready, "OWNER"), (&review, "OWNER")]);
+        let r = f.run(H, None).await.0;
+        assert!(r.is_ok(), "{r:?}");
+        // A REVIEW alone is no verdict.
+        let f = Fake::new();
+        f.comments(&[("lgtm", "OWNER"), (&review, "OWNER")]);
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("last comment ends \"lgtm\""), "{e}");
     }
 
     #[tokio::test]
