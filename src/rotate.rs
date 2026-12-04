@@ -1041,6 +1041,7 @@ mod tests {
             "the refused one is left alone"
         );
     }
+
     fn coordinator_state(host: &str, kind: Option<&str>) -> State {
         let ev = |body| {
             Envelope::new(
