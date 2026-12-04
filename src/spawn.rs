@@ -2007,13 +2007,24 @@ pub(crate) const HOOK_REVIEW_CAUSE: &str = "codex wants a hook reviewed before i
 /// entry, every phrase set must show together on one of the screen's last lines (case ignored),
 /// and its cause names who must act. Answering one is a security decision for the operator: the
 /// fleet never types into it — no brief, no `t`, no Enter.
-const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[(
-    &[
-        &["⚠", "hook", "review before"],
-        &["t trust all", "enter review"],
-    ],
-    HOOK_REVIEW_CAUSE,
-)];
+const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
+    (
+        &[
+            &["⚠", "hook", "review before"],
+            &["t trust all", "enter review"],
+        ],
+        HOOK_REVIEW_CAUSE,
+    ),
+    // codex 0.172's first startup dialog for a new or changed hook.
+    (
+        &[
+            &["hooks need review"],
+            &["trust all and continue"],
+            &["continue without trusting"],
+        ],
+        HOOK_REVIEW_CAUSE,
+    ),
+];
 
 /// The cause of a known blocking startup screen on a `kind` agent's `screen`, if one shows.
 /// Every known screen is codex's: another program's pane quoting the words is never one.
@@ -5210,10 +5221,18 @@ profile = "devin"
     /// codex's startup screen for a hook it has not reviewed (#368).
     const HOOK_REVIEW: &str = "  ⚠ 1 hook needs review before it can run\n\n  (SessionStart: 3 installed, 1 needs review)   t trust all · enter review\n";
 
+    /// codex 0.172's first startup dialog for a new or changed hook (#368).
+    const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
+
     #[test]
     fn only_a_known_startup_screen_blocks() {
         let codex = Some("codex");
         assert_eq!(blocking_screen(codex, HOOK_REVIEW), Some(HOOK_REVIEW_CAUSE));
+        assert_eq!(
+            blocking_screen(codex, HOOKS_DIALOG),
+            Some(HOOK_REVIEW_CAUSE)
+        );
+        assert_eq!(blocking_screen(Some("claude"), HOOKS_DIALOG), None);
         // Only codex shows it: another program's pane quoting the words is prose.
         assert_eq!(blocking_screen(Some("claude"), HOOK_REVIEW), None);
         assert_eq!(blocking_screen(None, HOOK_REVIEW), None);
@@ -5244,6 +5263,19 @@ profile = "devin"
 
     fn pane_read(text: &str) -> Value {
         json!({"result": {"type": "pane_read", "read": {"text": text}}})
+    }
+
+    #[tokio::test]
+    async fn the_hooks_dialog_fails_the_spawn_without_a_key() {
+        let (calls, r) = codex_spawn(&[("pane.read", vec![pane_read(HOOKS_DIALOG)])]).await;
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.starts_with(HOOK_REVIEW_CAUSE), "{e}");
+        assert!(e.ends_with("enter confirm · esc skip"), "{e}");
+        let calls: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!calls.contains(&"agent.prompt"), "{calls:?}");
+        assert!(!calls.contains(&"agent.send_keys"), "{calls:?}");
+        assert!(calls.contains(&"pane.close"), "{calls:?}");
     }
 
     #[tokio::test]

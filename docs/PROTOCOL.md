@@ -1238,8 +1238,9 @@ codex's `projects` table for it, so the path is keyed both as given and with sym
 idle or done, or never takes the brief, the failed `spawn.result` ends with the last non-blank
 lines of the pane's visible screen.
 
-A startup screen the fleet must never answer fails the spawn instead: codex's "1 hook needs
-review before it can run" (`t trust all · enter review`) is the operator's security decision.
+A startup screen the fleet must never answer fails the spawn instead: codex's "Hooks need review"
+dialog (`2. Trust all and continue`) and its "1 hook needs review before it can run" screen
+(`t trust all · enter review`) are the operator's security decision.
 For a codex agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
