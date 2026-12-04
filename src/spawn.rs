@@ -89,6 +89,11 @@ pub struct FleetConfig {
     /// `[tells]`: host-wide doorbell delivery. Only the machine's fleet.toml sets it.
     #[serde(default)]
     pub tells: crate::setup::TellsConfig,
+    /// `[coordinator]`: the root coordinator's upkeep. Only the machine's fleet.toml sets it;
+    /// a checkout's is parsed off but never read.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub coordinator: crate::setup::CoordinatorConfig,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
     /// `setup::registered`, which needs no valid rules.
@@ -327,6 +332,9 @@ impl FleetConfig {
             bail!("fleet.toml: slow.digest_at must be HH:MM");
         }
         self.tells
+            .check()
+            .map_err(|e| anyhow::anyhow!("fleet.toml: {e}"))?;
+        self.coordinator
             .check()
             .map_err(|e| anyhow::anyhow!("fleet.toml: {e}"))?;
         self.chores
@@ -3813,6 +3821,36 @@ default_expect = 30
                 "{slow}"
             );
         }
+    }
+
+    #[test]
+    fn coordinator_config_defaults_parses_and_must_be_positive() {
+        assert_eq!(
+            cfg(CFG).unwrap().coordinator,
+            crate::setup::CoordinatorConfig::default()
+        );
+        let ok = format!(
+            "{CFG}
+[coordinator]
+rotate_at_tokens = 150000
+"
+        );
+        assert_eq!(
+            cfg(&ok).unwrap().coordinator.rotate_at_tokens,
+            Some(150_000)
+        );
+        let zero = format!(
+            "{CFG}
+[coordinator]
+rotate_at_tokens = 0
+"
+        );
+        assert!(
+            cfg(&zero)
+                .unwrap_err()
+                .to_string()
+                .contains("coordinator.rotate_at_tokens")
+        );
     }
 
     #[test]

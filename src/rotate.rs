@@ -476,7 +476,9 @@ pub fn nudge_tell(due: &Due, threshold: u64) -> MsgSent {
         kind: "ROTATE".into(),
         reference: "coordinator-rotate".into(),
         text: format!(
-            "Your context is at {} tokens, past the fleet.toml threshold of {threshold}.              Write the handover (open asks, in-flight work, decisions pending, standing leads),              run `agent-fleet coordinator rotate`, and end the turn.",
+            "Your context is at {} tokens, past the fleet.toml threshold of {threshold}. \
+                Write the handover (open asks, in-flight work, decisions pending, standing leads), \
+                run `agent-fleet coordinator rotate`, and end the turn.",
             due.tokens
         ),
         closes: vec![],
