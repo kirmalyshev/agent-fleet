@@ -86,6 +86,9 @@ pub struct FleetConfig {
     /// `[slow]`: when an open task outlives its expected duration.
     #[serde(default)]
     pub slow: crate::slow::Config,
+    /// `[tells]`: host-wide doorbell delivery. Only the machine's fleet.toml sets it.
+    #[serde(default)]
+    pub tells: crate::setup::TellsConfig,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
     /// `setup::registered`, which needs no valid rules.
@@ -323,6 +326,9 @@ impl FleetConfig {
         if self.slow.digest_time().is_none() {
             bail!("fleet.toml: slow.digest_at must be HH:MM");
         }
+        self.tells
+            .check()
+            .map_err(|e| anyhow::anyhow!("fleet.toml: {e}"))?;
         self.chores
             .check(&self.profiles)
             .map_err(|e| anyhow::anyhow!("fleet.toml: {e}"))?;
@@ -3807,6 +3813,33 @@ default_expect = 30
                 "{slow}"
             );
         }
+    }
+
+    #[test]
+    fn tells_config_defaults_parses_and_must_be_positive() {
+        assert_eq!(
+            cfg(CFG).unwrap().tells,
+            crate::setup::TellsConfig::default()
+        );
+        let ok = format!(
+            "{CFG}
+[tells]
+digest_sec = 30
+"
+        );
+        assert_eq!(cfg(&ok).unwrap().tells.digest_sec, 30);
+        let zero = format!(
+            "{CFG}
+[tells]
+digest_sec = 0
+"
+        );
+        assert!(
+            cfg(&zero)
+                .unwrap_err()
+                .to_string()
+                .contains("tells.digest_sec")
+        );
     }
 
     #[test]

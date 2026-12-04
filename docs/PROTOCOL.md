@@ -94,7 +94,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
 | question | `ask.raised` | question, options[], recommendation?, context? | task | agent |
-| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host's `DEADLETTER`) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
+| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest or `DEADLETTER`) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
 | | `msg.delivered` | to, observed, rung?, attempts? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
@@ -305,7 +305,8 @@ until?, started, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`
 `tasks` (state + since, owner, lead, assigned_at?, expect?,
 blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, undelivered
 `msgs` keyed by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and
-the ring count, kept until read or handed to the coordinator), `escalated` (tells handed back to
+the ring count, kept until read or handed to the coordinator), `digested` ones (relayed tells a
+coordinator digest represents, until it is read or handed over), `escalated` (tells handed back to
 their sender as `UNREAD`, while queued), `gone` (when each agent not up
 went down, 24 h), `read` ones (kept 24 h after the read), the id of the `last` event folded, and the `unknown` count.
 
@@ -380,6 +381,22 @@ first. `tell --force` sends it anyway, with `[forced past <n> unread tell(s): <T
 <sender>, ...]` appended to its text, which is how the override is logged. The gate counts the
 tells `agent-fleet read` shows (expired and stale ones do not count) and is skipped (with a
 note) when the hub is unreachable. `--force` goes before the text.
+
+Relayed tells to the root coordinator are coalesced. While the coordinator is `working`, or
+several are queued, its host holds each relayed calm tell — `ACK`, `INFO`, `FYI`, `REPORT`,
+`OPEN`, `DONE`, `IDLE`, `HELD`, `UNMANAGED`, `MERGED`, `RETIRE`, `FIX`, `DIGEST` and `orphan-pr` —
+whether still pending or already delivered and unread, rather than ringing it by itself. Once the
+oldest is `[tells] digest_sec` old (the machine's fleet.toml; default 120 seconds) the host writes
+one `msg.sent` to `coordinator` with kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:`
+and one line each, `- <sender> <TYPE> <ref>: <text> (event <id>)`, oldest first. An urgent kind —
+`BLOCKED`, `READY`, `DEADLETTER` or anything not in the calm list — joins the same digest and
+flushes it at the next delivery pass inside the window. A lone tell to an idle coordinator goes
+direct. A human's message, a forced tell (the `[forced past …]` text above) and a standing lead's
+`ASK` or `BUG` are never held, and a digest never nests. The digest's `closes` lists every tell it
+represents; the fold moves those tells to `digested`, only the digest is rung, and the
+coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
+set like a hand-over's, so a retry or second writer is the same event.
+
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, or `read`; the board lists unread ones the same way. Read tells stay in the state for
 24 h after the read.

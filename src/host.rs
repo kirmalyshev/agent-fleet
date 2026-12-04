@@ -2461,6 +2461,10 @@ impl Host {
         // count they answer, so a lagging view never posts or rings them again.
         let mut posted: HashMap<String, (PathBuf, chrono::DateTime<chrono::Utc>)> = HashMap::new();
         let mut mailed: HashMap<String, Option<u32>> = HashMap::new();
+        let mut digest_cfg_warned = false;
+        // Relayed tells already written into a coordinator digest whose fold the replica has not
+        // caught up with yet: never write a second, overlapping digest for them.
+        let mut digesting: HashSet<String> = HashSet::new();
         // `posted` starts empty: a doorbell a previous run left would never be taken back, and
         // could reach the pane's next agent or one already read. Pending tells are posted anew.
         let root = self.paths().mail_root();
@@ -2520,6 +2524,48 @@ impl Host {
             let dead: HashSet<&String> = dead.iter().map(|(id, _)| id).collect();
             let (pending, unread) = (&view.state.msgs, &view.state.unread);
             let live = |id: &String| pending.contains_key(id) || unread.contains_key(id);
+            digesting.retain(|id| live(id));
+            // Relayed tells to the coordinator are one digest per window, never one ring each.
+            // A pass that just dead-lettered one waits for the fold rather than closing it into
+            // a digest too, and a digest already written but not yet folded is never duplicated.
+            let digest_sec = match self
+                .cfg
+                .config_dir
+                .as_deref()
+                .map(crate::setup::tell_digest_sec)
+            {
+                None => crate::setup::DEFAULT_TELL_DIGEST_SEC,
+                Some(Ok(sec)) => sec,
+                Some(Err(err)) => {
+                    if !digest_cfg_warned {
+                        eprintln!("agent-fleet host: [tells] digest_sec: {err:#}; using default");
+                        digest_cfg_warned = true;
+                    }
+                    crate::setup::DEFAULT_TELL_DIGEST_SEC
+                }
+            };
+            let mut digest_plan = view.state.tell_digest(
+                &self.cfg.host,
+                now,
+                chrono::Duration::seconds(digest_sec as i64),
+            );
+            if digest_plan.held.iter().any(|id| dead.contains(id))
+                || digest_plan.held.iter().any(|id| digesting.contains(id))
+            {
+                digest_plan.digest = None;
+            }
+            if let Some((ids, digest)) = digest_plan.digest.clone() {
+                let mut e = self.presence(Known::MsgSent(digest));
+                e.id = dead_letter_id(&ids);
+                if self.publish(e).await {
+                    digesting.extend(ids.iter().cloned());
+                    eprintln!(
+                        "agent-fleet host: {} relayed tells batched for the coordinator in one digest",
+                        ids.len()
+                    );
+                    self.wake.notify_one();
+                }
+            }
             tried.retain(|id, _| live(id));
             attempts.retain(|id, _| live(id));
             waiting.retain(live);
@@ -2548,7 +2594,7 @@ impl Host {
                 .map(|(id, u)| (id, &u.msg, Some(u.rings)));
             for (id, msg, cycle) in pending.iter().map(|(id, m)| (id, m, None)).chain(due) {
                 let again = cycle.is_some();
-                if dead.contains(id) || msg.expired(now) {
+                if dead.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
                     continue;
                 }
                 // Resolved per pass: a message to `coordinator` follows the role to its holder now.
@@ -3797,6 +3843,44 @@ mod tests {
         )
     }
 
+    /// The root-coordinator role event for `root`.
+    fn coordinator_role(root: &str) -> Envelope<Known> {
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: root.into(),
+            },
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: root.into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            }),
+        )
+    }
+
+    /// A relayed tell to `coordinator`, as another agent writes it, timestamped `at`.
+    fn relay_to_coordinator(kind: &str, text: &str, at: chrono::DateTime<chrono::Utc>) -> Event {
+        let mut tell = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/worker".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: COORDINATOR.into(),
+                kind: kind.into(),
+                reference: "owner/repo#1".into(),
+                text: text.into(),
+                closes: Vec::new(),
+            }),
+        )
+        .into_event();
+        tell.ts = at;
+        tell
+    }
+
     /// A host on a fake herdr whose one pane `w:1` holds agent `a`, a `program`; no delivery loop yet.
     async fn fake_host(
         dir: &Path,
@@ -4922,6 +5006,129 @@ mod tests {
         host.agent_up("w:1", &info).await;
         host.agent_down("w:1", "pane closed").await;
         assert!(!scratch.exists());
+    }
+
+    #[tokio::test]
+    async fn relayed_tells_to_a_busy_coordinator_are_rung_as_one_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let root = "agent:h/s/a";
+        let role = coordinator_role(root).into_event();
+        host.replica.lock().unwrap().append(&role).unwrap();
+        let now = chrono::Utc::now();
+        let mut ids = Vec::new();
+        for (n, text) in ["first", "second", "third", "fourth", "fifth"]
+            .into_iter()
+            .enumerate()
+        {
+            let tell = relay_to_coordinator(
+                "INFO",
+                text,
+                now - chrono::Duration::seconds(134 - n as i64),
+            );
+            ids.push(tell.id.clone());
+            host.replica.lock().unwrap().append(&tell).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "the digest was rung"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("TELL-DIGEST digest:"), "{prompts:?}");
+        for (text, id) in ["first", "second", "third", "fourth", "fifth"]
+            .into_iter()
+            .zip(&ids)
+        {
+            assert!(prompts[0].contains(text), "{prompts:?}");
+            assert!(prompts[0].contains(id), "{prompts:?}");
+        }
+        let digests: Vec<MsgSent> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(digests.len(), 1, "{digests:?}");
+        assert_eq!(digests[0].closes, ids);
+    }
+
+    #[tokio::test]
+    async fn a_ready_relay_flushes_the_coordinator_digest_inside_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let root = "agent:h/s/a";
+        let role = coordinator_role(root).into_event();
+        host.replica.lock().unwrap().append(&role).unwrap();
+        let now = chrono::Utc::now();
+        for (kind, text, age) in [("INFO", "calm", 30), ("READY", "ready for review", 0)] {
+            let tell = relay_to_coordinator(kind, text, now - chrono::Duration::seconds(age));
+            host.replica.lock().unwrap().append(&tell).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "READY flushed the digest"
+        );
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("TELL-DIGEST digest:"), "{prompts:?}");
+        assert!(
+            prompts[0].contains("calm") && prompts[0].contains("ready for review"),
+            "{prompts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forced_relay_to_a_busy_coordinator_is_rung_at_once_not_digested() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let root = "agent:h/s/a";
+        let role = coordinator_role(root).into_event();
+        host.replica.lock().unwrap().append(&role).unwrap();
+        let tell = relay_to_coordinator(
+            "DONE",
+            "done [forced past 1 unread tell: ASK owner/repo#1 from agent:h/s/lead]",
+            chrono::Utc::now(),
+        );
+        let id = tell.id.clone();
+        host.replica.lock().unwrap().append(&tell).unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "the forced tell was rung"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(
+            prompts[0].contains("DONE owner/repo#1: done [forced past"),
+            "{prompts:?}"
+        );
+        assert!(prompts[0].contains(&id), "{prompts:?}");
+        assert!(!prompts[0].contains("TELL-DIGEST"), "{prompts:?}");
+        assert!(
+            !host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .into_iter()
+                .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
+            "no digest written"
+        );
     }
 
     /// `view` folds the log once, then only applies what arrived: a quiet log hands back the
