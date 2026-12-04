@@ -1174,7 +1174,7 @@ pub fn pane_holder(
     w: &HerdrWrite,
     got: &serde_json::Value,
 ) -> Option<(String, String)> {
-    let a = got.get("agent")?;
+    let a = crate::host::running_agent(got)?;
     let pane = a["pane_id"].as_str()?;
     let mine = me.is_some_and(|(session, own)| {
         own == pane && w.session.as_deref().is_none_or(|s| s == session)
@@ -2423,7 +2423,8 @@ mod tests {
             target: "dv".into(),
             cmd: "herdr pane send-text dv hi".into(),
         };
-        let held = |pane: &str| json!({ "agent": { "name": "dv", "pane_id": pane } });
+        let held =
+            |pane: &str| json!({ "agent": { "agent": "claude", "name": "dv", "pane_id": pane } });
         let me = Some(("s1", "wA:p1"));
         assert_eq!(
             pane_holder(me, &w(None), &held("wB:p1")),
@@ -2438,6 +2439,9 @@ mod tests {
         // a pane no agent holds (a dev server's shell) passes
         assert_eq!(pane_holder(me, &w(None), &json!({})), None);
         assert_eq!(pane_holder(me, &w(None), &json!({ "agent": null })), None);
+        // a named pane back at its shell: herdr 0.9.5 omits the inner `agent` key (#402)
+        let shell = json!({ "agent": { "name": "dv", "pane_id": "wB:p1" }, "type": "agent_info" });
+        assert_eq!(pane_holder(me, &w(None), &shell), None);
 
         let msg = pane_refusal(&w(None), "dv", "wB:p1");
         assert!(msg.contains("agent-fleet tell dv TYPE"), "{msg}");

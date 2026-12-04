@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
-use crate::host::herdr_call;
+use crate::host::{herdr_call, running_agent};
 use crate::state::State;
 use crate::stuck::read_visible;
 
@@ -150,14 +150,14 @@ async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
     // The first failed screen read is logged; herdr is asked again every turn of the loop.
     let mut unread = false;
     loop {
-        // herdr answers `agent_not_found` for a pane back at its shell; any other hiccup is
-        // retried, and only a pane known to be empty ends the wait.
+        // A pane back at its shell is `agent_not_found`, or (named) described with no agent in
+        // it; any other hiccup is retried, and only a pane known to be empty ends the wait.
         match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
-            Ok(got) => match got.get("agent").and_then(|a| a.get("agent")) {
-                Some(a) if a.is_null() => return Ok(()),
-                Some(_) => {}
-                None => bail!("herdr described {pane} without its agent: {got}"),
-            },
+            Ok(got) if got.get("agent").is_none() => {
+                bail!("herdr described {pane} without its agent: {got}")
+            }
+            Ok(got) if running_agent(&got).is_none() => return Ok(()),
+            Ok(_) => {}
             Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
             Err(e) => eprintln!("agent-fleet: rotate: read {pane}: {e:#}"),
         }
@@ -233,27 +233,41 @@ async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()
         };
         bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
     }
+    // From here the old session is gone: every failure says so and how to start the new one.
     let mut last = String::new();
     for _ in 0..START_TRIES {
-        let out = tokio::process::Command::new(&start[0])
+        match tokio::process::Command::new(&start[0])
             .args(&start[1..])
             .output()
             .await
-            .with_context(|| format!("run {}", start[0]))?;
-        if out.status.success() {
-            return Ok(());
+        {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => {
+                last = format!(
+                    "{}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )
+            }
+            Err(e) => last = format!("run {}: {e}", start[0]),
         }
-        last = format!(
-            "{}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
         tokio::time::sleep(w.retry).await;
     }
+    let cmd: Vec<_> = start.iter().map(|a| sh_quote(a)).collect();
     bail!(
-        "{} failed {START_TRIES} times ({last}); {pane} is at its shell with no coordinator",
-        start[0]
+        "{} failed {START_TRIES} times ({last}); {pane} is at its shell with no coordinator; start it with: {}",
+        start[0],
+        cmd.join(" ")
     )
+}
+
+/// `a` as one shell word.
+fn sh_quote(a: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
+    if !a.is_empty() && a.chars().all(plain) {
+        return a.to_string();
+    }
+    format!("'{}'", a.replace('\'', r"'\''"))
 }
 
 /// Whether `screen` shows claude's "Background work is running" dialog, which `/exit` raises
@@ -399,6 +413,9 @@ mod tests {
         errors: Mutex<usize>,
         /// Answers `agent.get` without the agent.
         bad_shape: bool,
+        /// Once left, herdr 0.9.5 describes the named pane with no inner `agent` key rather
+        /// than answering `agent_not_found` (#402).
+        named: bool,
         /// Reads that find the session working again: a doorbell started a turn.
         busy: Mutex<usize>,
         /// `/exit` puts up claude's "Background work is running" dialog; the session stays
@@ -429,6 +446,9 @@ mod tests {
             if exited {
                 *left = left.saturating_sub(1);
             }
+            if gone && self.named {
+                return serde_json::from_str(AT_SHELL).unwrap();
+            }
             if gone {
                 return json!({ "error": { "code": "agent_not_found", "message": "agent target w:1 not found" } });
             }
@@ -457,6 +477,22 @@ mod tests {
             };
             json!({ "read": { "text": text } })
         }
+    }
+
+    /// herdr 0.9.5's `agent.get` for a named pane back at its shell, verbatim from #402 (paths
+    /// and titles elided).
+    const AT_SHELL: &str = r#"{"agent":{"agent_status":"idle","cwd":"…","focused":false,"foreground_cwd":"…","name":"coordinator","pane_id":"w51:p1","revision":9,"terminal_title":"…","workspace_id":"w51"},"type":"agent_info"}"#;
+
+    #[tokio::test]
+    async fn a_named_pane_back_at_its_shell_has_left_and_the_new_session_starts() {
+        let named = Pane {
+            named: true,
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig(named, 0).await;
+        let lock = rotating_path(d.path());
+        finish(&sock, "w:1", &start, &lock, &FAST).await.unwrap();
+        assert_eq!(starts(d.path()), 1);
     }
 
     /// What claude showed live for `/exit` with a scheduled task (#398).
@@ -710,7 +746,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(starts(d.path()), START_TRIES);
-        assert!(err.contains("no coordinator"), "{err}");
+        assert!(err.contains("at its shell"), "{err}");
+        assert!(
+            err.contains("start it with: sh -c 'echo up >> "),
+            "the exact command, quoted: {err}"
+        );
         assert!(handover_path(d.path()).exists());
     }
 

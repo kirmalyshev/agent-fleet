@@ -52,6 +52,13 @@ async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> 
     Ok((res["result"].take(), Sub { lines, _wr: wr }))
 }
 
+/// The agent an `agent.get` reply describes, or `None` when its pane holds none: herdr 0.9.5
+/// omits the inner `agent` key for a named pane back at its shell (#402), and may send `null`.
+pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
+    got.get("agent")
+        .filter(|a| a.get("agent").is_some_and(|k| !k.is_null()))
+}
+
 pub async fn herdr_call(sock: &Path, method: &str, params: Value) -> Result<Value> {
     Ok(send(sock, method, params).await?.0)
 }

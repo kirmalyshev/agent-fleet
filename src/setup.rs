@@ -508,19 +508,43 @@ pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
 /// The first message a started coordinator gets: what to do before the tick loop.
 pub const COORDINATOR_OPENING: &str = "Run `agent-fleet role me root-coordinator`, then `agent-fleet repo ls`, then start your first tick.";
 
-/// The command that starts the coordinator on `program` with `prompt` as its system prompt and
-/// `opening` as its first message: in the current terminal, or (with `pane`, as a pane id and
-/// the agent's name) typed into that herdr pane's shell prompt.
+/// The coordinator's system prompt, as a file in the config dir: herdr cannot type a multi-line
+/// argument into a shell (#402), so the prompt goes by path.
+pub const PROMPT_FILE: &str = "coordinator-prompt.md";
+
+/// Writes `prompt` to [`PROMPT_FILE`] in `cfg_dir`, readable by its owner only.
+pub fn write_prompt(cfg_dir: &Path, prompt: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let p = cfg_dir.join(PROMPT_FILE);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&p)
+        .with_context(|| format!("write {}", p.display()))?;
+    // `mode` applies only to a new file.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    f.write_all(prompt.as_bytes())
+        .with_context(|| format!("write {}", p.display()))?;
+    Ok(p)
+}
+
+/// The command that starts the coordinator on `program` with the system prompt in
+/// `prompt_file` and `opening` (one line) as its first message: in the current terminal, or
+/// (with `pane`, as a pane id and the agent's name) typed into that herdr pane's shell prompt.
 pub fn coordinator_argv(
     program: &str,
-    prompt: &str,
+    prompt_file: &Path,
     pane: Option<(&str, &str)>,
     opening: &str,
 ) -> Result<Vec<String>> {
     if program != "claude" {
         bail!("coordinator: `{program}` is not supported yet; only `claude` takes a system prompt");
     }
-    let args = ["--append-system-prompt", prompt, opening].map(String::from);
+    let file = prompt_file.to_string_lossy();
+    let args = ["--append-system-prompt-file", &file, opening].map(String::from);
     let mut argv: Vec<String> = match pane {
         Some((p, name)) => [
             "herdr", "agent", "start", name, "--kind", program, "--pane", p, "--",
@@ -982,11 +1006,14 @@ digest_sec = 0
     }
 
     #[test]
-    fn coordinator_argv_starts_claude_with_the_prompt_and_in_a_pane_through_herdr() {
-        let a = coordinator_argv("claude", "RULES", None, COORDINATOR_OPENING).unwrap();
-        assert_eq!(a[..3], ["claude", "--append-system-prompt", "RULES"]);
+    fn coordinator_argv_passes_the_prompt_by_file_and_in_a_pane_through_herdr() {
+        let f = Path::new("/cfg/coordinator-prompt.md");
+        let a = coordinator_argv("claude", f, None, COORDINATOR_OPENING).unwrap();
+        let file = ["--append-system-prompt-file", "/cfg/coordinator-prompt.md"];
+        assert_eq!(a[0], "claude");
+        assert_eq!(a[1..3], file);
         assert_eq!(a[3], COORDINATOR_OPENING);
-        let a = coordinator_argv("claude", "RULES", Some(("p1", "coordinator")), "GO").unwrap();
+        let a = coordinator_argv("claude", f, Some(("p1", "coordinator")), "GO").unwrap();
         let head = [
             "herdr",
             "agent",
@@ -999,8 +1026,26 @@ digest_sec = 0
             "--",
         ];
         assert_eq!(a[..9], head);
-        assert_eq!(a[9..], ["--append-system-prompt", "RULES", "GO"]);
-        assert!(coordinator_argv("codex", "RULES", None, "GO").is_err());
+        assert_eq!(a[9..11], file);
+        assert_eq!(a[11..], ["GO"]);
+        assert!(coordinator_argv("codex", f, None, "GO").is_err());
+        // herdr 0.9.5 refuses an agent argument with a newline (#402): none may carry one.
+        for opening in [COORDINATOR_OPENING, crate::rotate::ROTATED_OPENING] {
+            let a = coordinator_argv("claude", f, Some(("p1", "c")), opening).unwrap();
+            assert!(a.iter().all(|x| !x.contains('\n')), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_file_holds_the_prompt_and_only_its_owner_reads_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(PROMPT_FILE), "an older, longer prompt").unwrap();
+        let p = write_prompt(d.path(), "RULES\nline two").unwrap();
+        assert_eq!(p, d.path().join(PROMPT_FILE));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "RULES\nline two");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

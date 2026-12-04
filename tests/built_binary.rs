@@ -214,8 +214,15 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_other_programs() 
     assert!(go(&["init"]).status.success());
     assert!(go(&["coordinator", "claude"]).status.success());
     let argv = std::fs::read_to_string(&dump).unwrap();
-    assert!(argv.starts_with("--append-system-prompt\n"), "{argv}");
-    assert!(argv.contains("name: coordinator") && argv.contains("root-coordinator"));
+    let mut lines = argv.lines();
+    assert_eq!(lines.next(), Some("--append-system-prompt-file"), "{argv}");
+    let prompt = std::fs::read_to_string(lines.next().unwrap()).unwrap();
+    assert!(prompt.contains("name: coordinator") && prompt.contains("root-coordinator"));
+    assert_eq!(
+        lines.count(),
+        1,
+        "one line of opening after the file: {argv}"
+    );
     let out = go(&["coordinator", "codex"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));

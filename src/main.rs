@@ -1221,7 +1221,7 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
             };
             let argv = setup::coordinator_argv(
                 program,
-                &prompt,
+                &setup::write_prompt(&dir, &prompt)?,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
                 setup::COORDINATOR_OPENING,
             )?;
@@ -1427,7 +1427,7 @@ async fn main() -> Result<()> {
                 let prompt = rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
                 let argv = setup::coordinator_argv(
                     "claude",
-                    &prompt,
+                    &setup::write_prompt(&dir, &prompt)?,
                     Some((pane, name)),
                     rotate::ROTATED_OPENING,
                 )?;
@@ -1440,7 +1440,7 @@ async fn main() -> Result<()> {
                         kind: "BLOCKED".into(),
                         reference: "coordinator-rotate".into(),
                         text: format!(
-                            "coordinator rotate failed: {e:#}. The handover is back at {}; log: {}; restart by hand: agent-fleet coordinator claude --pane {pane}",
+                            "coordinator rotate failed: {e:#}. The handover is back at {}; log: {}",
                             rotate::handover_path(&dir).display(),
                             log_path.display()
                         ),
@@ -1706,7 +1706,7 @@ async fn main() -> Result<()> {
             let plan = adopt::plan(&state, &host_name, &session, pane, name)
                 .map_err(anyhow::Error::msg)?;
             let got = host::herdr_call(&sock, "agent.get", json!({ "target": pane })).await?;
-            if got["agent"]["agent"].is_null() {
+            if host::running_agent(&got).is_none() {
                 bail!("pane {pane} holds no agent herdr knows");
             }
             host::herdr_call(
