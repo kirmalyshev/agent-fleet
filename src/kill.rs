@@ -1598,6 +1598,10 @@ mod tests {
             !h("a:hand").others.contains(&"/r".to_string()),
             "a hand-started agent's first cwd does not claim a main checkout (#358)"
         );
+        assert!(
+            !h("a:hand").others.contains(&"/s".to_string()),
+            "a spawn into a main checkout without --in-place claims nothing there"
+        );
 
         let mut t = fleet();
         t.insert(

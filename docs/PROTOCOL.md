@@ -887,8 +887,7 @@ agent no one else spawned (started by hand in a pane) has instead the worktree h
 checkout (a worktree whose path is its repo) is never the caller's worktree from either source,
 except when the assigning spawn was `--in-place` or inherited that home through a handoff
 chain: that spawn's recorded checkout is the agent's home. Otherwise its processes may be the
-human's. It still counts as recorded for the agent
-there. With no such record, a record that is a main checkout without `--in-place`, or a spawn
+human's. With no such record, a record that is a main checkout without `--in-place`, or a spawn
 that failed or is unanswered, the orphan is refused. A domain-lead or the root-coordinator may
 kill an orphan whose working directory is known and in no worktree recorded for another agent,
 the same standing `keep` uses for a process no worktree owns. As in `keep`, another agent's
