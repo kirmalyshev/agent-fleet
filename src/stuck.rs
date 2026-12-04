@@ -938,8 +938,14 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 });
             }
             let text = if picker {
+                // A usage-limit notice above the picker names the reset (#393); the picker alone
+                // shows before the limit.
+                let reset = cause
+                    .until
+                    .map(|_| format!(", out of quota until {until}"))
+                    .unwrap_or_default();
                 format!(
-                    "{}: {} (no on_quota fallback)",
+                    "{}: {}{reset} (no on_quota fallback)",
                     crate::host::short(id),
                     cause.detail
                 )
@@ -1025,17 +1031,33 @@ pub(crate) async fn screen(host: &Host, id: &str) -> Option<String> {
 }
 
 /// As `screen`, for a herdr target: a pane id names one agent, a short name may be missing or
-/// shared.
+/// shared. herdr answers `{type, read: {text, …}}`, as `pane.read` does (#393).
+/// A failed read counts as a herdr error; a reply without `read.text` is logged once, since
+/// every screen check would then go blind without a word.
 pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
-    herdr_call(
+    let got = herdr_call(
         &host.cfg.herdr_socket,
         "agent.read",
         json!({ "target": target, "source": "visible", "strip_ansi": true }),
     )
-    .await
-    .ok()?["text"]
-        .as_str()
-        .map(str::to_string)
+    .await;
+    let text = got
+        .as_ref()
+        .ok()
+        .and_then(|v| v["read"]["text"].as_str())
+        .map(str::to_string);
+    if text.is_none() {
+        host.herdr_error();
+        if let Ok(v) = &got {
+            static SHAPE: std::sync::Once = std::sync::Once::new();
+            SHAPE.call_once(|| {
+                eprintln!(
+                    "agent-fleet host: agent.read {target}: no read.text in herdr's reply {v}"
+                )
+            });
+        }
+    }
+    text
 }
 
 /// Whether a claude footer says a background shell is still running (`· 1 shell still
@@ -1410,7 +1432,17 @@ pub async fn check(
             StuckCause::Waiting | StuckCause::Unknown | StuckCause::Permission | StuckCause::Quota
         )
     {
-        cause = Cause::simple(StuckCause::Quota, crate::spawn::SWITCH_PICKER_CAUSE);
+        // codex shows the picker below its usage-limit notice too (#393): its reset rides along.
+        let until = screen.rfind('■').and_then(|i| {
+            let notice = screen[i..].split("\n\n").next().unwrap_or_default();
+            let notice = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+            try_again_at(&notice, a.since, *chrono::Local::now().offset())
+        });
+        cause = Cause {
+            kind: StuckCause::Quota,
+            detail: crate::spawn::SWITCH_PICKER_CAUSE.into(),
+            until: until.filter(|u| now < *u),
+        };
     }
     if let Some((_, d)) = &deaf
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)

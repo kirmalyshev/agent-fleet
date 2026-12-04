@@ -4662,7 +4662,11 @@ profile = ["devin", "codex", "agy"]
                         let mut sc = f.script.lock().unwrap();
                         let blank = json!({"result": {"type": "pane_read", "read": {"text": ""}}});
                         let q = sc.entry(m.clone()).or_insert_with(|| {
-                            vec![if m == "pane.read" { blank } else { json!({}) }]
+                            vec![if m == "pane.read" || m == "agent.read" {
+                                blank
+                            } else {
+                                json!({})
+                            }]
                         });
                         if q.len() > 1 {
                             q.remove(0)
@@ -5936,11 +5940,8 @@ profile = "devin"
         for state in [AgentState::Idle, AgentState::Blocked, AgentState::Done] {
             let dir = tempfile::tempdir().unwrap();
             let _co = checkout(dir.path());
-            let (host, _stub) = run(
-                dir.path(),
-                &[("agent.read", vec![json!({"result": {"text": HOOK_REVIEW}})])],
-            )
-            .await;
+            let (host, _stub) =
+                run(dir.path(), &[("agent.read", vec![pane_read(HOOK_REVIEW)])]).await;
             let c = check_twice(&host, &hook_screen_state(state)).await;
             assert_eq!(c.kind, StuckCause::Permission, "{state:?}");
             assert_eq!(c.detail, HOOK_REVIEW_CAUSE);
@@ -5956,11 +5957,7 @@ profile = "devin"
     async fn a_held_agent_on_the_hook_screen_stays_held() {
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
-        let (host, _stub) = run(
-            dir.path(),
-            &[("agent.read", vec![json!({"result": {"text": HOOK_REVIEW}})])],
-        )
-        .await;
+        let (host, _stub) = run(dir.path(), &[("agent.read", vec![pane_read(HOOK_REVIEW)])]).await;
         let mut s = hook_screen_state(AgentState::Idle);
         s.tasks.insert(
             "task:p/1".into(),
@@ -6001,11 +5998,7 @@ profile = "devin"
         let _co = checkout(dir.path());
         let screen =
             "› Explain this codebase\n\n  ? for shortcuts                100% context left\n";
-        let (host, _stub) = run(
-            dir.path(),
-            &[("agent.read", vec![json!({"result": {"text": screen}})])],
-        )
-        .await;
+        let (host, _stub) = run(dir.path(), &[("agent.read", vec![pane_read(screen)])]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.stuck.clear();
         let a = s.agents.get_mut("agent:h/s/a").unwrap();
@@ -7575,7 +7568,7 @@ profile = "devin"
         )
         .unwrap();
         std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
-        let read = json!({"result": {"text": screen}});
+        let read = pane_read(screen);
         let (host, stub) = run_act(dir.path(), &[("agent.read", vec![read.clone(), read])]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.stuck.clear();
@@ -7773,13 +7766,69 @@ profile = "devin"
                 },
             )
             .await;
-            assert_eq!(got.expect("a stuck record").0.kind, StuckCause::Quota);
+            let (cause, _) = got.expect("a stuck record");
+            assert_eq!(cause.kind, StuckCause::Quota);
+            // No usage-limit notice above the picker: no reset to name.
+            assert!(cause.until.is_none());
             assert_eq!(handoffs_to_cl(&host), 0);
             // Two passes, one tell.
             let t = quota_tells(&host);
             assert_eq!(t.len(), 1, "worked {worked}: {t:?}");
             assert_eq!(t[0].to, "agent:h/s/lead");
             assert!(t[0].text.contains(SWITCH_PICKER_CAUSE), "{}", t[0].text);
+            assert!(!t[0].text.contains("out of quota"), "{}", t[0].text);
+            assert!(!msgs(&host).iter().any(|m| m.to == "agent:h/s/a"));
+            assert_eq!(calls, ["agent.read", "agent.read"]);
+        }
+    }
+
+    /// The live screens of #393: codex's usage-limit notice, then its model-switch picker below
+    /// it (codex 0.172, `enter select · esc back`). The first as the issue quotes it; the second
+    /// as herdr 0.9.5's `agent.read` returned it for an 80-column pane, the notice wrapped.
+    fn live_limit_picker(reset: chrono::DateTime<chrono::Local>) -> [String; 2] {
+        let at = reset.format("%-I:%M %p");
+        let picker = "  Approaching rate limits\n  Switch to gpt-6-luna for lower credit usage?";
+        [
+            format!(
+                "› TASK 7: go\n\n  browser tools: off (profile)\n■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at {at}.\n{picker}\n› 1. Switch to gpt-6-luna                   Fast and affordable model for easier tasks.\n  2. Keep current model\n  3. Keep current model (never show again)  Hide future rate limit reminders about switching models\n  enter select · esc back\n"
+            ),
+            format!(
+                "  >_ OpenAI Codex (v0.172.0)\n\n› say hi\n\n\n■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro),\nvisit https://chatgpt.com/settings/usage to purchase more credits or try again at\n{at}.\n{}{picker}\n\n\n› 1. Switch to gpt-6-luna                   Fast and affordable model for easier\n                                            tasks.\n  2. Keep current model\n  3. Keep current model (never show again)  Hide future rate limit reminders about\n                                            switching models\n\n  enter select · esc back\n",
+                "\n".repeat(19)
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_done_codex_at_the_live_limit_and_picker_tells_its_lead_the_reset() {
+        let reset = chrono::Local::now() + chrono::Duration::hours(2);
+        for screen in live_limit_picker(reset) {
+            let (host, got, calls) = agent_at(
+                "codex",
+                AgentState::Done,
+                true,
+                &screen,
+                Utc::now() - chrono::Duration::minutes(20),
+                &At {
+                    no_fallback: true,
+                    ..At::default()
+                },
+            )
+            .await;
+            let (cause, _) = got.expect("a stuck record");
+            assert_eq!(cause.kind, StuckCause::Quota);
+            let until = cause.until.expect("the notice's reset");
+            // The reset the screen names, not just some time (unless a DST change lies between).
+            if reset.offset() == chrono::Local::now().offset() {
+                let off = (until - reset.with_timezone(&Utc)).num_minutes().abs();
+                assert!(off <= 1, "{until} vs {reset}");
+            }
+            assert_eq!(handoffs_to_cl(&host), 0);
+            let t = quota_tells(&host);
+            assert_eq!(t.len(), 1, "{t:?}");
+            assert_eq!(t[0].to, "agent:h/s/lead");
+            let at = crate::ui::at(Utc::now(), cause.until.unwrap());
+            assert!(t[0].text.contains(&at), "{} names {at}", t[0].text);
             assert!(!msgs(&host).iter().any(|m| m.to == "agent:h/s/a"));
             assert_eq!(calls, ["agent.read", "agent.read"]);
         }
@@ -8956,10 +9005,7 @@ profile = "devin"
         let _co = checkout(dir.path());
         let (host, stub) = run_act(
             dir.path(),
-            &[(
-                "agent.read",
-                vec![json!({ "result": { "text": "Press Enter to send queued" } })],
-            )],
+            &[("agent.read", vec![pane_read("Press Enter to send queued")])],
         )
         .await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
@@ -9465,7 +9511,7 @@ profile = "devin"
     fn claude_screen(footer: &str) -> Value {
         let rule = "─".repeat(40);
         let text = format!("⏺ Eval started.\n\n{rule}\n❯ \n{rule}\n  {footer}\n");
-        json!({ "result": { "text": text } })
+        pane_read(&text)
     }
 
     /// Agent `a`, led by `lead`, idle for `mins`.
@@ -10074,10 +10120,7 @@ profile = "devin"
         let _co = checkout(dir.path());
         let (host, _stub) = run_act(
             dir.path(),
-            &[(
-                "agent.read",
-                vec![json!({ "result": { "text": "▲ Quota exhausted" } })],
-            )],
+            &[("agent.read", vec![pane_read("▲ Quota exhausted")])],
         )
         .await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
