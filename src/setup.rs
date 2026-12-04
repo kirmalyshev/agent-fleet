@@ -460,12 +460,12 @@ pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
 pub const COORDINATOR_OPENING: &str = "Run `agent-fleet role me root-coordinator`, then `agent-fleet repo ls`, then start your first tick.";
 
 /// The command that starts the coordinator on `program` with `prompt` as its system prompt and
-/// `opening` as its first message: in the current terminal, or (with `pane`) typed into that herdr
-/// pane's shell prompt.
+/// `opening` as its first message: in the current terminal, or (with `pane`, as a pane id and
+/// the agent's name) typed into that herdr pane's shell prompt.
 pub fn coordinator_argv(
     program: &str,
     prompt: &str,
-    pane: Option<&str>,
+    pane: Option<(&str, &str)>,
     opening: &str,
 ) -> Result<Vec<String>> {
     if program != "claude" {
@@ -473,16 +473,8 @@ pub fn coordinator_argv(
     }
     let args = ["--append-system-prompt", prompt, opening].map(String::from);
     let mut argv: Vec<String> = match pane {
-        Some(p) => [
-            "herdr",
-            "agent",
-            "start",
-            "coordinator",
-            "--kind",
-            program,
-            "--pane",
-            p,
-            "--",
+        Some((p, name)) => [
+            "herdr", "agent", "start", name, "--kind", program, "--pane", p, "--",
         ]
         .map(String::from)
         .into(),
@@ -915,7 +907,7 @@ mod tests {
         let a = coordinator_argv("claude", "RULES", None, COORDINATOR_OPENING).unwrap();
         assert_eq!(a[..3], ["claude", "--append-system-prompt", "RULES"]);
         assert_eq!(a[3], COORDINATOR_OPENING);
-        let a = coordinator_argv("claude", "RULES", Some("p1"), "GO").unwrap();
+        let a = coordinator_argv("claude", "RULES", Some(("p1", "coordinator")), "GO").unwrap();
         let head = [
             "herdr",
             "agent",

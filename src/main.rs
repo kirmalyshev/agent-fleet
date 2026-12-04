@@ -1219,7 +1219,7 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
             let argv = setup::coordinator_argv(
                 program,
                 &prompt,
-                pane.as_deref(),
+                pane.as_deref().map(|p| (p, COORDINATOR)),
                 setup::COORDINATOR_OPENING,
             )?;
             if setup::registered(&dir)?.is_empty() {
@@ -1414,37 +1414,71 @@ async fn main() -> Result<()> {
                     "run rotate in the coordinator's herdr pane: HERDR_PANE_ID and HERDR_SOCKET_PATH are unset"
                 );
             };
-            let handover = rotate::read_handover(&dir, std::time::SystemTime::now())?;
+            let log_path = dir.join("coordinator-rotate.log");
+            let me = ctx.me().await?;
             if let Some(pane) = finish {
+                let lock = rotate::rotating_path(&dir);
+                let handover = std::fs::read_to_string(&lock)
+                    .with_context(|| format!("read {}", lock.display()))?;
+                let name = rotate::name_of(&me.id, pane)?;
                 let prompt = rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
                 let argv = setup::coordinator_argv(
                     "claude",
                     &prompt,
-                    Some(pane),
+                    Some((pane, name)),
                     rotate::ROTATED_OPENING,
                 )?;
-                rotate::finish(&sock, pane, &argv, &rotate::handover_path(&dir)).await?;
-                println!("rotated: a fresh coordinator session started in {pane}");
+                eprintln!("{now}: rotating {} in {pane}", me.id);
+                if let Err(e) = rotate::finish(&sock, pane, &argv, &lock, &rotate::WAITS).await {
+                    // The tell waits for whoever holds the role next: the old session when it
+                    // never left, else whoever restarts the coordinator.
+                    let body = Known::MsgSent(MsgSent {
+                        to: COORDINATOR.into(),
+                        kind: "BLOCKED".into(),
+                        reference: "coordinator-rotate".into(),
+                        text: format!(
+                            "coordinator rotate failed: {e:#}. The handover is back at {}; log: {}; restart by hand: agent-fleet coordinator claude --pane {pane}",
+                            rotate::handover_path(&dir).display(),
+                            log_path.display()
+                        ),
+                        closes: Vec::new(),
+                    });
+                    if let Err(w) = ctx.write(Envelope::new(me, &ctx.cli.project, body)).await {
+                        eprintln!("agent-fleet: rotate: tell the coordinator: {w:#}");
+                    }
+                    return Err(e);
+                }
+                println!(
+                    "{}: rotated: a fresh session of {name} started in {pane}",
+                    Utc::now()
+                );
                 return Ok(());
             }
-            let me = ctx.me().await?;
             rotate::refuse_unless_coordinator(&ctx.state().await?, &me.id)?;
-            let log_path = dir.join("coordinator-rotate.log");
-            let log = std::fs::File::create(&log_path)
-                .with_context(|| format!("create {}", log_path.display()))?;
+            rotate::name_of(&me.id, &pane)?;
+            rotate::read_handover(&dir, std::time::SystemTime::now())?;
+            let lock = rotate::take_handover(&dir, &log_path)?;
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .with_context(|| format!("open {}", log_path.display()))?;
             // Its own process group: the old session's exit must not take the swap with it.
             use std::os::unix::process::CommandExt;
-            std::process::Command::new(std::env::current_exe()?)
+            let child = std::process::Command::new(std::env::current_exe()?)
                 .args(["--instance", &ctx.cli.instance, "coordinator", "rotate"])
                 .args(["--finish", &pane])
                 .stdin(std::process::Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log)
                 .process_group(0)
-                .spawn()
-                .context("start the rotation")?;
+                .spawn();
+            if let Err(e) = child {
+                std::fs::rename(&lock, rotate::handover_path(&dir))?;
+                return Err(anyhow::Error::new(e).context("start the rotation"));
+            }
             println!(
-                "rotating {}: end this turn now. Once you are idle you get /exit and a fresh session starts in {pane} with the handover; progress in {}",
+                "rotating {}: end this turn now. Once you are idle you get /exit and a fresh session starts in {pane} with the handover; progress in {}, a failure comes back as a tell",
                 me.id,
                 log_path.display()
             );

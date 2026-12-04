@@ -55,6 +55,17 @@ pub fn refuse_unless_coordinator(s: &State, me: &str) -> Result<()> {
     }
 }
 
+/// The herdr name the new session starts under: the old one's, so its id, role and tells carry
+/// over. An unnamed session's id ends in its pane id, which is no herdr name.
+pub fn name_of<'a>(me: &'a str, pane: &str) -> Result<&'a str> {
+    match me.rsplit('/').next() {
+        Some(name) if name != pane && !name.contains(':') => Ok(name),
+        _ => bail!(
+            "{me} has no herdr name to rotate under: run `agent-fleet adopt {pane} coordinator` first"
+        ),
+    }
+}
+
 /// The new session's system prompt: the coordinator prompt, then the old session's handover.
 pub fn rotated_prompt(prompt: &str, handover: &str) -> String {
     format!("{prompt}\n\n## Handover from the previous coordinator session\n\n{handover}")
@@ -63,61 +74,140 @@ pub fn rotated_prompt(prompt: &str, handover: &str) -> String {
 /// The new session's first message.
 pub const ROTATED_OPENING: &str = "You are a fresh session of the root coordinator, rotated in by `agent-fleet coordinator rotate`. Read the handover at the end of your system prompt, run `agent-fleet role me root-coordinator` and `agent-fleet read`, then start your next tick.";
 
-/// The detached second half, once `rotate` has returned: wait until the old session in `pane`
-/// ends its turn, ask it to `/exit`, wait for the pane's shell, run `start` there, then set the
-/// handover aside so the next rotation needs a new one.
-pub async fn finish(sock: &Path, pane: &str, start: &[String], handover: &Path) -> Result<()> {
-    finish_within(sock, pane, start, handover, EXIT_WAIT).await
+/// The handover while a rotation runs: it doubles as the lock, so a second `rotate` is refused.
+pub fn rotating_path(cfg_dir: &Path) -> PathBuf {
+    cfg_dir.join(format!("{HANDOVER}.rotating"))
 }
 
-/// How long the old session has to leave the pane after `/exit`.
-const EXIT_WAIT: Duration = Duration::from_secs(60);
+/// Takes the handover for this rotation (moves it to the `.rotating` lock), or refuses while
+/// another rotation holds it.
+pub fn take_handover(cfg_dir: &Path, log: &Path) -> Result<PathBuf> {
+    let (from, lock) = (handover_path(cfg_dir), rotating_path(cfg_dir));
+    if let Err(e) = std::fs::hard_link(&from, &lock) {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            bail!(
+                "a rotation is in flight (see {}); if it died, move {} back to {} to retry",
+                log.display(),
+                lock.display(),
+                from.display()
+            );
+        }
+        return Err(e).with_context(|| format!("lock {}", lock.display()));
+    }
+    std::fs::remove_file(&from).with_context(|| format!("remove {}", from.display()))?;
+    Ok(lock)
+}
 
-async fn finish_within(
+/// How long each step of the swap may take.
+pub struct Waits {
+    /// For the old session to leave the pane after `/exit`. Long: a doorbell's turn can still
+    /// run first, and once `/exit` is queued, giving up would let it empty the pane later.
+    pub exit: Duration,
+    /// Between tries of the start.
+    pub retry: Duration,
+}
+
+pub const WAITS: Waits = Waits {
+    exit: Duration::from_secs(60 * 60),
+    retry: Duration::from_secs(5),
+};
+const START_TRIES: usize = 3;
+const REST_TRIES: usize = 5;
+
+/// The detached second half, once `rotate` has returned: wait until the old session in `pane`
+/// ends its turn, ask it to `/exit`, wait for the pane's shell, run `start` there. The `lock`
+/// (the taken handover) becomes `.used` on success and the handover again on failure, so a
+/// retry finds it.
+pub async fn finish(
     sock: &Path,
     pane: &str,
     start: &[String],
-    handover: &Path,
-    exit_wait: Duration,
+    lock: &Path,
+    w: &Waits,
 ) -> Result<()> {
-    let until = json!(["idle", "done"]);
-    herdr_call(
-        sock,
-        "agent.wait",
-        json!({ "target": pane, "until": until, "timeout_ms": 600_000 }),
-    )
-    .await
-    .context("the old session never ended its turn")?;
+    let done = swap(sock, pane, start, w).await;
+    let back = match &done {
+        Ok(()) => lock.with_extension("used"),
+        Err(_) => lock.with_extension(""),
+    };
+    if let Err(e) = std::fs::rename(lock, &back) {
+        eprintln!(
+            "agent-fleet: rotate: move {} to {}: {e}",
+            lock.display(),
+            back.display()
+        );
+    }
+    done
+}
+
+async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()> {
+    // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
+    // seen at rest, so `/exit` is not queued behind a long turn.
+    let mut resting = false;
+    for _ in 0..REST_TRIES {
+        herdr_call(
+            sock,
+            "agent.wait",
+            json!({ "target": pane, "until": ["idle", "done"], "timeout_ms": 600_000 }),
+        )
+        .await
+        .context("the old session never ended its turn; it is still the coordinator")?;
+        let got = herdr_call(sock, "agent.get", json!({ "target": pane })).await?;
+        let status = got["agent"]["agent_status"].as_str().unwrap_or_default();
+        if matches!(status, "idle" | "done") {
+            resting = true;
+            break;
+        }
+    }
+    if !resting {
+        bail!("the old session in {pane} never stayed at rest; it is still the coordinator");
+    }
     herdr_call(
         sock,
         "agent.prompt",
         json!({ "target": pane, "text": "/exit" }),
     )
     .await
-    .context("ask the old session to /exit")?;
-    let deadline = tokio::time::Instant::now() + exit_wait;
+    .context("ask the old session to /exit; it is still the coordinator")?;
+    let deadline = tokio::time::Instant::now() + w.exit;
     loop {
-        let got = herdr_call(sock, "agent.get", json!({ "target": pane })).await?;
-        if got["agent"]["agent"].is_null() {
-            break;
+        // herdr answers `agent_not_found` for a pane back at its shell; any other hiccup is
+        // retried, and only a pane known to be empty ends the wait.
+        match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
+            Ok(got) => match got.get("agent").and_then(|a| a.get("agent")) {
+                Some(a) if a.is_null() => break,
+                Some(_) => {}
+                None => bail!("herdr described {pane} without its agent: {got}"),
+            },
+            Err(e) if format!("{e:#}").contains("agent_not_found") => break,
+            Err(e) => eprintln!("agent-fleet: rotate: read {pane}: {e:#}"),
         }
         if tokio::time::Instant::now() >= deadline {
             bail!("the old session in {pane} did not leave after /exit; no new session started");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let status = tokio::process::Command::new(&start[0])
-        .args(&start[1..])
-        .status()
-        .await
-        .with_context(|| format!("run {}", start[0]))?;
-    if !status.success() {
-        bail!("{} exited {status}; the pane is at its shell", start[0]);
+    let mut last = String::new();
+    for _ in 0..START_TRIES {
+        let out = tokio::process::Command::new(&start[0])
+            .args(&start[1..])
+            .output()
+            .await
+            .with_context(|| format!("run {}", start[0]))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        last = format!(
+            "{}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        tokio::time::sleep(w.retry).await;
     }
-    let used = handover.with_extension("md.used");
-    std::fs::rename(handover, &used)
-        .with_context(|| format!("set {} aside", handover.display()))?;
-    Ok(())
+    bail!(
+        "{} failed {START_TRIES} times ({last}); {pane} is at its shell with no coordinator",
+        start[0]
+    )
 }
 
 #[cfg(test)]
@@ -182,6 +272,16 @@ mod tests {
     }
 
     #[test]
+    fn the_new_session_takes_the_old_ones_name_and_an_unnamed_pane_is_refused() {
+        assert_eq!(
+            name_of("agent:h/s/coordinator", "w1:p1").unwrap(),
+            "coordinator"
+        );
+        let err = name_of("agent:h/s/w1:p1", "w1:p1").unwrap_err().to_string();
+        assert!(err.contains("adopt w1:p1 coordinator"), "{err}");
+    }
+
+    #[test]
     fn the_rotated_prompt_is_the_coordinator_prompt_then_the_handover() {
         let p = rotated_prompt("RULES", "asks: none\n");
         assert!(p.starts_with("RULES"));
@@ -190,15 +290,50 @@ mod tests {
         assert!(p.contains("Handover"), "{p}");
     }
 
-    /// A herdr stand-in for one pane: the old session is `working` until the test lets it rest,
-    /// and leaves the pane when it gets `/exit`.
+    /// A herdr stand-in for one pane: the old session rests at once and leaves the pane
+    /// `leave_after` reads after it gets `/exit` (never when `stubborn`).
     #[derive(Default)]
     struct Pane {
         calls: Mutex<Vec<String>>,
         prompts: Mutex<Vec<String>>,
-        gone: Mutex<bool>,
-        /// The old session ignores `/exit`.
+        exited: Mutex<bool>,
         stubborn: bool,
+        leave_after: Mutex<usize>,
+        /// Reads after `/exit` that fail before herdr answers again.
+        errors: Mutex<usize>,
+        /// Answers `agent.get` without the agent.
+        bad_shape: bool,
+        /// Reads that find the session working again: a doorbell started a turn.
+        busy: Mutex<usize>,
+    }
+
+    impl Pane {
+        /// `agent.get`: after `/exit`, an error while `errors` lasts; `agent_not_found` once the
+        /// old session has left, as herdr answers for a pane at its shell.
+        fn get(&self) -> serde_json::Value {
+            let exited = *self.exited.lock().unwrap();
+            let mut errors = self.errors.lock().unwrap();
+            if exited && *errors > 0 {
+                *errors -= 1;
+                return json!({ "error": { "code": "busy", "message": "try again" } });
+            }
+            let mut left = self.leave_after.lock().unwrap();
+            let gone = exited && !self.stubborn && *left == 0;
+            if exited {
+                *left = left.saturating_sub(1);
+            }
+            if gone {
+                return json!({ "error": { "code": "agent_not_found", "message": "agent target w:1 not found" } });
+            }
+            let mut busy = self.busy.lock().unwrap();
+            let status = if *busy > 0 && !exited {
+                "working"
+            } else {
+                "idle"
+            };
+            *busy = busy.saturating_sub(1);
+            json!({ "agent": { "agent": "claude", "agent_status": status, "pane_id": "w:1" } })
+        }
     }
 
     async fn serve(fake: Arc<Pane>, listener: UnixListener) {
@@ -217,72 +352,143 @@ mod tests {
                     "agent.wait" => json!({ "agent": { "agent_status": "idle" } }),
                     "agent.prompt" => {
                         let text = req["params"]["text"].as_str().unwrap().to_string();
-                        if text == "/exit" && !fake.stubborn {
-                            *fake.gone.lock().unwrap() = true;
-                        }
+                        *fake.exited.lock().unwrap() = text == "/exit";
                         fake.prompts.lock().unwrap().push(text);
                         json!({ "agent": { "agent_status": "working" } })
                     }
-                    "agent.get" => {
-                        let agent = if *fake.gone.lock().unwrap() {
-                            json!(null)
-                        } else {
-                            json!("claude")
-                        };
-                        json!({ "agent": { "agent": agent, "pane_id": "w:1" } })
-                    }
+                    "agent.get" if fake.bad_shape => json!({ "pane": "w:1" }),
+                    "agent.get" => fake.get(),
                     m => panic!("unexpected herdr call {m}"),
                 };
-                let reply = json!({ "id": "fleet", "result": result });
+                let reply = match result.get("error") {
+                    Some(e) => json!({ "id": "fleet", "error": e }),
+                    None => json!({ "id": "fleet", "result": result }),
+                };
                 wr.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
             });
         }
     }
 
-    #[tokio::test]
-    async fn finish_waits_for_the_turn_exits_the_old_session_then_starts_the_new_one() {
+    const FAST: Waits = Waits {
+        exit: Duration::from_millis(1500),
+        retry: Duration::from_millis(10),
+    };
+
+    /// A fake pane, a taken handover, and a start command that appends a line to `started` and
+    /// exits `code`.
+    async fn rig(fake: Pane, code: i32) -> (tempfile::TempDir, Arc<Pane>, PathBuf, Vec<String>) {
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("herdr.sock");
-        let fake = Arc::new(Pane::default());
+        let fake = Arc::new(fake);
         tokio::spawn(serve(fake.clone(), UnixListener::bind(&sock).unwrap()));
-        let handover = handover_path(d.path());
-        std::fs::write(&handover, "asks: none").unwrap();
+        std::fs::write(handover_path(d.path()), "asks: none").unwrap();
+        let log = d.path().join("log");
+        take_handover(d.path(), &log).unwrap();
         let started = d.path().join("started");
-        let start: Vec<String> = ["sh", "-c", &format!("echo up > '{}'", started.display())]
-            .map(String::from)
-            .into();
+        let start = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo up >> '{}'; exit {code}", started.display()),
+        ];
+        (d, fake, sock, start)
+    }
 
-        finish(&sock, "w:1", &start, &handover).await.unwrap();
+    fn starts(d: &Path) -> usize {
+        std::fs::read_to_string(d.join("started"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn finish_waits_for_the_turn_exits_the_old_session_then_starts_the_new_one() {
+        let (d, fake, sock, start) = rig(Pane::default(), 0).await;
+        // It leaves late, after a turn the tell started; one read fails on the way.
+        *fake.leave_after.lock().unwrap() = 3;
+        *fake.errors.lock().unwrap() = 1;
+        // A doorbell starts a turn right after the first rest.
+        *fake.busy.lock().unwrap() = 1;
+        let lock = rotating_path(d.path());
+
+        finish(&sock, "w:1", &start, &lock, &FAST).await.unwrap();
 
         let calls = fake.calls.lock().unwrap().clone();
-        assert_eq!(calls[..2], ["agent.wait", "agent.prompt"], "{calls:?}");
+        let rest = ["agent.wait", "agent.get"];
+        assert_eq!(
+            calls[..5],
+            [rest[0], rest[1], rest[0], rest[1], "agent.prompt"],
+            "{calls:?}"
+        );
         assert_eq!(*fake.prompts.lock().unwrap(), ["/exit"]);
-        assert_eq!(calls.last().unwrap(), "agent.get", "{calls:?}");
-        assert!(started.exists(), "the new session was started");
-        assert!(!handover.exists(), "the handover is set aside once used");
+        assert_eq!(starts(d.path()), 1, "the new session was started once");
+        assert!(!lock.exists() && !handover_path(d.path()).exists());
+        assert!(
+            d.path().join(format!("{HANDOVER}.used")).exists(),
+            "set aside once used"
+        );
     }
 
     #[tokio::test]
     async fn finish_never_starts_a_second_session_beside_one_that_did_not_leave() {
-        let d = tempfile::tempdir().unwrap();
-        let sock = d.path().join("herdr.sock");
-        let fake = Arc::new(Pane {
+        let stubborn = Pane {
             stubborn: true,
             ..Pane::default()
-        });
-        tokio::spawn(serve(fake.clone(), UnixListener::bind(&sock).unwrap()));
-        let handover = handover_path(d.path());
-        std::fs::write(&handover, "asks: none").unwrap();
-        let started = d.path().join("started");
-        let start: Vec<String> = ["sh", "-c", &format!("echo up > '{}'", started.display())]
-            .map(String::from)
-            .into();
-        let err = finish_within(&sock, "w:1", &start, &handover, Duration::from_millis(300))
+        };
+        let (d, _fake, sock, start) = rig(stubborn, 0).await;
+        let lock = rotating_path(d.path());
+        let waits = Waits {
+            exit: Duration::from_millis(300),
+            ..FAST
+        };
+        let err = finish(&sock, "w:1", &start, &lock, &waits)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("/exit"), "{err}");
+        assert_eq!(starts(d.path()), 0);
+        assert!(
+            handover_path(d.path()).exists(),
+            "the handover is back for a retry"
+        );
+        assert!(!lock.exists(), "and the lock is released");
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_the_agent_is_not_an_empty_pane() {
+        let bad = Pane {
+            bad_shape: true,
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig(bad, 0).await;
+        let lock = rotating_path(d.path());
+        assert!(finish(&sock, "w:1", &start, &lock, &FAST).await.is_err());
+        assert_eq!(starts(d.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failing_start_is_retried_then_reported_with_its_error() {
+        let (d, _fake, sock, start) = rig(Pane::default(), 3).await;
+        let lock = rotating_path(d.path());
+        let err = finish(&sock, "w:1", &start, &lock, &FAST)
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("/exit"), "{err}");
-        assert!(!started.exists());
-        assert!(handover.exists(), "kept for a retry");
+        assert_eq!(starts(d.path()), START_TRIES);
+        assert!(err.contains("no coordinator"), "{err}");
+        assert!(handover_path(d.path()).exists());
+    }
+
+    #[test]
+    fn a_second_rotation_is_refused_while_one_holds_the_handover() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("log");
+        std::fs::write(handover_path(d.path()), "asks: none").unwrap();
+        let lock = take_handover(d.path(), &log).unwrap();
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "asks: none");
+        std::fs::write(handover_path(d.path()), "again").unwrap();
+        let err = take_handover(d.path(), &log).unwrap_err().to_string();
+        assert!(err.contains("in flight"), "{err}");
+        assert!(
+            handover_path(d.path()).exists(),
+            "the refused one is left alone"
+        );
     }
 }

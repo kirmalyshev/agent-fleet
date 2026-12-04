@@ -378,11 +378,16 @@ The coordinator runs for days and its context grows. `agent-fleet coordinator ro
 role to a fresh session in the same herdr pane under the same name. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to
 `coordinator-handover.md` in the config dir; rotate refuses one that is missing, empty or over 30
-minutes old, and any caller that does not hold the role. Then the coordinator ends its turn. Once
+minutes old, any caller that does not hold the role, and a coordinator with no herdr name
+(`agent-fleet adopt <pane> coordinator` names it). Then the coordinator ends its turn. Once
 it is idle it gets `/exit`, and a new session starts in the pane with the coordinator prompt plus
 the handover. The role and the unread tells belong to the name, so both carry over; the swap's
-progress goes to `coordinator-rotate.log` in the config dir. A used handover is renamed to
-`coordinator-handover.md.used`.
+progress goes to `coordinator-rotate.log` in the config dir. While a rotation runs, the handover
+is `coordinator-handover.md.rotating` and a second rotate is refused; once the swap is done it
+becomes `coordinator-handover.md.used`. When the swap fails (the session never rests or never
+leaves, or the new one does not start after three tries), the handover goes back to
+`coordinator-handover.md`, and a `BLOCKED` tell to `coordinator` says why and how to restart by
+hand. That tell waits for the next holder of the role.
 Other levels are `domain-lead`, `implementation-lead` and `implementer`, each with a `--lead`.
 
 ## Watch and steer the fleet: `agent-fleet tui`
