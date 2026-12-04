@@ -1413,7 +1413,8 @@ The file is the one the pane's agent reads: `$CLAUDE_CONFIG_DIR/.claude.json` an
 `$CODEX_HOME/config.toml` when the host has the variable and the profile does not `unset_env`
 it, else `~/.claude.json` and `~/.codex/config.toml`. A browser server is one whose name,
 `command`, `args` or `url` holds `chrome-devtools`, `claude-in-chrome`, `playwright`,
-`puppeteer` or `browser`, in any case; the host logs the dropped ones by name. A config file
+`puppeteer`, `browser`, `node_repl` or `cua_node` (Codex's computer-use REPL, which drives
+the operator's Chrome), in any case; the host logs the dropped ones by name. A config file
 that exists but does not parse, or a host with no home or scratch dir, fails the spawn rather
 than starting the agent with no servers at all; a missing file is no servers. A profile
 without `browser = true` may not pass the switches the host sets (claude's `--mcp-config`,

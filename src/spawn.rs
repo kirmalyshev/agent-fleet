@@ -2005,6 +2005,9 @@ const BROWSER_MCP: &[&str] = &[
     "playwright",
     "puppeteer",
     "browser",
+    // Codex's computer-use REPL: its stated use is driving the operator's Chrome.
+    "node_repl",
+    "cua_node",
 ];
 
 /// What the brief says when `browser_launch` turned the browser tools off.
@@ -4573,6 +4576,9 @@ profile = ["devin", "codex", "agy"]
             "pdf": { "command": "pdf-mcp" },
             "web": { "command": "npx", "args": ["@playwright/mcp"] },
             "remote": { "type": "http", "url": "https://x.example/Puppeteer" },
+            "node_repl": { "command": "/opt/codex/cua_node/bin/node_repl" },
+            "repl": { "command": "/opt/codex/cua_node/bin/repl" },
+            "gooseworks": { "type": "http", "url": "https://mcp.x.example/mcp" },
         });
         let kept: Vec<&String> = servers
             .as_object()
@@ -4581,7 +4587,7 @@ profile = ["devin", "codex", "agy"]
             .filter(|(n, v)| !is_browser_server(n, v))
             .map(|(n, _)| n)
             .collect();
-        assert_eq!(kept, ["pdf", "posthog"]);
+        assert_eq!(kept, ["gooseworks", "pdf", "posthog"]);
     }
 
     /// A home with a `~/.claude.json` and a `~/.codex/config.toml` that each name a browser
