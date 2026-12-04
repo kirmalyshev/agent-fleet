@@ -2654,14 +2654,22 @@ async fn main() -> Result<()> {
                 Vec::new()
             };
             let mut asked = Vec::new();
-            for r in sweeps {
+            // The retire is done: no identity to write with must not lose its line.
+            let me = if sweeps.is_empty() {
+                None
+            } else {
+                ctx.me()
+                    .await
+                    .inspect_err(|e| {
+                        eprintln!("no other host was asked to take {agent}'s trees: {e:#}")
+                    })
+                    .ok()
+            };
+            for r in sweeps.into_iter().filter(|_| me.is_some()) {
                 let there = r.host.clone();
+                let actor = me.clone().expect("filtered");
                 match ctx
-                    .write(Envelope::new(
-                        ctx.me().await?,
-                        &sp.project,
-                        Known::TreesRequested(r),
-                    ))
+                    .write(Envelope::new(actor, &sp.project, Known::TreesRequested(r)))
                     .await
                 {
                     Ok(id) => asked.push((there, id)),

@@ -639,13 +639,25 @@ pub async fn sweep(
     clones: &[PathBuf],
     agent: &str,
     merged: &(dyn Fn(&str) -> bool + Sync),
-) -> String {
+) -> (bool, String) {
     let Some(first) = clones.first() else {
-        return "no clone of the repository here".into();
+        return (false, "no clone of the repository here".into());
     };
+    // A clone git cannot list proves nothing gone: say so, never "none here".
+    let blind: Vec<String> = clones
+        .iter()
+        .filter(|c| git(c, &["worktree", "list", "--porcelain"]).is_none())
+        .map(|c| format!("{} (git could not list its worktrees)", c.display()))
+        .collect();
     let found = extras(s, clones, "", agent);
+    let ok = blind.is_empty();
+    let unread = if ok {
+        String::new()
+    } else {
+        format!("; not looked at: {}", blind.join(", "))
+    };
     if found.is_empty() {
-        return "none of its trees here".into();
+        return (ok, format!("none of its trees here{unread}"));
     }
     let patches = PathBuf::new(); // unused: no decision is made here
     let plan = Plan {
@@ -668,7 +680,7 @@ pub async fn sweep(
             Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
         }
     }
-    clean.text()
+    (ok, format!("{}{unread}", clean.text()))
 }
 
 /// The main checkout of the repository a linked worktree belongs to.
@@ -1478,7 +1490,21 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
         .map(|(id, w)| (id.clone(), w.request.clone()))
         .collect();
     for (id, req) in due {
+        // Two host agents (herdr sessions) on one machine both see the request: one machine
+        // lock, and a request already answered when it is taken is left alone.
+        let lock = std::env::temp_dir().join("agent-fleet-trees.lock");
+        let Ok(_held) = lock_file(&lock, Duration::ZERO, "another host agent's sweep").await else {
+            seen.remove(&id);
+            continue;
+        };
+        if host
+            .view()
+            .is_ok_and(|v| v.state.sweeps.get(&id).is_some_and(|w| w.result.is_some()))
+        {
+            continue;
+        }
         let Some(_busy) = host.busy_guard(format!("tree sweep of {}", req.agent)) else {
+            seen.remove(&id);
             continue;
         };
         let connected = host
@@ -1500,7 +1526,7 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
             Some(c) => {
                 let clones = clones(state, &host.cfg.host, &c);
                 let merged = |sha: &str| merged_head(&req.repo, sha);
-                (true, sweep(state, &clones, &req.agent, &merged).await)
+                sweep(state, &clones, &req.agent, &merged).await
             }
         };
         host.publish(
@@ -2697,7 +2723,8 @@ mod tests {
             .unwrap();
         let s = knows("agent:a/s/dv-1050");
         let clones = [f.co.clone(), co2.clone()];
-        let text = sweep(&s, &clones, "agent:a/s/dv-1050", &none_merged).await;
+        let (ok, text) = sweep(&s, &clones, "agent:a/s/dv-1050", &none_merged).await;
+        assert!(ok, "{text}");
         let pid = sleeper.id();
         let _ = sleeper.kill();
         let _ = sleeper.wait();
@@ -2723,7 +2750,12 @@ mod tests {
         std::fs::create_dir(&up).unwrap();
         sh(&up, &["init", "-q", "-b", "main"]);
         sh(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
-        let [clean, work] = ["tmp/dv1050-check-a", "tmp/dv1050-check-b"].map(|r| {
+        let [clean, work, dirty] = [
+            "tmp/dv1050-check-a",
+            "tmp/dv1050-check-b",
+            "tmp/dv1050-check-c",
+        ]
+        .map(|r| {
             let t = tree_of(&co2, r);
             let url = up.to_str().unwrap();
             sh(
@@ -2751,14 +2783,21 @@ mod tests {
         sh(&sub, &["checkout", "-qb", "side"]);
         sh(&sub, &["commit", "-q", "--allow-empty", "-m", "only here"]);
         sh(&sub, &["checkout", "-q", "-"]);
+        // Uncommitted work inside the submodule.
+        std::fs::write(dirty.join("s/wip.txt"), "wip\n").unwrap();
         let s = knows("agent:a/s/dv-1050");
-        let text = sweep(
+        let (_, text) = sweep(
             &s,
             std::slice::from_ref(&co2),
             "agent:a/s/dv-1050",
             &none_merged,
         )
         .await;
+        assert!(dirty.join("s/wip.txt").exists(), "{text}");
+        assert!(
+            text.contains(&format!("{} (", dirty.display())),
+            "the dirty one is named with its reason: {text}"
+        );
         assert!(!clean.exists(), "{text}");
         assert!(work.join("s").exists(), "{text}");
         assert!(
@@ -2768,6 +2807,22 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sweep_that_cannot_list_a_clone_says_so_and_is_not_ok() {
+        let d = tempfile::tempdir().unwrap();
+        let s = knows("agent:a/s/dv-1050");
+        let gone = d.path().join("moved-away");
+        let (ok, text) = sweep(
+            &s,
+            std::slice::from_ref(&gone),
+            "agent:a/s/dv-1050",
+            &none_merged,
+        )
+        .await;
+        assert!(!ok, "{text}");
+        assert!(text.contains("not looked at"), "{text}");
     }
 
     fn no_hook(f: &Fx) -> Plan<'_> {

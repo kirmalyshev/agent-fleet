@@ -1860,12 +1860,19 @@ mod tests {
         let cwd = |_: u32| Some(format!("{tree}/app"));
         let trees = vec![tree.to_string(), "/tmp/other-check".to_string()];
         let none = |_: &str| None;
+        let mut s = crate::state::State::default();
+        for id in [
+            "agent:mac/s/dv-1050",
+            "agent:b/s/lead",
+            "agent:b/s/stranger",
+        ] {
+            s.spawned.insert(id.into());
+        }
         let named = |d: &str| {
             std::path::Path::new(d)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .filter(|n| n.starts_with("dv1050-"))
-                .map(|_| "agent:mac/s/dv-1050".to_string())
+                .and_then(|n| crate::cache::tree_owner(&s, n))
         };
         let lead_of =
             |me: &'static str| move |x: &str| me == "agent:b/s/lead" && x == "agent:mac/s/dv-1050";

@@ -1841,17 +1841,7 @@ impl Host {
         repos.extend(known.values().filter(mine).map(|w| w.state.repo.clone()));
         // A gate run here over ssh leaves an agent-named linked tree of a second clone under
         // /tmp or the cache root: its clone joins, so doctor and a retire's sweep see the tree.
-        for root in agent_tree_roots() {
-            for path in scan::linked_worktrees_under(&root) {
-                let named = Path::new(&path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|d| crate::cache::tree_owner(state, d).is_some());
-                if named && let Some(repo) = scan::repo_of(&path).await {
-                    repos.insert(repo);
-                }
-            }
-        }
+        repos.extend(agent_clones(state, &agent_tree_roots()).await);
         let mut all = Vec::new();
         let mut unanswered: HashSet<String> = HashSet::new();
         let herdr = scan::herdr_worktrees();
@@ -3225,6 +3215,24 @@ pub fn path_with_system_dirs(path: &std::ffi::OsStr) -> std::ffi::OsString {
         }
     }
     std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The clones (main checkouts) of the linked worktrees under `roots` whose directory name is an
+/// agent's (`cache::tree_owner`): a second clone a gate ran in, which no config names.
+async fn agent_clones(state: &crate::state::State, roots: &[PathBuf]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for root in roots {
+        for path in scan::linked_worktrees_under(root) {
+            let named = Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|d| crate::cache::tree_owner(state, d).is_some());
+            if named && let Some(repo) = scan::repo_of(&path).await {
+                out.insert(repo);
+            }
+        }
+    }
+    out
 }
 
 /// Where a gate run over ssh leaves an agent's extra tree: /tmp, the temp dir, the cache root.
@@ -5465,5 +5473,47 @@ mod tests {
         assert!(live.contains(&"/else/h".to_string()));
         assert!(live.contains(&"/r/main".to_string()));
         assert!(!live.iter().any(|p| retired.contains(p) || gone.contains(p)));
+    }
+
+    #[tokio::test]
+    async fn a_second_clone_is_learned_from_an_agent_named_tree_under_tmp() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        let clone = root.join("clone2");
+        std::fs::create_dir(&clone).unwrap();
+        git(&clone, &["init", "-q", "-b", "main"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let tmp = root.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        for dir in ["dv1050-check-1a2b3c4d", "someone-elses"] {
+            let p = tmp.join(dir);
+            git(
+                &clone,
+                &["worktree", "add", "-q", "--detach", p.to_str().unwrap()],
+            );
+        }
+        let mut s = crate::state::State::default();
+        assert!(
+            agent_clones(&s, std::slice::from_ref(&tmp))
+                .await
+                .is_empty(),
+            "no agent known"
+        );
+        s.spawned.insert("agent:a/s/dv-1050".into());
+        let got = agent_clones(&s, &[tmp]).await;
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            [clone.to_string_lossy().into_owned()]
+        );
     }
 }

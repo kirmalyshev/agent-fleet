@@ -1018,7 +1018,9 @@ freed, and each one left with the reason (a tree in use names its pids; nothing 
 A retire that succeeds then writes one `trees.requested` for each other host up (a `host.health` in
 the last 3 minutes): an agent runs gates on another host over ssh. That host takes the agent's
 trees in its clones of the repository by the same rules, deciding no dirt (a dirty tree stays),
-and answers `trees.result` with its line. `agent-fleet retire` run on the agent's host waits up to
+and answers `trees.result` with its line; a clone git cannot list is named as not looked at and
+makes the answer `ok: false`. Two host agents on one machine serve a request once (a machine-wide
+lock, and an answered request is left alone). `agent-fleet retire` run on the agent's host waits up to
 30 s for the answers and prints each as `on <host>: …`. A host learns a second clone from an
 agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
 `doctor` lists such a worktree on its host (not a spawn's own tree), as `forgotten` with its size,
