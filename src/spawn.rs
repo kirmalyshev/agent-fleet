@@ -183,6 +183,11 @@ pub struct Profile {
     /// strict — a pinned host over its spawn limits refuses rather than rerouting.
     #[serde(default)]
     pub host: Option<String>,
+    /// Browser tools for the agent: its program's browser MCP servers (`BROWSER_MCP`) and, for
+    /// claude, Claude in Chrome. Off by default: a worker that drives the operator's own Chrome
+    /// opens tabs nobody can attribute.
+    #[serde(default)]
+    pub browser: bool,
     /// For a worker that cannot run review subagents: at its `READY <slug>#<pr> ... <sha>` the
     /// host spawns one reviewer of this profile for that PR and sha (`review::due`).
     #[serde(default)]
@@ -354,6 +359,14 @@ impl FleetConfig {
                         line_of(src, &format!("\"{v}\""))
                     );
                 }
+            }
+            if !p.browser
+                && let Some(a) = browser_arg_conflict(&p.kind, &p.args)
+            {
+                bail!(
+                    "fleet.toml: profile {name:?} passes {a:?}, which the host sets itself to keep browser tools off: drop it, or set browser = true{}",
+                    line_of(src, &format!("[profiles.{name}]"))
+                );
             }
             if p.kind == "agy"
                 && p.args
@@ -1910,7 +1923,13 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
 /// prompt with a wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting
 /// in the box — and only an agent still not working or blocked gets one re-send (`done` is where
 /// it rested before the brief, so it proves nothing). A brief never lands twice.
-async fn brief_send(host: &Host, r: &SpawnRequested, kind: &str, pane: &str) -> Result<()> {
+async fn brief_send(
+    host: &Host,
+    r: &SpawnRequested,
+    brief: &str,
+    kind: &str,
+    pane: &str,
+) -> Result<()> {
     let sock = &host.cfg.herdr_socket;
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
@@ -1925,7 +1944,7 @@ async fn brief_send(host: &Host, r: &SpawnRequested, kind: &str, pane: &str) -> 
             "agent.prompt",
             json!({
                 "target": r.name,
-                "text": r.brief,
+                "text": brief,
                 "wait": { "until": STARTED, "timeout_ms": ms },
             }),
         )
@@ -2014,6 +2033,202 @@ fn codex_trust_args(worktree: &str) -> [String; 2] {
         .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
         .collect();
     ["-c".into(), format!("projects={{{}}}", table.join(","))]
+}
+
+/// An MCP server whose name, command, args or url holds one of these (any case) is a browser.
+const BROWSER_MCP: &[&str] = &[
+    "chrome-devtools",
+    "claude-in-chrome",
+    "playwright",
+    "puppeteer",
+    "browser",
+    // Codex's computer-use REPL: its stated use is driving the operator's Chrome.
+    "node_repl",
+    "cua_node",
+];
+
+/// What the brief says when `browser_launch` turned the browser tools off.
+const BROWSER_OFF_NOTE: &str = "browser tools: off (profile)";
+
+/// Whether the MCP server `name` with the config `spec` (claude's JSON or codex's TOML, as
+/// JSON) is a browser server: its name, or any string in its spec, names one.
+fn is_browser_server(name: &str, spec: &Value) -> bool {
+    fn strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.to_lowercase()),
+            Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+            _ => {}
+        }
+    }
+    let mut hay = vec![name.to_lowercase()];
+    for k in ["command", "args", "url"] {
+        strings(&spec[k], &mut hay);
+    }
+    hay.iter()
+        .any(|h| BROWSER_MCP.iter().any(|b| h.contains(b)))
+}
+
+/// The config file `kind` reads its MCP servers from, as the pane will see it: claude's
+/// `$CLAUDE_CONFIG_DIR/.claude.json` and codex's `$CODEX_HOME/config.toml`, each variable
+/// counted only when the profile does not unset it, else `~/.claude.json` and
+/// `~/.codex/config.toml`. `None` for a program the host cannot filter.
+fn agent_config(
+    kind: &str,
+    unset_env: &[String],
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let dir = |var: &str| {
+        env(var)
+            .filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
+            .map(PathBuf::from)
+    };
+    match kind {
+        "claude" => Some(
+            dir("CLAUDE_CONFIG_DIR")
+                .unwrap_or_else(|| home.to_path_buf())
+                .join(".claude.json"),
+        ),
+        "codex" => Some(
+            dir("CODEX_HOME")
+                .unwrap_or_else(|| home.join(".codex"))
+                .join("config.toml"),
+        ),
+        _ => None,
+    }
+}
+
+/// Profile arguments that would undo `browser_off_args`: claude's MCP and Chrome switches, a
+/// codex `-c mcp_servers.…` override.
+fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
+    let flag = |a: &str, f: &str| a == f || a.starts_with(&format!("{f}="));
+    args.iter()
+        .find(|a| match kind {
+            "claude" => [
+                "--mcp-config",
+                "--strict-mcp-config",
+                "--chrome",
+                "--no-chrome",
+            ]
+            .iter()
+            .any(|f| flag(a, f)),
+            "codex" => a.contains("mcp_servers"),
+            _ => false,
+        })
+        .map(String::as_str)
+}
+
+/// A profile without `browser`: drop its program's browser tools for this run (`config` from
+/// `agent_config`) and return the brief's note.
+fn browser_launch(
+    prof: &mut Profile,
+    config: &Path,
+    wt: &str,
+    scratch: &Path,
+) -> Result<&'static str> {
+    let args = browser_off_args(&prof.kind, config, wt, scratch)?;
+    prof.args.extend(args);
+    Ok(BROWSER_OFF_NOTE)
+}
+
+/// The arguments that start `kind` (claude or codex) without its browser tools, given the
+/// `config` file it reads its servers from; a missing file has none.
+/// claude: the servers of its user scope and of `wt`'s local scope (local wins a name), browser
+/// ones dropped, written to `scratch/mcp.json` (mode 0600: env holds tokens) and loaded alone.
+/// A checkout's `.mcp.json` is not carried over: claude asks before running those, and
+/// `--mcp-config` would skip the ask. Plugin servers do not load under `--strict-mcp-config`
+/// either.
+/// codex: `enabled=false` for each browser server.
+/// The dropped servers are logged by name.
+fn browser_off_args(kind: &str, config: &Path, wt: &str, scratch: &Path) -> Result<Vec<String>> {
+    let text = match std::fs::read_to_string(config) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", config.display())),
+    };
+    let parse = || format!("parse {}", config.display());
+    let log = |dropped: &[String]| {
+        if !dropped.is_empty() {
+            eprintln!(
+                "agent-fleet host: {kind} starts without browser MCP servers: {}",
+                dropped.join(", ")
+            );
+        }
+    };
+    match kind {
+        "claude" => {
+            let cfg: Value = match text {
+                Some(s) => serde_json::from_str(&s).with_context(parse)?,
+                None => json!({}),
+            };
+            let mut all = serde_json::Map::new();
+            for scope in [&cfg["mcpServers"], &cfg["projects"][wt]["mcpServers"]] {
+                for (n, v) in scope.as_object().into_iter().flatten() {
+                    all.insert(n.clone(), v.clone());
+                }
+            }
+            let (dropped, kept): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|(n, v)| is_browser_server(n, v));
+            log(&dropped.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+            let kept: serde_json::Map<String, Value> = kept.into_iter().collect();
+            std::fs::create_dir_all(scratch)
+                .with_context(|| format!("create {}", scratch.display()))?;
+            let file = scratch.join("mcp.json");
+            // A file left by an earlier run keeps its mode on open: start from none.
+            let _ = std::fs::remove_file(&file);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            std::io::Write::write_all(
+                &mut opts
+                    .open(&file)
+                    .with_context(|| format!("create {}", file.display()))?,
+                json!({ "mcpServers": kept }).to_string().as_bytes(),
+            )
+            .with_context(|| format!("write {}", file.display()))?;
+            Ok(vec![
+                "--no-chrome".into(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                file.to_string_lossy().into_owned(),
+            ])
+        }
+        "codex" => {
+            let cfg: toml::Table = match text {
+                Some(s) => toml::from_str(&s).with_context(parse)?,
+                None => toml::Table::new(),
+            };
+            let mut dropped = Vec::new();
+            for (n, v) in cfg
+                .get("mcp_servers")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flatten()
+            {
+                if is_browser_server(n, &serde_json::to_value(v)?) {
+                    dropped.push(n.clone());
+                }
+            }
+            // codex splits a `-c` key at every dot and reads no quotes in it, so only a bare
+            // name can be switched off by key.
+            if let Some(n) = dropped.iter().find(|n| {
+                !n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }) {
+                bail!(
+                    "browser MCP server {n:?} in {}: codex's -c cannot name it; rename it to letters, digits, _ and -, or set browser = true",
+                    config.display()
+                );
+            }
+            log(&dropped);
+            Ok(dropped
+                .iter()
+                .flat_map(|n| ["-c".into(), format!("mcp_servers.{n}.enabled=false")])
+                .collect())
+        }
+        _ => bail!("no browser filter for {kind}"),
+    }
 }
 
 /// Why codex's unreviewed-hook startup screen blocks an agent (#368).
@@ -2311,6 +2526,24 @@ async fn run_spawn(
     if prof.kind == "codex" {
         prof.args.extend(codex_trust_args(&wt));
     }
+    // A test's spawn never reads the operator's own agent configs.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    };
+    let config = home.and_then(|h| {
+        agent_config(&prof.kind, &prof.unset_env, &h, |v| {
+            std::env::var_os(v).filter(|_| !cfg!(test))
+        })
+    });
+    let note = match (config, crate::tmpdir::dir(&r.agent)) {
+        _ if prof.browser || !matches!(prof.kind.as_str(), "claude" | "codex") => None,
+        (Some(config), Some(scratch)) => {
+            Some(browser_launch(&mut prof, &config, &wt, &scratch).context("browser tools off")?)
+        }
+        _ => bail!("browser tools off: no home or scratch dir for {}", r.agent),
+    };
     agent_start(
         host,
         &r.name,
@@ -2319,7 +2552,11 @@ async fn run_spawn(
     )
     .await?;
     let pane = made.pane.as_deref().unwrap_or_default();
-    let sent = brief_send(host, r, &prof.kind, pane).await;
+    let brief = match note {
+        Some(n) => format!("{}\n\n{n}", r.brief),
+        None => r.brief.clone(),
+    };
+    let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
     let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
@@ -4423,6 +4660,265 @@ profile = ["devin", "codex", "agy"]
     }
 
     #[test]
+    fn browser_servers_are_the_ones_named_or_run_as_a_browser() {
+        let servers = json!({
+            "chrome-devtools": { "command": "npx", "args": ["chrome-devtools-mcp@1"] },
+            "posthog": { "command": "npx", "args": ["-y", "mcp-remote"] },
+            "pdf": { "command": "pdf-mcp" },
+            "web": { "command": "npx", "args": ["@playwright/mcp"] },
+            "remote": { "type": "http", "url": "https://x.example/Puppeteer" },
+            "node_repl": { "command": "/opt/codex/cua_node/bin/node_repl" },
+            "repl": { "command": "/opt/codex/cua_node/bin/repl" },
+            "gooseworks": { "type": "http", "url": "https://mcp.x.example/mcp" },
+        });
+        let kept: Vec<&String> = servers
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(n, v)| !is_browser_server(n, v))
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(kept, ["gooseworks", "pdf", "posthog"]);
+    }
+
+    /// A home with a `~/.claude.json` and a `~/.codex/config.toml` that each name a browser
+    /// server among others.
+    fn browser_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            json!({
+                "mcpServers": {
+                    "chrome-devtools": { "command": "npx", "args": ["chrome-devtools-mcp"] },
+                    "posthog": { "command": "npx", "env": { "T": "secret" } },
+                },
+                "projects": {
+                    "/wt": { "mcpServers": {
+                        "pdf": { "command": "pdf-mcp" },
+                        "pw": { "command": "playwright-mcp" },
+                    } },
+                    "/other": { "mcpServers": { "elsewhere": { "command": "x" } } },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        std::fs::write(
+            home.path().join(".codex/config.toml"),
+            "model = \"m\"\n[mcp_servers.posthog]\ncommand = \"npx\"\n\
+             [mcp_servers.chrome-devtools]\ncommand = \"npx\"\nargs = [\"chrome-devtools-mcp\"]\n\
+             [mcp_servers.my-browser]\nurl = \"http://x\"\n",
+        )
+        .unwrap();
+        home
+    }
+
+    fn claude_cfg(home: &tempfile::TempDir) -> PathBuf {
+        agent_config("claude", &[], home.path(), |_| None).unwrap()
+    }
+
+    fn codex_cfg(home: &tempfile::TempDir) -> PathBuf {
+        agent_config("codex", &[], home.path(), |_| None).unwrap()
+    }
+
+    #[test]
+    fn claude_without_browser_gets_a_strict_mcp_config_without_browser_servers() {
+        let home = browser_home();
+        let scratch = home.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let file = scratch.join("mcp.json");
+        std::fs::write(&file, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
+        assert_eq!(
+            args,
+            [
+                "--no-chrome",
+                "--strict-mcp-config",
+                "--mcp-config",
+                file.to_str().unwrap()
+            ]
+        );
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let names: Vec<&String> = written["mcpServers"].as_object().unwrap().keys().collect();
+        assert_eq!(
+            names,
+            ["pdf", "posthog"],
+            "user and the tree's local scope, no browser"
+        );
+        assert_eq!(written["mcpServers"]["posthog"]["env"]["T"], "secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "the file holds the servers' secrets, even rewritten"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_server_overrides_the_user_one_of_its_name_before_the_filter() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            json!({
+                "mcpServers": {
+                    "web": { "command": "web-search" },
+                    "db": { "command": "db-user" },
+                },
+                "projects": { "/wt": { "mcpServers": {
+                    "web": { "command": "npx", "args": ["@playwright/mcp"] },
+                    "db": { "command": "db-local" },
+                } } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let scratch = home.path().join("s");
+        browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            written,
+            json!({ "mcpServers": { "db": { "command": "db-local" } } }),
+            "the local browser `web` replaces the user one and is dropped with it"
+        );
+    }
+
+    #[test]
+    fn claude_without_any_config_still_starts_strict_and_without_chrome() {
+        let home = tempfile::tempdir().unwrap();
+        let scratch = home.path().join("scratch");
+        let args = browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch).unwrap();
+        assert_eq!(args[..2], ["--no-chrome", "--strict-mcp-config"]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(scratch.join("mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(written, json!({ "mcpServers": {} }));
+    }
+
+    #[test]
+    fn a_broken_config_fails_the_spawn_rather_than_dropping_every_server() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".claude.json"), "{ not json").unwrap();
+        let e = browser_off_args("claude", &claude_cfg(&home), "/wt", &home.path().join("s"))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains(".claude.json"), "{e:#}");
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        std::fs::write(home.path().join(".codex/config.toml"), "[[").unwrap();
+        let e = browser_off_args("codex", &codex_cfg(&home), "/wt", &home.path().join("s"))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("config.toml"), "{e:#}");
+    }
+
+    #[test]
+    fn codex_without_browser_disables_each_browser_server() {
+        let home = browser_home();
+        let config = codex_cfg(&home);
+        let args = browser_off_args("codex", &config, "/wt", &home.path().join("s")).unwrap();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "mcp_servers.chrome-devtools.enabled=false",
+                "-c",
+                "mcp_servers.my-browser.enabled=false",
+            ]
+        );
+        let toml = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, toml.replace("my-browser", "\"my.browser\"")).unwrap();
+        let e = browser_off_args("codex", &config, "/wt", &home.path().join("s")).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("\"my.browser\"") && format!("{e:#}").contains("rename"),
+            "a dotted name would split codex's -c key: {e:#}"
+        );
+    }
+
+    #[test]
+    fn a_launch_without_browser_extends_the_args_and_returns_the_note() {
+        let home = browser_home();
+        let base = cfg(CFG).unwrap().profiles["devin"].clone();
+        for (kind, config) in [("claude", claude_cfg(&home)), ("codex", codex_cfg(&home))] {
+            let mut off = Profile {
+                kind: kind.into(),
+                ..base.clone()
+            };
+            let before = off.args.len();
+            let note = browser_launch(&mut off, &config, "/wt", &home.path().join("s")).unwrap();
+            assert_eq!(note, BROWSER_OFF_NOTE);
+            assert!(off.args.len() > before, "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_config_dirs_follow_the_env_the_pane_keeps() {
+        let home = Path::new("/h");
+        let env = |v: &str| match v {
+            "CLAUDE_CONFIG_DIR" => Some("/cc".into()),
+            "CODEX_HOME" => Some("/cx".into()),
+            _ => None,
+        };
+        assert_eq!(
+            agent_config("claude", &[], home, env),
+            Some(PathBuf::from("/cc/.claude.json"))
+        );
+        assert_eq!(
+            agent_config("codex", &[], home, env),
+            Some(PathBuf::from("/cx/config.toml"))
+        );
+        let unset = ["CLAUDE_CONFIG_DIR".to_string(), "CODEX_HOME".to_string()];
+        assert_eq!(
+            agent_config("claude", &unset, home, env),
+            Some(PathBuf::from("/h/.claude.json")),
+            "a profile that unsets the variable starts from the stock config"
+        );
+        assert_eq!(
+            agent_config("codex", &unset, home, env),
+            Some(PathBuf::from("/h/.codex/config.toml"))
+        );
+        assert_eq!(agent_config("agy", &[], home, env), None);
+    }
+
+    #[test]
+    fn a_profile_may_not_undo_the_browser_filter_with_its_args() {
+        for (kind, args) in [
+            ("claude", r#"["--mcp-config", "x.json"]"#),
+            ("claude", r#"["--chrome"]"#),
+            ("claude", r#"["--strict-mcp-config"]"#),
+            ("codex", r#"["-c", "mcp_servers.pw.enabled=true"]"#),
+        ] {
+            let src = format!(
+                "session = \"s\"\nbrief = \"b.md\"\n[profiles.p]\nkind = \"{kind}\"\nargs = {args}\n[[rules]]\nprofile = \"p\"\n"
+            );
+            let e = cfg(&src).unwrap_err().to_string();
+            assert!(e.contains("set browser = true"), "{kind} {args}: {e}");
+            let on = src.replace("[profiles.p]\n", "[profiles.p]\nbrowser = true\n");
+            assert!(
+                cfg(&on).is_ok(),
+                "{kind} {args}: a browser profile chooses its own"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_is_a_profile_key_off_by_default() {
+        let c = cfg(CFG).unwrap();
+        assert!(c.profiles.values().all(|p| !p.browser));
+        let on = cfg(&CFG.replace("[profiles.devin]", "[profiles.devin]\nbrowser = true")).unwrap();
+        assert!(on.profiles["devin"].browser);
+    }
+
+    #[test]
     fn agy_gets_a_host_owned_per_agent_log_file() {
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("sock"), false);
@@ -4436,6 +4932,7 @@ profile = ["devin", "codex", "agy"]
             on_quota: None,
             handoff_min: None,
             host: None,
+            browser: false,
             review: None,
         };
         agy_log_arg(&host, "ag-7", &mut prof).unwrap();
@@ -4454,6 +4951,7 @@ profile = ["devin", "codex", "agy"]
             on_quota: None,
             handoff_min: None,
             host: None,
+            browser: false,
             review: None,
         };
         agy_log_arg(&host, "ag-7", &mut next).unwrap();
@@ -6629,7 +7127,27 @@ profile = "devin"
             .1
             .clone();
         assert_eq!(start["kind"], "claude");
-        assert_eq!(start["args"], json!(["--model", "sonnet"]));
+        let mcp = crate::tmpdir::base().unwrap().join("s/s-7/mcp.json");
+        assert_eq!(
+            start["args"],
+            json!([
+                "--model",
+                "sonnet",
+                "--no-chrome",
+                "--strict-mcp-config",
+                "--mcp-config",
+                mcp
+            ]),
+            "a profile without `browser` starts claude without browser tools"
+        );
+        let prompt = &got.iter().find(|(m, _)| m == "agent.prompt").unwrap().1;
+        assert!(
+            prompt["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("\n\nbrowser tools: off (profile)"),
+            "{prompt}"
+        );
         let text = got
             .iter()
             .filter(|(m, _)| m == "pane.send_input")

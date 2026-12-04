@@ -1204,7 +1204,8 @@ the lock fd — and its timeout can only kill the hook itself. `[merge]` for `ag
 `[vars]` for extra tokens, `[profiles]` —
 a `kind` (the `agent.start`/`agent.quota` program), `args`, `unset_env`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
-`host` pin, and an optional `review` profile (see Reviewer at READY) — and `[[rules]]`, first
+`host` pin, an optional `review` profile (see Reviewer at READY), and `browser` (see Browser
+tools) — and `[[rules]]`, first
 match wins, a rule with no `match` being the default. A rule's `host` is one host or a list of
 hosts it allows: the first is preferred and the rest are reroute candidates. `match` keywords are
 case-insensitive whole words against the issue's title and labels — never the `--scope` text, which narrows the
@@ -1392,7 +1393,8 @@ incremental build then leaves its codegen units' `.o` files in `target/debug/dep
 the old ones (measured: 512 more per build; one worktree's `target/` reached 20.6 GB, ~90% stale
 objects). With `packed` the count stays flat; a rebuild after a one-line edit took 12–16 s instead
 of 3 s. A final
-checked ctrl-c immediately precedes `agent.start`, which retries `agent_pane_busy` for 10 tries
+checked ctrl-c immediately precedes `agent.start`; before it, a profile without
+`browser = true` drops the program's browser tools (Browser tools below). `agent.start` retries `agent_pane_busy` for 10 tries
 2 s apart. The brief goes out the way that
 works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as
 `done`, never `idle`), `agent.prompt` waiting for working|blocked|done (30 s), one Enter and a wait
@@ -1423,6 +1425,37 @@ Any other never-started agent (`handoff_min` minutes since its successful spawn
 without reaching `working`) is a tell to the lead, never a handoff. An agent
 that worked, is `working` or `done`, or whose task closed is never handed off; a replacement
 request that failed does not block a retry.
+
+### Browser tools
+
+A spawned agent would inherit every MCP server of the operator's agent config, browser ones
+included, and open tabs in the operator's own Chrome nobody can attribute. A profile's
+`browser` key, default `false`, decides. With `browser = false` the host, before `agent.start`:
+
+- **claude**: reads the servers claude would load from its `.claude.json` (user scope, and the
+  local scope of the agent's worktree; local wins a name), drops every browser server, writes
+  the rest as `{"mcpServers": …}` to `mcp.json` in the agent's scratch dir (mode 0600: a
+  server's `env` may hold tokens), and appends `--no-chrome --strict-mcp-config --mcp-config
+  <file>`. A checkout's `.mcp.json` is not carried over (claude asks before running those, and
+  `--mcp-config` would skip the ask), and plugin servers do not load under
+  `--strict-mcp-config`.
+- **codex**: appends `-c mcp_servers.<name>.enabled=false` for each browser server in its
+  `config.toml`. codex splits a `-c` key at every dot and reads no quotes in it, so a browser
+  server whose name is not made of letters, digits, `_` and `-` fails the spawn with its name.
+- other programs start unchanged.
+
+The file is the one the pane's agent reads: `$CLAUDE_CONFIG_DIR/.claude.json` and
+`$CODEX_HOME/config.toml` when the host has the variable and the profile does not `unset_env`
+it, else `~/.claude.json` and `~/.codex/config.toml`. A browser server is one whose name,
+`command`, `args` or `url` holds `chrome-devtools`, `claude-in-chrome`, `playwright`,
+`puppeteer`, `browser`, `node_repl` or `cua_node` (Codex's computer-use REPL, which drives
+the operator's Chrome), in any case; the host logs the dropped ones by name. A config file
+that exists but does not parse, or a host with no home or scratch dir, fails the spawn rather
+than starting the agent with no servers at all; a missing file is no servers. A profile
+without `browser = true` may not pass the switches the host sets (claude's `--mcp-config`,
+`--strict-mcp-config`, `--chrome`, `--no-chrome`; a codex `mcp_servers` override): fleet.toml
+fails to load, naming the profile. For claude and codex the brief ends with the line
+`browser tools: off (profile)`. `browser = true` starts the agent as before, with no line.
 
 ## Merging
 
