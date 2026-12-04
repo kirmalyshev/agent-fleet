@@ -435,9 +435,11 @@ fn home_in<'a>(cwd: &str, worktrees: &'a [String]) -> Option<&'a String> {
 /// `agents` are (id, assigned worktree, in-place) on this host; `worktrees` the paths the
 /// fleet knows here, `mains` those of them that are a repository's main checkout. A main
 /// checkout is never the caller's root except when its `--in-place` spawn recorded that checkout
-/// as its home; otherwise its processes may be the human's (as in `doctor::killable`). It still
-/// counts in `others`, which only ever refuses more; so does another agent's assigned path when
-/// no fleet-known tree holds it yet, as `tree_owner` already rules for `keep`.
+/// as its home; otherwise its processes may be the human's (as in `doctor::killable`). The same
+/// rule holds in `others`: a hand-started agent first seen in a main checkout claims nothing
+/// there, so a lead can still kill a proven orphan in it (#358); a live `--in-place` agent still
+/// protects its checkout. Another agent's assigned path that no fleet-known tree holds yet
+/// counts in `others`, as `tree_owner` already rules for `keep`.
 pub fn homes(
     me: &str,
     agents: &[(String, Option<String>, bool)],
@@ -456,7 +458,10 @@ pub fn homes(
         others: agents
             .iter()
             .filter(|(id, _, _)| id != me)
-            .filter_map(|(_, c, _)| home(c).or_else(|| c.clone()))
+            .filter_map(|(_, c, in_place)| match home(c) {
+                Some(w) => (*in_place || !mains.contains(&w)).then_some(w),
+                None => c.clone(),
+            })
             .collect(),
     }
 }
@@ -1590,8 +1595,12 @@ mod tests {
             "spawned into a main checkout"
         );
         assert!(
-            h("a:hand").others.contains(&"/r".to_string()),
-            "a main checkout still protects its orphans from other agents"
+            !h("a:hand").others.contains(&"/r".to_string()),
+            "a hand-started agent's first cwd does not claim a main checkout (#358)"
+        );
+        assert!(
+            !h("a:hand").others.contains(&"/s".to_string()),
+            "a spawn into a main checkout without --in-place claims nothing there"
         );
 
         let mut t = fleet();
@@ -1661,6 +1670,46 @@ mod tests {
         assert_eq!(go(700, "a:in-place"), Ok(()));
         let other = go(701, "a:in-place").unwrap_err();
         assert!(other.contains("recorded for another agent"), "{other}");
+    }
+
+    #[test]
+    fn a_main_checkout_is_another_agents_only_when_spawned_in_place() {
+        let ag =
+            |id: &str, c: &str, in_place: bool| (id.to_string(), Some(c.to_string()), in_place);
+        let wts: Vec<String> = ["/repo", "/repo-wt/hand"].map(String::from).into();
+        let mains: Vec<String> = ["/repo"].map(String::from).into();
+        let others = |agents: &[(String, Option<String>, bool)]| {
+            homes("a:lead", agents, &wts, &mains).others
+        };
+        assert!(
+            others(&[ag("a:hand", "/repo/web", false)]).is_empty(),
+            "a hand-started agent first seen in a main checkout claims nothing"
+        );
+        assert_eq!(
+            others(&[ag("a:in-place", "/repo", true)]),
+            vec!["/repo".to_string()],
+            "a live --in-place agent still protects its checkout"
+        );
+        assert_eq!(
+            others(&[ag("a:wt", "/repo-wt/hand/web", false)]),
+            vec!["/repo-wt/hand".to_string()],
+            "a hand-started agent first seen in a linked worktree still claims it"
+        );
+
+        // A lead kills a proven orphan in the main checkout a hand-started agent was first seen in.
+        let mut t = fleet();
+        t.insert(
+            700,
+            Proc {
+                ppid: 1,
+                name: "bun".into(),
+                args: None,
+            },
+        );
+        let cwd = |_: u32| Some("/repo/demo/backend".to_string());
+        let mut h = homes("a:lead", &[ag("a:hand", "/repo/web", false)], &wts, &mains);
+        h.level = Some(Level::RootCoordinator);
+        assert_eq!(judge_in(&t, ME, 700, |_| false, &h, &cwd), Ok(()));
     }
 
     #[test]
