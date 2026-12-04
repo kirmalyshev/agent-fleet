@@ -1894,7 +1894,7 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
 /// prompt with a wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting
 /// in the box — and only an agent still not working or blocked gets one re-send (`done` is where
 /// it rested before the brief, so it proves nothing). A brief never lands twice.
-async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
+async fn brief_send(host: &Host, r: &SpawnRequested, pane: &str) -> Result<()> {
     let sock = &host.cfg.herdr_socket;
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
@@ -1917,6 +1917,10 @@ async fn brief_send(host: &Host, r: &SpawnRequested) -> Result<()> {
     wait(&["idle", "done"], 120_000)
         .await
         .context("the agent never went idle or done")?;
+    // A blocking startup screen takes keys as answers: the brief must never land on it.
+    if blocking_screen(&screen_tail(sock, pane).await).is_some() {
+        bail!("a blocking startup screen holds the agent");
+    }
     if prompt(30_000).await.is_ok() {
         return Ok(());
     }
@@ -1983,6 +1987,26 @@ fn codex_trust_args(worktree: &str) -> [String; 2] {
         .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
         .collect();
     ["-c".into(), format!("projects={{{}}}", table.join(","))]
+}
+
+/// Why codex's unreviewed-hook startup screen blocks an agent (#368).
+pub(crate) const HOOK_REVIEW_CAUSE: &str = "codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or remove the hook)";
+
+/// Startup screens that hold an agent before its brief, beside the trust dialog above: each
+/// entry's phrases must all show in the screen's last lines (case ignored), and its cause names
+/// who must act. Answering one is a security decision for the operator: the fleet never types
+/// into it — no brief, no `t`, no Enter.
+const BLOCKING_SCREENS: &[(&[&str], &str)] =
+    &[(&["hook", "review before", "trust all"], HOOK_REVIEW_CAUSE)];
+
+/// The cause of a known blocking startup screen on `screen`, if one shows.
+pub(crate) fn blocking_screen(screen: &str) -> Option<&'static str> {
+    let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
+    let tail = &lines[lines.len().saturating_sub(15)..];
+    BLOCKING_SCREENS
+        .iter()
+        .find(|(phrases, _)| phrases.iter().all(|p| tail.iter().any(|l| l.contains(p))))
+        .map(|(_, cause)| *cause)
 }
 
 /// Wire fields that reach git or a shell must not look like flags; `branch` must be a ref.
@@ -2245,8 +2269,14 @@ async fn run_spawn(
     )
     .await?;
     let pane = made.pane.as_deref().unwrap_or_default();
-    if let Err(e) = brief_send(host, r).await {
-        let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
+    let sent = brief_send(host, r, pane).await;
+    // Read after the brief either way: an agent the brief reached may still sit on a startup
+    // screen that never lets it run.
+    let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
+    if let Some(cause) = blocking_screen(&screen) {
+        bail!("{cause}; the screen:\n{screen}");
+    }
+    if let Err(e) = sent {
         bail!("{e:#}; the screen:\n{screen}");
     }
     Ok(Done {
@@ -4830,7 +4860,9 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
-                "agent.prompt"
+                "pane.read",
+                "agent.prompt",
+                "pane.read"
             ]
         );
         let r = result(&host).unwrap();
@@ -5014,7 +5046,9 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
-                "agent.prompt"
+                "pane.read",
+                "agent.prompt",
+                "pane.read"
             ]
         );
         assert!(result(&host).unwrap().ok);
@@ -5071,7 +5105,9 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
-                "agent.prompt"
+                "pane.read",
+                "agent.prompt",
+                "pane.read"
             ]
         );
         assert!(result(&host).unwrap().ok);
@@ -5129,9 +5165,11 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
+                "pane.read",
                 "agent.prompt",
                 "agent.send_keys",
-                "agent.wait"
+                "agent.wait",
+                "pane.read"
             ]
         );
         let keys = stub
@@ -5145,6 +5183,139 @@ profile = "devin"
             .clone();
         assert_eq!(keys["keys"], json!(["enter"]));
         assert!(result(&host).unwrap().ok);
+    }
+
+    /// codex's startup screen for a hook it has not reviewed (#368).
+    const HOOK_REVIEW: &str = "  ⚠ 1 hook needs review before it can run\n\n  (SessionStart: 3 installed, 1 needs review)   t trust all · enter review\n";
+
+    #[test]
+    fn only_a_known_startup_screen_blocks() {
+        assert_eq!(blocking_screen(HOOK_REVIEW), Some(HOOK_REVIEW_CAUSE));
+        let prompt = "╭──────────────────────────────╮\n│ >_ OpenAI Codex (v0.172.0) │\n╰──────────────────────────────╯\n\n  Tip: trust all your tests\n\n› Explain this codebase\n\n  ? for shortcuts                100% context left\n";
+        assert_eq!(blocking_screen(prompt), None);
+        assert_eq!(blocking_screen("(the screen is blank)"), None);
+    }
+
+    #[tokio::test]
+    async fn a_hook_review_screen_fails_the_spawn_without_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                (
+                    "pane.read",
+                    vec![json!({"result": {"type": "pane_read", "read": {"text": HOOK_REVIEW}}})],
+                ),
+            ],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        let r = result(&host).unwrap();
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.starts_with(HOOK_REVIEW_CAUSE), "{e}");
+        assert!(
+            e.ends_with("1 needs review)   t trust all · enter review"),
+            "{e}"
+        );
+        let calls = stub.calls();
+        // Trusting a hook is the operator's call: neither the brief nor a key reaches it.
+        assert!(!calls.contains(&"agent.prompt".to_string()), "{calls:?}");
+        assert!(!calls.contains(&"agent.send_keys".to_string()), "{calls:?}");
+        assert!(calls.contains(&"pane.close".to_string()), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hook_review_screen_is_a_permission_wait_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![json!({"result": {"text": HOOK_REVIEW}})])],
+        )
+        .await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.stuck.clear();
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.kind = Some("codex".into());
+        a.since = Utc::now();
+        a.worked = None;
+        let a = a.clone();
+        let mut eps = Default::default();
+        for _ in 0..2 {
+            let got = crate::stuck::check(
+                &host,
+                &s,
+                &[],
+                &mut eps,
+                &HashSet::new(),
+                "agent:h/s/a",
+                &a,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.0.kind, StuckCause::Permission);
+            assert_eq!(got.0.detail, HOOK_REVIEW_CAUSE);
+        }
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        let tells: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tells.len(), 1, "{tells:?}");
+        assert_eq!(tells[0].to, "agent:h/s/lead");
+        assert_eq!(tells[0].kind, "PERMISSION");
+        assert!(
+            tells[0].text.contains(HOOK_REVIEW_CAUSE),
+            "{}",
+            tells[0].text
+        );
+    }
+
+    #[tokio::test]
+    async fn a_normal_codex_prompt_is_no_permission_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let screen =
+            "› Explain this codebase\n\n  ? for shortcuts                100% context left\n";
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![json!({"result": {"text": screen}})])],
+        )
+        .await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.stuck.clear();
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.kind = Some("codex".into());
+        a.since = Utc::now();
+        a.worked = None;
+        let a = a.clone();
+        let got = crate::stuck::check(
+            &host,
+            &s,
+            &[],
+            &mut Default::default(),
+            &HashSet::new(),
+            "agent:h/s/a",
+            &a,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(got.0.kind, StuckCause::Permission);
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::MsgSent(_))))
+        );
     }
 
     #[tokio::test]
@@ -6251,7 +6422,9 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
-                "agent.prompt"
+                "pane.read",
+                "agent.prompt",
+                "pane.read"
             ]
         );
         let got = stub.calls.lock().unwrap().clone();

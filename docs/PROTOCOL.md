@@ -633,7 +633,7 @@ state, `doctor` puts it in the `hung`/`stalled` detail, and the push names it to
 | `context_full` | `agent.signal` `context_full` (the statusline wrapper at ≥ 90% context) or `compacting`. |
 | `error` | `agent.signal` `error`. |
 | `account` | `agent.signal` `account` — billing, hold or auth; no retry cures it. |
-| `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. |
+| `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. Also a known blocking startup screen (codex's hook review) on the screen: the one screen read that decides a cause; `detail` names who must act. |
 | `resource` | its worktree holds or queues for a resource: "waiting for sim behind the e2e run, ~21m". A legitimate wait, never `hung` or `stalled`. |
 | `held` | its open task is deliberately held: an open `blocker.raised` (with `what`/`owner`/`unblocks_when`) or an unfinished `task.dep`. |
 | `waiting` | idle after it worked, no signal (finished, or asked something) — also `agent.signal` `idle`. |
@@ -665,6 +665,8 @@ pass:
 - `held`: nothing at all — no push, no escalation; `doctor` shows `held`, not `stalled`.
 - `permission`, `waiting`, `unknown`: the `HUNG`/`STALLED` push tells the lead, with the
   cause and the screen's last lines.
+- `permission` from a known blocking startup screen: one `PERMISSION` tell to the lead on the
+  first pass, without the `--stall-min` grace; the host never types into that screen.
 - `context_full`, `error`, `account`, `unsent` (screen hint only) and the never-started
   agent: one tell to the lead. No keystrokes, no handoffs — those two were the dangerous
   guesses: an Escape could wipe a long pasted brief, and an automatic handoff on anything
@@ -1235,6 +1237,14 @@ codex's `projects` table for it, so the path is keyed both as given and with sym
 (codex looks up its real cwd); `~/.codex/config.toml` is not written. When an agent never goes
 idle or done, or never takes the brief, the failed `spawn.result` ends with the last non-blank
 lines of the pane's visible screen.
+
+A startup screen the fleet must never answer fails the spawn instead: codex's "1 hook needs
+review before it can run" (`t trust all · enter review`) is the operator's security decision.
+The host reads the pane once the agent is idle or done, before the brief, and again after it;
+on such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
+(`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
+remove the hook)`) and ends with the screen. The pane closes and the worktree retires as for
+any failed spawn. The known screens are one list in `src/spawn.rs`.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
