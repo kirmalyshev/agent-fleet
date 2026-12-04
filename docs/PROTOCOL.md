@@ -1087,7 +1087,10 @@ a live agent's assigned worktree is reported too (`stray in a live worktree`) bu
 never proves it killable — the tree's own agent can still `kill` the stray itself.
 A process a `proc.kept` still covers — the pid's start time still the one it declared and
 `until` not passed — carries no proof at all: the scan reports nothing for it, a stale
-record clears, and no hot group can stop through it. `agent-fleet keep <pid> --why
+record clears, and no hot group can stop through it. Nor does a process with a live
+`agent-fleet` process at or under it, or anything under such a process: a shell backgrounded
+around `agent-fleet merge … | tail` waits on it; once that child exits, the other proofs apply
+again (#377). `agent-fleet keep <pid> --why
 <reason> [--until <time>]` writes one, only for the agent whose assigned worktree the
 process runs in, or its lead (for a process no worktree owns: the caller itself, or with
 `--for <agent>` a domain-lead or the root-coordinator). The keeper and the owner must be
@@ -1151,7 +1154,11 @@ when its agent's tree was walked and found it working or waiting, or when no tic
 for 6 minutes and it is not idle now; until then a tree the tick could not read, or a process that left the tree,
 leaves it standing. A `hung` or `orphan` process, and a
 `waiting` one past 30 minutes, raises a `msg.sent` of kind `HUNG`, `ORPHAN` or `WAITING` with
-`ref` `<host>:<pid>`. When the agent that started it is up, the first tell goes to that agent
+`ref` `<host>:<pid>`. An orphan's agent is the one whose worktree holds its directory,
+except when its argv or that of a process under it names `agent-fleet merge <repo>#<pr> <sha>`
+(the merge, or the shell that ran it): then it is the actor of the latest `merge.requested` for
+that repo, PR and sha. A merge run on its own host writes no request, and the directory rule
+decides (#377). When the agent that started it is up, the first tell goes to that agent
 alone; when the process is still there one watch sweep later, the notice escalates to its lead
 and the root coordinator. When the agent is down or unknown, that escalation is immediate.
 Each recipient is told once per episode, and a hung tell waits until its report is in the log.

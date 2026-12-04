@@ -885,6 +885,24 @@ pub fn spare_detached(procs: &Procs, proved: &mut HashMap<u32, String>) {
     proved.retain(|&p, _| !held.contains(&p) && !procs.under_any(p, &held));
 }
 
+/// Drop every process with a live `agent-fleet` process at or under it from `proved`, and
+/// everything under one (a pipeline's `tail` beside the merge): a shell backgrounded around
+/// `agent-fleet merge` waits on it, it is no orphan (#377). Once that child exits, the other
+/// proofs apply again.
+pub fn spare_fleet_waits(procs: &Procs, proved: &mut HashMap<u32, String>) {
+    let waiting: HashSet<u32> = proved
+        .keys()
+        .copied()
+        .filter(|&p| {
+            procs
+                .tree(p)
+                .iter()
+                .any(|c| procs.0[c].name == "agent-fleet" && !procs.0[c].zombie)
+        })
+        .collect();
+    proved.retain(|&p, _| !procs.under_any(p, &waiting));
+}
+
 /// `pid`'s full argv as `ps` shows it (a retitled process shows its title): `Ok(None)` when the
 /// process is gone, `Err` when it is alive and `ps` could not say.
 pub fn args_of(pid: u32) -> Result<Option<String>, String> {
