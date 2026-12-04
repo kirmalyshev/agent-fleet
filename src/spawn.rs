@@ -2254,8 +2254,12 @@ fn browser_off_args(kind: &str, config: &Path, wt: &str, scratch: &Path) -> Resu
 /// Why codex's unreviewed-hook startup screen blocks an agent (#368).
 pub(crate) const HOOK_REVIEW_CAUSE: &str = "codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or remove the hook)";
 
+/// Why codex's "Approaching rate limits" model-switch picker holds an agent (#385).
+pub(crate) const SWITCH_PICKER_CAUSE: &str = "codex asks to switch models before its rate limit";
+
 /// Startup screens that hold an agent before its brief, beside the trust dialog above: for each
 /// entry, every phrase set must show together on one of the screen's last lines (case ignored),
+/// the sets in order, each on its own line,
 /// and its cause names who must act. Answering one is a security decision for the operator: the
 /// fleet never types into it — no brief, no `t`, no Enter.
 const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
@@ -2275,6 +2279,12 @@ const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
         ],
         HOOK_REVIEW_CAUSE,
     ),
+    // codex 0.172's pre-limit model-switch picker (#385): a spawn fails on it, and the watch
+    // reads it as quota (see `stuck::check`), never as a hook-style permission wait.
+    (
+        &[&["approaching rate limits"], &["keep current model"]],
+        SWITCH_PICKER_CAUSE,
+    ),
 ];
 
 /// The cause of a known blocking startup screen on a `kind` agent's `screen`, if one shows.
@@ -2288,8 +2298,11 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
     BLOCKING_SCREENS
         .iter()
         .find(|(sets, _)| {
+            // In order, each set on a later line than the one before: prose naming every
+            // phrase on one line is no screen.
+            let mut lines = tail.iter();
             sets.iter()
-                .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
+                .all(|set| lines.any(|l| set.iter().all(|p| l.contains(p))))
         })
         .map(|(_, cause)| *cause)
 }
@@ -7512,6 +7525,17 @@ profile = "devin"
         screen: &str,
         stopped: DateTime<Utc>,
     ) -> (Arc<Host>, Option<(crate::stuck::Cause, String)>) {
+        agent_at(kind, AgentState::Done, worked, screen, stopped).await
+    }
+
+    /// As `done_agent`, in herdr state `state`.
+    async fn agent_at(
+        kind: &str,
+        state: AgentState,
+        worked: bool,
+        screen: &str,
+        stopped: DateTime<Utc>,
+    ) -> (Arc<Host>, Option<(crate::stuck::Cause, String)>) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         std::fs::write(
@@ -7530,7 +7554,7 @@ profile = "devin"
         {
             let a = s.agents.get_mut("agent:h/s/a").unwrap();
             a.kind = Some(kind.into());
-            a.state = AgentState::Done;
+            a.state = state;
             a.since = stopped;
             if !worked {
                 a.worked = None;
@@ -7622,6 +7646,68 @@ profile = "devin"
             "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at {}.",
             reset.format("%-I:%M %p")
         ))
+    }
+
+    /// codex 0.172's pre-limit model-switch picker (#385); wording from the binary's strings.
+    const SWITCH_PICKER: &str = "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n  3. Keep current model (never show again)   Hide future rate limit reminders about switching models\n\n  Press enter to confirm or esc to go back\n";
+
+    #[test]
+    fn the_switch_picker_is_a_blocking_screen() {
+        assert_eq!(
+            blocking_screen(Some("codex"), SWITCH_PICKER),
+            Some(SWITCH_PICKER_CAUSE)
+        );
+        assert_eq!(blocking_screen(Some("claude"), SWITCH_PICKER), None);
+        // The words in prose, not each on its own line, are no picker.
+        let prose = codex_pane("• Approaching rate limits? I will keep current model settings.");
+        assert_eq!(blocking_screen(Some("codex"), &prose), None);
+    }
+
+    #[tokio::test]
+    async fn a_switch_picker_spawn_fails_without_a_key() {
+        let (calls, r) = codex_spawn(&[("pane.read", vec![pane_read(SWITCH_PICKER)])]).await;
+        assert!(!r.ok);
+        let e = r.error.unwrap();
+        assert!(e.starts_with(SWITCH_PICKER_CAUSE), "{e}");
+        let calls: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!calls.contains(&"agent.prompt"), "{calls:?}");
+        assert!(!calls.contains(&"agent.send_keys"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_codex_at_the_switch_picker_is_on_quota_and_handed_off() {
+        // herdr may call it idle, blocked or done; it shows on a fresh agent and mid-run.
+        for state in [AgentState::Idle, AgentState::Blocked, AgentState::Done] {
+            for worked in [true, false] {
+                let (host, got) = agent_at(
+                    "codex",
+                    state,
+                    worked,
+                    SWITCH_PICKER,
+                    Utc::now() - chrono::Duration::minutes(1),
+                )
+                .await;
+                let why = format!("{state:?}, worked {worked}");
+                let (cause, _) = got.expect("a stuck record");
+                assert_eq!(cause.kind, StuckCause::Quota, "{why}");
+                assert_eq!(cause.detail, SWITCH_PICKER_CAUSE, "{why}");
+                // At once, without the stall grace.
+                assert_eq!(handoffs_to_cl(&host), 1, "{why}");
+                // Nothing is typed into the picker: no message to the agent itself.
+                assert!(!msgs(&host).iter().any(|m| m.to == "agent:h/s/a"), "{why}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_picker_words_in_prose_on_a_done_codex_are_nothing() {
+        let prose = codex_pane("• Approaching rate limits? I will keep current model settings.");
+        for worked in [true, false] {
+            let (host, got) = done_agent("codex", worked, &prose, Utc::now()).await;
+            assert!(got.is_none(), "{:?}", got.map(|(c, _)| c.detail));
+            assert_eq!(handoffs_to_cl(&host), 0);
+            assert!(msgs(&host).is_empty());
+        }
     }
 
     #[tokio::test]

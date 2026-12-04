@@ -631,7 +631,7 @@ state, `doctor` puts it in the `hung`/`stalled` detail, and the push names it to
 
 | Cause | Signal |
 |---|---|
-| `quota` | `agent.signal` `quota` (for agy, host-read from its log), or for Devin an exhausted `agent.quota` for `<host>:devin`. `until` is the spent window's `resets_at` (from `agent.quota`) or the reset the signal names when known. |
+| `quota` | `agent.signal` `quota` (for agy, host-read from its log), or for Devin an exhausted `agent.quota` for `<host>:devin`. Also codex's "Approaching rate limits" model-switch picker on a codex agent, idle, blocked or `done`, worked or not, in place of `waiting`, `unknown` or `permission`: `detail` is `codex asks to switch models before its rate limit`. `until` is the spent window's `resets_at` (from `agent.quota`) or the reset the signal names when known. |
 | `rate_limit` | `agent.signal` `rate_limit`. `until` is the wait named in `detail` (5 min when unparseable). |
 | `question` | `agent.signal` `question` — the program is asking the principal; `detail` is its text. |
 | `context_full` | `agent.signal` `context_full` (the statusline wrapper at ≥ 90% context) or `compacting`. |
@@ -658,7 +658,9 @@ pass:
   an unknown reset is not a reason to move the work. A target whose kind is the agent's own
   is never a quota handoff —
   a `haiku` profile's kind is `claude`, it shares the Claude account's limits, so a Claude
-  agent out of quota is never handed to it on the same host.
+  agent out of quota is never handed to it on the same host. codex's model-switch picker is
+  acted on at once, without the grace, and is handed off as a far reset is (no reset is
+  known); without a fallback the lead is told once. The host never answers the picker.
 - `rate_limit`: one `RATE_LIMIT` tell to the lead naming `until` while it is ahead; `continue`
   once after `until`. A `blocked` agent with a `rate_limit` cause is rate limited, not at a
   permission prompt; for Devin both act at once, without the `--stall-min` grace.
@@ -1286,13 +1288,16 @@ lines of the pane's visible screen.
 
 A startup screen the fleet must never answer fails the spawn instead: codex's "Hooks need review"
 dialog (`2. Trust all and continue`) and its "1 hook needs review before it can run" screen
-(`t trust all · enter review`) are the operator's security decision.
+(`t trust all · enter review`) are the operator's security decision. So is codex's
+"Approaching rate limits" model-switch picker (`Keep current model`): the fleet never picks a
+model for an agent.
 For a codex agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
 remove the hook)`) and ends with the screen. The pane closes and the worktree retires as for
-any failed spawn. The known screens are one list in `src/spawn.rs`.
+any failed spawn. The known screens are one list in `src/spawn.rs`; each phrase set shows on its own line, in
+order, among the screen's last lines.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
