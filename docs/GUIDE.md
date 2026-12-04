@@ -382,7 +382,9 @@ the open PRs of every connected repository, and the shell probes configured in
 first snapshot without waking it, and `--dry-run` prints what would change. A probe command's
 trimmed output is the state being watched, so make it deterministic and exclude timings or other
 noise. Its output is stored in the machine config dir and, when it changes, quoted to the
-coordinator. A typical cron line is `*/5 * * * * agent-fleet coordinator tick`.
+coordinator. A typical cron line for the default instance is
+`*/5 * * * * agent-fleet coordinator tick`; a named instance needs
+`agent-fleet coordinator tick --instance <name>`.
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
