@@ -193,7 +193,8 @@ pub struct Ask<'a> {
     pub allow_pin_rewind: Option<&'a str>,
     /// `--skip-review`: why a due independent review may be missing.
     pub skip_review: Option<&'a str>,
-    /// The hub's state, when it is available: reviewer spawns and the READYs that cause them.
+    /// The hub's state: reviewer spawns and the READYs that cause them. `None` means it is
+    /// unreadable, which refuses the merge unless `--skip-review` overrides.
     pub hub: Option<&'a crate::state::State>,
     /// This machine's checkout of `repo`, asked for when a gate is configured or a READY
     /// must be carried across merges of the base.
@@ -665,7 +666,7 @@ fn ran_for(now: DateTime<Utc>, since: DateTime<Utc>) -> String {
 
 /// The independent-review gate. `sha` is the sha the READY named, which is the merge head except
 /// when the verdict carried across clean base merges. Nothing changes when the hub shows neither
-/// a reviewer nor a fresh READY from a profile with `review`.
+/// a reviewer nor a fresh READY from a profile with `review`; an unreadable hub refuses.
 fn review_gate(
     a: &Ask<'_>,
     sha: &str,
@@ -679,7 +680,10 @@ fn review_gate(
         return Ok(());
     }
     let Some(state) = a.hub else {
-        return Ok(());
+        bail!(
+            "#{}: cannot read the hub to check the due review; retry or --skip-review <reason>",
+            a.pr
+        );
     };
     let now = Utc::now();
     let Some(due) = review_due(state, a.repo, a.pr, sha, cfg, now) else {
@@ -1801,7 +1805,8 @@ esac
             std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
         }
         async fn run(&self, sha: &str, allow: Option<&str>) -> (Result<Merged>, Vec<String>) {
-            self.run_review(sha, allow, None, None).await
+            let state = crate::state::State::default();
+            self.run_review(sha, allow, None, Some(&state)).await
         }
 
         async fn run_review(
@@ -1975,6 +1980,27 @@ esac
         let mut state = crate::state::State::default();
         state.spawns.insert("sp".into(), sp);
         state
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_hub_refuses_unless_skip_review_says_why() {
+        let f = Fake::new();
+        let (r, _) = f.run_review(H, None, None, None).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(
+            e.contains(
+                "cannot read the hub to check the due review; retry or --skip-review <reason>"
+            ),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+
+        let f = Fake::new();
+        let (r, _) = f
+            .run_review(H, None, Some("lead reviewed it by hand"), None)
+            .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
     }
 
     #[tokio::test]
