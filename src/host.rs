@@ -171,6 +171,56 @@ fn dedupe_worthy(e: &Event) -> bool {
     }
 }
 
+/// The herdr session an agent last ran: `agent_session.value`, and its program.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Session {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+}
+
+const SESSIONS: &str = "sessions.json";
+
+/// What `save_sessions` wrote; none (or unreadable: logged) is an empty map.
+fn load_sessions(dir: &Path) -> BTreeMap<String, Session> {
+    let file = dir.join(SESSIONS);
+    let read = match std::fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        r => r.map_err(anyhow::Error::from),
+    };
+    read.and_then(|t| Ok(serde_json::from_str(&t)?))
+        .unwrap_or_else(|e| {
+            // Kept aside, not overwritten by the next save.
+            let bad = dir.join(format!("{SESSIONS}.bad-{}", Utc::now().timestamp()));
+            let kept = std::fs::rename(&file, &bad).map_or_else(
+                |r| format!("not moved aside: {r}"),
+                |()| format!("moved to {}", bad.display()),
+            );
+            eprintln!(
+                "agent-fleet host: {} unreadable, no sessions known ({kept}): {e:#}",
+                file.display()
+            );
+            BTreeMap::new()
+        })
+}
+
+fn save_sessions(dir: &Path, s: &BTreeMap<String, Session>) -> Result<()> {
+    let tmp = dir.join(format!(".{SESSIONS}.tmp"));
+    let mut f = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(s)?)?;
+    // A power cut, the restart #404 is about, must not leave an empty file.
+    f.sync_all()?;
+    std::fs::rename(&tmp, dir.join(SESSIONS))?;
+    Ok(())
+}
+
+/// The session herdr reports for a pane's agent (`agent_session.value`); a pane back at its
+/// shell keeps its last one.
+fn session_of(info: &Value) -> Option<&str> {
+    info["agent_session"]["value"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+}
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -181,8 +231,14 @@ pub(crate) struct Host {
     panes: Mutex<HashMap<String, Local>>,
     /// herdr pane id → the name herdr last gave its agent. herdr forgets it when the agent
     /// restarts in the pane (#201); the next agent there gets it back. Dropped when the pane
-    /// closes. ponytail: lost when the host restarts while an agent is between runs; persist under the data dir if that bites.
+    /// closes. Lost when the host restarts; `sessions` re-adopts a restored agent then (#404).
     names: Mutex<HashMap<String, String>>,
+    /// Agent id → the herdr session it last ran (`sessions.json` in the data dir), so a pane
+    /// herdr restores unnamed on that session is the agent again (#404).
+    sessions: Mutex<BTreeMap<String, Session>>,
+    /// `<agent> <pane>` of each at-shell report owed and not yet written: retried by the next
+    /// inventory, though the hub has that agent down by then.
+    at_shell_due: Mutex<HashSet<String>>,
     next_epoch: AtomicU64,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
@@ -958,6 +1014,7 @@ async fn agy_probe_cmd(
 
 impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
+        let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         Self {
             cfg,
             client,
@@ -965,6 +1022,8 @@ impl Host {
             view: Mutex::default(),
             panes: Mutex::default(),
             names: Mutex::default(),
+            sessions,
+            at_shell_due: Mutex::default(),
             next_epoch: AtomicU64::new(1),
             wake: Notify::new(),
             seen: Notify::new(),
@@ -1128,6 +1187,8 @@ impl Host {
             else {
                 continue;
             };
+            // A session changes inside a running agent (`/clear`): keep the latest.
+            self.note_session(&agent, pane, a);
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
                 Ok(info) => info,
@@ -1161,19 +1222,33 @@ impl Host {
         let named = info["name"].as_str().filter(|n| !n.is_empty());
         let kept = match named {
             Some(_) => None,
-            None => self.names.lock().unwrap().get(pane).cloned(),
+            None => {
+                let mem = self.names.lock().unwrap().get(pane).cloned();
+                mem.map(|n| (n, "pane-name-memory"))
+                    .or_else(|| self.resumed(pane, info).map(|n| (n, "session")))
+            }
         };
-        let agent = self.agent_id(named.or(kept.as_deref()).unwrap_or(pane));
+        let agent = self.agent_id(
+            named
+                .or(kept.as_ref().map(|(n, _)| n.as_str()))
+                .unwrap_or(pane),
+        );
         if let Some(n) = named {
             self.names.lock().unwrap().insert(pane.into(), n.into());
         }
-        if let Some(name) = &kept {
+        if let Some((name, rule)) = &kept {
+            if *rule == "session" {
+                eprintln!(
+                    "agent-fleet host: {pane} runs {name}'s last session: re-adopted as {name}"
+                );
+                self.names.lock().unwrap().insert(pane.into(), name.clone());
+            }
             // Say who renamed and why before the `agent.up` that carries the name.
             self.publish(self.presence(Known::AgentRenamed(AgentRenamed {
                 agent: agent.clone(),
                 pane: pane.into(),
                 from: Some(self.agent_id(pane)),
-                rule: "pane-name-memory".into(),
+                rule: (*rule).into(),
             })))
             .await;
             let params = json!({ "target": pane, "name": name });
@@ -1182,6 +1257,7 @@ impl Host {
                 eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
             }
         }
+        self.note_session(&agent, pane, info);
         let state = agent_state(&info["agent_status"]);
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
         {
@@ -1209,6 +1285,160 @@ impl Host {
         .await;
         self.wake.notify_one();
         epoch
+    }
+
+    /// The name of the known agent whose last session the unnamed agent in `pane` runs, unless
+    /// that agent is up in another pane.
+    fn resumed(&self, pane: &str, info: &Value) -> Option<String> {
+        info["agent"].as_str()?;
+        let id = session_of(info)?;
+        let prefix = self.agent_id("");
+        let agent = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(a, s)| s.id == id && a.starts_with(&prefix))
+            .map(|(a, _)| a.clone())?;
+        let live = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, l)| p != pane && l.agent == agent);
+        (!live).then(|| short(&agent).to_string())
+    }
+
+    /// Records the session of the agent `info` describes in `pane`, unless it is a pane-id stub.
+    fn note_session(&self, agent: &str, pane: &str, info: &Value) {
+        if agent != self.agent_id(pane)
+            && let (Some(kind), Some(id)) = (info["agent"].as_str(), session_of(info))
+        {
+            self.remember_session(agent, kind, id);
+        }
+    }
+
+    /// Records `agent`'s session on disk when it changed. A session is one agent's: an agent
+    /// that ran it before (an `adopt` under another name) no longer does.
+    // ponytail: one entry per named agent ever run here, never pruned; prune by age if it grows.
+    fn remember_session(&self, agent: &str, kind: &str, id: &str) {
+        let new = Session {
+            id: id.into(),
+            kind: kind.into(),
+        };
+        let mut s = self.sessions.lock().unwrap();
+        if s.get(agent) == Some(&new) {
+            return;
+        }
+        let before = s.clone();
+        s.retain(|_, v| v.id != id);
+        s.insert(agent.into(), new);
+        if let Err(e) = save_sessions(&self.cfg.data_dir, &s) {
+            eprintln!(
+                "agent-fleet host: save the session of {agent} (the next agent.up retries): {e:#}"
+            );
+            *s = before;
+        }
+    }
+
+    /// `pane` is at its shell (`info` has no `agent`). If it held a known agent the hub had up
+    /// (`was_up`), by its last session or by name, tell that agent's lead how to resume it;
+    /// nothing is started. The root coordinator's report goes to every domain lead that is up.
+    /// An agent that left its pane on purpose was taken down then, so it is not reported.
+    pub(crate) async fn at_shell(&self, pane: &str, info: &Value, was_up: &HashSet<String>) {
+        if !info["agent"].is_null() {
+            return;
+        }
+        let prefix = self.agent_id("");
+        let found = {
+            let s = self.sessions.lock().unwrap();
+            let by_session = session_of(info)
+                .and_then(|id| s.iter().find(|(a, v)| v.id == id && a.starts_with(&prefix)));
+            let by_name = || {
+                let name = info["name"].as_str().filter(|n| !n.is_empty())?;
+                s.get_key_value(&self.agent_id(name))
+            };
+            by_session
+                .or_else(by_name)
+                .map(|(a, v)| (a.clone(), v.clone()))
+        };
+        let Some((agent, sess)) = found else { return };
+        let live = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, l)| p != pane && l.agent == agent);
+        let key = format!("{agent} {pane}");
+        let due = self.at_shell_due.lock().unwrap().contains(&key) || was_up.contains(&agent);
+        if live || !due {
+            return;
+        }
+        self.at_shell_due.lock().unwrap().insert(key.clone());
+        let resume = match sess.kind.as_str() {
+            "codex" => format!("codex resume {}", sess.id),
+            k => format!("{k} --resume {}", sess.id),
+        };
+        let name = short(&agent);
+        let text = format!(
+            "{name} is back at its shell in {pane} after a herdr restart; nothing was started. Resume it with: herdr pane run {pane} '{resume}'"
+        );
+        eprintln!("agent-fleet host: {text}");
+        let leads = self.at_shell_leads(&agent);
+        if leads.is_empty() {
+            eprintln!(
+                "agent-fleet host: nobody is up to hear that {name} is at its shell; the next inventory tries again"
+            );
+            return;
+        }
+        let mut all = true;
+        for to in leads {
+            let m = Known::MsgSent(MsgSent {
+                to,
+                kind: "BLOCKED".into(),
+                reference: name.into(),
+                text: text.clone(),
+                closes: Vec::new(),
+            });
+            if !self.publish(self.presence(m)).await {
+                eprintln!(
+                    "agent-fleet host: the at-shell report of {name} was not written; the next inventory tries again"
+                );
+                all = false;
+            }
+        }
+        if all {
+            self.at_shell_due.lock().unwrap().remove(&key);
+        }
+    }
+
+    /// Who hears that `agent` is at its shell: every up domain lead for the root coordinator,
+    /// else its lead (its spawn's, else its role's, else the coordinator). None without a view:
+    /// the coordinator may be the very agent at its shell.
+    fn at_shell_leads(&self, agent: &str) -> Vec<String> {
+        let v = match self.view() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("agent-fleet host: who hears that {agent} is at its shell: {e:#}");
+                return Vec::new();
+            }
+        };
+        let s = &v.state;
+        if s.roles
+            .get(agent)
+            .is_some_and(|r| r.level == Level::RootCoordinator)
+        {
+            return s
+                .roles
+                .iter()
+                .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(*id))
+                .map(|(id, _)| id.clone())
+                .collect();
+        }
+        let lead = crate::spawn::find_spawn(s, agent)
+            .map(crate::spawn::lead_of)
+            .or_else(|| s.roles.get(agent).and_then(|r| r.lead.clone()));
+        vec![lead.unwrap_or_else(|| COORDINATOR.into())]
     }
 
     /// `agent-fleet adopt` renamed `pane` in herdr: register its agent under the new name.
@@ -1399,30 +1629,47 @@ impl Host {
     /// it has but herdr does not are marked down. Returns the panes to watch.
     async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
-        let mut watch = Vec::new();
-        for a in list["agents"].as_array().into_iter().flatten() {
-            let pane = a["pane_id"].as_str().unwrap_or_default().to_string();
-            let epoch = self.agent_up(&pane, a).await;
-            watch.push((pane, epoch));
-        }
-        let listed: Vec<&str> = watch.iter().map(|(p, _)| p.as_str()).collect();
-        let vanished: Vec<String> = self
-            .panes
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|p| !listed.contains(&p.as_str()))
-            .cloned()
+        let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
+        // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
+        let running: HashSet<&str> = entries
+            .iter()
+            .filter(|a| !a["agent"].is_null())
+            .filter_map(|a| a["pane_id"].as_str())
             .collect();
-        for pane in vanished {
-            self.agent_down(&pane, "gone from herdr").await;
-        }
-        // The hub's view, not the replica's: at start the replica may not have synced yet.
+        // The hub's view, not the replica's: at start the replica may not have synced yet. Read
+        // before this pass takes anyone down: who was up decides who is reported at a shell.
         let known = match self.client.state().await {
             Ok(s) => s,
             Err(_) => self.view()?.state.clone(),
         };
-        let live: Vec<String> = self
+        // Panes with no agent any more are forgotten before the listed ones come up, so an agent
+        // herdr restored in a new pane is not up "elsewhere"; their downs follow, unless the
+        // agent came up again. A pane herdr no longer lists loses its name too.
+        let gone: Vec<Local> = {
+            let mut panes = self.panes.lock().unwrap();
+            let stale: Vec<String> = panes
+                .keys()
+                .filter(|p| !running.contains(p.as_str()))
+                .cloned()
+                .collect();
+            let mut names = self.names.lock().unwrap();
+            stale
+                .iter()
+                .filter_map(|p| {
+                    if !entries.iter().any(|a| a["pane_id"] == p.as_str()) {
+                        names.remove(p);
+                    }
+                    panes.remove(p)
+                })
+                .collect()
+        };
+        let mut watch = Vec::new();
+        for a in entries.iter().filter(|a| !a["agent"].is_null()) {
+            let pane = a["pane_id"].as_str().unwrap_or_default().to_string();
+            let epoch = self.agent_up(&pane, a).await;
+            watch.push((pane, epoch));
+        }
+        let live: HashSet<String> = self
             .panes
             .lock()
             .unwrap()
@@ -1430,14 +1677,24 @@ impl Host {
             .map(|l| l.agent.clone())
             .collect();
         let prefix = self.agent_id("");
-        for agent in known.agents.into_keys() {
-            if agent.starts_with(&prefix) && !live.contains(&agent) {
-                self.publish(self.presence(Known::AgentDown(AgentDown {
-                    agent,
-                    reason: Some("gone from herdr".into()),
-                })))
-                .await;
-            }
+        let down: BTreeSet<String> = gone
+            .into_iter()
+            .map(|l| l.agent)
+            .chain(known.agents.keys().cloned())
+            .filter(|a| a.starts_with(&prefix) && !live.contains(a))
+            .collect();
+        for agent in down {
+            self.publish(self.presence(Known::AgentDown(AgentDown {
+                agent,
+                reason: Some("gone from herdr".into()),
+            })))
+            .await;
+        }
+        // After every pane is up: a domain lead listed after the pane hears it too.
+        let was_up: HashSet<String> = known.agents.into_keys().collect();
+        for a in entries.iter().filter(|a| a["agent"].is_null()) {
+            let pane = a["pane_id"].as_str().unwrap_or_default();
+            self.at_shell(pane, a, &was_up).await;
         }
         Ok(watch)
     }
@@ -3746,6 +4003,8 @@ pub(crate) mod tests {
         subs: tokio::sync::Mutex<Vec<OwnedWriteHalf>>,
         /// The `(target, name)` of each `agent.rename`.
         renames: Mutex<Vec<(String, String)>>,
+        /// What `agent.list` lists.
+        list: Mutex<Vec<Value>>,
         /// The agent left: `agent.get` describes the named pane at its shell, as herdr 0.9.5
         /// does (#402).
         left: Mutex<bool>,
@@ -3828,6 +4087,11 @@ pub(crate) mod tests {
                             wr.write_all(reply(json!({ "type": "ok" })).as_bytes())
                                 .await
                                 .unwrap();
+                        }
+                        "agent.list" => {
+                            let agents = fake.list.lock().unwrap().clone();
+                            let list = json!({ "type": "agent_list", "agents": agents });
+                            wr.write_all(reply(list).as_bytes()).await.unwrap();
                         }
                         m => panic!("unexpected herdr call {m}"),
                     }
@@ -5015,6 +5279,300 @@ pub(crate) mod tests {
         assert_eq!(panes["w:9"].agent, "agent:h/s/w:9");
         assert!(fake.renames.lock().unwrap().is_empty());
         assert!(!types(&host).contains(&"agent.renamed".to_string()));
+    }
+
+    /// herdr 0.9.5's `agent.list` entry for a claude it restored after a restart: running, with
+    /// its session, and no `name` (#404). Verbatim but for the paths, titles and ids.
+    const RESTORED: &str = r#"{"agent":"claude","agent_session":{"agent":"claude","kind":"id","source":"herdr:claude","value":"00000000-0000-4000-8000-000000000404"},"agent_status":"idle","cwd":"…","focused":false,"foreground_cwd":"…","pane_id":"w:7","revision":3,"state_change_seq":12,"tab_id":"w:t7","terminal_id":"term_0","terminal_title":"…","terminal_title_stripped":"…","workspace_id":"w"}"#;
+    /// The same pane back at its shell: no `agent` key, the last session kept (herdr 0.9.5).
+    const RESTORED_AT_SHELL: &str = r#"{"agent_session":{"agent":"claude","kind":"id","source":"herdr:claude","value":"00000000-0000-4000-8000-000000000404"},"agent_status":"unknown","cwd":"…","focused":false,"foreground_cwd":"…","interactive_ready":true,"pane_id":"w:7","revision":0,"state_change_seq":5,"tab_id":"w:t7","terminal_id":"term_0","terminal_title":"…","terminal_title_stripped":"…","workspace_id":"w"}"#;
+    /// herdr 0.9.5's `agent.get` for a named pane back at its shell, verbatim from #402.
+    const AT_SHELL_402: &str = r#"{"agent":{"agent_status":"idle","cwd":"…","focused":false,"foreground_cwd":"…","name":"coordinator","pane_id":"w51:p1","revision":9,"terminal_title":"…","workspace_id":"w51"},"type":"agent_info"}"#;
+
+    fn role_of(agent: &str, level: Level, lead: Option<&str>) -> Event {
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: agent.into(),
+            },
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(str::to_string),
+                domain: None,
+            }),
+        )
+        .into_event()
+    }
+
+    fn told(host: &Host) -> Vec<(String, String)> {
+        host.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::MsgSent(m)) if m.text.contains("at its shell") => {
+                    Some((m.to, m.text))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `c` ran in `w:5` with the session of `RESTORED`, then herdr went away with it.
+    async fn known_and_down(host: &Arc<Host>, name: &str) {
+        let mut info: Value = serde_json::from_str(RESTORED).unwrap();
+        info["name"] = json!(name);
+        host.agent_up("w:5", &info).await;
+        host.agent_down("w:5", "gone from herdr").await;
+    }
+
+    /// #404: herdr restores a claude in its pane with its session but without its name. The pane
+    /// is that agent again: renamed in herdr, up under its name, and its role holds.
+    #[tokio::test]
+    async fn a_restored_pane_running_a_known_session_is_re_adopted_and_keeps_its_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        let c = "agent:h/s/c";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&role_of(c, Level::RootCoordinator, None))
+            .unwrap();
+        known_and_down(&host, "c").await;
+        assert_eq!(host.view().unwrap().state.coordinator(), None);
+        host.agent_up("w:7", &serde_json::from_str(RESTORED).unwrap())
+            .await;
+        assert_eq!(host.panes.lock().unwrap()["w:7"].agent, c);
+        assert!(
+            fake.renames
+                .lock()
+                .unwrap()
+                .contains(&("w:7".into(), "c".into()))
+        );
+        let rules: Vec<_> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::AgentRenamed(r)) => Some((r.agent, r.from, r.rule)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rules,
+            [(c.into(), Some("agent:h/s/w:7".into()), "session".into())]
+        );
+        assert_eq!(host.view().unwrap().state.coordinator(), Some(c));
+    }
+
+    #[tokio::test]
+    async fn a_session_is_remembered_across_a_host_restart_and_never_matches_a_live_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let mut info: Value = serde_json::from_str(RESTORED).unwrap();
+        info["name"] = json!("c");
+        host.agent_up("w:5", &info).await;
+        // `c` is still up in w:5: a second pane on its session is not `c`
+        host.agent_up("w:7", &serde_json::from_str(RESTORED).unwrap())
+            .await;
+        assert_eq!(host.panes.lock().unwrap()["w:7"].agent, "agent:h/s/w:7");
+        // what the next host start reads
+        let s = load_sessions(dir.path());
+        assert_eq!(
+            s.get("agent:h/s/c").map(|s| s.id.as_str()),
+            Some("00000000-0000-4000-8000-000000000404")
+        );
+    }
+
+    /// `name` up in `pane` with the session of `RESTORED`.
+    async fn known_up(host: &Arc<Host>, name: &str, pane: &str) {
+        let mut info: Value = serde_json::from_str(RESTORED).unwrap();
+        info["name"] = json!(name);
+        host.agent_up(pane, &info).await;
+    }
+
+    /// The fixture's agent `a`, still running in `w:1`, as `agent.list` lists it.
+    fn a_listed() -> Value {
+        json!({ "name": "a", "agent": "claude", "agent_status": "working", "pane_id": "w:1" })
+    }
+
+    /// herdr restarted under a running host: `c` was up in `w:5`, its pane came back as `w:7` at
+    /// its shell. Its lead hears once, with the command that resumes it; nothing is started and
+    /// the bare shell is no agent.
+    #[tokio::test]
+    async fn a_known_agent_back_at_its_shell_is_reported_once_to_its_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&role_of(
+                "agent:h/s/c",
+                Level::Implementer,
+                Some("agent:h/s/lead"),
+            ))
+            .unwrap();
+        known_up(&host, "c", "w:5").await;
+        *fake.list.lock().unwrap() =
+            vec![a_listed(), serde_json::from_str(RESTORED_AT_SHELL).unwrap()];
+        host.inventory().await.unwrap();
+        host.inventory().await.unwrap();
+        let got = told(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "agent:h/s/lead");
+        assert!(
+            got[0].1.contains(
+                "herdr pane run w:7 'claude --resume 00000000-0000-4000-8000-000000000404'"
+            ),
+            "{}",
+            got[0].1
+        );
+        // the fake panics on any other call, a `pane.run` included
+        assert!(
+            !fake
+                .prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("--resume")),
+            "nothing is started"
+        );
+        let panes = host.panes.lock().unwrap();
+        assert!(
+            !panes.contains_key("w:7") && !panes.contains_key("w:5"),
+            "{:?}",
+            panes.keys()
+        );
+    }
+
+    /// An agent the hub already had down (it left its pane on purpose) is not reported.
+    #[tokio::test]
+    async fn an_agent_already_down_is_not_reported_at_its_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        known_and_down(&host, "c").await;
+        *fake.list.lock().unwrap() =
+            vec![a_listed(), serde_json::from_str(RESTORED_AT_SHELL).unwrap()];
+        host.inventory().await.unwrap();
+        assert!(told(&host).is_empty(), "{:?}", told(&host));
+    }
+
+    /// The coordinator back at its shell (#402's reply: named, no agent, no session) is told to
+    /// every domain lead that is up, and does not hold the role from a bare shell.
+    #[tokio::test]
+    async fn the_coordinator_back_at_its_shell_is_reported_to_every_up_domain_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        for e in [
+            role_of("agent:h/s/coordinator", Level::RootCoordinator, None),
+            role_of("agent:h/s/a", Level::DomainLead, None),
+            role_of("agent:h/s/gone", Level::DomainLead, None),
+        ] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        known_up(&host, "coordinator", "w51:p1").await;
+        let got: Value = serde_json::from_str(AT_SHELL_402).unwrap();
+        *fake.list.lock().unwrap() = vec![a_listed(), got["agent"].clone()];
+        host.inventory().await.unwrap();
+        let got = told(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "agent:h/s/a");
+        assert!(
+            got[0].1.contains("herdr pane run w51:p1 'claude --resume "),
+            "{}",
+            got[0].1
+        );
+        assert_eq!(host.view().unwrap().state.coordinator(), None);
+    }
+
+    /// The #404 case end to end: a new host process on the same data dir re-adopts the pane.
+    #[tokio::test]
+    async fn a_new_host_on_the_same_data_dir_re_adopts_the_restored_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+            known_and_down(&host, "c").await;
+        }
+        std::fs::remove_file(dir.path().join("herdr.sock")).unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        host.agent_up("w:7", &serde_json::from_str(RESTORED).unwrap())
+            .await;
+        assert_eq!(host.panes.lock().unwrap()["w:7"].agent, "agent:h/s/c");
+        assert!(
+            fake.renames
+                .lock()
+                .unwrap()
+                .contains(&("w:7".into(), "c".into()))
+        );
+    }
+
+    /// With no domain lead up yet, the coordinator's report stays owed; a later inventory with
+    /// one up makes it, once.
+    #[tokio::test]
+    async fn the_coordinators_report_waits_for_a_domain_lead_to_be_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        for e in [
+            role_of("agent:h/s/coordinator", Level::RootCoordinator, None),
+            role_of("agent:h/s/dl", Level::DomainLead, None),
+        ] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        known_up(&host, "coordinator", "w:5").await;
+        let shell: Value = serde_json::from_str(RESTORED_AT_SHELL).unwrap();
+        *fake.list.lock().unwrap() = vec![shell.clone()];
+        host.inventory().await.unwrap();
+        assert!(told(&host).is_empty(), "no domain lead is up");
+        let lead =
+            json!({ "name": "dl", "agent": "claude", "agent_status": "idle", "pane_id": "w:8" });
+        *fake.list.lock().unwrap() = vec![shell, lead];
+        host.inventory().await.unwrap();
+        host.inventory().await.unwrap();
+        let got = told(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "agent:h/s/dl");
+    }
+
+    /// A spawned worker at its shell is reported to its spawn's lead; an agent with no spawn
+    /// and no role to the coordinator.
+    #[tokio::test]
+    async fn a_spawned_worker_at_its_shell_is_reported_to_its_spawns_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": "w", "agent": "agent:h/s/w", "host": "h", "session": "s", "repo": "owner/repo",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "lead": "agent:h/s/lead"
+        }))
+        .unwrap();
+        let ask = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/coord".into(),
+            },
+            "p",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&ask.into_event())
+            .unwrap();
+        let shell: Value = serde_json::from_str(RESTORED_AT_SHELL).unwrap();
+        known_and_down(&host, "w").await;
+        host.at_shell("w:7", &shell, &HashSet::from(["agent:h/s/w".into()]))
+            .await;
+        assert_eq!(told(&host)[0].0, "agent:h/s/lead");
+        known_and_down(&host, "x").await; // the same session, now x's
+        host.at_shell("w:9", &shell, &HashSet::from(["agent:h/s/x".into()]))
+            .await;
+        assert_eq!(told(&host)[1].0, COORDINATOR);
     }
 
     #[tokio::test]
