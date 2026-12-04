@@ -4662,7 +4662,11 @@ profile = ["devin", "codex", "agy"]
                         let mut sc = f.script.lock().unwrap();
                         let blank = json!({"result": {"type": "pane_read", "read": {"text": ""}}});
                         let q = sc.entry(m.clone()).or_insert_with(|| {
-                            vec![if m == "pane.read" { blank } else { json!({}) }]
+                            vec![if m == "pane.read" || m == "agent.read" {
+                                blank
+                            } else {
+                                json!({})
+                            }]
                         });
                         if q.len() > 1 {
                             q.remove(0)
@@ -7762,13 +7766,17 @@ profile = "devin"
                 },
             )
             .await;
-            assert_eq!(got.expect("a stuck record").0.kind, StuckCause::Quota);
+            let (cause, _) = got.expect("a stuck record");
+            assert_eq!(cause.kind, StuckCause::Quota);
+            // No usage-limit notice above the picker: no reset to name.
+            assert!(cause.until.is_none());
             assert_eq!(handoffs_to_cl(&host), 0);
             // Two passes, one tell.
             let t = quota_tells(&host);
             assert_eq!(t.len(), 1, "worked {worked}: {t:?}");
             assert_eq!(t[0].to, "agent:h/s/lead");
             assert!(t[0].text.contains(SWITCH_PICKER_CAUSE), "{}", t[0].text);
+            assert!(!t[0].text.contains("out of quota"), "{}", t[0].text);
             assert!(!msgs(&host).iter().any(|m| m.to == "agent:h/s/a"));
             assert_eq!(calls, ["agent.read", "agent.read"]);
         }
@@ -7809,7 +7817,12 @@ profile = "devin"
             .await;
             let (cause, _) = got.expect("a stuck record");
             assert_eq!(cause.kind, StuckCause::Quota);
-            assert!(cause.until.is_some(), "no reset: {}", cause.detail);
+            let until = cause.until.expect("the notice's reset");
+            // The reset the screen names, not just some time (unless a DST change lies between).
+            if reset.offset() == chrono::Local::now().offset() {
+                let off = (until - reset.with_timezone(&Utc)).num_minutes().abs();
+                assert!(off <= 1, "{until} vs {reset}");
+            }
             assert_eq!(handoffs_to_cl(&host), 0);
             let t = quota_tells(&host);
             assert_eq!(t.len(), 1, "{t:?}");

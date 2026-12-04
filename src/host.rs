@@ -983,6 +983,11 @@ impl Host {
         (!self.is_draining()).then_some(guard)
     }
 
+    /// Counts a failed herdr call, reported in `host.health`.
+    pub(crate) fn herdr_error(&self) {
+        bump(&self.n.herdr_errors);
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         !self.busy.lock().unwrap().is_empty()
     }
