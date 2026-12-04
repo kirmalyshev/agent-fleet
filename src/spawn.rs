@@ -4539,11 +4539,12 @@ profile = "devin"
     }
     #[tokio::test]
     async fn run_retire_passes_the_worktree_and_reports_a_refusal() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let sh = d.path().join("r.sh");
-        std::fs::write(&sh, "#!/bin/sh\necho \"$1\" > \"$1/seen\"\n[ -e \"$1/dirty\" ] && { echo 'has uncommitted work' >&2; exit 1; }\nexit 0\n").unwrap();
-        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(
+            &sh,
+            "#!/bin/sh\necho \"$1\" > \"$1/seen\"\n[ -e \"$1/dirty\" ] && { echo 'has uncommitted work' >&2; exit 1; }\nexit 0\n",
+        );
         // The checkout is a git repository: the retire locks live in its common dir.
         assert!(
             std::process::Command::new("git")

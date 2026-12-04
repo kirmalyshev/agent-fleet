@@ -1475,7 +1475,6 @@ mod tests {
         );
     }
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn sh(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
@@ -1515,16 +1514,14 @@ mod tests {
             &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
         );
         let hook = co.join("x.sh");
-        std::fs::write(
+        crate::write_script(
             &hook,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$@\" >> {log}/hook-args\n[ -n \"${LOCK_FD_ENV}\" ] && [ -e \"/dev/fd/${LOCK_FD_ENV}\" ] && echo inherited >> {log}/hook-fd\n{extra}\ngit worktree remove --force \"$1\"\n",
                 log = root.display(),
                 extra = extra
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let patches = root.join("patches");
         Fx {
             _d: d,

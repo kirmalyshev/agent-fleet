@@ -3512,24 +3512,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_agy_probe_keeps_output_when_the_login_wait_is_killed() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("agy");
         let printed = dir.path().join("printed");
         // It prints, says so through `printed`, then waits for a code that never comes. The
         // probe is stopped only once it has printed: no wall-clock budget to lose under load
         // (#289, #323).
-        std::fs::write(
+        crate::write_script(
             &program,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s' '{{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"authentication failed or timed out\"}}'\n: > '{}'\nexec sleep 30\n",
                 printed.display()
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&program).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&program, perms).unwrap();
+        );
         let stop = async {
             while !printed.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3545,23 +3540,18 @@ mod tests {
     #[tokio::test]
     async fn a_killed_probe_takes_its_process_group_with_it() {
         // #342: a helper the probed program started, holding its stdout open, dies with it.
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("agy");
         let helper = dir.path().join("helper");
         let printed = dir.path().join("printed");
-        std::fs::write(
+        crate::write_script(
             &program,
-            format!(
+            &format!(
                 "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nprintf '%s' '{{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"authentication failed or timed out\"}}'\n: > '{}'\nexec sleep 30\n",
                 helper.display(),
                 printed.display()
             ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&program).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&program, perms).unwrap();
+        );
         let stop = async {
             while !printed.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
