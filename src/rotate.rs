@@ -147,6 +147,8 @@ pub async fn finish(
 async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
     let deadline = tokio::time::Instant::now() + w.exit;
     let mut answered = false;
+    // The first failed screen read is logged; herdr is asked again every turn of the loop.
+    let mut unread = false;
     loop {
         // herdr answers `agent_not_found` for a pane back at its shell; any other hiccup is
         // retried, and only a pane known to be empty ends the wait.
@@ -159,10 +161,22 @@ async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
             Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
             Err(e) => eprintln!("agent-fleet: rotate: read {pane}: {e:#}"),
         }
-        if !answered && screen(sock, pane).await.is_some_and(|t| exit_dialog(&t)) {
-            match keys(sock, pane, &["enter"]).await {
-                Ok(_) => answered = true,
-                Err(e) => eprintln!("agent-fleet: rotate: answer the exit dialog in {pane}: {e:#}"),
+        if !answered {
+            match screen(sock, pane).await {
+                Ok(t) if exit_dialog(&t) && exit_chosen(&t) => {
+                    match keys(sock, pane, &["enter"]).await {
+                        Ok(_) => answered = true,
+                        Err(e) => eprintln!(
+                            "agent-fleet: rotate: answer the exit dialog in {pane}: {e:#}"
+                        ),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if !unread => {
+                    unread = true;
+                    eprintln!("agent-fleet: rotate: read {pane}'s screen: {e:#}");
+                }
+                Err(_) => {}
             }
         }
         if tokio::time::Instant::now() >= deadline {
@@ -203,17 +217,21 @@ async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()
     .context("ask the old session to /exit; it is still the coordinator")?;
     if let Err(e) = leave(sock, pane, w).await {
         // Leave the pane usable: a dialog still up would hold every later prompt.
-        let shown = screen(sock, pane).await;
-        if shown.as_deref().is_some_and(exit_dialog)
-            && let Err(k) = keys(sock, pane, &["esc"]).await
-        {
-            eprintln!("agent-fleet: rotate: esc the exit dialog in {pane}: {k:#}");
-        }
-        let tail = shown.map_or("(unreadable)".into(), |t| {
-            let lines: Vec<_> = t.trim_end().lines().collect();
-            lines[lines.len().saturating_sub(12)..].join("\n")
-        });
-        bail!("{e:#}; the pane's screen ended:\n{tail}");
+        let (tail, esc) = match screen(sock, pane).await {
+            Ok(t) => {
+                let esc = match exit_dialog(&t) {
+                    false => String::new(),
+                    true => match keys(sock, pane, &["esc"]).await {
+                        Ok(_) => "; its exit dialog got esc".into(),
+                        Err(k) => format!("; its exit dialog is still up, esc failed: {k:#}"),
+                    },
+                };
+                let lines: Vec<_> = t.trim_end().lines().collect();
+                (lines[lines.len().saturating_sub(12)..].join("\n"), esc)
+            }
+            Err(r) => (format!("(unreadable: {r:#})"), String::new()),
+        };
+        bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
     }
     let mut last = String::new();
     for _ in 0..START_TRIES {
@@ -239,8 +257,20 @@ async fn swap(sock: &Path, pane: &str, start: &[String], w: &Waits) -> Result<()
 }
 
 /// Whether `screen` shows claude's "Background work is running" dialog, which `/exit` raises
-/// while a scheduled task or a background job lives. Its own lines, not the words in prose.
+/// while a scheduled task or a background job lives. Its own lines, not the words in prose, and
+/// at the bottom of the screen: a copy quoted above the prompt (a tell, this issue) is not it.
 fn exit_dialog(screen: &str) -> bool {
+    let bottom = screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3);
+    if !bottom
+        .into_iter()
+        .any(|l| l.trim() == "Enter to confirm · Esc to cancel")
+    {
+        return false;
+    }
     let line = |want: &str| {
         screen
             .lines()
@@ -249,9 +279,22 @@ fn exit_dialog(screen: &str) -> bool {
     line("Background work is running") && line("1. Exit and stop tasks")
 }
 
-async fn screen(sock: &Path, pane: &str) -> Option<String> {
-    let got = read_visible(sock, pane).await.ok()?;
-    got["read"]["text"].as_str().map(str::to_string)
+/// Whether the dialog's cursor is on option 1, so `enter` exits and stops the tasks rather than
+/// staying or moving them to the background.
+fn exit_chosen(screen: &str) -> bool {
+    screen.lines().any(|l| {
+        l.trim()
+            .strip_prefix('❯')
+            .is_some_and(|r| r.trim() == "1. Exit and stop tasks")
+    })
+}
+
+async fn screen(sock: &Path, pane: &str) -> Result<String> {
+    let got = read_visible(sock, pane).await?;
+    match got["read"]["text"].as_str() {
+        Some(t) => Ok(t.to_string()),
+        None => bail!("no read.text in herdr's reply {got}"),
+    }
 }
 
 async fn keys(sock: &Path, pane: &str, ks: &[&str]) -> Result<serde_json::Value> {
@@ -363,6 +406,8 @@ mod tests {
         dialog: bool,
         /// `enter` does not clear the dialog.
         deaf: bool,
+        /// The dialog's cursor is on "3. Stay".
+        on_stay: bool,
         /// Whether the dialog is answered.
         answered: Mutex<bool>,
         /// `agent.send_keys`, in order.
@@ -403,10 +448,12 @@ mod tests {
 
         /// `agent.read`: the dialog verbatim while it is up.
         fn read(&self) -> serde_json::Value {
-            let text = if self.dialog_up() {
-                EXIT_DIALOG
-            } else {
-                "❯ \n"
+            let text = match self.dialog_up() {
+                false => "❯ \n".to_string(),
+                true if self.on_stay => EXIT_DIALOG
+                    .replace("❯ 1.", "  1.")
+                    .replace("  3. Stay", "❯ 3. Stay"),
+                true => EXIT_DIALOG.to_string(),
             };
             json!({ "read": { "text": text } })
         }
@@ -600,6 +647,29 @@ mod tests {
         assert!(handover_path(d.path()).exists());
     }
 
+    #[tokio::test]
+    async fn enter_is_not_sent_unless_the_cursor_is_on_exit_and_stop_tasks() {
+        let stay = Pane {
+            dialog: true,
+            on_stay: true,
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(stay, 0).await;
+        let lock = rotating_path(d.path());
+        let waits = Waits {
+            exit: Duration::from_millis(300),
+            ..FAST
+        };
+
+        let err = finish(&sock, "w:1", &start, &lock, &waits)
+            .await
+            .unwrap_err();
+
+        assert_eq!(*fake.keys.lock().unwrap(), ["esc"], "never enter on Stay");
+        assert!(format!("{err:#}").contains("got esc"), "{err:#}");
+        assert_eq!(starts(d.path()), 0);
+    }
+
     #[test]
     fn only_the_dialogs_own_lines_count() {
         assert!(exit_dialog(EXIT_DIALOG));
@@ -607,6 +677,16 @@ mod tests {
             "❯ why does Background work is running show Exit and stop tasks?"
         ));
         assert!(!exit_dialog("  Background work is running\n  ❯ 1. Stay\n"));
+        let quoted =
+            format!("⏺ agent-fleet read\n{EXIT_DIALOG}\n  done\n\n❯ \n  ? for shortcuts\n");
+        assert!(
+            !exit_dialog(&quoted),
+            "a copy above the prompt is not the dialog"
+        );
+        assert!(
+            exit_dialog(&format!("{EXIT_DIALOG}\n\n")),
+            "trailing blank rows"
+        );
     }
 
     #[tokio::test]
