@@ -55,20 +55,23 @@ fn pr_of(repo: &str, reference: &str, text: &str) -> Option<u64> {
         .find_map(|w| w.trim_matches(PUNCT).strip_prefix(&pre)?.parse().ok())
 }
 
-/// The last word of `text` that is a commit sha (7 to 40 hex digits), lowercased.
+/// The last word of `text` that is a full commit sha (40 hex digits), lowercased. A short sha
+/// would give the same commit a second reviewer name; `merge` needs the full one anyway.
 fn sha_of(text: &str) -> Option<String> {
     text.split_whitespace()
         .map(|w| w.trim_matches(PUNCT))
-        .rfind(|w| (7..=40).contains(&w.len()) && w.chars().all(|c| c.is_ascii_hexdigit()))
+        .rfind(|w| w.len() == 40 && w.chars().all(|c| c.is_ascii_hexdigit()))
         .map(str::to_ascii_lowercase)
 }
 
-/// The reviewers to spawn now for agents spawned on `host`: one per fresh `READY` from an
+/// The reviewers to spawn now for agents spawned on `host` in `session` (one host process per
+/// session, so only one of them asks): one per fresh `READY` from an
 /// agent whose profile names a `review` profile, unless that reviewer's task, agent or spawn
 /// already exists. `Err` says why a READY that should start one cannot.
 pub fn due(
     s: &State,
     host: &str,
+    session: &str,
     now: DateTime<Utc>,
     repos: &BTreeMap<String, Repo>,
 ) -> Vec<Result<Want, String>> {
@@ -77,7 +80,9 @@ pub fn due(
         if !r.kind.eq_ignore_ascii_case("READY") || now - r.since > FRESH {
             continue;
         }
-        let Some(sp) = find_spawn(s, id).filter(|sp| sp.request.host == host) else {
+        let Some(sp) =
+            find_spawn(s, id).filter(|sp| sp.request.host == host && sp.request.session == session)
+        else {
             continue;
         };
         let w = &sp.request;
@@ -183,13 +188,27 @@ fn want(
 }
 
 /// The host's tick: reads each connected repository's fleet.toml, then writes each due
-/// reviewer's task, its assignment and its spawn. `seen` holds the tasks asked for until the
-/// replica shows them.
-pub async fn serve(host: &Host, state: &State, seen: &mut HashSet<String>) {
+/// reviewer's spawn, then its task and the task's assignment. A spawn the hub did not take is
+/// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
+/// problem to one log line.
+pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
+    let mut warn = |msg: String| {
+        if warned.insert(msg.clone()) {
+            eprintln!("agent-fleet host: review: {msg}");
+        }
+    };
+    let checkouts = match host.cfg.checkouts_now() {
+        Ok(c) => c,
+        Err(e) => return warn(format!("connected repositories unreadable: {e:#}")),
+    };
     let mut repos = BTreeMap::new();
-    for (slug, dir) in host.cfg.checkouts_now().unwrap_or_default() {
-        let Ok((cfg, cfg_dir)) = crate::spawn::load_in(&dir, host.cfg.config_dir.as_deref()) else {
-            continue;
+    for (slug, dir) in checkouts {
+        let (cfg, cfg_dir) = match crate::spawn::load_in(&dir, host.cfg.config_dir.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                warn(format!("{slug}: fleet.toml: {e:#}"));
+                continue;
+            }
         };
         if cfg.profiles.values().all(|p| p.review.is_none()) {
             continue;
@@ -199,48 +218,60 @@ pub async fn serve(host: &Host, state: &State, seen: &mut HashSet<String>) {
             Some(f) => match std::fs::read_to_string(cfg_dir.join(f)) {
                 Ok(b) => Some(b),
                 Err(e) => {
-                    eprintln!("agent-fleet host: review: {slug}: read review_brief {f:?}: {e}");
+                    warn(format!("{slug}: read review_brief {f:?}: {e}"));
                     continue;
                 }
             },
         };
         repos.insert(slug, Repo { cfg, brief });
     }
-    seen.retain(|t| !state.tasks.contains_key(t));
-    for w in due(state, &host.cfg.host, Utc::now(), &repos) {
+    for w in due(state, &host.cfg.host, &host.cfg.session, Utc::now(), &repos) {
         let w = match w {
             Ok(w) => w,
             Err(e) => {
-                eprintln!("agent-fleet host: review: {e}");
+                warn(e);
                 continue;
             }
         };
-        if !seen.insert(w.task.clone()) {
-            continue;
-        }
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
-        host.publish(
-            ev(Known::TaskCreated(TaskCreated {
-                title: w.title.clone(),
-                url: None,
-            }))
-            .task(&w.task),
-        )
-        .await;
-        // ponytail: assigned before the spawn answers; a failed spawn leaves the task for the lead.
-        host.publish(
-            ev(Known::TaskAssigned(TaskAssigned {
-                expect: None,
-                agent: w.request.agent.clone(),
-                lead: w.request.lead.clone(),
-            }))
-            .task(&w.task),
-        )
-        .await;
-        eprintln!("agent-fleet host: review: {}", w.request.why);
-        host.publish(ev(Known::SpawnRequested(Box::new(w.request))))
-            .await;
+        let (agent, lead, why) = (
+            w.request.agent.clone(),
+            w.request.lead.clone(),
+            w.request.why.clone(),
+        );
+        if !host
+            .publish(ev(Known::SpawnRequested(Box::new(w.request))))
+            .await
+        {
+            continue;
+        }
+        eprintln!("agent-fleet host: review: {why}");
+        let task_ok = host
+            .publish(
+                ev(Known::TaskCreated(TaskCreated {
+                    title: w.title.clone(),
+                    url: None,
+                }))
+                .task(&w.task),
+            )
+            .await
+            && host
+                .publish(
+                    ev(Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: agent.clone(),
+                        lead,
+                    }))
+                    .task(&w.task),
+                )
+                .await;
+        if !task_ok {
+            eprintln!(
+                "agent-fleet host: review: {agent} has no task {}: auto_retire will not retire it; its lead retires it",
+                w.task
+            );
+        }
     }
 }
 
@@ -320,7 +351,7 @@ mod tests {
     }
 
     fn oks(s: &State, r: &BTreeMap<String, Repo>) -> Vec<Want> {
-        due(s, "h", Utc::now(), r)
+        due(s, "h", "s", Utc::now(), r)
             .into_iter()
             .map(|w| w.unwrap())
             .collect()
@@ -345,6 +376,26 @@ mod tests {
     }
 
     #[test]
+    fn the_reviewer_reports_to_the_worker_s_current_lead() {
+        let mut s = worker("devin");
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/lead2",
+            Known::AgentRole(crate::event::AgentRole {
+                agent: "agent:h/s/dv-7".into(),
+                level: Some(Level::Implementer),
+                lead: Some("agent:h/s/lead2".into()),
+                domain: None,
+            }),
+        );
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let w = oks(&s, &repos(TOML, None)).remove(0);
+        assert_eq!(w.request.lead.as_deref(), Some("agent:h/s/lead2"));
+        assert!(w.request.brief.contains("tell agent:h/s/lead2 DONE"));
+    }
+
+    #[test]
     fn a_second_ready_at_the_same_sha_asks_none_and_a_new_sha_asks_a_new_one() {
         let mut s = worker("devin");
         let r = repos(TOML, None);
@@ -358,7 +409,12 @@ mod tests {
         );
         tell(&mut s, "READY", "o/r#12", &format!("again {SHA}"));
         assert!(oks(&s, &r).is_empty(), "same (PR, sha)");
-        tell(&mut s, "READY", "o/r#12", "fixed at abcdef1234567");
+        tell(
+            &mut s,
+            "READY",
+            "o/r#12",
+            "fixed at abcdef1234567890abcdef1234567890abcdef12, 1534 tests, build 20261204, abc1234",
+        );
         let got = oks(&s, &r);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].request.name, "s-rv12-abcdef12");
@@ -397,16 +453,20 @@ mod tests {
         tell(&mut s, "OPEN", "o/r#12", SHA);
         assert!(oks(&s, &repos(TOML, None)).is_empty(), "not a READY");
         tell(&mut s, "READY", "o/r#12", SHA);
-        assert!(due(&s, "other", Utc::now(), &repos(TOML, None)).is_empty());
+        assert!(due(&s, "other", "s", Utc::now(), &repos(TOML, None)).is_empty());
+        assert!(
+            due(&s, "h", "s2", Utc::now(), &repos(TOML, None)).is_empty(),
+            "another session's host process"
+        );
         let later = Utc::now() + FRESH + Duration::minutes(1);
-        assert!(due(&s, "h", later, &repos(TOML, None)).is_empty());
+        assert!(due(&s, "h", "s", later, &repos(TOML, None)).is_empty());
     }
 
     #[test]
     fn a_ready_without_pr_or_sha_is_an_error_not_a_spawn() {
         let mut s = worker("devin");
         tell(&mut s, "READY", "dv-7", "all green");
-        let got = due(&s, "h", Utc::now(), &repos(TOML, None));
+        let got = due(&s, "h", "s", Utc::now(), &repos(TOML, None));
         assert!(matches!(got.as_slice(), [Err(_)]), "{got:?}");
     }
 

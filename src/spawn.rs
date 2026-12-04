@@ -3128,7 +3128,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
-    let mut review_seen: HashSet<String> = HashSet::new();
+    let mut review_warned: HashSet<String> = HashSet::new();
     let mut chores_seen = crate::chores::Seen::default();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -3173,7 +3173,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         still_waiting(&host, state).await;
         idle(&host, state).await;
         slow(&host, state, events).await;
-        crate::review::serve(&host, state, &mut review_seen).await;
+        crate::review::serve(&host, state, &mut review_warned).await;
         crate::chores::serve(&host, state, &mut chores_seen).await;
     }
 }

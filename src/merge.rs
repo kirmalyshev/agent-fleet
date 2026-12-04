@@ -309,7 +309,8 @@ pub async fn plan(gh_bin: &str, repo: &str, pr: u64) -> Result<Config> {
 const REVIEWERS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 
 /// The PR's last issue comment (not a review) and its author's association, skipping comments
-/// whose last line is a reviewer's `REVIEW: <sha> <n findings>` (#369): they are no verdict and
+/// whose last line is a reviewer's `REVIEW: <sha> <n findings>` (#369) by an owner, member or
+/// collaborator: they are no verdict and
 /// must not hide one. Unreadable refuses: failing open would merge an unreviewed head.
 async fn last_comment(a: &Ask<'_>) -> Result<Option<(String, String)>> {
     let path = format!("repos/{}/issues/{}/comments", a.repo, a.pr);
@@ -331,7 +332,7 @@ async fn last_comment(a: &Ask<'_>) -> Result<Option<(String, String)>> {
         let c: Option<(String, String)> =
             serde_json::from_str(l).context("the verdict is unreadable")?;
         match c {
-            Some((body, _)) if is_review(&body) => continue,
+            Some((body, who)) if is_review(&body) && REVIEWERS.contains(&who.as_str()) => continue,
             c => return Ok(c),
         }
     }
@@ -1426,7 +1427,7 @@ esac
             f.put("checks", r#"[{"name":"build","bucket":"pass"}]"#);
             f
         }
-        /// The PR's comments: one page per `(body, author association)`.
+        /// The PR's comments, oldest first: one line per `(body, author association)`.
         fn comments(&self, pages: &[(&str, &str)]) {
             let lines: Vec<String> = pages
                 .iter()
@@ -1541,6 +1542,30 @@ esac
         f.comments(&[("lgtm", "OWNER"), (&review, "OWNER")]);
         let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
         assert!(e.contains("last comment ends \"lgtm\""), "{e}");
+        // A human comment between the verdict and a REVIEW still refuses.
+        let f = Fake::new();
+        f.comments(&[
+            (&ready, "OWNER"),
+            ("hold: found a bug", "OWNER"),
+            (&review, "OWNER"),
+        ]);
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("hold: found a bug"), "{e}");
+        // A passer-by's verdict stays refused when an owner's REVIEW follows it.
+        let f = Fake::new();
+        f.comments(&[(&ready, "NONE"), (&review, "OWNER")]);
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("not an owner, member or collaborator"), "{e}");
+        // Only a REVIEW: no verdict.
+        let f = Fake::new();
+        f.comments(&[(&review, "OWNER")]);
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("no comments"), "{e}");
+        // A passer-by's REVIEW is not skipped: it still stops the merge.
+        let f = Fake::new();
+        f.comments(&[(&ready, "OWNER"), (&review, "NONE")]);
+        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
+        assert!(e.contains("not an owner, member or collaborator"), "{e}");
     }
 
     #[tokio::test]
