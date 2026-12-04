@@ -266,6 +266,10 @@ pub enum Known {
     SpawnRequested(Box<SpawnRequested>),
     #[serde(rename = "spawn.result")]
     SpawnResult(SpawnResult),
+    #[serde(rename = "spawn.queued")]
+    SpawnQueued(SpawnQueued),
+    #[serde(rename = "spawn.unqueued")]
+    SpawnUnqueued(SpawnUnqueued),
     #[serde(rename = "retire.requested")]
     RetireRequested(RetireRequested),
     #[serde(rename = "retire.result")]
@@ -1017,6 +1021,48 @@ pub struct SpawnResult {
     pub error: Option<String>,
 }
 
+/// A spawn refused because its host is over its load, disk, memory or swap limit, kept for the
+/// host it was asked on to start once the limits allow (`queued::serve`). The actor is the
+/// requester: the start is written as it, and its lead hears of one that cannot start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnQueued {
+    /// `owner/repo#N`, or `owner/repo` for work with no issue.
+    pub target: String,
+    /// The `agent-fleet spawn` arguments that start it, the target first.
+    pub args: Vec<String>,
+    /// The host that retries it: the one `spawn` ran on.
+    pub host: String,
+    /// The directory `spawn` ran in, where the retry runs too.
+    pub dir: String,
+    /// Why it was refused.
+    pub reason: String,
+}
+
+/// How a queued spawn left the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Unqueued {
+    /// `spawn.requested` was written.
+    Started,
+    /// The requester took it out (`agent-fleet unqueue`).
+    Dropped,
+    /// It could not start within `queued::MAX_WAIT`; its lead was told.
+    Expired,
+    /// The retry failed for a reason other than the limits; its lead was told.
+    Failed,
+}
+
+/// The `spawn.queued` named by `re` leaves the queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnUnqueued {
+    pub outcome: Unqueued,
+    /// What the retry printed, or why it was dropped.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
 /// `agent-fleet retire` run on a host that is not the agent's asks the agent's host to run the
 /// retire itself: the pane, the locks and the repository's hook are all that host's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1190,6 +1236,8 @@ impl Known {
             Self::Handoff(_) => "handoff",
             Self::SpawnRequested(_) => "spawn.requested",
             Self::SpawnResult(_) => "spawn.result",
+            Self::SpawnQueued(_) => "spawn.queued",
+            Self::SpawnUnqueued(_) => "spawn.unqueued",
             Self::RetireRequested(_) => "retire.requested",
             Self::RetireResult(_) => "retire.result",
             Self::TreesRequested(_) => "trees.requested",
@@ -1272,6 +1320,7 @@ impl Known {
                 | Self::MsgDelivered(_)
                 | Self::MsgRead(_)
                 | Self::SpawnResult(_)
+                | Self::SpawnUnqueued(_)
                 | Self::RetireResult(_)
                 | Self::TreesResult(_)
                 | Self::MergeResult(_)

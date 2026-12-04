@@ -258,6 +258,25 @@ HOSTS
     if !kept.is_empty() {
         let _ = write!(out, "\n{:<12} WHY — OWNER\n{}\n", "KEPT", kept.join("\n"));
     }
+    if !s.queued.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<28} {:<16} {:<10} {:>7}  {:<12} REASON",
+            "QUEUED", "TARGET", "HOST", "FOR", "BY"
+        );
+        for (id, q) in &s.queued {
+            let place = crate::queued::place(s, id).unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "{id:<28} {:<16} {:<10} {:>7}  {:<12} {}",
+                q.request.target,
+                format!("{} #{place}", q.request.host),
+                ago(now, q.since),
+                short(&q.by),
+                q.request.reason
+            );
+        }
+    }
     out
 }
 
@@ -743,6 +762,33 @@ mod tests {
             !row("agent:h/s/spare").contains("impl"),
             "no role, empty cells"
         );
+    }
+
+    #[test]
+    fn ps_lists_queued_spawns_with_their_place_age_requester_and_reason() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.queued.insert(
+            "01Q".into(),
+            crate::state::Queued {
+                request: crate::event::SpawnQueued {
+                    target: "o/r#7".into(),
+                    args: vec!["o/r#7".into()],
+                    host: "box".into(),
+                    dir: "/w".into(),
+                    reason: "host box is over its spawn limits: disk free 1.0 GB".into(),
+                },
+                by: "agent:box/s/lead".into(),
+                project: "r".into(),
+                since: now - chrono::Duration::minutes(12),
+            },
+        );
+        let out = ps(&s, now);
+        assert!(out.contains("QUEUED"), "{out}");
+        let line = out.lines().find(|l| l.contains("o/r#7")).unwrap();
+        for want in ["01Q", "box #1", "12m", "lead", "disk free 1.0 GB"] {
+            assert!(line.contains(want), "{want}: {line}");
+        }
     }
 
     #[test]

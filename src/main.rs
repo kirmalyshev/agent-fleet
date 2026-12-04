@@ -14,6 +14,7 @@ mod kill;
 mod merge;
 mod orphanpr;
 mod prs;
+mod queued;
 mod quota;
 mod retire;
 mod review;
@@ -302,7 +303,8 @@ enum Cmd {
     },
     /// Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile
     /// and host, the host agent runs it (worktree, env scrub, agent start, the brief) and
-    /// answers `spawn.result`. Follows the hub until the result arrives (10 min).
+    /// answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for
+    /// the host's load or disk is queued, not lost: this host starts it once the limits allow.
     Spawn {
         /// `<owner/repo>#<issue>`, or `<owner/repo>` with `--title`
         target: String,
@@ -346,6 +348,16 @@ enum Cmd {
         /// Write `spawn.requested` and return without waiting for the result.
         #[arg(long)]
         no_wait: bool,
+        /// Fail (exit 75) instead of queueing a spawn refused because the host is over its load,
+        /// disk, memory or swap limit. Without it the refusal is queued: this host retries it
+        /// until the limits allow, for up to 2 h, then tells you.
+        #[arg(long)]
+        no_queue: bool,
+    },
+    /// Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester.
+    Unqueue {
+        /// The `spawn.queued` event id.
+        id: String,
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
     /// (default: its profile's fallback), then close the replaced agent's pane and workspace.
@@ -2292,6 +2304,7 @@ async fn main() -> Result<()> {
             set,
             dry_run,
             no_wait,
+            no_queue,
         } => {
             let (repo, issue_n) = spawn::parse_target(target)?;
             let issue = match (issue_n, title) {
@@ -2317,7 +2330,7 @@ async fn main() -> Result<()> {
             if let Some(n) = note {
                 eprintln!("agent-fleet: {n}");
             }
-            let d = spawn::decide(
+            let d = match spawn::decide(
                 &cfg,
                 &issue,
                 &spawn::Overrides {
@@ -2327,7 +2340,51 @@ async fn main() -> Result<()> {
                 },
                 &state,
                 &ctx.host_name(),
-            )?;
+            ) {
+                Ok(d) => d,
+                Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() && !*dry_run => {
+                    if *no_queue {
+                        eprintln!("agent-fleet: {e:#}");
+                        std::process::exit(queued::EXIT_OVER_LIMITS);
+                    }
+                    // Kept, not lost (#374): this host retries it until the limits allow.
+                    let me = ctx
+                        .me()
+                        .await
+                        .map_err(|m| anyhow::anyhow!("{e:#}; not queued: {m:#}"))?;
+                    let args =
+                        queued::kept_args(std::env::args().skip_while(|a| a != "spawn").skip(1));
+                    let target_ref = match issue_n {
+                        Some(n) => format!("{repo}#{n}"),
+                        None => repo.clone(),
+                    };
+                    let dir = std::env::current_dir()?.display().to_string();
+                    let reason = format!("{e:#}");
+                    let body = Known::SpawnQueued(SpawnQueued {
+                        target: target_ref.clone(),
+                        args,
+                        host: ctx.host_name(),
+                        dir,
+                        reason: reason.clone(),
+                    });
+                    let id = ctx
+                        .write(Envelope::new(me, spawn::task_project(&repo), body))
+                        .await?;
+                    let place = ctx
+                        .client()?
+                        .state()
+                        .await
+                        .ok()
+                        .and_then(|s| queued::place(&s, &id))
+                        .map_or_else(String::new, |p| format!(", place {p}"));
+                    println!(
+                        "queued {target_ref} ({id}{place}): {reason}; {} retries it for up to 2 h (`agent-fleet unqueue {id}` drops it)",
+                        ctx.host_name()
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             let prof = &cfg.profiles[&d.profile];
             let name = name.clone().unwrap_or_else(|| match issue_n {
                 Some(n) => format!("{}{n}", prof.prefix),
@@ -2490,6 +2547,24 @@ async fn main() -> Result<()> {
                     println!("task.assigned {task}");
                 }
             }
+        }
+        Cmd::Unqueue { id } => {
+            let state = ctx.state().await?;
+            let Some(q) = state.queued.get(id) else {
+                bail!("no queued spawn {id} (`agent-fleet ps` lists them)");
+            };
+            let me = ctx.me().await?;
+            if me.id != q.by {
+                bail!("{id} was queued by {}; only it can drop it", q.by);
+            }
+            let body = Known::SpawnUnqueued(SpawnUnqueued {
+                outcome: Unqueued::Dropped,
+                detail: format!("dropped by {}", me.id),
+            });
+            let project = q.project.clone();
+            let target = q.request.target.clone();
+            ctx.write(Envelope::new(me, project, body).re(id)).await?;
+            println!("dropped queued spawn of {target}");
         }
         Cmd::Handoff { agent, to, note } => {
             let state = ctx.state().await?;
