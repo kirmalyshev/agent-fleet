@@ -734,6 +734,42 @@ pub fn tops(
 }
 
 /// The live agent on `host` whose worktree holds `cwd` (the deepest one).
+/// Who a process on `host` running in `cwd` belongs to: the actor of the open
+/// `merge.requested` a live `agent-fleet merge <repo>#<pr> <sha>` at or under `pid` waits on
+/// (#377), else the agent whose worktree holds `cwd`.
+fn orphan_owner(
+    s: &State,
+    host: &str,
+    procs: &Procs,
+    pid: u32,
+    cwd: Option<String>,
+) -> Option<String> {
+    let merge = procs
+        .tree(pid)
+        .into_iter()
+        .map(|c| &procs.0[&c])
+        .filter(|p| p.name == "agent-fleet" && !p.zombie)
+        .find_map(|p| {
+            // `merge <repo>#<pr> <sha>` as the CLI writes it; a flag first is not read, and
+            // the cwd rule decides.
+            let mut w = p.args.as_deref()?.split_whitespace();
+            w.find(|w| *w == "merge")?;
+            let (repo, pr) = crate::spawn::parse_target(w.next()?).ok()?;
+            let (pr, sha) = (pr?, w.next()?);
+            s.merges
+                .values()
+                .filter(|m| {
+                    m.result.is_none()
+                        && m.request.repo == repo
+                        && m.request.pr == pr
+                        && (m.request.sha.starts_with(sha) || sha.starts_with(&m.request.sha))
+                })
+                .max_by_key(|m| m.since)
+                .map(|m| m.by.clone())
+        });
+    merge.or_else(|| cwd.and_then(|c| agent_in(s, host, &c)))
+}
+
 fn agent_in(s: &State, host: &str, cwd: &str) -> Option<String> {
     s.agents
         .iter()
@@ -1144,7 +1180,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             continue;
         }
         let cwd = o.cwd.clone().or_else(|| crate::scan::cwd_of(o.pid));
-        let agent = cwd.and_then(|c| agent_in(s, &me, &c));
+        let agent = orphan_owner(s, &me, &procs, o.pid, cwd);
         seen.orphans.insert(o.pid, (o.why.clone(), agent));
     }
     let pids: Vec<u32> = seen
@@ -2813,6 +2849,81 @@ mod tests {
             "b's was an older episode"
         );
         assert_eq!(unsent(&log, to(), "WAITING", "h:30", at(0)), to());
+    }
+
+    #[test]
+    fn a_shell_waiting_on_a_live_merge_is_no_orphan_and_the_requester_owns_it() {
+        // A tool shell reparented to init when its tool call returned; its child is the live
+        // merge it backgrounded, in the repository's main checkout (#377).
+        let mut procs = table(&[
+            (1, 0, "launchd", "/sbin/launchd", 0, 600),
+            (
+                300,
+                1,
+                "zsh",
+                "/bin/zsh -c agent-fleet merge o/r#5 abc1234",
+                0,
+                10,
+            ),
+            (
+                301,
+                300,
+                "agent-fleet",
+                "agent-fleet merge o/r#5 abc1234",
+                0,
+                10,
+            ),
+        ]);
+        let mut s = State::default();
+        s.merges.insert(
+            "e1".into(),
+            crate::state::Merge {
+                request: crate::event::MergeRequested {
+                    repo: "o/r".into(),
+                    pr: 5,
+                    sha: "abc1234".into(),
+                    host: "m".into(),
+                    allow_pin_rewind: None,
+                },
+                by: "agent:h/s/coord".into(),
+                project: "p".into(),
+                result: None,
+                since: at(-10),
+            },
+        );
+        let proof = || HashMap::from([(300, "reparented".to_string())]);
+        let mut proved = proof();
+        crate::scan::spare_fleet_waits(&procs, &mut proved);
+        assert!(proved.is_empty(), "it waits on the merge: {proved:?}");
+        let cwd = || Some("/repo".to_string());
+        assert_eq!(
+            orphan_owner(&s, "h", &procs, 300, cwd()).as_deref(),
+            Some("agent:h/s/coord"),
+            "the open merge.requested's actor owns it, not the cwd's agent"
+        );
+        // Another PR's or an answered request owns nothing.
+        s.merges.get_mut("e1").unwrap().request.pr = 6;
+        assert_eq!(orphan_owner(&s, "h", &procs, 300, cwd()), None);
+        s.merges.get_mut("e1").unwrap().request.pr = 5;
+        s.merges.get_mut("e1").unwrap().result = Some(crate::event::MergeResult {
+            ok: true,
+            text: String::new(),
+        });
+        assert_eq!(orphan_owner(&s, "h", &procs, 300, cwd()), None);
+        s.merges.get_mut("e1").unwrap().result = None;
+        // The merge exited (a zombie, then gone): the existing rules apply.
+        procs.0.get_mut(&301).unwrap().zombie = true;
+        let mut proved = proof();
+        crate::scan::spare_fleet_waits(&procs, &mut proved);
+        assert_eq!(proved, proof());
+        procs.0.remove(&301);
+        let mut proved = proof();
+        crate::scan::spare_fleet_waits(&procs, &mut proved);
+        assert_eq!(proved, proof());
+        assert_eq!(
+            orphan_owner(&s, "h", &procs, 300, cwd()),
+            agent_in(&s, "h", "/repo")
+        );
     }
 
     #[test]
