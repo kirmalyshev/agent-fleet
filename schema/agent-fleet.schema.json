@@ -1788,6 +1788,53 @@
           },
           "type": "object"
         },
+        "TreesRequested": {
+          "additionalProperties": false,
+          "description": "A retire asks each other up host to take the trees the retired agent left there (its gates\nrun on another host over ssh): linked worktrees of any clone of `repo` that host knows, whose\ndirectory name is the agent's (`cache::tree_owner`).",
+          "properties": {
+            "agent": {
+              "description": "The retired agent's full id.",
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that takes them.",
+              "type": "string"
+            },
+            "repo": {
+              "description": "`owner/repo`: the agent's repository.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "host",
+            "repo"
+          ],
+          "type": "object"
+        },
+        "TreesResult": {
+          "additionalProperties": false,
+          "description": "The `trees.requested` named by `re`, answered by the host it names.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "ok": {
+              "description": "False when the host could not look: no clone of the repository, or an error.",
+              "type": "boolean"
+            },
+            "text": {
+              "description": "What was taken and what stayed, with why (pids for a tree in use).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "ok",
+            "text"
+          ],
+          "type": "object"
+        },
         "UpdateRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and\nrestart when the pulled commits change the binary; a host's own timer asks only itself, with\n`host`.",
@@ -2534,6 +2581,38 @@
             },
             "type": {
               "const": "retire.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TreesRequested"
+            },
+            "type": {
+              "const": "trees.requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TreesResult"
+            },
+            "type": {
+              "const": "trees.result",
               "type": "string"
             }
           },
@@ -4376,6 +4455,39 @@
             }
           ]
         },
+        "Sweep": {
+          "description": "A `trees.requested` and the `trees.result` that answered it.",
+          "properties": {
+            "by": {
+              "description": "Who asked (the request's actor id).",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/TreesRequested"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TreesResult"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "since": {
+              "description": "The request's `ts`.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "by",
+            "since"
+          ],
+          "type": "object"
+        },
         "Task": {
           "properties": {
             "assigned_at": {
@@ -4464,6 +4576,53 @@
             "canceled"
           ],
           "type": "string"
+        },
+        "TreesRequested": {
+          "additionalProperties": false,
+          "description": "A retire asks each other up host to take the trees the retired agent left there (its gates\nrun on another host over ssh): linked worktrees of any clone of `repo` that host knows, whose\ndirectory name is the agent's (`cache::tree_owner`).",
+          "properties": {
+            "agent": {
+              "description": "The retired agent's full id.",
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that takes them.",
+              "type": "string"
+            },
+            "repo": {
+              "description": "`owner/repo`: the agent's repository.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "host",
+            "repo"
+          ],
+          "type": "object"
+        },
+        "TreesResult": {
+          "additionalProperties": false,
+          "description": "The `trees.requested` named by `re`, answered by the host it names.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "ok": {
+              "description": "False when the host could not look: no clone of the repository, or an error.",
+              "type": "boolean"
+            },
+            "text": {
+              "description": "What was taken and what stayed, with why (pids for a tree in use).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "ok",
+            "text"
+          ],
+          "type": "object"
         },
         "Unmanaged": {
           "description": "An agent program the host's scan saw outside every herdr pane tree.",
@@ -5101,6 +5260,14 @@
           },
           "default": {},
           "description": "Why a stopped agent is stopped, as its host read it off the screen, keyed by agent id.",
+          "type": "object"
+        },
+        "sweeps": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Sweep"
+          },
+          "default": {},
+          "description": "Tree sweeps a retire asked of other hosts, by their `trees.requested` id, kept for 24 h.",
           "type": "object"
         },
         "tasks": {

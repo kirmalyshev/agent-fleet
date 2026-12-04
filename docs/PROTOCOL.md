@@ -103,6 +103,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.result` | agent, ok, pane?, worktree?, error? | re = the request | host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, text | re = the request | host |
+| | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
+| | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind? — `[merge] host` runs `merge` itself | | agent, host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit? — a PR `merge` merged; a record, the state keeps nothing | | agent, host |
@@ -899,7 +901,9 @@ is in a linked worktree there that the caller holds, whatever its ancestry (a jo
 over ssh has `sshd` for an ancestor): a tree whose latest ok spawn record on that host, or else its
 spawn marker, names the caller; or, with neither, a tree under herdr's worktree directory named
 for the caller's short name (`<name>`, `<name>-…`, `<name>.…`) and for no other live agent on
-any host. A worktree recorded for another agent at the same depth or deeper still wins (paths
+any host; or, with neither, a tree whose directory name `retire` attributes to the caller, or to
+an agent it leads (full or compact name, below), so a gate an agent ran here over ssh from another
+host is its and its lead's to stop. A worktree recorded for another agent at the same depth or deeper still wins (paths
 compared resolved), and a person's session is never held ground: a process that is, or runs
 under, a login shell (argv[0] `-bash`, `-zsh`: what sshd or a terminal starts for someone
 logging in) or a `tmux`/`screen` server stays refused. Without the login-shell list, no tree is
@@ -995,19 +999,32 @@ the two looks is lost; a busy or unproven one is moved back, left and reported.
 A cache directory that is a linked git worktree (its `.git` is a file) is no cache finding and is
 never deleted bare: the bare delete would leave it registered in its repository.
 
-`retire` also takes the agent's own extra linked worktrees: each linked worktree of the connected
-checkout, other than the agent's tree, whose directory name is the agent's name, the name plus
-`-` or `.` and a suffix, or ends in `-<name>` (`<name>-check`, `<cache>/<name>-gates`,
-`<repo>-check-<name>`), that no spawn records or marks as another agent's tree and no other
-agent's name the log knows (up or down, on any host) claims too. Uncommitted changes in any of them
+`retire` also takes the agent's own extra linked worktrees: each linked worktree of any clone of
+the repository the host knows (the connected checkout, and every main checkout its worktree
+reports name with the same `origin`), other than the agent's tree, that no spawn records or marks as
+another agent's tree and whose directory name belongs to the agent. A directory name belongs to an
+agent when the agent's name claims it (the name, the name plus `-` or `.` and a suffix, or one that
+ends in `-<name>`: `<name>-check`, `<cache>/<name>-gates`, `<repo>-check-<name>`) or its compact
+name does (dashes removed, `dv-1050` → `dv1050`, as a whole `-`-separated token at the start or
+end: `/tmp/dv1050-check-<sha8>`; a compact name under 4 characters claims nothing), and no other
+agent the log knows (up or down, on any host, full or compact) claims it too. Uncommitted changes in any of them
 stop the retire before anything is removed and are shown with the tree's, in one refusal; `--decide`
 covers them too (a stash writes one patch per tree and the retire line names it). One a process has its cwd or a file in, or with commits
-on no remote (unless its HEAD is the head of one of your merged PRs), stays. Each taken one goes
-by `git worktree remove --force` and `git worktree prune`. The retire line names what was taken,
-with the bytes freed, and each one left with the reason.
-`doctor` lists such a worktree on its host (not a spawn's own tree), as `forgotten` with its size, when no agent claims it
-and the agent its name is attributed to, through successful spawn records on any host (an agent
-runs gates on another host over ssh), is down.
+on no remote (unless its HEAD is the head of one of your merged PRs), or a submodule with
+uncommitted or unpushed work, stays. Each taken one goes by `git worktree remove --force` and
+`git worktree prune`, run in its own clone. The retire line names what was taken, with the bytes
+freed, and each one left with the reason (a tree in use names its pids; nothing is killed).
+
+A retire that succeeds then writes one `trees.requested` for each other host up (a `host.health` in
+the last 3 minutes): an agent runs gates on another host over ssh. That host takes the agent's
+trees in its clones of the repository by the same rules, deciding no dirt (a dirty tree stays),
+and answers `trees.result` with its line; a clone git cannot list is named as not looked at and
+makes the answer `ok: false`. Two host agents on one machine serve a request once (a machine-wide
+lock, and an answered request is left alone). `agent-fleet retire` run on the agent's host waits up to
+30 s for the answers and prints each as `on <host>: …`. A host learns a second clone from an
+agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
+`doctor` lists such a worktree on its host (not a spawn's own tree), as `forgotten` with its size,
+when its agent is down.
 
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
 `[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch and that has had no

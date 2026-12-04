@@ -314,20 +314,13 @@ pub fn cache_findings(s: &State, host: &str, root: &std::path::Path) -> Vec<Find
         .collect()
 }
 
-/// `forgotten`: a linked worktree on `host` that is no agent's assigned tree, whose directory
-/// name an agent's own extra tree would carry (`cache::tree_claims`: `<name>-check`,
-/// `<name>-gates`, `<repo>-check-<name>`), attributed through successful spawn records on ANY
-/// host (an agent runs gates on another host over ssh), whose agent is down and that no up
-/// agent's name claims: what a retire left behind, with its size. `retire` takes these with the
-/// tree; this is the backstop.
+/// `forgotten`: a linked worktree on `host` (of any clone the host reports, under /tmp too) that
+/// is no agent's assigned tree, whose directory name `cache::tree_owner` gives to one agent the
+/// log knows on ANY host (`<name>-check`, `<name>-gates`, `<repo>-check-<name>`, the compact
+/// `dv1050-check-<sha>`: an agent runs gates on another host over ssh), and whose agent is down:
+/// what a retire left behind, with its size. A retire's sweep takes these; this is the backstop.
 pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
-    let names = crate::cache::fleet_names(s);
     let workers = workers(s);
-    let up: Vec<&str> = s
-        .agents
-        .keys()
-        .filter_map(|id| crate::cache::name_of(id))
-        .collect();
     s.worktrees
         .iter()
         .filter(|(k, w)| {
@@ -342,14 +335,8 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
         })
         .filter_map(|(k, w)| {
             let path = std::path::Path::new(&w.state.path);
-            let dir = path.file_name()?.to_str()?;
-            let mut claim = names.keys().filter(|n| crate::cache::tree_claims(dir, n));
-            let name = claim.next()?;
-            if claim.next().is_some() || up.iter().any(|n| crate::cache::tree_claims(dir, n)) {
-                return None;
-            }
-            let agent = names[name].as_deref()?;
-            if crate::cache::in_use(s, agent) {
+            let agent = crate::cache::tree_owner(s, path.file_name()?.to_str()?)?;
+            if crate::cache::in_use(s, &agent) {
                 return None;
             }
             Some(finding(
@@ -1617,6 +1604,29 @@ mod tests {
         again.result = None;
         s.spawns.insert("c".into(), again);
         assert!(extra_findings(&s, "h").is_empty(), "respawning");
+    }
+
+    #[test]
+    fn a_compact_named_tmp_tree_of_a_second_clone_is_forgotten() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        let mut sp = successful_cache_spawn("agent:mac/s/dv-1050", now);
+        sp.request.host = "mac".into();
+        s.spawns.insert("a".into(), sp);
+        let p = d.path().join("dv1050-check-1a2b3c4d");
+        std::fs::create_dir(&p).unwrap();
+        let mut w = tree("/x", &[], 0, 0, now);
+        w.state.path = p.to_string_lossy().into_owned();
+        w.state.repo = "/elsewhere/second-clone".into();
+        s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        let f = extra_findings(&s, "h");
+        assert_eq!(f.len(), 1, "{f:#?}");
+        assert!(
+            f[0].detail
+                .contains("agent:mac/s/dv-1050's own worktree; agent down"),
+            "{f:#?}"
+        );
     }
 
     #[tokio::test]

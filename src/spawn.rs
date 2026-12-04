@@ -1616,7 +1616,12 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                             crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
                         })
                         .unwrap_or_default(),
-                    crate::retire::extras(&v.state, &checkout, worktree, agent),
+                    crate::retire::extras(
+                        &v.state,
+                        &crate::retire::clones(&v.state, &host.cfg.host, &checkout),
+                        worktree,
+                        agent,
+                    ),
                 ),
                 Err(_) => (Vec::new(), Vec::new()),
             };
@@ -3104,6 +3109,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
     let mut retire_seen: HashSet<String> = HashSet::new();
+    let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
     let mut chores_seen = crate::chores::Seen::default();
@@ -3140,6 +3146,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
             }
         }
         crate::retire::serve(&host, &mut retire_seen).await;
+        crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
         crate::merge::serve(&host, &mut merge_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;

@@ -1995,6 +1995,21 @@ async fn main() -> Result<()> {
                     let root = scan::herdr_worktrees().map(|r| scan::real(&r.to_string_lossy()));
                     let live: Vec<&str> = s.agents.keys().map(String::as_str).collect();
                     h.held = kill::held_trees(&a.id, &linked, &recorded, root.as_deref(), &live);
+                    // A gate tree its agent's job over ssh left here, named for it (#362).
+                    let named = |t: &str| {
+                        std::path::Path::new(t)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .and_then(|d| cache::tree_owner(s, d))
+                    };
+                    let leads = |x: &str| {
+                        s.roles.get(x).and_then(|r| r.lead.as_deref()) == Some(a.id.as_str())
+                    };
+                    for t in kill::named_trees(&a.id, &linked, &recorded, &named, &leads) {
+                        if !h.held.contains(&t) {
+                            h.held.push(t);
+                        }
+                    }
                     // No list of logins: no held ground at all, rather than a person's shell.
                     match kill::login_shells() {
                         Ok(l) => h.sessions = l,
@@ -2633,6 +2648,34 @@ async fn main() -> Result<()> {
                 sock: std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
             };
             let done = retire::run_here(&here).await;
+            let sweeps = if done.ok {
+                retire::sweep_requests(&state, &sp.request.agent, &sp.request.repo, &host, now)
+            } else {
+                Vec::new()
+            };
+            let mut asked = Vec::new();
+            // The retire is done: no identity to write with must not lose its line.
+            let me = if sweeps.is_empty() {
+                None
+            } else {
+                ctx.me()
+                    .await
+                    .inspect_err(|e| {
+                        eprintln!("no other host was asked to take {agent}'s trees: {e:#}")
+                    })
+                    .ok()
+            };
+            for r in sweeps.into_iter().filter(|_| me.is_some()) {
+                let there = r.host.clone();
+                let actor = me.clone().expect("filtered");
+                match ctx
+                    .write(Envelope::new(actor, &sp.project, Known::TreesRequested(r)))
+                    .await
+                {
+                    Ok(id) => asked.push((there, id)),
+                    Err(e) => eprintln!("{there} was not asked to take {agent}'s trees: {e:#}"),
+                }
+            }
             if let Some(body) = done.blocked
                 && let Err(e) = ctx
                     .write(Envelope::new(
@@ -2646,6 +2689,9 @@ async fn main() -> Result<()> {
             }
             if done.ok {
                 println!("{}", done.text);
+                for line in retire::wait_sweeps(&ctx.client()?, &asked).await {
+                    println!("{line}");
+                }
             } else {
                 eprintln!("{}", done.text);
                 std::process::exit(1);

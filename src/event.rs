@@ -270,6 +270,10 @@ pub enum Known {
     RetireRequested(RetireRequested),
     #[serde(rename = "retire.result")]
     RetireResult(RetireResult),
+    #[serde(rename = "trees.requested")]
+    TreesRequested(TreesRequested),
+    #[serde(rename = "trees.result")]
+    TreesResult(TreesResult),
     #[serde(rename = "merge.requested")]
     MergeRequested(MergeRequested),
     #[serde(rename = "merge.result")]
@@ -1044,6 +1048,31 @@ pub struct RetireResult {
     pub text: String,
 }
 
+/// A retire asks each other up host to take the trees the retired agent left there (its gates
+/// run on another host over ssh): linked worktrees of any clone of `repo` that host knows, whose
+/// directory name is the agent's (`cache::tree_owner`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TreesRequested {
+    /// The retired agent's full id.
+    pub agent: String,
+    /// The host that takes them.
+    pub host: String,
+    /// `owner/repo`: the agent's repository.
+    pub repo: String,
+}
+
+/// The `trees.requested` named by `re`, answered by the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TreesResult {
+    pub agent: String,
+    /// False when the host could not look: no clone of the repository, or an error.
+    pub ok: bool,
+    /// What was taken and what stayed, with why (pids for a tree in use).
+    pub text: String,
+}
+
 /// `agent-fleet merge` for a repository whose fleet.toml `[merge] host` names another host asks
 /// that host to run the whole merge: the verdict, pin and head checks, its gate, `gh pr merge`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1163,6 +1192,8 @@ impl Known {
             Self::SpawnResult(_) => "spawn.result",
             Self::RetireRequested(_) => "retire.requested",
             Self::RetireResult(_) => "retire.result",
+            Self::TreesRequested(_) => "trees.requested",
+            Self::TreesResult(_) => "trees.result",
             Self::MergeRequested(_) => "merge.requested",
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
@@ -1204,6 +1235,7 @@ impl Known {
             Self::MsgDelivered(_)
             | Self::SpawnResult(_)
             | Self::RetireResult(_)
+            | Self::TreesResult(_)
             | Self::MergeResult(_)
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_) => &[Host],
@@ -1241,6 +1273,7 @@ impl Known {
                 | Self::MsgRead(_)
                 | Self::SpawnResult(_)
                 | Self::RetireResult(_)
+                | Self::TreesResult(_)
                 | Self::MergeResult(_)
                 | Self::UpdateResult(_)
         )

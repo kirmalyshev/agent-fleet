@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
     MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, RetireRequested,
-    RetireResult, SpawnRequested, SpawnResult, StuckCause, TYPE_VERSION, TaskState, UpdateResult,
-    WorktreeProcs, WorktreeState,
+    RetireResult, SpawnRequested, SpawnResult, StuckCause, TYPE_VERSION, TaskState, TreesRequested,
+    TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -108,6 +108,9 @@ pub struct State {
     /// Merge requests by their `merge.requested` id, kept for 24 h.
     #[serde(default)]
     pub merges: BTreeMap<String, Merge>,
+    /// Tree sweeps a retire asked of other hosts, by their `trees.requested` id, kept for 24 h.
+    #[serde(default)]
+    pub sweeps: BTreeMap<String, Sweep>,
     /// Self-update requests by their `update.requested` id, kept for 24 h.
     #[serde(default)]
     pub updates: BTreeMap<String, Update>,
@@ -602,6 +605,18 @@ pub struct Retire {
     pub project: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<RetireResult>,
+    /// The request's `ts`.
+    pub since: DateTime<Utc>,
+}
+
+/// A `trees.requested` and the `trees.result` that answered it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Sweep {
+    pub request: TreesRequested,
+    /// Who asked (the request's actor id).
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<TreesResult>,
     /// The request's `ts`.
     pub since: DateTime<Utc>,
 }
@@ -1896,6 +1911,27 @@ impl State {
                     self.kept.retain(|_, k| k.agent != d.agent);
                 }
             }
+            Known::TreesRequested(d) => {
+                self.sweeps.insert(
+                    e.id.clone(),
+                    Sweep {
+                        request: d.clone(),
+                        by: e.actor.id.clone(),
+                        result: None,
+                        since: ts,
+                    },
+                );
+            }
+            // Only the host it names may answer, and only once.
+            Known::TreesResult(d) => {
+                if let Some(re) = &e.re
+                    && let Some(w) = self.sweeps.get_mut(re)
+                    && w.result.is_none()
+                    && e.actor.id == format!("host:{}", w.request.host)
+                {
+                    w.result = Some(d.clone());
+                }
+            }
             Known::MergeRequested(d) => {
                 self.merges.insert(
                     e.id.clone(),
@@ -1978,6 +2014,7 @@ impl State {
         // while its agent is still up, so cap counting cannot lose sight of it.
         self.retires.retain(|_, r| e.ts - r.since <= SPAWN_KEPT);
         self.merges.retain(|_, m| e.ts - m.since <= SPAWN_KEPT);
+        self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
         self.left_pane.retain(|_, at| e.ts - *at <= SPAWN_KEPT);
         let (agents, left) = (&self.agents, &self.left_pane);
         self.spawns.retain(|_, s| {
@@ -5350,6 +5387,39 @@ mod tests {
             s.merges, before.merges,
             "merge.done is a record in the log only"
         );
+    }
+
+    #[test]
+    fn a_tree_sweep_is_answered_once_and_only_by_the_host_it_names() {
+        let mut s = State::default();
+        let req = by(
+            "host:mac",
+            Known::TreesRequested(TreesRequested {
+                agent: "agent:mac/s/dv-1".into(),
+                host: "box".into(),
+                repo: "o/r".into(),
+            }),
+        );
+        let id = req.id.clone();
+        s.apply(&req.into_event());
+        assert_eq!(s.sweeps[&id].request.host, "box");
+        let answer = |host: &str, text: &str| {
+            by(
+                host,
+                Known::TreesResult(TreesResult {
+                    agent: "agent:mac/s/dv-1".into(),
+                    ok: true,
+                    text: text.into(),
+                }),
+            )
+            .re(&id)
+            .into_event()
+        };
+        s.apply(&answer("host:mac", "mac"));
+        assert!(s.sweeps[&id].result.is_none(), "another host cannot answer");
+        s.apply(&answer("host:box", "first"));
+        s.apply(&answer("host:box", "second"));
+        assert_eq!(s.sweeps[&id].result.as_ref().unwrap().text, "first");
     }
 
     fn by(id: &str, body: Known) -> Envelope<Known> {

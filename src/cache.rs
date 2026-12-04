@@ -98,6 +98,42 @@ pub fn tree_claims(dir_name: &str, name: &str) -> bool {
     name.contains('-') && (matches(dir_name, name) || dir_name.ends_with(&format!("-{name}")))
 }
 
+/// `tree_claims`, or the name's compact form (dashes dropped: `dv-1050` → `dv1050`) as a whole
+/// `-`-separated token at the start or end of `dir_name` (`dv1050-check-<sha8>`). A compact form
+/// under 4 chars claims nothing.
+pub fn name_claims(dir_name: &str, name: &str) -> bool {
+    if tree_claims(dir_name, name) {
+        return true;
+    }
+    let c = name.replace('-', "");
+    name.contains('-')
+        && c.len() >= 4
+        && (dir_name == c
+            || dir_name
+                .strip_prefix(&c)
+                .is_some_and(|r| r.starts_with('-'))
+            || dir_name.strip_suffix(&c).is_some_and(|r| r.ends_with('-')))
+}
+
+/// The agent a tree directory named `dir_name` belongs to: the one agent id the log knows (any
+/// host, up or down, spawned or asked for) whose name `name_claims` it. Two claimants, the same
+/// short name on two hosts too, make it nobody's.
+pub fn tree_owner(s: &State, dir_name: &str) -> Option<String> {
+    let ids: BTreeSet<&str> = s
+        .spawns
+        .values()
+        .map(|sp| sp.request.agent.as_str())
+        .chain(s.spawned.iter().map(String::as_str))
+        .chain(s.agents.keys().map(String::as_str))
+        .chain(s.gone.keys().map(String::as_str))
+        .collect();
+    let mut claim = ids
+        .into_iter()
+        .filter(|id| name_of(id).is_some_and(|n| name_claims(dir_name, n)));
+    let one = claim.next()?;
+    claim.next().is_none().then(|| one.to_string())
+}
+
 fn direct_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(root)
         .into_iter()
@@ -220,12 +256,6 @@ async fn remove_unused_with(
 /// `go-build`, `uv` or `node-gyp` tool caches.
 pub fn spawn_names(s: &State, host: &str) -> BTreeMap<String, Option<String>> {
     names_on(s, Some(host))
-}
-
-/// `spawn_names` over every host's spawns and agents: an agent may leave a tree on another host
-/// (gates run there over ssh). A short name two hosts share is attributed to neither.
-pub fn fleet_names(s: &State) -> BTreeMap<String, Option<String>> {
-    names_on(s, None)
 }
 
 fn names_on(s: &State, host: Option<&str>) -> BTreeMap<String, Option<String>> {
@@ -799,6 +829,43 @@ mod tests {
             assert!(p.exists());
         }
         assert!(real.join("x").exists());
+    }
+
+    #[test]
+    fn a_tree_is_the_one_agent_whose_full_or_compact_name_claims_it() {
+        let mut s = State::default();
+        for id in [
+            "agent:a/s/dv-1050",
+            "agent:a/s/dv-1",
+            "agent:a/s/dv-10",
+            "agent:a/s/x-1",
+        ] {
+            s.spawned.insert(id.into());
+        }
+        // The same short name on two hosts: neither owns what it claims.
+        s.spawned.insert("agent:a/s/r-2000".into());
+        s.gone.insert("agent:b/s/r-2000".into(), Utc::now());
+        let owner = |dir: &str| tree_owner(&s, dir);
+        for (dir, want) in [
+            ("dv-1050-check", Some("agent:a/s/dv-1050")),
+            ("co-check-dv-1050", Some("agent:a/s/dv-1050")),
+            ("dv1050-check-1a2b3c4d", Some("agent:a/s/dv-1050")),
+            ("dv1050", Some("agent:a/s/dv-1050")),
+            ("co-check-dv1050", Some("agent:a/s/dv-1050")),
+            ("dv-1-check", Some("agent:a/s/dv-1")),
+            ("dv-10-check", Some("agent:a/s/dv-10")),
+            ("dv10-check", Some("agent:a/s/dv-10")),
+            // A compact name under 4 chars claims nothing (`dv1`, `x1`).
+            ("dv1-check", None),
+            ("x1-check", None),
+            // Not a whole token at the start or end.
+            ("dv10500-check", None),
+            ("a-dv1050-b", None),
+            ("r-2000-check", None),
+            ("r2000-check", None),
+        ] {
+            assert_eq!(owner(dir).as_deref(), want, "{dir}");
+        }
     }
 
     #[tokio::test]

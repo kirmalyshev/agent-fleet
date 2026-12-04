@@ -398,6 +398,25 @@ pub fn held_trees(
         .collect()
 }
 
+/// The trees among `trees` (this host's linked worktrees) that no spawn record or marker gives to
+/// anyone (`recorded`) and whose directory name gives to `me`, or to an agent `me` leads (`leads`),
+/// through `named` (`cache::tree_owner`: full or compact name, any host, up or down): a gate tree
+/// the agent's job over ssh left here. Another agent's tree on this host still wins (`held_in`).
+pub fn named_trees(
+    me: &str,
+    trees: &[String],
+    recorded: &dyn Fn(&str) -> Option<String>,
+    named: &dyn Fn(&str) -> Option<String>,
+    leads: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    trees
+        .iter()
+        .filter(|t| recorded(t).is_none())
+        .filter(|t| named(t).is_some_and(|o| o == me || leads(&o)))
+        .cloned()
+        .collect()
+}
+
 /// Whether `pid` is, or runs under, a person's session: a login shell (`-bash`, `-zsh`: what
 /// sshd or a terminal starts for someone who logs in) or a `tmux`/`screen` server. An agent's
 /// remote job is `ssh host cmd`, a non-login shell; a held tree never makes a person's shell,
@@ -1823,6 +1842,60 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_ssh_orphan_in_an_agents_compact_named_tmp_tree_is_its_and_its_leads_only() {
+        // On the gate host: dv-1050's check under /tmp outlived the ssh that started it.
+        let t = parse_ps(
+            "1 0 /sbin/init
+             10 1 sshd
+             20 10 sshd
+             21 20 bash
+             22 21 agent-fleet
+             33 1 bun
+             34 33 node",
+        );
+        let tree = "/tmp/dv1050-check-1a2b3c4d";
+        let cwd = |_: u32| Some(format!("{tree}/app"));
+        let trees = vec![tree.to_string(), "/tmp/other-check".to_string()];
+        let none = |_: &str| None;
+        let mut s = crate::state::State::default();
+        for id in [
+            "agent:mac/s/dv-1050",
+            "agent:b/s/lead",
+            "agent:b/s/stranger",
+        ] {
+            s.spawned.insert(id.into());
+        }
+        let named = |d: &str| {
+            std::path::Path::new(d)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| crate::cache::tree_owner(&s, n))
+        };
+        let lead_of =
+            |me: &'static str| move |x: &str| me == "agent:b/s/lead" && x == "agent:mac/s/dv-1050";
+        for (me, ok) in [
+            ("agent:mac/s/dv-1050", true),
+            ("agent:b/s/lead", true),
+            ("agent:b/s/stranger", false),
+        ] {
+            let homes = Homes {
+                held: named_trees(me, &trees, &none, &named, &lead_of(me)),
+                ..Homes::default()
+            };
+            for pid in [33, 34] {
+                assert_eq!(
+                    judge_in(&t, 22, pid, |_| false, &homes, &cwd).is_ok(),
+                    ok,
+                    "{me} {pid}"
+                );
+            }
+        }
+        // A tree a record gives to another agent is not taken by name.
+        let theirs = |_: &str| Some("agent:b/s/x-1".to_string());
+        assert!(named_trees("agent:mac/s/dv-1050", &trees, &theirs, &named, &|_| false).is_empty());
     }
 
     #[test]
