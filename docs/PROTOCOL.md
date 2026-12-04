@@ -1219,13 +1219,17 @@ cycle, two defaults, no default.
 
 For a worker that cannot run review subagents (#369), its profile names a reviewer profile:
 `review = "<profile>"`; `review_brief = "<file>"` next to fleet.toml is the reviewer brief, else a
-generic one. When an agent spawned on this host and session from such a profile sends a `READY` tell (its
+generic one. The host reads both from the connected checkout's base branch (`origin/HEAD`, else
+`origin/main`, as of its last fetch), since that checkout is often behind it; when the base branch
+has no fleet.toml it reads the working tree's (or the machine's), and logs once when the checkout
+has a fleet.toml of its own. When an agent spawned on this host and session from such a profile sends a `READY` tell (its
 last `msg.sent`, the reducer's `reports`, which keeps the tell's `ref`) naming `<owner/repo>#<pr>`
-in its `ref` or text and a full commit sha (the text's last word of 40 hex digits), the host
+(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the host
 writes, once: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
 and `task.assigned` to the reviewer with the worker's lead as lead. The spawn is for
 `<review prefix>rv<pr>-<sha8>` of the review profile, on that profile's `host` pin or the worker's
-host, with no issue (the worker keeps its task) and the worker's lead as lead. A `READY` older than
+host, in the PR's repository when it is connected on this host, else in the worker's (the brief
+then fetches the PR from `https://github.com/<owner/repo>.git`), with no issue (the worker keeps its task) and the worker's lead as lead. A `READY` older than
 1 h starts nothing; an existing task, agent or spawn of that name holds off a second one, so a
 new `READY` at the same sha does nothing and one at a new sha starts a new reviewer. A `READY`
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
@@ -1233,7 +1237,7 @@ spawn the hub refused is asked again next tick. The generic
 brief has the reviewer check out the sha, post ONE PR comment whose last line is
 `REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, then `task done` its task
 and tell the lead `DONE`; `auto_retire` then retires it (every task it owns ended). Brief tokens:
-`@@NAME@@ @@SLUG@@ @@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
+`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (the git remote to fetch the PR from) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
 still posts the deciding `VERDICT`; `merge` skips `REVIEW:` comments by an owner, member or collaborator. No `review` key, nothing
 changes.
 
