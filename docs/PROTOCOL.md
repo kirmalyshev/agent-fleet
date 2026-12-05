@@ -743,6 +743,14 @@ and leftover stops a recorded retire runs — a main checkout, a live agent's tr
 spawn in flight claims still refuse, and so does any tree the fleet cannot prove it made (no
 spawn record names it and the spawn's marker is not in its git admin dir); a pane the hub has
 no agent for must be closed by hand first.
+`agent-fleet retire <name>` for an up agent on this host whose spawn record aged out (or no
+longer proves the tree it was made: `no worktree to retire`) falls back to the worktree its first
+cwd is in, when that is a linked worktree whose spawn marker names this agent: the tree is read
+under the same locks and refusals (the agent's own claim on it aside), then the agent's pane
+closes and the tree retires; a refusal leaves the pane up and, for a request a host runs, sends
+the lead the BLOCKED. A short name that names two up agents here wants the full id. A standing
+lead is never retired this way, `--replace-lead` or not. With no such tree the answer stays
+as it was (#390).
 An agent whose claude footer reads `N shell(s) still running` is waiting on its own background job: the host
 neither rings it `IDLE`/`HELD` nor retires it while the footer shows, for at most 8 h of idling (a shell that never
 ends does not mute it forever); an unreadable screen changes nothing.

@@ -3009,10 +3009,39 @@ async fn main() -> Result<()> {
             }
             let agent = agent.as_ref().expect("clap requires one of them");
             let state = ctx.state().await?;
-            let Some(sp) = spawn::find_spawn(&state, agent).cloned() else {
-                bail!("{agent} has no spawn record; it was not spawned by the fleet");
-            };
             let host = ctx.host_name();
+            let Some(sp) = spawn::find_spawn(&state, agent).cloned() else {
+                // The record aged out (#390): an up agent here whose first cwd is a tree the
+                // fleet made for it still retires by name.
+                let Some(u) =
+                    retire::unrecorded(&state, agent, &host).map_err(anyhow::Error::msg)?
+                else {
+                    bail!(
+                        "{agent} has no spawn record and no tree the fleet made for it can be shown here; `agent-fleet retire --worktree <path>` retires a tree by path"
+                    );
+                };
+                let sock = std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from);
+                let done = retire::run_unrecorded(
+                    &u,
+                    &retire::PathArgs {
+                        state: &state,
+                        wt: &u.tree,
+                        host: &host,
+                        decide: *decide,
+                        machine: spawn::machine_dir(&ctx.cli.instance),
+                        data_dir: &ctx.paths.dir,
+                    },
+                    sock.as_deref(),
+                )
+                .await;
+                if done.ok {
+                    println!("{}", done.text);
+                } else {
+                    eprintln!("{}", done.text);
+                    std::process::exit(1);
+                }
+                return Ok(());
+            };
             // A domain-lead or root-coordinator is a standing lead: its retire is fleet
             // business, never a silent local close. It always goes through the hub, even on the
             // agent's own host, so the log carries the refused `retire.result` or the request's
