@@ -1208,6 +1208,21 @@ pub fn task_id(repo: &str, issue: u64) -> String {
     format!("task:{}/{issue}", task_project(repo))
 }
 
+/// `task:<repo name>/<name>`: the task of a `--title` spawn, which has no issue.
+pub fn title_task_id(repo: &str, name: &str) -> String {
+    format!("task:{}/{name}", task_project(repo))
+}
+
+/// The task an ok spawn assigns to its agent: the issue's, or a `--title` spawn's own. A handoff
+/// with no issue has none; the replaced agent's task stays where it is.
+pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
+    match (r.issue, &r.replaces) {
+        (Some(i), _) => Some(task_id(&r.repo, i)),
+        (None, None) => Some(title_task_id(&r.repo, &r.name)),
+        (None, Some(_)) => None,
+    }
+}
+
 /// The HANDOFF paragraph a takeover brief opens with.
 pub fn handoff_note(old: &str, extra: &str) -> String {
     let mut s = format!(
@@ -2678,10 +2693,9 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
     }
 }
 
-/// `task.assigned` for the spawned agent's issue. A 409 means another agent holds the task —
+/// `task.assigned` for the spawned agent's task. A 409 means another agent holds the task —
 /// not a failure — and anything else only warns: the agent already has its brief.
-async fn assign_issue(host: &Host, sp: &Spawn, issue: u64) {
-    let task = task_id(&sp.request.repo, issue);
+async fn assign_task(host: &Host, sp: &Spawn, task: &str) {
     let lead = sp
         .request
         .lead
@@ -2697,7 +2711,7 @@ async fn assign_issue(host: &Host, sp: &Spawn, issue: u64) {
             lead,
         }),
     )
-    .task(&task);
+    .task(task);
     match host.client.write_exclusive(&e).await {
         Ok(_) => {
             if let Err(err) = host.replica.lock().unwrap().append(&e.into_event()) {
@@ -2811,8 +2825,8 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
                 })))
                 .await;
             }
-            if let Some(issue) = r.issue {
-                assign_issue(host, sp, issue).await;
+            if let Some(task) = spawn_task(r) {
+                assign_task(host, sp, &task).await;
             }
             host.publish(
                 host.presence(Known::SpawnResult(SpawnResult {
@@ -6609,6 +6623,20 @@ profile = "devin"
     fn an_issue_has_one_task_id() {
         assert_eq!(task_id("owner/repo", 7), "task:repo/7");
         assert_eq!(task_project("owner/repo"), "repo");
+    }
+
+    #[test]
+    fn the_host_assigns_a_title_spawns_task_as_well_as_an_issues() {
+        // #376: `--title --no-wait` left its task unassigned because only the waiting CLI did it.
+        let mut r = req(None);
+        assert_eq!(spawn_task(&r).as_deref(), Some("task:r/7"));
+        r.issue = None;
+        assert_eq!(spawn_task(&r).as_deref(), Some("task:r/dv-7"));
+        // A handoff with no issue has no task of its own to take over.
+        r.replaces = Some("agent:h/s/old".into());
+        assert_eq!(spawn_task(&r), None);
+        r.issue = Some(7);
+        assert_eq!(spawn_task(&r).as_deref(), Some("task:r/7"));
     }
 
     #[test]

@@ -2763,7 +2763,7 @@ async fn main() -> Result<()> {
             };
             let task = match issue_n {
                 Some(n) => spawn::task_id(&repo, n),
-                None => format!("task:{}/{name}", spawn::task_project(&repo)),
+                None => spawn::title_task_id(&repo, &name),
             };
             let target_ref = match issue_n {
                 Some(n) => format!("{repo}#{n}"),
@@ -2847,19 +2847,18 @@ async fn main() -> Result<()> {
                 );
                 ctx.client()?.write_exclusive(&created.task(&task)).await?;
             }
-            // The host assigns an issue's task itself; with no issue the CLI does it below.
-            let assign = issue_n.is_none().then(|| {
-                Envelope::new(
-                    me.clone(),
-                    spawn::task_project(&repo),
-                    Known::TaskAssigned(TaskAssigned {
-                        expect: Some(expect),
-                        agent: agent.clone(),
-                        lead: Some(lead.clone()),
-                    }),
-                )
-                .task(&task)
-            });
+            // What the waiting CLI may still need to assign with (a host older than #376).
+            let assign = Envelope::new(
+                me.clone(),
+                spawn::task_project(&repo),
+                Known::TaskAssigned(TaskAssigned {
+                    expect: Some(expect),
+                    agent: agent.clone(),
+                    lead: Some(lead.clone()),
+                }),
+            )
+            .task(&task);
+            let agent_id = agent.clone();
             let req = SpawnRequested {
                 name,
                 agent,
@@ -2885,11 +2884,30 @@ async fn main() -> Result<()> {
                     Known::SpawnRequested(Box::new(req)),
                 ))
                 .await?;
+            // The host assigns the task on an ok `spawn.result`, issue or not (#376).
             if !no_wait {
                 spawn::wait_result(&ctx.client()?, &id).await?;
-                if let Some(assign) = assign {
-                    ctx.client()?.write_exclusive(&assign).await?;
-                    println!("task.assigned {task}");
+                // The host only logs a failed assignment: say it here, where someone reads it.
+                // An unowned task is assigned here, for a host older than #376; a 409 then means
+                // the host did it after all.
+                let owner = ctx
+                    .client()?
+                    .state()
+                    .await
+                    .ok()
+                    .and_then(|s| s.tasks.get(&task).and_then(|t| t.owner.clone()));
+                match owner.as_deref() {
+                    Some(o) if o == agent_id => {}
+                    None => match ctx.client()?.write_exclusive(&assign).await {
+                        Ok(_) => println!("task.assigned {task}"),
+                        Err(e)
+                            if e.downcast_ref::<client::Refused>()
+                                .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) => {}
+                        Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
+                    },
+                    Some(o) => eprintln!(
+                        "warning: {task} is not assigned to {agent_id}: {o} holds it; the host's log says why"
+                    ),
                 }
             }
         }
@@ -2989,10 +3007,39 @@ async fn main() -> Result<()> {
             }
             let agent = agent.as_ref().expect("clap requires one of them");
             let state = ctx.state().await?;
-            let Some(sp) = spawn::find_spawn(&state, agent).cloned() else {
-                bail!("{agent} has no spawn record; it was not spawned by the fleet");
-            };
             let host = ctx.host_name();
+            let Some(sp) = spawn::find_spawn(&state, agent).cloned() else {
+                // The record aged out (#390): an up agent here whose first cwd is a tree the
+                // fleet made for it still retires by name.
+                let Some(u) =
+                    retire::unrecorded(&state, agent, &host).map_err(anyhow::Error::msg)?
+                else {
+                    bail!(
+                        "{agent} has no spawn record and no tree the fleet made for it can be shown here; `agent-fleet retire --worktree <path>` retires a tree by path"
+                    );
+                };
+                let sock = std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from);
+                let done = retire::run_unrecorded(
+                    &u,
+                    &retire::PathArgs {
+                        state: &state,
+                        wt: &u.tree,
+                        host: &host,
+                        decide: *decide,
+                        machine: spawn::machine_dir(&ctx.cli.instance),
+                        data_dir: &ctx.paths.dir,
+                    },
+                    sock.as_deref(),
+                )
+                .await;
+                if done.ok {
+                    println!("{}", done.text);
+                } else {
+                    eprintln!("{}", done.text);
+                    std::process::exit(1);
+                }
+                return Ok(());
+            };
             // A domain-lead or root-coordinator is a standing lead: its retire is fleet
             // business, never a silent local close. It always goes through the hub, even on the
             // agent's own host, so the log carries the refused `retire.result` or the request's

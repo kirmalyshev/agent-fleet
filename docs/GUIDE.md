@@ -375,7 +375,7 @@ links to `agents/coordinator.md`.
 processes.
 
 The idle check belongs outside the model. On one machine per instance, schedule
-`agent-fleet coordinator tick` with cron, systemd or another machine scheduler: it snapshots
+`agent-fleet coordinator tick` with launchd on macOS, cron or systemd on Linux: it snapshots
 host pressure and quota exhaustion from fleet state, the open PRs of every connected
 repository, and the shell probes configured in `[coordinator_tick.probes]` in the machine's
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
@@ -385,15 +385,56 @@ watched, so make it deterministic and exclude timings or other noise. Its output
 the machine config dir and, when it changes, quoted to the coordinator. If PR collection or a
 probe fails, the last value is kept and one stable `unavailable` marker wakes the coordinator.
 Installing the scheduler replaces the coordinator's old in-session cron or loop: delete that
-job. Cron starts with a short `PATH`, so use an absolute binary path and a `PATH` that contains
-`gh`. For a Homebrew install:
+job.
 
-```cron
-PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
-*/5 * * * * /opt/homebrew/bin/agent-fleet coordinator tick
+On macOS, use a LaunchAgent, not cron. A cron job cannot read the login keychain, where `gh`
+keeps its token: every repository answers HTTP 401 and the tick marks all PRs `unavailable`. A
+LaunchAgent runs in your login session and can read it. Save this as
+`~/Library/LaunchAgents/dev.agent-fleet.coordinator-tick.plist` (Homebrew paths; the
+`EnvironmentVariables` `PATH` must contain `gh`):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.agent-fleet.coordinator-tick</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/agent-fleet</string>
+    <string>coordinator</string>
+    <string>tick</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StartInterval</key><integer>300</integer>
+  <key>StandardOutPath</key><string>/tmp/agent-fleet-coordinator-tick.log</string>
+  <key>StandardErrorPath</key><string>/tmp/agent-fleet-coordinator-tick.log</string>
+</dict>
+</plist>
 ```
 
-A named instance needs `/opt/homebrew/bin/agent-fleet coordinator tick --instance <name>`.
+Load it into your GUI session, and check that it ran:
+
+```sh
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agent-fleet.coordinator-tick.plist
+launchctl print gui/$(id -u)/dev.agent-fleet.coordinator-tick | grep -E 'state|last exit'
+```
+
+To change the plist, `launchctl bootout gui/$(id -u)/dev.agent-fleet.coordinator-tick` first,
+then bootstrap it again.
+
+On Linux, use cron (or a systemd timer). Cron starts with a short `PATH`, so use an absolute
+binary path and a `PATH` that contains `gh`:
+
+```cron
+PATH=/usr/local/bin:/usr/bin:/bin
+*/5 * * * * /usr/local/bin/agent-fleet coordinator tick
+```
+
+A named instance adds `--instance <name>` after `tick` (in the plist, one more `<string>` each).
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
