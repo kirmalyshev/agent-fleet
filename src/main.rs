@@ -2765,7 +2765,7 @@ async fn main() -> Result<()> {
             };
             let task = match issue_n {
                 Some(n) => spawn::task_id(&repo, n),
-                None => format!("task:{}/{name}", spawn::task_project(&repo)),
+                None => spawn::title_task_id(&repo, &name),
             };
             let target_ref = match issue_n {
                 Some(n) => format!("{repo}#{n}"),
@@ -2849,19 +2849,18 @@ async fn main() -> Result<()> {
                 );
                 ctx.client()?.write_exclusive(&created.task(&task)).await?;
             }
-            // The host assigns an issue's task itself; with no issue the CLI does it below.
-            let assign = issue_n.is_none().then(|| {
-                Envelope::new(
-                    me.clone(),
-                    spawn::task_project(&repo),
-                    Known::TaskAssigned(TaskAssigned {
-                        expect: Some(expect),
-                        agent: agent.clone(),
-                        lead: Some(lead.clone()),
-                    }),
-                )
-                .task(&task)
-            });
+            // What the waiting CLI may still need to assign with (a host older than #376).
+            let assign = Envelope::new(
+                me.clone(),
+                spawn::task_project(&repo),
+                Known::TaskAssigned(TaskAssigned {
+                    expect: Some(expect),
+                    agent: agent.clone(),
+                    lead: Some(lead.clone()),
+                }),
+            )
+            .task(&task);
+            let agent_id = agent.clone();
             let req = SpawnRequested {
                 name,
                 agent,
@@ -2887,11 +2886,30 @@ async fn main() -> Result<()> {
                     Known::SpawnRequested(Box::new(req)),
                 ))
                 .await?;
+            // The host assigns the task on an ok `spawn.result`, issue or not (#376).
             if !no_wait {
                 spawn::wait_result(&ctx.client()?, &id).await?;
-                if let Some(assign) = assign {
-                    ctx.client()?.write_exclusive(&assign).await?;
-                    println!("task.assigned {task}");
+                // The host only logs a failed assignment: say it here, where someone reads it.
+                // An unowned task is assigned here, for a host older than #376; a 409 then means
+                // the host did it after all.
+                let owner = ctx
+                    .client()?
+                    .state()
+                    .await
+                    .ok()
+                    .and_then(|s| s.tasks.get(&task).and_then(|t| t.owner.clone()));
+                match owner.as_deref() {
+                    Some(o) if o == agent_id => {}
+                    None => match ctx.client()?.write_exclusive(&assign).await {
+                        Ok(_) => println!("task.assigned {task}"),
+                        Err(e)
+                            if e.downcast_ref::<client::Refused>()
+                                .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) => {}
+                        Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
+                    },
+                    Some(o) => eprintln!(
+                        "warning: {task} is not assigned to {agent_id}: {o} holds it; the host's log says why"
+                    ),
                 }
             }
         }

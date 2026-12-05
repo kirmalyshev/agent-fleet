@@ -1422,14 +1422,16 @@ name less the old profile's prefix (`dv-x` to `s-` is `s-x`).
 request stores it as `expect: {seconds, source}`; without the flag the CLI reads the profile's p90
 minutes-to-done from the last 14 days of the log (`source: profile-p90`), and with no finished
 spawns to read uses `[slow] default_expect` minutes (`source: default`; 60 unless the project
-sets it). The host copies the request's `expect` into the `task.assigned` it writes (the CLI does
-it for a no-issue spawn), and the reducer stores it on the task, so a later config or scorecard
+sets it). The host copies the request's `expect` into the `task.assigned` it writes, and the reducer stores it on the task, so a later config or scorecard
 change does not rewrite the expectation.
 
 Work with no issue: `agent-fleet spawn <owner/repo> --title "<what>"`. The rules match on the
 title, the default name is the profile's prefix plus the title's words (32 characters at most),
-ISSUE renders empty, and the task is `task:<repo name>/<name>`. The CLI creates that task and,
-once `spawn.result` is ok, assigns it to the new agent; under `--no-wait` it stays unassigned.
+ISSUE renders empty, and the task is `task:<repo name>/<name>`. The CLI creates that task; the host
+assigns it to the new agent when its `spawn.result` is ok, as for an issue, so `--no-wait` leaves it
+assigned too. A handoff with no issue assigns no task. A waiting `spawn` that then finds the task
+unowned (a host older than this) assigns it itself, a 409 counting as done, and warns when another
+agent holds it.
 Every brief also has REF (`owner/repo#N`, or `owner/repo` with no issue) and TASK (the task id).
 
 The host agent serves requests naming its host and session, against the checkout of the
@@ -1491,8 +1493,9 @@ works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh hom
 `done`, never `idle`), `agent.prompt` waiting for working|blocked|done (30 s), one Enter and a wait
 for working|blocked (15 s; `done` is where the agent rested before the brief) on a stall, then one
 re-send — never twice to an agent that started working. On success the host
-writes `agent.role` (level, lead from the request) and `task.assigned` for
-`task:<repo name>/<issue>` (a 409 is not a failure), answers `spawn.result`, and closes a
+writes `agent.role` (level, lead from the request) and `task.assigned` for the spawn's task —
+`task:<repo name>/<issue>`, or `task:<repo name>/<name>` with no issue; none for a handoff with
+no issue — (a 409 is not a failure), answers `spawn.result`, and closes a
 `replaces` agent's pane and workspace — never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
 the agent's lead (the coordinator when neither is an agent). An agent that never reaches `working`
 sends the requester `SPAWN-FAILED` and the lead `NEVER_STARTED` (one message when they are the same

@@ -98,8 +98,9 @@ pub fn kept_args(
 }
 
 /// Why a spawn refused for the limits is not queued (`Err`), or the queued spawn it repeats
-/// (`Ok(Some(id))`), or `Ok(None)`: queue it. Only a host that is up retries its queue, and work
-/// with no issue needs a waiting `spawn` to assign its task.
+/// (`Ok(Some(id))`), or `Ok(None)`: queue it. Only a host that is up retries its queue. Work with
+/// no issue is not queued; that it needed a waiting `spawn` to assign its task no longer holds
+/// since the host assigns it (#376), and #423 asks whether to queue it.
 pub fn admit(
     s: &State,
     host: &str,
