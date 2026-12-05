@@ -4890,7 +4890,9 @@ pub(crate) mod tests {
     async fn a_codex_herdr_calls_done_is_blocked_on_quota_at_its_usage_limit() {
         // #335: herdr calls a Codex pane at its usage-limit notice `done`. The screen decides.
         let dir = tempfile::tempdir().unwrap();
-        let at = (chrono::Local::now() + chrono::Duration::hours(2)).format("%-I:%M %p");
+        // A clock time drops the seconds: 5 minutes past 2 h keeps the countdown in 12x minutes
+        // wherever in the minute the test runs and however long it takes (#387).
+        let at = (chrono::Local::now() + chrono::Duration::minutes(125)).format("%-I:%M %p");
         let limited = format!(
             "› TASK 7: go\n\n\n■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at {at}.\n\n\n› Ask Codex to do anything\n\n  gpt medium · ~/w/x-1 · Ready · 5h 0% left\n  ← for agents · ? for shortcuts\n"
         );
