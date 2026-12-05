@@ -485,6 +485,31 @@ pub fn homes(
     }
 }
 
+/// `homes` over paths as the disk reports them. `worktrees` are this host's (path, repo)
+/// pairs as the state stores them; every tree and assigned cwd is resolved through
+/// `scan::real` before the match, and a tree counts as a main checkout when its resolved
+/// path is its resolved repo — a symlinked stored path and a process cwd that spell the
+/// same place differently still meet, or `home_in` finds no tree and neither the
+/// main-checkout rule nor the caller's own root ever fires (#360).
+pub fn homes_real(
+    me: &str,
+    agents: &[(String, Option<String>, bool)],
+    worktrees: &[(String, String)],
+) -> Homes {
+    let real = |p: &String| crate::scan::real(p);
+    let trees: Vec<String> = worktrees.iter().map(|(p, _)| real(p)).collect();
+    let mains: Vec<String> = worktrees
+        .iter()
+        .filter(|(p, r)| real(p) == real(r))
+        .map(|(p, _)| real(p))
+        .collect();
+    let agents: Vec<(String, Option<String>, bool)> = agents
+        .iter()
+        .map(|(id, w, in_place)| (id.clone(), w.as_ref().map(real), *in_place))
+        .collect();
+    homes(me, &agents, &trees, &mains)
+}
+
 /// Which agent a path belongs to: the one whose worktree is the deepest to contain it.
 /// `assigned` are (agent id, recorded path) on this host as `State::assigned_worktrees`
 /// reports them — a spawn's worktree root or a hand-started agent's first-seen cwd —
@@ -1499,6 +1524,44 @@ mod tests {
             sessions: vec![],
             level: None,
         }
+    }
+
+    #[test]
+    fn homes_real_matches_a_symlinked_tree_path_to_a_process_cwd() {
+        // #360: a tree stored through a symlink and a cwd as the OS reports it spell the same
+        // place differently; unresolved, `home_in` finds no tree and the main-checkout and
+        // home rules never fire.
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let main = root.join("main");
+        std::fs::create_dir(&main).unwrap();
+        let wt = root.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let spelt = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        // The trees as stored: through the symlink. `main` is its own repository's checkout.
+        let trees = [
+            (spelt(&link.join("main")), spelt(&link.join("main"))),
+            (spelt(&link.join("wt")), spelt(&link.join("repo"))),
+        ];
+        let cwd = |p: &std::path::Path| Some(spelt(&p.join("sub")));
+        let agents = [
+            ("a:me".to_string(), cwd(&wt), false),
+            ("a:hand".to_string(), cwd(&main), false),
+        ];
+        let h = homes_real("a:me", &agents, &trees);
+        assert_eq!(
+            h.mine.as_deref(),
+            Some(spelt(&wt)).as_deref(),
+            "the caller's own tree resolves through the symlinked spelling"
+        );
+        assert!(
+            h.others.is_empty(),
+            "a hand-started agent first seen in a main checkout claims nothing, \
+             even spelled through a symlink: {:?}",
+            h.others
+        );
     }
 
     #[test]
