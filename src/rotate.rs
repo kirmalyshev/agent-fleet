@@ -163,6 +163,8 @@ async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
     let mut answered = false;
     // The first failed screen read is logged; herdr is asked again every turn of the loop.
     let mut unread = false;
+    // herdr's last failed answer: logged only when it changes, and named if the wait runs out.
+    let mut failed: Option<String> = None;
     loop {
         // A pane back at its shell is `agent_not_found`, or (named) described with no agent in
         // it; any other hiccup is retried, and only a pane known to be empty ends the wait.
@@ -171,9 +173,15 @@ async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
                 bail!("herdr described {pane} without its agent: {got}")
             }
             Ok(got) if running_agent(&got).is_none() => return Ok(()),
-            Ok(_) => {}
+            Ok(_) => failed = None,
             Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
-            Err(e) => eprintln!("agent-fleet: rotate: read {pane}: {e:#}"),
+            Err(e) => {
+                let e = format!("{e:#}");
+                if failed.as_ref() != Some(&e) {
+                    eprintln!("agent-fleet: rotate: read {pane}: {e}");
+                }
+                failed = Some(e);
+            }
         }
         if !answered {
             match screen(sock, pane).await {
@@ -194,7 +202,11 @@ async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            bail!("the old session in {pane} did not leave after /exit; no new session started");
+            let why = failed.map(|e| format!("; herdr's last answer: {e}"));
+            bail!(
+                "the old session in {pane} did not leave after /exit; no new session started{}",
+                why.unwrap_or_default()
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1051,6 +1063,24 @@ mod tests {
             d.path().join(format!("{HANDOVER}.used")).exists(),
             "set aside once used"
         );
+    }
+
+    #[tokio::test]
+    async fn an_exit_wait_herdr_never_answers_names_herdrs_last_error_not_the_session() {
+        // #401: herdr is down for the whole wait.
+        let down = Pane {
+            exited: Mutex::new(true),
+            errors: Mutex::new(usize::MAX),
+            ..Pane::default()
+        };
+        let (_d, _fake, sock, _) = rig(down, 0).await;
+        let waits = Waits {
+            exit: Duration::from_millis(300),
+            ..FAST
+        };
+        let err = format!("{:#}", leave(&sock, "w:1", &waits).await.unwrap_err());
+        assert!(err.contains("herdr's last answer"), "{err}");
+        assert!(err.contains("try again"), "{err}");
     }
 
     #[tokio::test]
