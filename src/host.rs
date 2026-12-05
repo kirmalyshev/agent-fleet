@@ -1945,6 +1945,7 @@ impl Host {
         // agent → (cpu ms so far, when sampled); CPU % needs two samples.
         let mut prev: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut hogwatch = crate::hog::Watch::default();
+        let mut clones = CloneScan::default();
         let mut quotas = Quotas::default();
         let mut rotate_cfg_warned = false;
         let start = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1953,7 +1954,7 @@ impl Host {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch).await {
+                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones).await {
                         bump(&self.n.herdr_errors);
                         eprintln!("agent-fleet host: scan: {err:#}");
                     }
@@ -2100,6 +2101,7 @@ impl Host {
         &self,
         prev: &mut HashMap<String, (u64, Instant)>,
         hogwatch: &mut crate::hog::Watch,
+        clones: &mut CloneScan,
     ) -> Result<()> {
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
@@ -2211,7 +2213,7 @@ impl Host {
         repos.extend(known.values().filter(mine).map(|w| w.state.repo.clone()));
         // A gate run here over ssh leaves an agent-named linked tree of a second clone under
         // /tmp or the cache root: its clone joins, so doctor and a retire's sweep see the tree.
-        repos.extend(agent_clones(state, &agent_tree_roots()).await);
+        repos.extend(clones.get(state, &agent_tree_roots()).await.iter().cloned());
         let mut all = Vec::new();
         let mut unanswered: HashSet<String> = HashSet::new();
         let herdr = scan::herdr_worktrees();
@@ -3636,6 +3638,26 @@ pub fn path_with_system_dirs(path: &std::ffi::OsStr) -> std::ffi::OsString {
         }
     }
     std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The second-clone scan's cached result. The walk of /tmp, the temp dir and the cache root
+/// is a steady syscall cost on a busy machine (#365), so it runs on the first scan and every
+/// tenth after; between walks the cached clones stand in, and the repos they name are still
+/// scanned every tick.
+#[derive(Default)]
+struct CloneScan {
+    scans: u64,
+    repos: BTreeSet<String>,
+}
+
+impl CloneScan {
+    async fn get(&mut self, state: &crate::state::State, roots: &[PathBuf]) -> &BTreeSet<String> {
+        if self.scans.is_multiple_of(10) {
+            self.repos = agent_clones(state, roots).await;
+        }
+        self.scans += 1;
+        &self.repos
+    }
 }
 
 /// The clones (main checkouts) of the linked worktrees under `roots` whose directory name is an
@@ -6713,6 +6735,58 @@ pub(crate) mod tests {
         assert_eq!(
             got.into_iter().collect::<Vec<_>>(),
             [clone.to_string_lossy().into_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_clone_scan_refreshes_every_tenth_scan_and_serves_the_cache_between() {
+        // #365: the walk of the temp roots is a steady syscall cost on a busy machine, so it
+        // runs every tenth scan; between scans the cached clones stand in.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        let clone = root.join("clone2");
+        std::fs::create_dir(&clone).unwrap();
+        git(&clone, &["init", "-q", "-b", "main"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let tmp = root.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let tree = tmp.join("dv1050-check-1a2b3c4d");
+        git(
+            &clone,
+            &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+        );
+        let mut s = crate::state::State::default();
+        s.spawned.insert("agent:a/s/dv-1050".into());
+        let mut cs = CloneScan::default();
+        let first = cs.get(&s, std::slice::from_ref(&tmp)).await.clone();
+        assert_eq!(
+            first.into_iter().collect::<Vec<_>>(),
+            [clone.to_string_lossy().into_owned()],
+            "the first scan walks"
+        );
+        git(
+            &clone,
+            &["worktree", "remove", "--force", tree.to_str().unwrap()],
+        );
+        for scan in 1..10 {
+            assert!(
+                !cs.get(&s, std::slice::from_ref(&tmp)).await.is_empty(),
+                "scan {scan} serves the cache, not a fresh walk"
+            );
+        }
+        assert!(
+            cs.get(&s, std::slice::from_ref(&tmp)).await.is_empty(),
+            "the tenth scan after walks again and sees the tree gone"
         );
     }
 }

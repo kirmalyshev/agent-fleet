@@ -2294,22 +2294,20 @@ async fn main() -> Result<()> {
                         .values()
                         .filter(|w| w.state.host == host)
                         .collect();
-                    let trees: Vec<_> = here.iter().map(|w| w.state.path.clone()).collect();
-                    let mains: Vec<_> = here
+                    let trees: Vec<_> = here
                         .iter()
-                        .filter(|w| w.state.path == w.state.repo)
-                        .map(|w| w.state.path.clone())
+                        .map(|w| (w.state.path.clone(), w.state.repo.clone()))
                         .collect();
                     let assigned: Vec<_> = s
                         .assigned_worktree_details(&host)
                         .into_iter()
                         .map(|a| (a.agent, a.worktree, a.in_place))
                         .collect();
-                    let mut h = kill::homes(&a.id, &assigned, &trees, &mains);
+                    // Held trees and process cwds are resolved paths: the trees, mains and
+                    // assigned cwds go in resolved too, or a symlinked stored path would
+                    // never meet the cwd that spells the same place as the OS reports it.
+                    let mut h = kill::homes_real(&a.id, &assigned, &trees);
                     h.level = s.roles.get(&a.id).map(|r| r.level);
-                    // Held trees and process cwds are resolved paths: so are the others, or a
-                    // symlinked path would never let another agent's tree win.
-                    h.others = h.others.iter().map(|o| scan::real(o)).collect();
                     // A tree the caller holds here by record, marker or name: its job started
                     // over ssh has sshd for an ancestor, yet it is the caller's (#325).
                     let linked: Vec<String> = here
