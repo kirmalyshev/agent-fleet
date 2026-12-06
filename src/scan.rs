@@ -3464,8 +3464,10 @@ mod tests {
             HashMap::from([(10, "x.service".to_string())]),
             "only what it spared is reported"
         );
+        let mut left: Vec<u32> = proved.keys().copied().collect();
+        left.sort_unstable();
         assert_eq!(
-            proved.keys().copied().collect::<Vec<u32>>(),
+            left,
             [11, 12],
             "a scope-leaf child of a .service stays provable"
         );
