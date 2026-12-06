@@ -1737,9 +1737,6 @@ impl Host {
         if gone.is_empty() && why.is_none() {
             return;
         }
-        // The repos' own `[sweep] clean` joins a due sweep under pressure, at most once an
-        // interval (#430).
-        let clean = why.is_some() && sw.schedule.clean_due(disk, now, &self.cfg.data_dir);
         let checkouts: Vec<(String, PathBuf)> = self
             .cfg
             .checkouts_now()
@@ -1748,6 +1745,11 @@ impl Host {
                 eprintln!("agent-fleet host: disk sweep: connected repos: {e:#}");
                 Vec::new()
             });
+        // The repos' own `[sweep] clean` joins a due sweep under pressure, at most once an
+        // interval (#430); nobody to run it spends no claim.
+        let clean = why.is_some()
+            && !checkouts.is_empty()
+            && sw.schedule.clean_due(disk, now, &self.cfg.data_dir);
         // SAFETY: getuid only reads the process's real user id.
         let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());

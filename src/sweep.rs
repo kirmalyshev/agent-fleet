@@ -1,7 +1,9 @@
 //! Disk cleanup inside the host process (#424): extra worktrees and per-agent cargo targets an
 //! agent leaves behind, reaped when it retires, and the ones no living agent owns, swept under
 //! disk pressure and once a day. Every removal is proven first: nothing open in it, a clean
-//! tree, HEAD on a remote ref; what fails a proof is kept and named.
+//! tree, HEAD on a remote ref; what fails a proof is kept and named. The one exception is a
+//! connected repo's own `[sweep] clean` (#430): the repo vouches for its argv, the sweep only
+//! runs it under pressure, at most once an interval, and reports what it did.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -682,9 +684,12 @@ async fn run_repo_clean_with(
     rep: &mut Report,
     free: impl Fn(&Path) -> Result<f64, String>,
 ) {
+    let Some((prog, args)) = argv.split_first() else {
+        return;
+    };
     let before = free(dir).ok();
-    let mut c = tokio::process::Command::new(&argv[0]);
-    c.args(&argv[1..]).current_dir(dir);
+    let mut c = tokio::process::Command::new(prog);
+    c.args(args).current_dir(dir);
     let what = match crate::kill::limited(c, limit).await {
         Ok(o) if o.status.success() => "exit 0".to_string(),
         Ok(o) => {
