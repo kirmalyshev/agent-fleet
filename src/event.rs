@@ -288,6 +288,8 @@ pub enum Known {
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
     ProcessOrphaned(ProcessOrphaned),
+    #[serde(rename = "proc.service")]
+    ProcessService(ProcessService),
     #[serde(rename = "proc.kept")]
     ProcessKept(ProcessKept),
     #[serde(rename = "proc.hog")]
@@ -850,6 +852,25 @@ pub struct ProcessOrphaned {
     pub since: Option<DateTime<Utc>>,
 }
 
+/// A process on the writer's host a service manager runs: a member of a systemd
+/// `*.service` cgroup on Linux (a `*.scope` — a login session, a pane — is never one),
+/// or a job `launchctl list` names on macOS. Reported only for pids an orphan proof
+/// would otherwise hold. Service-managed is intentional: the watch never proves it an
+/// orphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process
+/// is gone or its cgroup moved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessService {
+    pub host: String,
+    pub pid: u32,
+    /// The unit or label that owns it, e.g. `"nginx.service"`; absent clears the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// The process's start time: the record dies with the process it named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
+}
+
 /// An agent's declaration that a process on `host` it runs on purpose is not an orphan:
 /// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid
 /// is reused (`started` no longer matches), or the owning `agent` retires. Written by the
@@ -1256,6 +1277,7 @@ impl Known {
             Self::MergeDone(_) => "merge.done",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
+            Self::ProcessService(_) => "proc.service",
             Self::ProcessKept(_) => "proc.kept",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
@@ -1286,6 +1308,7 @@ impl Known {
             | Self::AgentQuota(_)
             | Self::AgentUnmanaged(_)
             | Self::ProcessOrphaned(_)
+            | Self::ProcessService(_)
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
             | Self::AgentStuck(_) => &[Host],

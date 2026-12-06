@@ -26,6 +26,9 @@ pub struct Proc {
     pub pgid: Option<u32>,
     /// STAT Z: exited, waiting for its parent to reap it.
     pub zombie: bool,
+    /// The service manager unit that owns it (a systemd `*.service`, a launchd label):
+    /// intentional, never an orphan.
+    pub service: Option<String>,
 }
 
 /// Every process on this machine at one moment. Empty outside Linux and macOS.
@@ -45,6 +48,11 @@ impl Procs {
         let boot = std::fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|s| parse_btime(&s));
+        // The unit this scan itself runs in never exempts: a ready-script leftover
+        // reparented into the host's own service must stay provable.
+        let own = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|s| service_unit(&s));
         let mut all = HashMap::new();
         let Ok(dir) = std::fs::read_dir("/proc") else {
             return Self(all);
@@ -76,6 +84,12 @@ impl Procs {
                 .filter(|s| !s.is_empty());
             let started =
                 boot.and_then(|b| DateTime::from_timestamp(b + (boot_ticks / tick) as i64, 0));
+            let service = unless_own(
+                std::fs::read_to_string(entry.path().join("cgroup"))
+                    .ok()
+                    .and_then(|s| service_unit(&s)),
+                own.as_deref(),
+            );
             all.insert(
                 pid,
                 Proc {
@@ -89,6 +103,7 @@ impl Procs {
                     started,
                     pgid: Some(pgid),
                     zombie: stat_zombie(&stat),
+                    service,
                 },
             );
         }
@@ -96,6 +111,7 @@ impl Procs {
     }
 
     /// One `ps` call for the whole table; `comm` gives no cwd, so `cwd`/`deleted` stay empty.
+    /// `launchctl list` names the launchd jobs their pids belong to.
     #[cfg(target_os = "macos")]
     pub fn read() -> Self {
         let out = std::process::Command::new("ps")
@@ -104,7 +120,18 @@ impl Procs {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        Self(out.map(|s| parse_ps(&s)).unwrap_or_default())
+        let mut all = out.map(|s| parse_ps(&s)).unwrap_or_default();
+        let units = std::process::Command::new("launchctl")
+            .arg("list")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| launchd_units(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        for (&pid, p) in all.iter_mut() {
+            p.service = units.get(&pid).cloned();
+        }
+        Self(all)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -205,7 +232,8 @@ pub(crate) fn is_terminal(procs: &Procs, p: &Proc) -> bool {
 /// worktree that exists, it lies in a directory that holds linked worktrees, and the worktree
 /// directory it names is gone from disk (`exists`). Orphan groups never mix with a live
 /// worktree's processes. A process in a deleted subdirectory of a live worktree belongs to that
-/// worktree; it is not an orphan.
+/// worktree; it is not an orphan. A process a service manager owns is the manager's, never a
+/// worktree's: it joins no group at all.
 pub fn by_worktree(
     procs: &Procs,
     exclude: &HashSet<u32>,
@@ -223,7 +251,7 @@ pub fn by_worktree(
         let Some(cwd) = p.cwd.as_deref() else {
             continue;
         };
-        if exclude.contains(&pid) || is_terminal(procs, p) {
+        if exclude.contains(&pid) || is_terminal(procs, p) || p.service.is_some() {
             continue;
         }
         let live = worktrees
@@ -298,6 +326,7 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
                     started,
                     pgid: Some(pgid),
                     zombie,
+                    service: None,
                 },
             ))
         })
@@ -901,6 +930,68 @@ pub fn spare_fleet_waits(procs: &Procs, proved: &mut HashMap<u32, String>) {
         })
         .collect();
     proved.retain(|&p, _| !procs.under_any(p, &waiting));
+}
+
+/// The systemd unit a `/proc/<pid>/cgroup` file proves owns the process: the leaf of its
+/// systemd hierarchy path when it is a `*.service` unit (a `*.scope` leaf — a login
+/// session, a tmux or herdr pane — a slice, or the root, is no service). cgroup v2's
+/// `0::` line and v1's `name=systemd` line carry the unit; other v1 controllers don't.
+#[cfg(any(target_os = "linux", test))]
+pub fn service_unit(cgroup: &str) -> Option<String> {
+    cgroup.lines().find_map(|l| {
+        let mut f = l.splitn(3, ':');
+        let (ctrls, path) = (f.nth(1)?, f.next()?);
+        if !ctrls.is_empty() && !ctrls.split(',').any(|c| c == "name=systemd") {
+            return None;
+        }
+        let leaf = path.rsplit('/').next()?;
+        leaf.ends_with(".service").then(|| leaf.to_string())
+    })
+}
+
+/// `launchctl list`'s PID/Status/Label rows → pid → job label; the header and a job not
+/// running (pid `-`) have no pid and drop out. `application.*` rows — every GUI app the
+/// person runs — and the fleet's own `agent-fleet.*` jobs are no service ownership:
+/// the first would exempt every agent, the second must stay provable itself.
+#[cfg(any(target_os = "macos", test))]
+pub fn launchd_units(s: &str) -> HashMap<u32, String> {
+    s.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let pid: u32 = f.next()?.trim().parse().ok()?;
+            f.next()?;
+            let label = f.next()?.trim();
+            (!label.is_empty()
+                && !label.starts_with("application.")
+                && !label.starts_with("agent-fleet."))
+            .then_some((pid, label.to_string()))
+        })
+        .collect()
+}
+
+/// `unit`, unless it is the scanning process's own (`own`): whatever unit `agent-fleet`
+/// itself runs in — the host's service, a hub or tick job — never exempts a process
+/// from the proofs; a leftover reparented into it stays provable.
+#[cfg(any(target_os = "linux", test))]
+pub fn unless_own(unit: Option<String>, own: Option<&str>) -> Option<String> {
+    unit.filter(|u| own != Some(u.as_str()))
+}
+
+/// Of the pids `proved`, drop every one a service manager owns: service-managed is
+/// intentional, never an orphan. Returns pid → unit for exactly the spared pids — the
+/// set `proc.service` reports.
+pub fn spare_services(procs: &Procs, proved: &mut HashMap<u32, String>) -> HashMap<u32, String> {
+    let mut serviced = HashMap::new();
+    proved.retain(
+        |&pid, _| match procs.0.get(&pid).and_then(|p| p.service.as_deref()) {
+            Some(u) => {
+                serviced.insert(pid, u.to_string());
+                false
+            }
+            None => true,
+        },
+    );
+    serviced
 }
 
 /// `pid`'s full argv as `ps` shows it (a retitled process shows its title): `Ok(None)` when the
@@ -1706,7 +1797,15 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
 /// the caller's own tree are `foreign` whatever their cwd; a zombie counts as neither.
 pub fn occupants(procs: &Procs, dir: &str, me: &HashSet<u32>) -> (Vec<Leftover>, Vec<String>) {
     let dir = &real(dir);
-    let guarded = fleet_pids(procs);
+    let mut guarded = fleet_pids(procs);
+    // A service manager's own is foreign too: a retire must not signal it.
+    guarded.extend(
+        procs
+            .0
+            .iter()
+            .filter(|(_, p)| p.service.is_some())
+            .map(|(&pid, _)| pid),
+    );
     let in_dir = |pid: u32| {
         procs
             .0
@@ -2046,6 +2145,7 @@ mod tests {
                             started: None,
                             pgid: Some(pgid),
                             zombie: false,
+                            service: None,
                         },
                     )
                 })
@@ -2146,6 +2246,7 @@ mod tests {
             started: Some(now - chrono::Duration::minutes(m)),
             pgid: Some(pgid),
             zombie: false,
+            service: None,
         };
         let mut t = procs(&[
             (65813, 1, 45872, "java"),
@@ -2552,6 +2653,7 @@ mod tests {
             started: None,
             pgid: None,
             zombie: false,
+            service: None,
         }
     }
 
@@ -3258,6 +3360,155 @@ mod tests {
             !alive(child),
             "a fork inside the proved process group is the same leak"
         );
+    }
+
+    #[test]
+    fn a_service_units_cgroup_leaf_is_kept_and_a_scope_is_not() {
+        // A systemd --user unit under the manager's app.slice, and a system unit.
+        assert_eq!(
+            service_unit("0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service"),
+            Some("x.service".to_string())
+        );
+        assert_eq!(
+            service_unit("0::/system.slice/sshd.service"),
+            Some("sshd.service".to_string())
+        );
+        // A login session, and a tmux/herdr pane: scopes, never a service.
+        assert_eq!(
+            service_unit("0::/user.slice/user-1000.slice/session-3.scope"),
+            None
+        );
+        assert_eq!(
+            service_unit(
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/herdr-fleet.scope"
+            ),
+            None
+        );
+        assert_eq!(
+            service_unit(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-u42.scope"
+            ),
+            None
+        );
+        // A slice leaf, init.scope and the root are no service either.
+        assert_eq!(service_unit("0::/user.slice/user-1000.slice"), None);
+        assert_eq!(service_unit("0::/init.scope"), None);
+        assert_eq!(service_unit("0::/"), None);
+        // cgroup v1: the `name=systemd` hierarchy carries the unit; the others don't.
+        assert_eq!(
+            service_unit(
+                "11:pids:/user.slice\n2:cpu:/\n1:name=systemd:/user.slice/user-1000.slice/user@1000.service/app.slice/x.service"
+            ),
+            Some("x.service".to_string())
+        );
+        assert_eq!(service_unit("11:pids:/user.slice/session-3.scope"), None);
+    }
+
+    #[test]
+    fn a_launchd_jobs_list_row_names_its_pid() {
+        let list = "PID\tStatus\tLabel\n\
+                    123\t0\tcom.example.srv\n\
+                    -\t0\tcom.example.off\n\
+                    200\t-7\tcom.example.other\n\
+                    300\t0\tapplication.com.example.gui\n\
+                    400\t0\tagent-fleet.host\n";
+        let u = launchd_units(list);
+        assert_eq!(u[&123], "com.example.srv");
+        assert_eq!(u[&200], "com.example.other");
+        assert_eq!(
+            u.len(),
+            2,
+            "no row for the header, a job not running, a GUI app or the fleet's own jobs"
+        );
+    }
+
+    #[test]
+    fn the_scanners_own_unit_never_marks_a_process_service_owned() {
+        // Whatever unit `agent-fleet` itself runs in — the host's service — never
+        // exempts: a ready-script leftover reparented into it must stay provable.
+        let own = Some("agent-fleet.service");
+        assert_eq!(
+            unless_own(service_unit("0::/system.slice/x.service"), own),
+            Some("x.service".to_string())
+        );
+        assert_eq!(
+            unless_own(service_unit("0::/system.slice/agent-fleet.service"), own),
+            None
+        );
+    }
+
+    #[test]
+    fn spare_services_spares_only_proved_service_pids() {
+        let srv = |ppid: u32, unit: Option<&str>| {
+            let mut p = proc(ppid, 0, "/w/dv-9", false);
+            p.service = unit.map(str::to_string);
+            p
+        };
+        // 10: a proved service unit's process; 11: a proved pid whose own leaf is a
+        // scope under that service — no service ownership; 12: an ordinary orphan;
+        // 13: a service pid nothing proved.
+        let t = Procs(HashMap::from([
+            (10, srv(1, Some("x.service"))),
+            (11, srv(10, None)),
+            (12, srv(1, None)),
+            (13, srv(1, Some("y.service"))),
+        ]));
+        let mut proved = HashMap::from([
+            (10, "worktree retired".to_string()),
+            (11, "worktree retired".to_string()),
+            (12, "worktree retired".to_string()),
+        ]);
+        let serviced = spare_services(&t, &mut proved);
+        assert_eq!(
+            serviced,
+            HashMap::from([(10, "x.service".to_string())]),
+            "only what it spared is reported"
+        );
+        let mut left: Vec<u32> = proved.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [11, 12],
+            "a scope-leaf child of a .service stays provable"
+        );
+    }
+
+    #[test]
+    fn a_service_process_is_not_its_worktrees_process() {
+        let mut srv = proc(0, 0, "/w/gone/x", true);
+        srv.service = Some("files.service".into());
+        let procs = Procs(HashMap::from([
+            (5, proc(0, 0, "/w/gone/y", true)),
+            (6, srv),
+        ]));
+        let wts = vec![("/w/a".to_string(), true)]; // makes /w a worktree home
+        let g = by_worktree(&procs, &HashSet::new(), &wts, |_| false);
+        assert_eq!(
+            g["/w/gone"].pids,
+            vec![5],
+            "the service manager's own is out"
+        );
+        assert!(g["/w/gone"].orphaned);
+    }
+
+    #[test]
+    fn a_service_process_in_a_retiring_tree_is_foreign() {
+        let at = |ppid: u32, name: &str, unit: Option<&str>| {
+            let mut p = proc(ppid, 0, "/w/dv-9/srv", false);
+            p.name = name.into();
+            p.service = unit.map(str::to_string);
+            p
+        };
+        let t = Procs(HashMap::from([
+            (10, at(1, "node", Some("srv.service"))),
+            (11, at(10, "sh", Some("srv.service"))),
+        ]));
+        let (own, foreign) = occupants(&t, "/w/dv-9", &HashSet::new());
+        assert!(
+            own.is_empty(),
+            "a service manager's own is never a leftover"
+        );
+        assert_eq!(foreign, vec!["node", "sh"]);
     }
 
     #[test]

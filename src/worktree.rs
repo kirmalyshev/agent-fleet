@@ -604,6 +604,7 @@ mod tests {
             started: None,
             pgid: None,
             zombie: false,
+            service: None,
         }
     }
 

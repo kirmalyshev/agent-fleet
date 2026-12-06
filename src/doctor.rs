@@ -643,6 +643,7 @@ pub fn killable(
     for o in s.orphans.values().filter(|o| {
         o.host == host
             && o.why != crate::scan::LIVE_WHY
+            && !s.services.contains_key(&format!("{host}:{}", o.pid))
             && !answered_by_keep(s, &format!("{host}:{}", o.pid), o.since, now)
     }) {
         out.insert(o.pid, o.cwd.clone().unwrap_or_else(|| "/".into()));
@@ -896,7 +897,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
     }
     for (key, o) in &s.orphans {
-        if answered_by_keep(s, key, o.since, now) {
+        if answered_by_keep(s, key, o.since, now) || s.services.contains_key(key) {
             continue;
         }
         // A stray in a live agent's tree is reported, not killable: nobody's `kill` should
@@ -925,6 +926,13 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             detail += &format!(", until {}", crate::ui::at(now, u));
         }
         out.push(finding("kept", key.clone(), detail));
+    }
+    for (key, v) in &s.services {
+        out.push(finding(
+            "kept",
+            key.clone(),
+            format!("kept {}, service {}", v.pid, v.unit),
+        ));
     }
     for (key, h) in &s.hogs {
         let d = &h.hog;
@@ -2496,6 +2504,44 @@ mod tests {
         s.orphans.get_mut("h:55").unwrap().since = now;
         assert!(findings(&s, now).iter().any(|f| f.kind == "orphan"));
         assert!(killable(&s, now, "h").contains_key(&55));
+    }
+
+    #[test]
+    fn a_service_owned_process_is_a_kept_finding_naming_its_unit() {
+        let mut s = State::default();
+        let now = Utc::now();
+        s.services.insert(
+            "h:100".into(),
+            crate::state::Service {
+                host: "h".into(),
+                pid: 100,
+                unit: "x.service".into(),
+                started: Some(now - Duration::minutes(5)),
+                since: now - Duration::minutes(5),
+            },
+        );
+        let f = findings(&s, now);
+        let kept = f.iter().find(|f| f.kind == "kept").expect("kept finding");
+        assert_eq!(kept.subject, "h:100");
+        assert_eq!(kept.detail, "kept 100, service x.service");
+        assert!(!kept.detail.contains("agent-fleet kill"));
+        // a service pid is never killable proof
+        assert!(killable(&s, now, "h").is_empty());
+        // a stale orphan record under the service report draws no finding and no
+        // killable pid, until the host's scan clears it
+        s.orphans.insert(
+            "h:100".into(),
+            crate::state::Orphan {
+                host: "h".into(),
+                pid: 100,
+                cwd: Some("/w".into()),
+                why: "worktree retired".into(),
+                since: now - Duration::minutes(10),
+            },
+        );
+        let f = findings(&s, now);
+        assert!(f.iter().all(|f| f.kind != "orphan"), "{f:?}");
+        assert!(killable(&s, now, "h").is_empty());
     }
 
     #[test]

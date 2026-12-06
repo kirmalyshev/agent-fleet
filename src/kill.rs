@@ -15,6 +15,8 @@ pub struct Proc {
     /// Its argv, space-joined, where it was read: `table` reads it for `agent-fleet` processes
     /// only, which `stray_host` needs.
     pub args: Option<String>,
+    /// The service manager unit that owns it (`table` fills it): never killable.
+    pub service: Option<String>,
 }
 
 /// The subcommand of an `agent-fleet` argv (`agent-fleet --as X host …` → `host`): the first
@@ -74,6 +76,35 @@ pub fn table() -> Result<Table> {
         bail!("ps failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let mut t = parse_ps(&String::from_utf8_lossy(&out.stdout));
+    #[cfg(target_os = "linux")]
+    {
+        // The unit this command itself runs in never exempts a pid from refusal's
+        // mirror image: the host's own service must not shield a leftover.
+        let own = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|s| crate::scan::service_unit(&s));
+        for (&pid, p) in t.iter_mut() {
+            p.service = crate::scan::unless_own(
+                std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .ok()
+                    .and_then(|s| crate::scan::service_unit(&s)),
+                own.as_deref(),
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let units = std::process::Command::new("launchctl")
+            .arg("list")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| crate::scan::launchd_units(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        for (&pid, p) in t.iter_mut() {
+            p.service = units.get(&pid).cloned();
+        }
+    }
     for (&pid, p) in t.iter_mut() {
         if p.name == "agent-fleet" {
             p.args = crate::scan::args_of(pid).ok().flatten();
@@ -197,6 +228,7 @@ pub fn parse_ps(s: &str) -> Table {
                     ppid,
                     name,
                     args: None,
+                    service: None,
                 },
             ))
         })
@@ -293,6 +325,12 @@ fn protected(t: &Table, me: u32, pid: u32) -> Option<String> {
     }
     if let Some(w) = what(pid) {
         return Some(format!("pid {pid} ({}) is {w}", name(t, pid)));
+    }
+    if let Some(unit) = t.get(&pid).and_then(|x| x.service.as_deref()) {
+        return Some(format!(
+            "pid {pid} ({}) is service-managed by {unit}",
+            name(t, pid)
+        ));
     }
     t.keys()
         .copied()
@@ -1322,6 +1360,7 @@ mod tests {
                     ppid: 0,
                     name: "launchd".into(),
                     args: None,
+                    service: None,
                 },
             ),
             (
@@ -1330,6 +1369,7 @@ mod tests {
                     ppid: 1,
                     name: "ssh".into(),
                     args: None,
+                    service: None,
                 },
             ),
             (
@@ -1338,6 +1378,7 @@ mod tests {
                     ppid: 45,
                     name: "nc".into(),
                     args: None,
+                    service: None,
                 },
             ),
             (
@@ -1346,6 +1387,7 @@ mod tests {
                     ppid: 1,
                     name: "ssh".into(),
                     args: None,
+                    service: None,
                 },
             ),
         ]
@@ -1421,6 +1463,7 @@ mod tests {
                     ppid,
                     name: name.into(),
                     args: None,
+                    service: None,
                 },
             );
         }
@@ -1499,6 +1542,7 @@ mod tests {
                 ppid: 1,
                 name: "run-agent.sh".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -1507,6 +1551,7 @@ mod tests {
                 ppid: 400,
                 name: "claude".into(),
                 args: None,
+                service: None,
             },
         );
         let why = judge(&t, ME, 400, |_| true).unwrap_err();
@@ -1514,6 +1559,34 @@ mod tests {
         t.get_mut(&401).unwrap().name = "agy".into();
         let why = judge(&t, ME, 400, |_| true).unwrap_err();
         assert!(why.contains("ancestor of an agent 401"), "agy: {why}");
+    }
+
+    #[test]
+    fn a_service_managers_process_is_refused_but_not_what_it_started() {
+        let mut t = fleet();
+        // 600: a unit's member pid — refused outright, a proof or hung report or not.
+        // 601: its child, out of the unit (a scope leaf, or no launchd row of its own):
+        // no service protects it; only the ordinary rules do.
+        for (pid, ppid, unit) in [(600, 1, Some("x.service")), (601, 600, None)] {
+            t.insert(
+                pid,
+                Proc {
+                    ppid,
+                    name: "svc".into(),
+                    args: None,
+                    service: unit.map(str::to_string),
+                },
+            );
+        }
+        let why = judge(&t, ME, 600, |_| true).unwrap_err();
+        assert!(why.contains("service-managed by x.service"), "{why}");
+        assert_eq!(
+            judge(&t, ME, 601, |_| true),
+            Ok(()),
+            "the child is provable and killable: no service protects it"
+        );
+        let why = judge(&t, ME, 601, |_| false).unwrap_err();
+        assert!(!why.contains("service-managed"), "{why}");
     }
 
     #[test]
@@ -1737,6 +1810,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -1745,6 +1819,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         let cwd = |p: u32| match p {
@@ -1785,6 +1860,7 @@ mod tests {
                     ppid: 1,
                     name: "make".into(),
                     args: None,
+                    service: None,
                 },
             );
         }
@@ -1831,6 +1907,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         let cwd = |_: u32| Some("/repo/demo/backend".to_string());
@@ -1849,6 +1926,7 @@ mod tests {
                     ppid: 1,
                     name: "make".into(),
                     args: None,
+                    service: None,
                 },
             );
         }
@@ -2089,6 +2167,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -2097,6 +2176,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -2105,6 +2185,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         let cwd = |p: u32| match p {
@@ -2143,6 +2224,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -2151,6 +2233,7 @@ mod tests {
                 ppid: 650,
                 name: "vite".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -2159,6 +2242,7 @@ mod tests {
                 ppid: 1,
                 name: "systemd".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -2167,6 +2251,7 @@ mod tests {
                 ppid: 600,
                 name: "esbuild".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -2175,6 +2260,7 @@ mod tests {
                 ppid: 602,
                 name: "worker".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -2183,6 +2269,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         t.insert(
@@ -2191,6 +2278,7 @@ mod tests {
                 ppid: 603,
                 name: "worker".into(),
                 args: None,
+                service: None,
             },
         );
         let cwd = |p: u32| match p {
@@ -2227,6 +2315,7 @@ mod tests {
                 ppid: 1,
                 name: "bun".into(),
                 args: None,
+                service: None,
             },
         );
         let cwd2 = |_| Some("/w/mine-two".to_string());

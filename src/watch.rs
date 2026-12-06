@@ -600,6 +600,9 @@ pub fn verdict_of(
     if let Some(k) = s.keep_of(host, pid, started, now) {
         return ("kept", Some(format!("{} — {}", k.why, k.agent)));
     }
+    if let Some(unit) = s.service_of(host, pid, started) {
+        return ("kept", Some(format!("service {unit}")));
+    }
     if let Some(o) = s.orphans.get(&format!("{host}:{pid}")) {
         return ("orphan", Some(o.why.clone()));
     }
@@ -677,6 +680,7 @@ fn killable_pids(procs: &Procs, top: u32, pids: &[u32]) -> Result<Vec<u32>, Stri
                 ppid: x.ppid,
                 name: x.name.clone(),
                 args: x.args.clone(),
+                service: x.service.clone(),
             };
             (p, proc)
         })
@@ -1507,6 +1511,7 @@ mod tests {
                             started: Some(t0() - Duration::minutes(age)),
                             pgid: None,
                             zombie: false,
+                            service: None,
                         },
                     )
                 })
@@ -3078,6 +3083,40 @@ mod tests {
         // past until it lapses
         s.kept.get_mut("h:55").unwrap().until = Some(at(-1));
         assert_eq!(verdict_of(&s, "h", 55, Some(at(-5)), at(0)).0, "orphan");
+    }
+
+    #[test]
+    fn the_service_verdict_reads_kept_with_its_unit() {
+        let mut s = State::default();
+        s.services.insert(
+            "h:77".into(),
+            crate::state::Service {
+                host: "h".into(),
+                pid: 77,
+                unit: "x.service".into(),
+                started: Some(at(-5)),
+                since: at(-5),
+            },
+        );
+        assert_eq!(
+            verdict_of(&s, "h", 77, Some(at(-5)), at(0)),
+            ("kept", Some("service x.service".into()))
+        );
+        // the pid was reused: another process's start names no service
+        assert_eq!(verdict_of(&s, "h", 77, Some(at(-1)), at(0)).0, "no report");
+        // a stale orphan record under a service report reads kept until the scan clears it
+        s.orphans.insert(
+            "h:77".into(),
+            crate::state::Orphan {
+                host: "h".into(),
+                pid: 77,
+                cwd: None,
+                why: "worktree retired".into(),
+                since: at(-4),
+            },
+        );
+        assert_eq!(verdict_of(&s, "h", 77, Some(at(-5)), at(0)).0, "kept");
+        assert_eq!(verdict_of(&s, "h", 78, None, at(0)).0, "no report");
     }
 
     #[test]

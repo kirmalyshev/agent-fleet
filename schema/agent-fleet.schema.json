@@ -1321,6 +1321,40 @@
           ],
           "type": "object"
         },
+        "ProcessService": {
+          "additionalProperties": false,
+          "description": "A process on the writer's host a service manager runs: a member of a systemd\n`*.service` cgroup on Linux (a `*.scope` — a login session, a pane — is never one),\nor a job `launchctl list` names on macOS. Reported only for pids an orphan proof\nwould otherwise hold. Service-managed is intentional: the watch never proves it an\norphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process\nis gone or its cgroup moved.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "description": "The process's start time: the record dies with the process it named.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "unit": {
+              "description": "The unit or label that owns it, e.g. `\"nginx.service\"`; absent clears the record.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "host",
+            "pid"
+          ],
+          "type": "object"
+        },
         "QuotaWindow": {
           "additionalProperties": false,
           "description": "One quota window: `used_pct` of the limit spent, resetting at `resets_at`.",
@@ -2825,6 +2859,22 @@
             },
             "type": {
               "const": "proc.orphaned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProcessService"
+            },
+            "type": {
+              "const": "proc.service",
               "type": "string"
             }
           },
@@ -4385,6 +4435,43 @@
           ],
           "type": "object"
         },
+        "Service": {
+          "description": "A process a service manager runs: a member of a systemd `*.service` cgroup or a\nlaunchd job, or a descendant of one. Intentional, never an orphan.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "since": {
+              "description": "First reported.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "started": {
+              "description": "The process's start time: `service_of` matches on it so a reused pid is not\ncovered.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "unit": {
+              "description": "The unit or label that owns it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "unit",
+            "since"
+          ],
+          "type": "object"
+        },
         "Signal": {
           "description": "An agent's latest program-reported signal.",
           "properties": {
@@ -5530,6 +5617,14 @@
           },
           "default": {},
           "description": "Declared roles by agent id; kept apart from `agents`, so a role survives `agent.down`.",
+          "type": "object"
+        },
+        "services": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Service"
+          },
+          "default": {},
+          "description": "Processes a service manager owns on each host, keyed `<host>:<pid>`.",
           "type": "object"
         },
         "signals": {
