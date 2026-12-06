@@ -33,6 +33,10 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # target_cache_free_gb = 15      # removed only while free disk is under this
 # target_cache_max_age = "2d"    # and nothing inside was touched for this long (<n>d or <n>h)
 # target_cache_globs = ["*-target"]   # names under ~/.cache that may go; unused ones only
+#                                # (a checkout's own .agent-fleet/fleet.toml may also set
+#                                # `clean = ["./dev", "clean", "--yes"]`: its own cleanup, read
+#                                # as committed on the default branch and run by the disk sweep
+#                                # under pressure — never run from this file)
 
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
 # rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate

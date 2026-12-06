@@ -94,6 +94,51 @@ pub async fn limited(
     run(cmd, limit, true).await
 }
 
+/// `limited`, but each of the child's stdout and stderr is truncated at `cap` bytes: a
+/// runaway writer cannot fill the host's memory.
+pub async fn limited_cap(
+    mut cmd: tokio::process::Command,
+    limit: std::time::Duration,
+    cap: u64,
+) -> Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    cmd.process_group(0);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+    let mut child = cmd.spawn().context("spawn")?;
+    let pid = child.id();
+    let collect = async {
+        let mut stdout = child.stdout.take().unwrap().take(cap);
+        let mut stderr = child.stderr.take().unwrap().take(cap);
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let (ro, re) = tokio::join!(stdout.read_to_end(&mut o), stderr.read_to_end(&mut e));
+        ro.context("stdout")?;
+        re.context("stderr")?;
+        let status = child.wait().await.context("wait")?;
+        Ok(std::process::Output {
+            status,
+            stdout: o,
+            stderr: e,
+        })
+    };
+    match tokio::time::timeout(limit, collect).await {
+        Ok(out) => out,
+        Err(_) => {
+            if let Some(pid) = pid {
+                // SAFETY: kill only sends a signal; the negative pid is the child's own
+                // process group, never another tree's.
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            }
+            bail!(
+                "timed out after {}s, its process group killed",
+                limit.as_secs()
+            )
+        }
+    }
+}
+
 /// `limited`, but the child shares the caller's process group — the `retire` hook, which
 /// holds the retire lock's fd: in its own group a signal sent to the caller's group (a
 /// Ctrl-C, a group kill) would leave it running and holding the lock. A timeout then kills

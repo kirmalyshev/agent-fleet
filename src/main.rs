@@ -4032,6 +4032,19 @@ mod tests {
     }
 
     #[test]
+    fn dev_clean_yes_is_execute() {
+        let exec = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Dev {
+                cmd: dev::Cmd::Clean { execute, .. },
+            } => execute,
+            _ => panic!("not dev clean"),
+        };
+        assert!(!exec(&["agent-fleet", "dev", "clean"]));
+        assert!(exec(&["agent-fleet", "dev", "clean", "--execute"]));
+        assert!(exec(&["agent-fleet", "dev", "clean", "--yes"]));
+    }
+
+    #[test]
     fn task_rm_orphaned_is_a_mode_not_a_single_task() {
         let orphaned = Cli::try_parse_from(["agent-fleet", "task", "rm", "--orphaned"]).unwrap();
         let Cmd::Task {
