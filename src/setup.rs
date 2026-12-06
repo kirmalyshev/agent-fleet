@@ -272,6 +272,82 @@ impl TellsConfig {
     }
 }
 
+/// `[sweep]` in the machine's fleet.toml: when the host drops stale standing cargo target caches
+/// under `~/.cache` (#428). Only the machine's file sets it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepConfig {
+    /// Caches go only while the host's free disk is under this many GB.
+    #[serde(default = "default_target_cache_free_gb")]
+    pub target_cache_free_gb: f64,
+    /// A cache goes only when nothing in it is newer than this: `<n>d` or `<n>h`.
+    #[serde(default = "default_target_cache_max_age")]
+    pub target_cache_max_age: String,
+    /// Directory names under the cache root that may go; `*` matches any run of characters.
+    #[serde(default = "default_target_cache_globs")]
+    pub target_cache_globs: Vec<String>,
+}
+
+fn default_target_cache_free_gb() -> f64 {
+    15.0
+}
+
+fn default_target_cache_max_age() -> String {
+    "2d".into()
+}
+
+fn default_target_cache_globs() -> Vec<String> {
+    vec!["*-target".into()]
+}
+
+impl Default for SweepConfig {
+    fn default() -> Self {
+        Self {
+            target_cache_free_gb: default_target_cache_free_gb(),
+            target_cache_max_age: default_target_cache_max_age(),
+            target_cache_globs: default_target_cache_globs(),
+        }
+    }
+}
+
+impl SweepConfig {
+    pub fn check(&self) -> Result<()> {
+        if !self.target_cache_free_gb.is_finite() || self.target_cache_free_gb < 0.0 {
+            bail!("sweep.target_cache_free_gb cannot be negative");
+        }
+        self.max_age()?;
+        for g in &self.target_cache_globs {
+            // A glob of only `*` would name every cache there is, `/` a path outside the root.
+            if g.contains('/') || g.chars().all(|c| c == '*') {
+                bail!("sweep.target_cache_globs {g:?}: a name with some literal text, no `/`");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn max_age(&self) -> Result<std::time::Duration> {
+        let a = self.target_cache_max_age.trim();
+        let bad = || anyhow::anyhow!("sweep.target_cache_max_age {a:?}: use <n>d or <n>h");
+        let (n, secs) = match (a.strip_suffix('d'), a.strip_suffix('h')) {
+            (Some(n), _) => (n, 86_400),
+            (_, Some(n)) => (n, 3_600),
+            _ => return Err(bad()),
+        };
+        let n: u64 = n.parse().map_err(|_| bad())?;
+        let age = std::time::Duration::from_secs(n.saturating_mul(secs));
+        // A floor: an hour-old cache may still be a build in the making.
+        if age < std::time::Duration::from_secs(3_600) {
+            bail!("sweep.target_cache_max_age {a:?}: at least 1h");
+        }
+        Ok(age)
+    }
+
+    /// Whether a host with `free` of `total` bytes is short enough for a target-cache sweep.
+    pub fn short_on_disk(&self, free: u64, total: u64) -> bool {
+        total > 0 && (free as f64) < self.target_cache_free_gb * 1e9
+    }
+}
+
 /// `[coordinator]` in the machine's fleet.toml: the root coordinator's own upkeep. The trigger
 /// is fleet-wide, not per project, so only the machine's file sets it; everything is off unless set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -345,6 +421,8 @@ struct Machine {
     #[serde(default)]
     coordinator_tick: TickConfig,
     #[serde(default)]
+    sweep: SweepConfig,
+    #[serde(default)]
     locks: Vec<LockEntry>,
 }
 
@@ -411,6 +489,19 @@ pub fn tell_digest_sec(dir: &Path) -> Result<u64> {
     let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
     m.tells.check()?;
     Ok(m.tells.digest_sec)
+}
+
+/// The machine's `[sweep]`, or its defaults when there is no fleet.toml.
+pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SweepConfig::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.sweep.check()?;
+    Ok(m.sweep)
 }
 
 fn repos_of(src: &str) -> Result<BTreeMap<String, PathBuf>> {
@@ -855,6 +946,38 @@ digest_sec = 0
                 .to_string()
                 .contains("tells.digest_sec")
         );
+    }
+
+    #[test]
+    fn the_machine_sweep_config_defaults_parses_and_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = sweep_config(dir.path()).unwrap();
+        assert_eq!(d, SweepConfig::default());
+        assert_eq!(d.max_age().unwrap().as_secs(), 2 * 86_400);
+        let put = |t: &str| std::fs::write(dir.path().join("fleet.toml"), t).unwrap();
+        put(
+            "[sweep]\ntarget_cache_free_gb = 30\ntarget_cache_max_age = \"12h\"\ntarget_cache_globs = [\"x-*\"]\n",
+        );
+        let c = sweep_config(dir.path()).unwrap();
+        assert_eq!(c.target_cache_free_gb, 30.0);
+        assert_eq!(c.max_age().unwrap().as_secs(), 12 * 3_600);
+        assert!(c.short_on_disk(29_999_999_999, 1), "just under 30 GB");
+        assert!(!c.short_on_disk(30_000_000_000, 1), "at the limit");
+        assert!(!c.short_on_disk(0, 0), "no disk sample yet");
+        for bad in [
+            "target_cache_free_gb = -1",
+            "target_cache_max_age = \"soon\"",
+            "target_cache_max_age = \"2д\"",
+            "target_cache_max_age = \"\"",
+            "target_cache_max_age = \"d\"",
+            "target_cache_max_age = \"0h\"",
+            "target_cache_max_age = \"0d\"",
+            "target_cache_globs = [\"*\"]",
+            "target_cache_globs = [\"../x-*\"]",
+        ] {
+            put(&format!("[sweep]\n{bad}\n"));
+            assert!(sweep_config(dir.path()).is_err(), "{bad}");
+        }
     }
 
     fn git(dir: &Path, args: &[&str]) {

@@ -1658,7 +1658,7 @@ impl Host {
             && let Some(job) = sw.job.take()
         {
             match job.await {
-                Ok(done) => sw.apply(done),
+                Ok(done) => sw.apply(done, &self.cfg.data_dir),
                 Err(e) => eprintln!("agent-fleet host: disk sweep task: {e}"),
             }
         }
@@ -1717,10 +1717,20 @@ impl Host {
             .filter(|a| crate::sweep::retired(state, a))
             .cloned()
             .collect();
+        // A broken [sweep] never falls back to the defaults, which are the most eager settings:
+        // the target-cache sweep is skipped and the notice says so.
+        let target_cfg = match self.cfg.config_dir.as_deref() {
+            None => Ok(crate::setup::SweepConfig::default()),
+            Some(d) => crate::setup::sweep_config(d).map_err(|e| format!("{e:#}")),
+        };
+        // Short on disk by the host's floor, or under the target caches' own, larger limit.
         let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
             h.pressure(&crate::state::Limits::default())
                 .iter()
                 .any(|r| r.starts_with("disk free"))
+                || target_cfg
+                    .as_ref()
+                    .is_ok_and(|c| c.short_on_disk(h.disk_free, h.disk_total))
         });
         let why = sw
             .schedule
@@ -1760,6 +1770,7 @@ impl Host {
             repos: repos.to_vec(),
             scratch,
             why,
+            target_cfg,
         };
         let host = self.clone();
         sw.job = Some(tokio::spawn(async move { host.run_sweep(job).await }));
@@ -1827,7 +1838,7 @@ impl Host {
             for repo in &job.repos {
                 trees.extend(crate::sweep::linked_trees(repo).await);
             }
-            let rep = crate::sweep::sweep_orphans(
+            let mut rep = crate::sweep::sweep_orphans(
                 &trees,
                 &job.scratch,
                 &job.attr,
@@ -1837,9 +1848,38 @@ impl Host {
                 probe,
             )
             .await;
-            if !rep.empty() {
-                self.tell(crate::event::COORDINATOR.into(), "INFO", rep.text(why))
-                    .await;
+            // What the target-cache sweep keeps is told once, like a retired agent's kept tree:
+            // an unchanged line is not repeated every 30 minutes.
+            let mut trep = crate::sweep::Report::default();
+            match (&job.target_cfg, cache.as_deref()) {
+                (Ok(c), Some(cache)) => {
+                    crate::sweep::sweep_target_caches(cache, c, probe, &mut trep).await;
+                }
+                (Err(e), _) => {
+                    eprintln!("agent-fleet host: [sweep]: {e}");
+                    trep.kept.push((
+                        "target caches".into(),
+                        0,
+                        format!("skipped, [sweep] config: {e}"),
+                    ));
+                }
+                _ => {}
+            }
+            let key = |p: &str, w: &str| format!("target-cache {p} {w}");
+            trep.kept.retain(|(p, _, w)| !job.told.contains(&key(p, w)));
+            let fresh: Vec<String> = trep.kept.iter().map(|(p, _, w)| key(p, w)).collect();
+            rep.freed += trep.freed;
+            rep.removed.extend(trep.removed);
+            rep.kept.extend(trep.kept);
+            // Kept in sweep-last.json on every sweep, an empty one clearing the last.
+            let text = rep.text(why);
+            done.report = Some(text.clone());
+            if !rep.empty()
+                && self
+                    .tell(crate::event::COORDINATOR.into(), "INFO", text)
+                    .await
+            {
+                done.told.extend(fresh);
             }
         }
         done
@@ -3963,6 +4003,7 @@ struct SweepJob {
     repos: Vec<String>,
     scratch: PathBuf,
     why: Option<&'static str>,
+    target_cfg: Result<crate::setup::SweepConfig, String>,
 }
 
 /// What a sweep task found, applied by the next scan.
@@ -3972,6 +4013,8 @@ struct SweepDone {
     reaped: Vec<(String, BTreeSet<String>)>,
     /// `<agent> <path>` keys of BLOCKED tells that were sent.
     told: Vec<String>,
+    /// The orphan and target-cache sweep's report, kept in `sweep-last.json`.
+    report: Option<String>,
 }
 
 impl Sweeps {
@@ -3986,8 +4029,11 @@ impl Sweeps {
     }
 
     /// Drop what a reap took from the attribution and remember what was told.
-    fn apply(&mut self, done: SweepDone) {
+    fn apply(&mut self, done: SweepDone, dir: &Path) {
         self.told.extend(done.told);
+        if let Some(r) = done.report {
+            self.schedule.note(r, dir);
+        }
         for (agent, kept) in done.reaped {
             if let Some(trees) = self.attr.get_mut(&agent) {
                 trees.retain(|t| Path::new(t).exists() && kept.contains(t));

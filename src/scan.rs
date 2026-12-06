@@ -1256,6 +1256,26 @@ fn linux_open_in(dir: &Path) -> Result<Probe, String> {
             }),
             "fds",
         )?;
+        // A binary run from the directory, or a library mapped from it: neither is a cwd or an fd.
+        look(
+            std::fs::read_link(format!("/proc/{pid}/exe")).map(|p| {
+                let p = p.to_string_lossy();
+                inside(p.strip_suffix(" (deleted)").unwrap_or(&p), &dir)
+            }),
+            "exe",
+        )?;
+        look(
+            std::fs::read_to_string(format!("/proc/{pid}/maps")).map(|maps| {
+                maps.lines().any(|l| {
+                    // `addr perms offset dev inode  path`: the first `/` starts the path.
+                    l.find('/').is_some_and(|i| {
+                        let p = &l[i..];
+                        inside(p.strip_suffix(" (deleted)").unwrap_or(p), &dir)
+                    })
+                })
+            }),
+            "maps",
+        )?;
         if !hit && unreadable {
             let named = ["cmdline", "environ"].iter().any(|f| {
                 std::fs::read(format!("/proc/{pid}/{f}")).is_ok_and(|b| blob_names_dir(&b, &dir))
@@ -2485,6 +2505,29 @@ mod tests {
             parse_status(" M src/a.ts\n?? new file.md\nR  old.ts -> new.ts\n"),
             vec!["src/a.ts", "new file.md", "new.ts"]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_running_a_binary_from_the_dir_holds_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        // Named `sleep`: a multicall coreutils picks its program from argv[0] and exits otherwise.
+        let bin = dir.join("sleep");
+        std::fs::copy("/bin/sleep", &bin).unwrap();
+        let mut child = std::process::Command::new(&bin)
+            .arg("30")
+            .current_dir("/")
+            .spawn()
+            .unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the child is still running"
+        );
+        let probe = open_in(&dir).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(probe.unwrap().holders, vec![child.id()]);
     }
 
     #[cfg(target_os = "linux")]

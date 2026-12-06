@@ -29,6 +29,11 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # [tells]                        # host-wide doorbell delivery; only this machine file sets it
 # digest_sec = 120               # seconds a calm relayed tell to the coordinator may batch
 
+# [sweep]                        # stale cargo target caches under ~/.cache; only this machine file sets it
+# target_cache_free_gb = 15      # removed only while free disk is under this
+# target_cache_max_age = "2d"    # and nothing inside was touched for this long (<n>d or <n>h)
+# target_cache_globs = ["*-target"]   # names under ~/.cache that may go; unused ones only
+
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
 # rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
 #                                # (once per claude session); off when absent
