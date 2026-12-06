@@ -2936,8 +2936,11 @@ impl Host {
                         scan::LockChange::Taken(h) => Some(hold(h)),
                         _ => None,
                     };
-                    ok &= self.publish(self.presence(body)).await;
-                    if let Some(t) = taken {
+                    let wrote = self.publish(self.presence(body)).await;
+                    ok &= wrote;
+                    // Silent on the first read after start (a lock already held is not a grant)
+                    // and on a write that will be retried, which would notify twice.
+                    if let (true, true, Some(t)) = (wrote, seen.contains_key(name), taken) {
                         self.notify_grant(name, &t).await;
                     }
                 }
@@ -2961,8 +2964,23 @@ impl Host {
                 return;
             }
         };
-        let Ok(view) = self.view() else { return };
-        let checkouts = crate::setup::registered(dir).unwrap_or_default();
+        if notify.is_empty() {
+            return;
+        }
+        let view = match self.view() {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("agent-fleet host: [[locks]] notify {name}: replica: {err:#}");
+                return;
+            }
+        };
+        let checkouts = match crate::setup::registered(dir) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("agent-fleet host: [[locks]] notify {name}: {err:#}");
+                return;
+            }
+        };
         let h = crate::state::Hold::from(hold);
         let Some((to, text)) = crate::broadcast::lock_notice(
             &view.state,

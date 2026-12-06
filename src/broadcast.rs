@@ -53,18 +53,17 @@ impl Audience {
     }
 }
 
-/// The tree an agent works in: where its spawn started it.
+/// The tree an agent works in: where its spawn started it, else the directory a hand-started
+/// agent first reported.
 fn tree_of<'a>(s: &'a State, agent: &str) -> Option<&'a str> {
-    s.spawn_of(agent)?
-        .result
-        .as_ref()?
-        .worktree
-        .as_deref()
+    s.spawn_of(agent)
+        .and_then(|sp| sp.result.as_ref()?.worktree.as_deref())
         .filter(|w| !w.is_empty())
+        .or_else(|| s.first_cwd.get(agent).map(String::as_str))
 }
 
-/// The agent's repo: its spawn's, else the connected repo whose checkout holds its tree, else
-/// `None`. An agent the fleet did not spawn has no tree on record, so it is `None` until it is.
+/// The agent's repo: its spawn's, else the connected repo whose checkout holds its tree or first
+/// cwd (the innermost checkout), else `None`.
 pub fn repo_of(s: &State, agent: &str, checkouts: &Checkouts) -> Option<String> {
     if let Some(sp) = s.spawn_of(agent) {
         return Some(sp.request.repo.clone());
@@ -72,7 +71,8 @@ pub fn repo_of(s: &State, agent: &str, checkouts: &Checkouts) -> Option<String> 
     let tree = Path::new(tree_of(s, agent)?);
     checkouts
         .iter()
-        .find(|(_, dir)| tree.starts_with(dir))
+        .filter(|(_, dir)| tree.starts_with(dir))
+        .max_by_key(|(_, dir)| dir.components().count())
         .map(|(repo, _)| repo.clone())
 }
 
@@ -81,7 +81,9 @@ fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a String> {
     s.agents
         .iter()
         .filter(|(_, a)| a.host == host)
-        .find(|(id, _)| tree_of(s, id).is_some_and(|t| Path::new(cwd).starts_with(t)))
+        .filter_map(|(id, _)| Some((id, Path::new(tree_of(s, id)?))))
+        .filter(|(_, t)| Path::new(cwd).starts_with(t))
+        .max_by_key(|(_, t)| t.components().count())
         .map(|(id, _)| id)
 }
 
@@ -193,6 +195,28 @@ pub fn forward(
         closes: Vec::new(),
         group: None,
     })
+}
+
+/// The one `ASK` a looping plain tell becomes: the lead hears of the loop once per sender+text,
+/// not once per extra recipient. `None` when no lead or coordinator is up, or it was already told.
+pub fn loop_forward(
+    s: &State,
+    sender: &str,
+    kind: &str,
+    reference: &str,
+    text: &str,
+    now: DateTime<Utc>,
+) -> Option<MsgSent> {
+    let mut m = forward(s, sender, "", 0, kind, reference, text)?;
+    m.text = format!(
+        "{} sent the same {kind} to {LOOP_LIMIT}+ other agents in {} min and asked for more: {text} -- broadcast it with `agent-fleet broadcast <audience> {kind} {reference} <text>` if it should reach them",
+        short(sender),
+        LOOP_WINDOW.num_minutes()
+    );
+    let told = s.recent_tells.iter().any(|t| {
+        t.from == sender && t.kind == "ASK" && t.text == m.text && now - t.ts <= LOOP_WINDOW
+    });
+    (!told).then_some(m)
 }
 
 /// Whether `a` and `b` work on one task: one leads the other, or they share a repo and issue
@@ -384,6 +408,65 @@ mod tests {
             )),
             ["b"]
         );
+    }
+
+    #[test]
+    fn a_hand_started_agent_takes_its_repo_and_holds_from_its_first_cwd() {
+        let mut s = fleet();
+        s.first_cwd
+            .insert("agent:h2/s/obs".into(), "/co/r/sub".into());
+        s.first_cwd.insert("agent:h1/s/boss".into(), "/co/r".into());
+        let c = Checkouts::from([
+            ("o/r".into(), "/co/r".into()),
+            ("o/sub".into(), "/co/r/sub".into()),
+        ]);
+        assert_eq!(
+            repo_of(&s, "agent:h2/s/obs", &c).as_deref(),
+            Some("o/sub"),
+            "innermost"
+        );
+        assert_eq!(repo_of(&s, "agent:h1/s/boss", &c).as_deref(), Some("o/r"));
+        assert_eq!(
+            repo_of(&s, "agent:h2/s/c", &c).as_deref(),
+            Some("o/other"),
+            "spawn wins"
+        );
+        let hold = Hold {
+            pid: 1,
+            cwd: Some("/co/r/sub/x".into()),
+            scope: None,
+            since: now(),
+        };
+        s.resources.insert(
+            "h2:sim".into(),
+            Resource {
+                host: "h2".into(),
+                resource: "sim".into(),
+                holder: Some(hold),
+                waiting: vec![],
+            },
+        );
+        let aud = Audience::Holders {
+            resource: "sim".into(),
+            host: None,
+        };
+        assert_eq!(ids(resolve(&s, &aud, "", &c)), ["obs"]);
+    }
+
+    #[test]
+    fn two_spawns_without_an_issue_are_not_one_task() {
+        let mut s = fleet();
+        up(&mut s, "agent:h1/s/p", Some(("o/r", 5, "/w/p")));
+        up(&mut s, "agent:h1/s/q", Some(("o/other", 5, "/w/q")));
+        assert!(
+            !same_task(&s, "agent:h1/s/p", "agent:h1/s/q"),
+            "same number, other repo"
+        );
+        for a in ["agent:h1/s/p", "agent:h1/s/q"] {
+            s.spawns.get_mut(a).unwrap().request.issue = None;
+            s.spawns.get_mut(a).unwrap().request.repo = "o/r".into();
+        }
+        assert!(!same_task(&s, "agent:h1/s/p", "agent:h1/s/q"), "no issue");
     }
 
     #[test]

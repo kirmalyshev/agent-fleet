@@ -1856,7 +1856,12 @@ async fn main() -> Result<()> {
                 println!("{mark} {name:<20} {hub}");
             }
         }
-        Cmd::Ps => print!("{}", ui::ps(&ctx.state().await?, now)),
+        Cmd::Ps => {
+            let checkouts = spawn::machine_dir(&ctx.cli.instance)
+                .and_then(|d| setup::registered(&d).ok())
+                .unwrap_or_default();
+            print!("{}", ui::ps(&ctx.state().await?, now, &checkouts))
+        }
         Cmd::SelfUpdate => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.
@@ -3337,14 +3342,30 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let group = ulid::Ulid::new().to_string();
-            for m in broadcast::letters(&to, &via, &me.id, kind, reference, &said, &group) {
-                ctx.write(Envelope::new(
-                    me.clone(),
-                    &ctx.cli.project,
-                    Known::MsgSent(m),
-                ))
-                .await?;
+            let letters = broadcast::letters(&to, &via, &me.id, kind, reference, &said, &group);
+            let total = letters.len();
+            let mut failed = Vec::new();
+            for m in letters {
+                let to = m.to.clone();
+                if let Err(e) = ctx
+                    .write(Envelope::new(
+                        me.clone(),
+                        &ctx.cli.project,
+                        Known::MsgSent(m),
+                    ))
+                    .await
+                {
+                    failed.push(format!("{} ({e:#})", short(&to)));
+                }
             }
+            if !failed.is_empty() {
+                bail!(
+                    "broadcast {group}: {}/{total} written; failed: {}",
+                    total - failed.len(),
+                    failed.join(", ")
+                );
+            }
+            println!("broadcast {group}: {total} agents ({via})");
         }
         Cmd::Tell {
             agent,
@@ -3365,30 +3386,27 @@ async fn main() -> Result<()> {
                     && broadcast::is_loop(&state, &me.id, &to, kind, &said, chrono::Utc::now())
                 {
                     let n = broadcast::LOOP_LIMIT;
-                    let Some(ask) = broadcast::forward(
+                    match broadcast::loop_forward(
                         &state,
                         &me.id,
-                        &format!(
-                            "to {n}+ other agents in {} min, now {}",
-                            broadcast::LOOP_WINDOW.num_minutes(),
-                            short(agent)
-                        ),
-                        n + 1,
                         kind,
                         reference,
                         &said,
-                    ) else {
-                        bail!(
-                            "{kind} to {n}+ agents in 10 min looks like a loop, and there is no lead to ask"
-                        );
-                    };
-                    let lead = ask.to.clone();
-                    ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(ask)))
-                        .await?;
-                    println!(
-                        "not sent: the same {kind} already went to {n} other agents; forwarded to {} as an ASK",
-                        short(&lead)
-                    );
+                        chrono::Utc::now(),
+                    ) {
+                        Some(ask) => {
+                            let lead = ask.to.clone();
+                            ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(ask)))
+                                .await?;
+                            println!(
+                                "not sent: the same {kind} already went to {n} other agents; forwarded to {} as an ASK",
+                                short(&lead)
+                            );
+                        }
+                        None => println!(
+                            "not sent: the same {kind} already went to {n} other agents and your lead was told; a broadcast is for them to send"
+                        ),
+                    }
                     return Ok(());
                 }
             }

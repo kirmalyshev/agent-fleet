@@ -2541,6 +2541,39 @@ mod tests {
         )
     }
 
+    #[test]
+    fn agent_tells_are_kept_ten_minutes_and_capped() {
+        let mut s = State::default();
+        let tell = |mins: i64, to: &str| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::MsgSent(MsgSent {
+                    to: to.into(),
+                    kind: "INFO".into(),
+                    reference: "x".into(),
+                    text: "hi".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .into_event();
+            e.ts = "2026-12-06T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
+                + chrono::Duration::minutes(mins);
+            e
+        };
+        s.apply(&tell(0, "agent:h/s/x"));
+        s.apply(&tell(5, "agent:h/s/y"));
+        assert_eq!(s.recent_tells.len(), 2);
+        assert_eq!(s.recent_tells[0].from, "agent:h/s/a");
+        s.apply(&tell(11, "agent:h/s/z"));
+        let to: Vec<&str> = s.recent_tells.iter().map(|t| t.to.as_str()).collect();
+        assert_eq!(to, ["agent:h/s/y", "agent:h/s/z"], "the first aged out");
+        for _ in 0..MAX_RECENT_TELLS + 5 {
+            s.apply(&tell(11, "agent:h/s/w"));
+        }
+        assert_eq!(s.recent_tells.len(), MAX_RECENT_TELLS);
+    }
+
     impl State {
         /// Where the doorbell `id` is: sent (waiting for a ring), delivered (not read), or read.
         fn mail_status(&self, id: &str) -> Option<MailStatus> {
