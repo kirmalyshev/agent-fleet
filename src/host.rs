@@ -2802,6 +2802,9 @@ impl Host {
         scan::descendants(&procs, &mut proved);
         scan::spare_detached(&procs, &mut proved);
         scan::spare_fleet_waits(&procs, &mut proved);
+        // A service manager's own process is intentional however it reparents: it
+        // carries no orphan proof, and `proc.service` names its unit for the views.
+        let serviced = scan::spare_services(&procs, &mut proved);
         // A zombie has exited: nothing to prove orphaned or to kill.
         proved.retain(|p, _| procs.0.get(p).is_none_or(|x| !x.zombie));
         let now = chrono::Utc::now();
@@ -2842,6 +2845,29 @@ impl Host {
                     cwd: None,
                     why: None,
                     since: None,
+                })))
+                .await;
+            }
+        }
+        let mut seen_services = HashSet::new();
+        for (&pid, unit) in &serviced {
+            seen_services.insert(pid);
+            let key = format!("{}:{pid}", self.cfg.host);
+            if state.services.get(&key).is_none_or(|s| s.unit != *unit) {
+                self.publish(self.presence(Known::ProcessService(ProcessService {
+                    host: self.cfg.host.clone(),
+                    pid,
+                    unit: Some(unit.clone()),
+                })))
+                .await;
+            }
+        }
+        for s in state.services.values() {
+            if s.host == self.cfg.host && !seen_services.contains(&s.pid) {
+                self.publish(self.presence(Known::ProcessService(ProcessService {
+                    host: self.cfg.host.clone(),
+                    pid: s.pid,
+                    unit: None,
                 })))
                 .await;
             }
@@ -6668,6 +6694,7 @@ pub(crate) mod tests {
             started,
             pgid: None,
             zombie: false,
+            service: None,
         };
         let procs = scan::Procs(HashMap::from([
             (10, proc_at(Some(t0))),
@@ -6750,6 +6777,7 @@ pub(crate) mod tests {
             started: Some(now - chrono::Duration::hours(1)),
             pgid: Some(41),
             zombie: false,
+            service: None,
         };
         let procs = scan::Procs(HashMap::from([(41, stray.clone())]));
         let before = scan::Procs(HashMap::from([(41, stray)]));
@@ -6803,6 +6831,7 @@ pub(crate) mod tests {
             started: Some(now - chrono::Duration::hours(1)),
             pgid: Some(41),
             zombie: false,
+            service: None,
         };
         let procs = scan::Procs(HashMap::from([(41, stray.clone())]));
         let before = scan::Procs(HashMap::from([(41, stray)]));
@@ -6937,6 +6966,7 @@ pub(crate) mod tests {
             started: Some(now - chrono::Duration::hours(1)),
             pgid: Some(40),
             zombie: false,
+            service: None,
         };
         let procs = scan::Procs(HashMap::from([(40, stray.clone())]));
         let before = scan::Procs(HashMap::from([(40, stray.clone())]));

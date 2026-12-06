@@ -232,6 +232,7 @@ mod tests {
                 started: Some(at(0)),
                 pgid: Some(pgid),
                 zombie: false,
+                service: None,
             },
         )
     }

@@ -1455,6 +1455,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             started: t(started),
             pgid: Some(pgid),
             zombie: false,
+            service: None,
         };
         let run = Run {
             pid: 500,

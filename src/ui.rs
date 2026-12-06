@@ -255,6 +255,11 @@ HOSTS
             }
             l
         })
+        .chain(
+            s.services
+                .values()
+                .map(|v| format!("{}:{}  service {}", v.host, v.pid, v.unit)),
+        )
         .collect();
     if !kept.is_empty() {
         let _ = write!(out, "\n{:<12} WHY — OWNER\n{}\n", "KEPT", kept.join("\n"));
