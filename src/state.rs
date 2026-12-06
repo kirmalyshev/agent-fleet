@@ -82,6 +82,9 @@ pub struct State {
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
+    /// Agents' tells of the last `broadcast::LOOP_WINDOW`, for the same-text loop guard.
+    #[serde(default)]
+    pub recent_tells: Vec<RecentTell>,
     /// Git worktrees by `<host>:<path>`.
     pub worktrees: BTreeMap<String, Worktree>,
     /// Processes running in worktrees (or orphaned beside them) by `<host>:<path>`.
@@ -403,6 +406,19 @@ impl From<&ResourceHold> for Hold {
         }
     }
 }
+
+/// One agent's `msg.sent`, kept for `broadcast::LOOP_WINDOW`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecentTell {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub text: String,
+    pub ts: DateTime<Utc>,
+}
+
+/// Most `recent_tells` kept; the oldest go first.
+const MAX_RECENT_TELLS: usize = 500;
 
 pub const MAX_REFUSED: usize = 20;
 
@@ -890,6 +906,7 @@ impl State {
                         reference: m.reference.clone(),
                         text,
                         closes: Vec::new(),
+                        group: None,
                     },
                 ))
             })
@@ -957,6 +974,7 @@ impl State {
                         reference: m.reference.clone(),
                         text,
                         closes: Vec::new(),
+                        group: None,
                     },
                 ))
             })
@@ -1072,6 +1090,7 @@ impl State {
                 reference: "digest".into(),
                 text,
                 closes: ids,
+                group: None,
             },
         ));
         plan
@@ -1123,6 +1142,7 @@ impl State {
                 reference: "digest".into(),
                 text,
                 closes: ids,
+                group: None,
             },
         ))
     }
@@ -1737,6 +1757,18 @@ impl State {
             Known::MsgSent(d) => {
                 match e.actor.kind {
                     ActorKind::Agent => {
+                        let window = crate::broadcast::LOOP_WINDOW;
+                        self.recent_tells.retain(|t| ts - t.ts <= window);
+                        if self.recent_tells.len() >= MAX_RECENT_TELLS {
+                            self.recent_tells.remove(0);
+                        }
+                        self.recent_tells.push(RecentTell {
+                            from: e.actor.id.clone(),
+                            to: d.to.clone(),
+                            kind: d.kind.clone(),
+                            text: d.text.clone(),
+                            ts,
+                        });
                         if self.agents.contains_key(&e.actor.id) {
                             self.reports.insert(
                                 e.actor.id.clone(),
@@ -3629,6 +3661,7 @@ mod tests {
                 reference: a.into(),
                 text: text.into(),
                 closes: Vec::new(),
+                group: None,
             })
         };
         let state = |st| {
@@ -3721,6 +3754,7 @@ mod tests {
                 reference: reference.into(),
                 text: "t".into(),
                 closes: Vec::new(),
+                group: None,
             })
         };
         let state = |st| {
@@ -3790,6 +3824,7 @@ mod tests {
                 reference: "r".into(),
                 text: "t".into(),
                 closes: Vec::new(),
+                group: None,
             })
         };
         let mut s = State::default();
@@ -3855,6 +3890,7 @@ mod tests {
                 reference: "r".into(),
                 text: "t".into(),
                 closes: Vec::new(),
+                group: None,
             })
         };
         let mut s = State::default();
@@ -3916,6 +3952,7 @@ mod tests {
                 reference: "r".into(),
                 text: "which way?".into(),
                 closes: Vec::new(),
+                group: None,
             })
         };
         let up = |state| {
@@ -4036,6 +4073,7 @@ mod tests {
             reference: "r".into(),
             text: "t".into(),
             closes: Vec::new(),
+            group: None,
         });
         let delivered = || {
             Known::MsgDelivered(MsgDelivered {
@@ -4096,6 +4134,7 @@ mod tests {
                 reference: "r".into(),
                 text: "old".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         ));
         assert_eq!(s.unread_for(to, t0 + chrono::Duration::hours(23)).len(), 1);
@@ -4114,6 +4153,7 @@ mod tests {
                 reference: "r".into(),
                 text: "later".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         ));
         assert_eq!(s.mail_status("e0"), None);
@@ -4149,6 +4189,7 @@ mod tests {
                 reference: "r".into(),
                 text: "t".into(),
                 closes: Vec::new(),
+                group: None,
             })
         };
         let mut s = State::default();
@@ -4343,6 +4384,7 @@ mod tests {
                     reference: "x#1".into(),
                     text: "nothing to do".into(),
                     closes: Vec::new(),
+                    group: None,
                 }),
             )
             .into_event();
@@ -4841,6 +4883,7 @@ mod tests {
 - agent:h/s/worker INFO owner/repo#1: second (event t2)"
                 .into(),
             closes: vec!["t1".into(), "t2".into()],
+            group: None,
         };
         let mut sent = ev(ActorKind::Host, Known::MsgSent(digest)).into_event();
         sent.id = "d1".into();
@@ -4993,6 +5036,7 @@ mod tests {
             reference: "x".into(),
             text: "t".into(),
             closes: Vec::new(),
+            group: None,
         });
         let mut s = State::default();
         s.apply(&at(0, sent));
@@ -5561,6 +5605,7 @@ mod tests {
                 reference: "task:p/1".into(),
                 text: "hi".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         );
         let mid = m.id.clone();
@@ -5665,6 +5710,7 @@ mod tests {
                 reference: aid.clone(),
                 text: "b".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         );
         msg.actor.id = "human:board".into();

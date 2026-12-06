@@ -191,6 +191,7 @@ async fn tell(host: &Host, q: &Queued, text: String) -> bool {
         reference: q.request.target.clone(),
         text,
         closes: Vec::new(),
+        group: None,
     })))
     .await
 }

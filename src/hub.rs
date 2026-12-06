@@ -195,6 +195,7 @@ impl Hub {
                     answer.into()
                 },
                 closes: Vec::new(),
+                group: None,
             }),
         );
         let mut answered = event::Envelope::new(
@@ -1192,6 +1193,7 @@ mod tests {
                 reference: "r".into(),
                 text: "hi".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         );
         serde_json::to_value(e).unwrap()

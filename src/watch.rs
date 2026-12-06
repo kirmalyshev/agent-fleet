@@ -1131,6 +1131,7 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
                         reference: key,
                         text,
                         closes: Vec::new(),
+                        group: None,
                     })))
                     .await;
                 }
@@ -1414,6 +1415,7 @@ async fn tell(
             reference: key.into(),
             text: text.clone(),
             closes: Vec::new(),
+            group: None,
         })))
         .await;
     }
@@ -2666,6 +2668,7 @@ mod tests {
                 reference: "h:30".into(),
                 text: String::new(),
                 closes: Vec::new(),
+                group: None,
             }),
         )
         .into_event();
@@ -2834,6 +2837,7 @@ mod tests {
                     reference: "h:30".into(),
                     text: String::new(),
                     closes: Vec::new(),
+                    group: None,
                 }),
             )
             .into_event();

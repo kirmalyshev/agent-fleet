@@ -632,6 +632,7 @@ mod tests {
                 reference: TASK.into(),
                 text: "slow".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         )
     }
@@ -647,6 +648,7 @@ mod tests {
                 reference: TASK.into(),
                 text: "halfway".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         );
         e.actor = Actor {
@@ -1063,6 +1065,7 @@ mod tests {
                 reference: "blk".into(),
                 text: String::new(),
                 closes: Vec::new(),
+                group: None,
             }),
         ));
         assert!(
@@ -1159,6 +1162,7 @@ mod tests {
                 reference: "digest:2026-12-03".into(),
                 text: String::new(),
                 closes: Vec::new(),
+                group: None,
             }),
         ));
         assert!(

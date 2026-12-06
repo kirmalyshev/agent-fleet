@@ -476,6 +476,7 @@ mod tests {
                 reference: reference.into(),
                 text: text.into(),
                 closes: Vec::new(),
+                group: None,
             }),
         );
     }

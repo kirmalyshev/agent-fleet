@@ -569,6 +569,7 @@ pub fn nudge_tell(due: &Due, threshold: u64) -> MsgSent {
             due.tokens
         ),
         closes: vec![],
+        group: None,
     }
 }
 

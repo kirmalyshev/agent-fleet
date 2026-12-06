@@ -621,6 +621,7 @@ mod tests {
                 reference: "r#1".into(),
                 text: text.into(),
                 closes: Vec::new(),
+                group: None,
             }),
         );
         (a, b, vec![e])

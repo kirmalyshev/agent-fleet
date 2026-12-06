@@ -2797,6 +2797,7 @@ async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str) {
             reference: r.name.clone(),
             text: error.to_string(),
             closes: Vec::new(),
+            group: None,
         })))
         .await;
     }
@@ -3125,6 +3126,7 @@ async fn handoffs(
                 reference: name.to_string(),
                 text: text.clone(),
                 closes: Vec::new(),
+                group: None,
             })))
             .await;
         }
@@ -3148,6 +3150,7 @@ async fn still_waiting(host: &Host, state: &State) {
                 reference: short(agent).into(),
                 text: w.text.clone(),
                 closes: Vec::new(),
+                group: None,
             }))
             .re(&w.id),
         )
@@ -3211,6 +3214,7 @@ async fn idle(host: &Host, state: &State) {
                     reference: agent.clone(),
                     text,
                     closes: Vec::new(),
+                    group: None,
                 })))
                 .await;
             }
@@ -3295,6 +3299,7 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
             reference: n.reference,
             text: n.text,
             closes: Vec::new(),
+            group: None,
         })))
         .await;
     }
@@ -3418,6 +3423,7 @@ async fn stuck(
                     reference: short(id).into(),
                     text: esctext,
                     closes: Vec::new(),
+                    group: None,
                 })))
                 .await;
             }
@@ -3444,6 +3450,7 @@ async fn stuck(
             reference: short(id).into(),
             text,
             closes: Vec::new(),
+            group: None,
         })))
         .await;
         seen.reported.insert(key);
@@ -8119,6 +8126,7 @@ profile = "devin"
                 reference: "a".into(),
                 text: "idle".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         )
         .into_event();
@@ -8430,6 +8438,7 @@ profile = "devin"
                 reference: "a".into(),
                 text: "hung".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         )
         .into_event();
@@ -9030,6 +9039,7 @@ profile = "devin"
                 reference: "a".into(),
                 text: "idle for 20m".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         )
         .into_event();

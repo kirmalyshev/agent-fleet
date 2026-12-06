@@ -94,7 +94,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
 | question | `ask.raised` | question, options[], recommendation?, context? | task | agent |
-| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest or `DEADLETTER`) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
+| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest or `DEADLETTER`), group? (a broadcast) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
 | | `msg.delivered` | to, observed, rung?, attempts? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
@@ -319,6 +319,24 @@ and nothing is written. `coordinator` stays in the event: the host resolves it a
 attempt to the up agent holding the `root-coordinator` role (of several, the latest declared),
 so a message already queued follows a coordinator that restarts in another pane or hands over.
 The host agent of the recipient's machine types it into the agent as
+
+`agent-fleet broadcast <TYPE> <ref> <text>` tells an audience, with exactly one of `--all`,
+`--repo <owner/repo>`, `--holders <resource> [--host h]` (holders and waiters of a resource; a
+hold's cwd maps to the agent whose spawn tree contains it) or `--host <h>`. It writes one
+`msg.sent` per up recipient, all with the same `group`; the sender is never a recipient. The text
+starts with `[1 of 4 via --repo o/r, by sender]`, so the doorbell and the digest show the
+audience. An agent's repo is its spawn's, else the connected repo whose checkout holds its tree,
+else `none`; `none` is only in `--all`. `ps` shows the column. Only the root coordinator and
+domain leads broadcast. From any other agent the command writes one `ASK` to its lead (else the
+coordinator) with the audience, type and text, and the lead re-sends it if it agrees. A plain
+`tell` from such an agent is unchanged for its lead, the coordinator and an agent on its task (its
+lead or reports, or the same repo and issue); to any other agent it is forwarded the same way once
+the same sender, type and text went to 3 other agents in the last 10 minutes.
+
+A machine `fleet.toml` may set `[[locks]] name = "mac-sim"` with `notify = ["build-slot",
+"repo:o/r"]`. When the host sees that lock granted, it writes an `INFO` (holder, scope, since) to
+the holders and waiters of the listed resources and the agents of the listed repos, except the new
+holder's own agent, as one group. No `notify`, no broadcast.
 
 ```
 [agent-fleet <from>→<to>] <TYPE> <ref>: <text> (event <id>; ack: agent-fleet read)

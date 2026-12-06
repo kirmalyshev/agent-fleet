@@ -1322,6 +1322,7 @@ fn blocked(
         reference: issue.map_or_else(|| repo.to_string(), |n| format!("{repo}#{n}")),
         text: why.to_string(),
         closes: Vec::new(),
+        group: None,
     }
 }
 

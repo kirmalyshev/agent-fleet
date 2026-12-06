@@ -1615,6 +1615,7 @@ async fn run(
                 reference: cause.kind.name().into(),
                 text: "continue where you stopped".into(),
                 closes: Vec::new(),
+                group: None,
             })))
             .await;
         }
@@ -1634,6 +1635,7 @@ async fn run(
                 reference: name.to_string(),
                 text,
                 closes: Vec::new(),
+                group: None,
             })))
             .await;
         }

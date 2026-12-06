@@ -190,8 +190,8 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
 
 pub fn ps(s: &State, now: DateTime<Utc>) -> String {
     let mut out = format!(
-        "{:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} TASK\n",
-        "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING"
+        "{:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
+        "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
     );
     for (id, a) in &s.agents {
         let task = s
@@ -204,7 +204,7 @@ pub fn ps(s: &State, now: DateTime<Utc>) -> String {
         let role = s.roles.get(id);
         let _ = writeln!(
             out,
-            "{id:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {}",
+            "{id:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
             state_name(a.state),
             s.stuck.get(id).map(|st| st.cause.name()).unwrap_or(""),
             ago(now, a.since),
@@ -217,6 +217,7 @@ pub fn ps(s: &State, now: DateTime<Utc>) -> String {
                 (0, _) => String::new(),
                 (n, old) => format!("{n} ({})", old.map_or(String::new(), |o| ago(now, o))),
             },
+            crate::broadcast::repo_of(s, id, &Default::default()).unwrap_or_else(|| "none".into()),
             if task.is_empty() { "-" } else { &task }
         );
     }
