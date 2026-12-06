@@ -334,7 +334,12 @@ impl SweepConfig {
             _ => return Err(bad()),
         };
         let n: u64 = n.parse().map_err(|_| bad())?;
-        Ok(std::time::Duration::from_secs(n.saturating_mul(secs)))
+        let age = std::time::Duration::from_secs(n.saturating_mul(secs));
+        // A floor: an hour-old cache may still be a build in the making.
+        if age < std::time::Duration::from_secs(3_600) {
+            bail!("sweep.target_cache_max_age {a:?}: at least 1h");
+        }
+        Ok(age)
     }
 
     /// Whether a host with `free` of `total` bytes is short enough for a target-cache sweep.
@@ -965,6 +970,8 @@ digest_sec = 0
             "target_cache_max_age = \"2д\"",
             "target_cache_max_age = \"\"",
             "target_cache_max_age = \"d\"",
+            "target_cache_max_age = \"0h\"",
+            "target_cache_max_age = \"0d\"",
             "target_cache_globs = [\"*\"]",
             "target_cache_globs = [\"../x-*\"]",
         ] {

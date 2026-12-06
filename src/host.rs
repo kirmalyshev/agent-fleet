@@ -1848,13 +1848,16 @@ impl Host {
                 probe,
             )
             .await;
+            // What the target-cache sweep keeps is told once, like a retired agent's kept tree:
+            // an unchanged line is not repeated every 30 minutes.
+            let mut trep = crate::sweep::Report::default();
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
-                    crate::sweep::sweep_target_caches(cache, c, probe, &mut rep).await;
+                    crate::sweep::sweep_target_caches(cache, c, probe, &mut trep).await;
                 }
                 (Err(e), _) => {
                     eprintln!("agent-fleet host: [sweep]: {e}");
-                    rep.kept.push((
+                    trep.kept.push((
                         "target caches".into(),
                         0,
                         format!("skipped, [sweep] config: {e}"),
@@ -1862,11 +1865,21 @@ impl Host {
                 }
                 _ => {}
             }
-            if !rep.empty() {
-                let text = rep.text(why);
-                done.report = Some(text.clone());
-                self.tell(crate::event::COORDINATOR.into(), "INFO", text)
-                    .await;
+            let key = |p: &str, w: &str| format!("target-cache {p} {w}");
+            trep.kept.retain(|(p, _, w)| !job.told.contains(&key(p, w)));
+            let fresh: Vec<String> = trep.kept.iter().map(|(p, _, w)| key(p, w)).collect();
+            rep.freed += trep.freed;
+            rep.removed.extend(trep.removed);
+            rep.kept.extend(trep.kept);
+            // Kept in sweep-last.json on every sweep, an empty one clearing the last.
+            let text = rep.text(why);
+            done.report = Some(text.clone());
+            if !rep.empty()
+                && self
+                    .tell(crate::event::COORDINATOR.into(), "INFO", text)
+                    .await
+            {
+                done.told.extend(fresh);
             }
         }
         done

@@ -838,9 +838,9 @@ the host re-reads it each minute.
   removes each direct child directory of the cache root whose name matches `target_cache_globs`
   (default `["*-target"]`, `*` any run of characters; a glob of only `*` or with `/` is
   refused), whose newest mtime anywhere inside is older than `target_cache_max_age` (default
-  `"2d"`, `<n>d` or `<n>h`), and that nothing has open or runs from (the orphan sweep's
-  check). Symlinks and anything else under the cache root stay. The removals and GB freed go
-  in the INFO tell to the coordinator and in `report` of `sweep-last.json`. Low disk by this
+  `"2d"`, `<n>d` or `<n>h`, at least 1h), and that nothing has open or runs from (the orphan sweep's
+  check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache is told once, not every sweep. The removals and GB freed go
+  in the INFO tell to the coordinator and in `report` of `sweep-last.json` (rewritten at every sweep). Low disk by this
   knob also starts a sweep, at most every 30 min.
 
 
