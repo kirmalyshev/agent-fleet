@@ -240,9 +240,11 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         grace: u64,
     },
-    /// Declare a process on this host intentional: it gets no ORPHAN verdict or kill
-    /// suggestion while the keep holds — until `--until` passes, the pid is reused, or the
-    /// owning agent retires. Only the agent whose assigned worktree it runs in, or its
+    /// Declare a process on this host intentional: it — and a descendant inside the
+    /// declared working tree that started after it — gets no ORPHAN verdict or kill
+    /// suggestion while the keep holds — until `--until` passes, the pid is reused, the
+    /// owning agent retires, or, with no `--until` set, the owner goes down. Only the agent
+    /// whose assigned worktree it runs in, or its
     /// lead, may keep it. A process no worktree owns is kept for `--for` — default: the
     /// caller — and only the named agent itself, a domain-lead or the root-coordinator may
     /// write that keep. The keeper may be an agent of another host (a job it started here
@@ -2555,6 +2557,7 @@ async fn main() -> Result<()> {
                     why: why.clone(),
                     until: *until,
                     started,
+                    cwd: Some(cwd),
                 }),
             ))
             .await?;

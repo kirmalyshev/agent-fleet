@@ -604,6 +604,18 @@ pub fn verdict_of(
         return ("kept", Some(format!("service {unit}")));
     }
     if let Some(o) = s.orphans.get(&format!("{host}:{pid}")) {
+        // A descendant of a kept process inside its declared tree reads kept until the
+        // host's scan clears the record — the records alone (`_|_`) decide here.
+        if let Some(k) = s.covering_keep(
+            host,
+            pid,
+            started.or(o.started),
+            o.cwd.as_deref(),
+            |_| true,
+            now,
+        ) {
+            return ("kept", Some(format!("{} — {}", k.why, k.agent)));
+        }
         return ("orphan", Some(o.why.clone()));
     }
     for r in s.resources.values().filter(|r| r.host == host) {
@@ -1178,9 +1190,19 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     }
     let kept_at = Utc::now();
     for o in s.orphans.values().filter(|o| o.host == me) {
-        // A kept pid is no orphan: same process start, `until` not passed.
-        let started = procs.0.get(&o.pid).and_then(|p| p.started);
-        if s.keep_of(&me, o.pid, started, kept_at).is_some() {
+        // A pid a live keep covers is no orphan: the kept process itself, or a descendant
+        // inside its declared cwd tree that started after it.
+        let p = procs.0.get(&o.pid);
+        if s.covering_keep(
+            &me,
+            o.pid,
+            p.and_then(|p| p.started).or(o.started),
+            p.and_then(|p| p.cwd.as_deref()).or(o.cwd.as_deref()),
+            |k| procs.under_any(o.pid, &HashSet::from([k])),
+            kept_at,
+        )
+        .is_some()
+        {
             continue;
         }
         let cwd = o.cwd.clone().or_else(|| crate::scan::cwd_of(o.pid));
@@ -3013,6 +3035,7 @@ mod tests {
                 cwd: None,
                 why: "sim lock owner dead".into(),
                 since: at(0),
+                started: None,
             },
         );
         s.resources.insert(
@@ -3045,6 +3068,19 @@ mod tests {
     #[test]
     fn the_logged_keep_verdict_reads_back_and_beats_a_stale_orphan() {
         let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Idle,
+                since: at(-60),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
         s.kept.insert(
             "h:55".into(),
             crate::state::Kept {
@@ -3055,6 +3091,7 @@ mod tests {
                 why: "serving the review build".into(),
                 until: None,
                 started: at(-5),
+                cwd: Some("/repo".into()),
                 since: at(-5),
             },
         );
@@ -3076,10 +3113,28 @@ mod tests {
                 cwd: None,
                 why: "stray in a live worktree".into(),
                 since: at(-4),
+                started: Some(at(-5)),
             },
         );
         assert_eq!(verdict_of(&s, "h", 55, Some(at(-5)), at(0)).0, "kept");
         assert_eq!(verdict_of(&s, "h", 55, Some(at(-1)), at(0)).0, "orphan");
+        // a descendant of the kept process inside its declared tree reads kept too; one
+        // outside it still reads orphan
+        s.orphans.insert(
+            "h:56".into(),
+            crate::state::Orphan {
+                host: "h".into(),
+                pid: 56,
+                cwd: Some("/repo/child".into()),
+                why: "group leader dead".into(),
+                since: at(-4),
+                started: Some(at(-4)),
+            },
+        );
+        assert_eq!(verdict_of(&s, "h", 56, Some(at(-4)), at(0)).0, "kept");
+        s.orphans.get_mut("h:56").unwrap().cwd = Some("/tmp".into());
+        assert_eq!(verdict_of(&s, "h", 56, Some(at(-4)), at(0)).0, "orphan");
+        s.orphans.remove("h:56");
         // past until it lapses
         s.kept.get_mut("h:55").unwrap().until = Some(at(-1));
         assert_eq!(verdict_of(&s, "h", 55, Some(at(-5)), at(0)).0, "orphan");
@@ -3113,6 +3168,7 @@ mod tests {
                 cwd: None,
                 why: "worktree retired".into(),
                 since: at(-4),
+                started: None,
             },
         );
         assert_eq!(verdict_of(&s, "h", 77, Some(at(-5)), at(0)).0, "kept");

@@ -2869,14 +2869,17 @@ impl Host {
         // A zombie has exited: nothing to prove orphaned or to kill.
         proved.retain(|p, _| procs.0.get(p).is_none_or(|x| !x.zombie));
         let now = chrono::Utc::now();
-        // What an agent declared kept is no orphan: it carries no proof, so the reports skip
+        // What a live keep covers is no orphan — the kept pid, or a descendant inside its
+        // declared cwd tree that started after it: it carries no proof, so the reports skip
         // it, no hot-group stop can prove it killable, and a stale record clears below.
         proved.retain(|pid, _| {
             state
-                .keep_of(
+                .covering_keep(
                     &self.cfg.host,
                     *pid,
                     procs.0.get(pid).and_then(|p| p.started),
+                    procs.0.get(pid).and_then(|p| p.cwd.as_deref()),
+                    |k| procs.under_any(*pid, &HashSet::from([k])),
                     now,
                 )
                 .is_none()
@@ -2884,16 +2887,18 @@ impl Host {
         let mut seen_strays = HashSet::new();
         for (&pid, why) in &proved {
             let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());
+            let started = procs.0.get(&pid).and_then(|p| p.started);
             seen_strays.insert(pid);
             let key = format!("{}:{pid}", self.cfg.host);
             let known = state.orphans.get(&key);
-            if known.is_none_or(|o| o.why != why.as_str() || o.cwd != cwd) {
+            if known.is_none_or(|o| o.why != why.as_str() || o.cwd != cwd || o.started != started) {
                 self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
                     host: self.cfg.host.clone(),
                     pid,
                     cwd,
                     why: Some(why.clone()),
                     since: Some(known.map_or(now, |o| o.since)),
+                    started,
                 })))
                 .await;
             }
@@ -2906,6 +2911,7 @@ impl Host {
                     cwd: None,
                     why: None,
                     since: None,
+                    started: None,
                 })))
                 .await;
             }

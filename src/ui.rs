@@ -244,7 +244,7 @@ HOSTS
     let kept: Vec<String> = s
         .kept
         .values()
-        .filter(|k| k.until.is_none_or(|u| u > now))
+        .filter(|k| s.keep_live(k, now))
         .map(|k| {
             let mut l = format!("{}:{}  {} — {}", k.host, k.pid, k.why, k.agent);
             if k.by != k.agent {
@@ -942,6 +942,7 @@ mod tests {
                 why: "serving the review build".into(),
                 until: Some(now + chrono::Duration::hours(2)),
                 started: now - chrono::Duration::minutes(5),
+                cwd: None,
                 since: now - chrono::Duration::minutes(5),
             },
         );
@@ -949,6 +950,15 @@ mod tests {
             "h:56".into(),
             crate::state::Kept {
                 until: Some(now - chrono::Duration::minutes(1)),
+                ..s.kept["h:55"].clone()
+            },
+        );
+        // a keep without an `until` lasts while its owner is up
+        s.kept.insert(
+            "h:57".into(),
+            crate::state::Kept {
+                pid: 57,
+                until: None,
                 ..s.kept["h:55"].clone()
             },
         );
@@ -960,6 +970,30 @@ mod tests {
             "{row}"
         );
         assert!(!out.lines().any(|l| l.contains("h:56")), "expired: {out}");
+        assert!(
+            !out.lines().any(|l| l.contains("h:57")),
+            "owner down: {out}"
+        );
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Idle,
+                since: now - chrono::Duration::minutes(10),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        let out = ps(&s, now, &Default::default());
+        assert!(out.lines().any(|l| l.contains("h:57")), "owner up: {out}");
+        s.agents.remove("agent:h/s/a");
+        let out = ps(&s, now, &Default::default());
+        assert!(!out.lines().any(|l| l.contains("h:57")), "lapsed: {out}");
+        // the `until` keep still lists to its deadline even with the owner down
+        assert!(out.lines().any(|l| l.contains("h:55")), "{out}");
     }
 
     #[test]
