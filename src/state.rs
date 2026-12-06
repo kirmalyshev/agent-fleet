@@ -413,6 +413,8 @@ pub struct RecentTell {
     pub from: String,
     pub to: String,
     pub kind: String,
+    #[serde(rename = "ref", default)]
+    pub reference: String,
     pub text: String,
     pub ts: DateTime<Utc>,
 }
@@ -1764,8 +1766,9 @@ impl State {
                         }
                         self.recent_tells.push(RecentTell {
                             from: e.actor.id.clone(),
-                            to: d.to.clone(),
+                            to: self.recipient(&d.to).unwrap_or(&d.to).to_string(),
                             kind: d.kind.clone(),
+                            reference: d.reference.clone(),
                             text: d.text.clone(),
                             ts,
                         });
@@ -2565,6 +2568,7 @@ mod tests {
         s.apply(&tell(5, "agent:h/s/y"));
         assert_eq!(s.recent_tells.len(), 2);
         assert_eq!(s.recent_tells[0].from, "agent:h/s/a");
+        assert_eq!(s.recent_tells[0].reference, "x");
         s.apply(&tell(11, "agent:h/s/z"));
         let to: Vec<&str> = s.recent_tells.iter().map(|t| t.to.as_str()).collect();
         assert_eq!(to, ["agent:h/s/y", "agent:h/s/z"], "the first aged out");

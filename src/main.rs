@@ -3383,7 +3383,15 @@ async fn main() -> Result<()> {
             {
                 let me = ctx.me().await?;
                 if me.kind == event::ActorKind::Agent
-                    && broadcast::is_loop(&state, &me.id, &to, kind, &said, chrono::Utc::now())
+                    && broadcast::is_loop(
+                        &state,
+                        &me.id,
+                        &to,
+                        kind,
+                        reference,
+                        &said,
+                        chrono::Utc::now(),
+                    )
                 {
                     let n = broadcast::LOOP_LIMIT;
                     match broadcast::loop_forward(

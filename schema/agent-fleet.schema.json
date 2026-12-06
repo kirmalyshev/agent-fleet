@@ -4065,6 +4065,10 @@
             "kind": {
               "type": "string"
             },
+            "ref": {
+              "default": "",
+              "type": "string"
+            },
             "text": {
               "type": "string"
             },

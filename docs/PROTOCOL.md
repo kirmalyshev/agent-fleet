@@ -320,24 +320,6 @@ attempt to the up agent holding the `root-coordinator` role (of several, the lat
 so a message already queued follows a coordinator that restarts in another pane or hands over.
 The host agent of the recipient's machine types it into the agent as
 
-`agent-fleet broadcast <TYPE> <ref> <text>` tells an audience, with exactly one of `--all`,
-`--repo <owner/repo>`, `--holders <resource> [--host h]` (holders and waiters of a resource; a
-hold's cwd maps to the agent whose spawn tree contains it) or `--host <h>`. It writes one
-`msg.sent` per up recipient, all with the same `group`; the sender is never a recipient. The text
-starts with `[1 of 4 via --repo o/r, by sender]`, so the doorbell and the digest show the
-audience. An agent's repo is its spawn's, else the connected repo whose checkout holds its tree,
-else `none`; `none` is only in `--all`. `ps` shows the column. Only the root coordinator and
-domain leads broadcast. From any other agent the command writes one `ASK` to its lead (else the
-coordinator) with the audience, type and text, and the lead re-sends it if it agrees. A plain
-`tell` from such an agent is unchanged for its lead, the coordinator and an agent on its task (its
-lead or reports, or the same repo and issue); to any other agent it is forwarded the same way once
-the same sender, type and text went to 3 other agents in the last 10 minutes.
-
-A machine `fleet.toml` may set `[[locks]] name = "mac-sim"` with `notify = ["build-slot",
-"repo:o/r"]`. When the host sees that lock granted, it writes an `INFO` (holder, scope, since) to
-the holders and waiters of the listed resources and the agents of the listed repos, except the new
-holder's own agent, as one group. No `notify`, no broadcast.
-
 ```
 [agent-fleet <from>→<to>] <TYPE> <ref>: <text> (event <id>; ack: agent-fleet read)
 ```
@@ -367,6 +349,24 @@ stops working or leaves the pane is taken back (the hook renames a file before r
 one of the two gets it) and the agent is rung as usual. A blocked agent waits. A failed ring is retried at most once a
 minute; if `msg.delivered` itself cannot be written, the message stays pending. `agent-fleet doctor`
 raises `undelivered` for an up recipient whose tell has waited 10 minutes.
+
+`agent-fleet broadcast <TYPE> <ref> <text>` tells an audience, with exactly one of `--all`,
+`--repo <owner/repo>`, `--holders <resource> [--host h]` (holders and waiters of a resource; a
+hold's cwd maps to the agent whose tree, spawned or first cwd, contains it) or `--host <h>`. It writes one
+`msg.sent` per up recipient, all with the same `group`; the sender is never a recipient. The text
+starts with `[1 of 4 via --repo o/r, by sender]`, so the doorbell and the digest show the
+audience. An agent's repo is its spawn's, else the connected repo whose checkout holds its tree,
+else `none`; an agent with no repo is only in `--all`, never in `--repo`, `--holders` or `--host`. `ps` shows the column. Only the root coordinator and
+domain leads broadcast. From any other agent the command writes one `ASK` to its lead (else the
+coordinator) with the audience, type and text, and the lead re-sends it if it agrees. The gate is the CLI's: `--as` or `AGENT_FLEET_AGENT` bypass it, which is enough against honest-but-sloppy agents, not against a deliberate one. A plain
+`tell` from such an agent is unchanged for its lead, the coordinator and an agent on its task (its
+lead or reports, an agent with the same lead, or the same repo and issue); to any other agent it is forwarded the same way once
+the same sender, type, ref and text went to 3 other agents in the last 10 minutes.
+
+A machine `fleet.toml` may set `[[locks]] name = "mac-sim"` with `notify = ["build-slot",
+"repo:o/r"]`. When the host sees that lock granted, it writes an `INFO` (holder, scope, since) to
+the holders and waiters of the listed resources and the agents of the listed repos, except the old and new
+holders' own agents, as one group. No `notify`, no broadcast.
 
 ### Read and retransmit
 

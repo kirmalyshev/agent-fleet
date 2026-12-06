@@ -2910,6 +2910,7 @@ impl Host {
             for (name, dir) in &self.cfg.locks {
                 let now = scan::read_lock(dir);
                 let mut ok = true;
+                let mut grants = Vec::new();
                 for c in scan::lock_changes(seen.get(name), &now) {
                     let hold = |h: &scan::Hold| ResourceHold {
                         host: self.cfg.host.clone(),
@@ -2936,12 +2937,14 @@ impl Host {
                         scan::LockChange::Taken(h) => Some(hold(h)),
                         _ => None,
                     };
-                    let wrote = self.publish(self.presence(body)).await;
-                    ok &= wrote;
-                    // Silent on the first read after start (a lock already held is not a grant)
-                    // and on a write that will be retried, which would notify twice.
-                    if let (true, true, Some(t)) = (wrote, seen.contains_key(name), taken) {
-                        self.notify_grant(name, &t).await;
+                    ok &= self.publish(self.presence(body)).await;
+                    grants.extend(taken);
+                }
+                // Silent on the first read after start (a lock already held is not a grant), and
+                // until the whole batch is written: a retried batch would notify twice.
+                if ok && seen.contains_key(name) {
+                    for t in &grants {
+                        self.notify_grant(name, t).await;
                     }
                 }
                 if ok {

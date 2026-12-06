@@ -121,8 +121,11 @@ pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkou
             .map(|(id, _)| id.clone())
             .collect(),
     };
+    // An agent with no repo (an in-place session of an unconnected project) is only in `--all`.
+    let wants_repo = !matches!(audience, Audience::All);
     hit.into_iter()
         .filter(|a| a != sender && s.agents.contains_key(a))
+        .filter(|a| !wants_repo || repo_of(s, a, checkouts).is_some())
         .collect()
 }
 
@@ -219,11 +222,19 @@ pub fn loop_forward(
     (!told).then_some(m)
 }
 
-/// Whether `a` and `b` work on one task: one leads the other, or they share a repo and issue
-/// (the worker and the reviewer of a PR).
+/// Whether `a` and `b` work on one task: one leads the other, they share a lead (a PR's worker
+/// and its reviewer), or they share a repo and issue.
 pub fn same_task(s: &State, a: &str, b: &str) -> bool {
     let lead = |x: &str, y: &str| s.roles.get(x).and_then(|r| r.lead.as_deref()) == Some(y);
     if lead(a, b) || lead(b, a) {
+        return true;
+    }
+    // A reviewer is spawned without an issue, so agents under one lead count too.
+    let (la, lb) = (
+        s.roles.get(a).and_then(|r| r.lead.as_deref()),
+        s.roles.get(b).and_then(|r| r.lead.as_deref()),
+    );
+    if la.is_some() && la == lb {
         return true;
     }
     match (s.spawn_of(a), s.spawn_of(b)) {
@@ -238,36 +249,48 @@ pub fn same_task(s: &State, a: &str, b: &str) -> bool {
 
 /// A plain tell from `from` to `to` that must go to `from`'s lead instead: `from` may not
 /// broadcast, `to` is neither its lead, the coordinator nor on its task, and the same
-/// sender+type+text already went to `LOOP_LIMIT` other agents within `LOOP_WINDOW`.
+/// sender+type+ref+text already went to `LOOP_LIMIT` other such agents within `LOOP_WINDOW`.
 pub fn is_loop(
     s: &State,
     from: &str,
     to: &str,
     kind: &str,
+    reference: &str,
     text: &str,
     now: DateTime<Utc>,
 ) -> bool {
     if may_broadcast(s, from) {
         return false;
     }
+    let exempt = |t: &str| {
+        s.roles.get(from).and_then(|r| r.lead.as_deref()) == Some(t)
+            || s.coordinator() == Some(t)
+            || same_task(s, from, t)
+    };
     let target = s.recipient(to).unwrap_or(to);
-    let lead = s.roles.get(from).and_then(|r| r.lead.as_deref());
-    if lead == Some(target) || s.coordinator() == Some(target) || same_task(s, from, target) {
+    if exempt(target) {
         return false;
     }
     let others: BTreeSet<&str> = s
         .recent_tells
         .iter()
-        .filter(|t| t.from == from && t.kind == kind && t.text == text && now - t.ts <= LOOP_WINDOW)
+        .filter(|t| {
+            t.from == from
+                && t.kind == kind
+                && t.reference == reference
+                && t.text == text
+                && now - t.ts <= LOOP_WINDOW
+        })
         .map(|t| t.to.as_str())
-        .filter(|t| *t != target)
+        .filter(|t| *t != target && !exempt(t))
         .collect();
     others.len() >= LOOP_LIMIT
 }
 
 /// The INFO a host rings when it grants `resource`: who gets it (holders and waiters of the
-/// `notify` resources and agents of its `repo:` entries, minus the new holder's own agent), and
-/// the text. `None` when `notify` is empty or nobody is to hear.
+/// `notify` resources and agents of its `repo:` entries, minus the new holder's own agent and
+/// the old one's: the replica may predate the grant), and the text. `None` when `notify` is
+/// empty or nobody is to hear.
 pub fn lock_notice(
     s: &State,
     host: &str,
@@ -283,8 +306,15 @@ pub fn lock_notice(
             None => to.extend(holders(s, n, Some(host))),
         }
     }
-    let me = hold.cwd.as_deref().and_then(|c| agent_at(s, host, c));
-    to.retain(|a| Some(a) != me);
+    to.retain(|a| repo_of(s, a, checkouts).is_some());
+    let at = |h: &Hold| h.cwd.as_deref().and_then(|c| agent_at(s, host, c));
+    let me = at(hold);
+    let old = s
+        .resources
+        .get(&format!("{host}:{resource}"))
+        .and_then(|r| r.holder.as_ref())
+        .and_then(at);
+    to.retain(|a| Some(a) != me && Some(a) != old);
     if to.is_empty() {
         return None;
     }
@@ -397,7 +427,7 @@ mod tests {
         );
         assert_eq!(
             ids(resolve(&s, &Audience::Host("h2".into()), me, &c)),
-            ["c", "obs"]
+            ["c"]
         );
         assert_eq!(
             ids(resolve(
@@ -548,41 +578,140 @@ mod tests {
         assert_eq!(m.to, COORDINATOR);
     }
 
+    fn told(s: &mut State, from: &str, to: &str, reference: &str, mins: i64) {
+        s.recent_tells.push(crate::state::RecentTell {
+            from: from.into(),
+            to: to.into(),
+            kind: "INFO".into(),
+            reference: reference.into(),
+            text: "hi".into(),
+            ts: now() - Duration::minutes(mins),
+        });
+    }
+
+    fn looped(s: &State, from: &str, to: &str, reference: &str, mins: i64) -> bool {
+        is_loop(
+            s,
+            from,
+            to,
+            "INFO",
+            reference,
+            "hi",
+            now() + Duration::minutes(mins),
+        )
+    }
+
     #[test]
-    fn the_same_text_to_a_fourth_agent_is_a_loop_but_a_lead_or_a_peer_on_the_task_is_not() {
+    fn the_same_text_to_a_fourth_agent_is_a_loop() {
         let mut s = fleet();
         let from = "agent:h1/s/b";
         for to in ["x1", "x2", "x3"] {
-            s.recent_tells.push(crate::state::RecentTell {
-                from: from.into(),
-                to: format!("agent:h2/s/{to}"),
-                kind: "INFO".into(),
-                text: "hi".into(),
-                ts: now() - Duration::minutes(2),
-            });
+            told(&mut s, from, &format!("agent:h2/s/{to}"), "x", 2);
         }
-        assert!(is_loop(&s, from, "agent:h2/s/c", "INFO", "hi", now()));
-        assert!(!is_loop(&s, from, "agent:h2/s/c", "INFO", "other", now()));
+        assert!(looped(&s, from, "agent:h2/s/c", "x", 0));
         assert!(!is_loop(
             &s,
             from,
             "agent:h2/s/c",
             "INFO",
-            "hi",
-            now() + Duration::minutes(20)
-        ));
-        assert!(!is_loop(&s, from, COORDINATOR, "INFO", "hi", now()));
-        assert!(!is_loop(
-            &s,
-            "agent:h1/s/boss",
-            "agent:h2/s/c",
-            "INFO",
-            "hi",
+            "x",
+            "other",
             now()
         ));
-        // same repo and issue: the worker and the reviewer of one PR
-        up(&mut s, "agent:h1/s/rev", Some(("o/r", 2, "/w/rev")));
-        assert!(!is_loop(&s, from, "agent:h1/s/rev", "INFO", "hi", now()));
+        assert!(!looped(&s, from, "agent:h2/s/c", "x", 20), "window over");
+        assert!(
+            !looped(&s, from, "agent:h2/s/c", "y", 0),
+            "another ref is another tell"
+        );
+        assert!(
+            !looped(&s, "agent:h1/s/boss", "agent:h2/s/c", "x", 0),
+            "a broadcaster"
+        );
+        let ask = loop_forward(&s, from, "INFO", "x", "hi", now()).unwrap();
+        assert_eq!(ask.kind, "ASK");
+        assert!(!ask.text.contains("broadcast  "), "{}", ask.text);
+        s.recent_tells.push(crate::state::RecentTell {
+            from: from.into(),
+            to: ask.to.clone(),
+            kind: "ASK".into(),
+            reference: "x".into(),
+            text: ask.text.clone(),
+            ts: now(),
+        });
+        assert!(
+            loop_forward(&s, from, "INFO", "x", "hi", now()).is_none(),
+            "once per text"
+        );
+    }
+
+    #[test]
+    fn the_lead_the_coordinator_and_the_agents_of_the_task_are_not_a_loop_and_not_counted() {
+        let mut s = fleet();
+        let from = "agent:h1/s/b";
+        role(&mut s, from, Level::Implementer, Some("agent:h1/s/boss"));
+        for to in ["x1", "x2"] {
+            told(&mut s, from, &format!("agent:h2/s/{to}"), "x", 2);
+        }
+        // to the coordinator by id and by role: never a loop, and not a head in the count
+        told(&mut s, from, "agent:h1/s/boss", "x", 1);
+        assert!(!looped(&s, from, COORDINATOR, "x", 0));
+        assert!(!looped(&s, from, "agent:h1/s/boss", "x", 0));
+        assert!(
+            !looped(&s, from, "agent:h2/s/c", "x", 0),
+            "only 2 real others"
+        );
+        // a reviewer is spawned without an issue: it shares the worker's lead
+        up(&mut s, "agent:h1/s/rev", Some(("o/r", 9, "/w/rev")));
+        s.spawns.get_mut("agent:h1/s/rev").unwrap().request.issue = None;
+        role(
+            &mut s,
+            "agent:h1/s/rev",
+            Level::Implementer,
+            Some("agent:h1/s/boss"),
+        );
+        told(&mut s, from, "agent:h2/s/x3", "x", 2);
+        assert!(looped(&s, from, "agent:h2/s/c", "x", 0));
+        assert!(
+            !looped(&s, from, "agent:h1/s/rev", "x", 0),
+            "same lead: same task"
+        );
+        assert!(same_task(&s, "agent:h1/s/rev", from));
+    }
+
+    #[test]
+    fn an_agent_with_no_repo_is_only_in_all_even_when_it_holds_a_lock() {
+        let mut s = fleet();
+        s.first_cwd
+            .insert("agent:h2/s/obs".into(), "/home/me".into());
+        let hold = |cwd: &str| Hold {
+            pid: 1,
+            cwd: Some(cwd.into()),
+            scope: None,
+            since: now(),
+        };
+        s.resources.insert(
+            "h2:sim".into(),
+            Resource {
+                host: "h2".into(),
+                resource: "sim".into(),
+                holder: Some(hold("/w/c")),
+                waiting: vec![hold("/home/me/proj")],
+            },
+        );
+        let c = Checkouts::new();
+        let aud = Audience::Holders {
+            resource: "sim".into(),
+            host: None,
+        };
+        assert_eq!(ids(resolve(&s, &aud, "", &c)), ["c"]);
+        assert_eq!(
+            ids(resolve(&s, &Audience::Host("h2".into()), "", &c)),
+            ["c"]
+        );
+        assert!(ids(resolve(&s, &Audience::All, "", &c)).contains(&"obs".to_string()));
+        let notify = vec!["sim".to_string()];
+        // c is the old holder and obs has no repo: nobody is left to hear
+        assert!(lock_notice(&s, "h2", "sim", &hold("/elsewhere"), &notify, &c).is_none());
     }
 
     #[test]
@@ -615,6 +744,17 @@ mod tests {
         .unwrap();
         assert_eq!(ids(to), ["b", "c"]);
         assert!(text.contains("mac-sim") && text.contains("by a") && text.contains("gate"));
+        // the replica still shows the old holder (a): a grant to b does not ring a
+        let (to, _) = lock_notice(
+            &s,
+            "h1",
+            "mac-sim",
+            &hold(2, "/w/b"),
+            &notify,
+            &Checkouts::new(),
+        )
+        .unwrap();
+        assert_eq!(ids(to), ["c"]);
         assert!(
             lock_notice(
                 &s,
