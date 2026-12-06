@@ -1662,6 +1662,15 @@ impl Host {
                 Err(e) => eprintln!("agent-fleet host: disk sweep task: {e}"),
             }
         }
+        if sw.clean_job.as_ref().is_some_and(|j| j.is_finished())
+            && let Some(job) = sw.clean_job.take()
+        {
+            match job.await {
+                Ok(Some(r)) => sw.schedule.note_clean(r, &self.cfg.data_dir),
+                Ok(None) => {}
+                Err(e) => eprintln!("agent-fleet host: repo clean task: {e}"),
+            }
+        }
         let herdr_root = scan::herdr_worktrees().map(|r| scan::real(&r.to_string_lossy()));
         let spawned_trees: HashSet<String> = state
             .spawns
@@ -1746,10 +1755,19 @@ impl Host {
                 Vec::new()
             });
         // The repos' own `[sweep] clean` joins a due sweep under pressure, at most once an
-        // interval (#430); nobody to run it spends no claim.
+        // interval (#430); nobody to run it, or a clean still running, spends no claim. It
+        // goes on its own task: 15 minutes of it must not hold the reaping below.
         let clean = why.is_some()
             && !checkouts.is_empty()
+            && sw.clean_job.is_none()
             && sw.schedule.clean_due(disk, now, &self.cfg.data_dir);
+        if clean && let Some(w) = why {
+            let dirs = checkouts.clone();
+            let host = self.clone();
+            sw.clean_job = Some(tokio::spawn(
+                async move { host.run_repo_cleans(dirs, w).await },
+            ));
+        }
         // SAFETY: getuid only reads the process's real user id.
         let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -1782,8 +1800,6 @@ impl Host {
             repos: repos.to_vec(),
             scratch,
             why,
-            clean,
-            checkouts,
             target_cfg,
         };
         let host = self.clone();
@@ -1885,22 +1901,6 @@ impl Host {
             rep.freed += trep.freed;
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
-            if job.clean {
-                // Each repo once: two slugs may name one checkout.
-                let mut seen = BTreeSet::new();
-                for (repo, dir) in &job.checkouts {
-                    if !seen.insert(scan::real(&dir.to_string_lossy())) {
-                        continue;
-                    }
-                    match crate::sweep::repo_clean(dir) {
-                        Ok(Some(argv)) => {
-                            crate::sweep::run_repo_clean(repo, dir, &argv, &mut rep).await;
-                        }
-                        Ok(None) => {}
-                        Err(e) => rep.ran.push(format!("{repo}: skipped: {e:#}")),
-                    }
-                }
-            }
             // Kept in sweep-last.json on every sweep, an empty one clearing the last.
             let text = rep.text(why);
             done.report = Some(text.clone());
@@ -1913,6 +1913,37 @@ impl Host {
             }
         }
         done
+    }
+
+    /// The connected repos' own `[sweep] clean` commands (#430), on their own task so a long
+    /// one never holds the sweep job. Returns the `disk sweep` report text — the INFO tell —
+    /// for `sweep-last.json`; `None` when nothing ran.
+    async fn run_repo_cleans(
+        &self,
+        checkouts: Vec<(String, PathBuf)>,
+        why: &'static str,
+    ) -> Option<String> {
+        let mut rep = crate::sweep::Report::default();
+        let mut seen = BTreeSet::new();
+        for (repo, dir) in &checkouts {
+            // Each repo once: two slugs may name one checkout.
+            if !seen.insert(scan::real(&dir.to_string_lossy())) {
+                continue;
+            }
+            match crate::sweep::repo_clean(dir).await {
+                Ok(Some(argv)) => crate::sweep::run_repo_clean(repo, dir, &argv, &mut rep).await,
+                Ok(None) => {}
+                Err(e) => rep.ran.push(format!("{repo}: skipped: {e}")),
+            }
+        }
+        if rep.empty() {
+            return None;
+        }
+        let text = rep.text(why);
+        // ponytail: a lost INFO is not retried; the report lands in sweep-last.json anyway.
+        self.tell(crate::event::COORDINATOR.into(), "INFO", text.clone())
+            .await;
+        Some(text)
     }
 
     /// herdr's current list, reconciled against what the hub believes about this session: agents
@@ -4019,6 +4050,8 @@ struct Sweeps {
     dirty: bool,
     /// The running removal task, at most one.
     job: Option<tokio::task::JoinHandle<SweepDone>>,
+    /// The running repo-clean task, at most one and never inside `job` (#430).
+    clean_job: Option<tokio::task::JoinHandle<Option<String>>>,
 }
 
 /// What `run_sweep` is given: a snapshot, so the task never touches the scan's state.
@@ -4033,10 +4066,6 @@ struct SweepJob {
     repos: Vec<String>,
     scratch: PathBuf,
     why: Option<&'static str>,
-    /// The connected repos' own cleans run on this pass (a due sweep under disk pressure).
-    clean: bool,
-    /// The connected checkouts, `owner/repo` → main checkout.
-    checkouts: Vec<(String, PathBuf)>,
     target_cfg: Result<crate::setup::SweepConfig, String>,
 }
 
@@ -4059,6 +4088,7 @@ impl Sweeps {
             told: HashSet::new(),
             dirty: false,
             job: None,
+            clean_job: None,
         }
     }
 

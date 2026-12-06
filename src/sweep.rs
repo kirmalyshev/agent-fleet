@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
-use anyhow::Context as _;
-
 use crate::scan::Probe;
 use crate::state::State;
 
@@ -186,6 +184,9 @@ pub struct Schedule {
     /// The last time the connected repos' own `[sweep] clean` commands ran (#430).
     #[serde(default)]
     clean: Option<i64>,
+    /// The last repo-clean pass's report, kept beside `report` (#430).
+    #[serde(default)]
+    clean_report: Option<String>,
 }
 
 impl Schedule {
@@ -210,6 +211,12 @@ impl Schedule {
     /// Keep the last sweep's report in the file.
     pub fn note(&mut self, report: String, dir: &Path) {
         self.report = Some(report);
+        self.save(dir);
+    }
+
+    /// Keep the last repo-clean pass's report beside it.
+    pub fn note_clean(&mut self, report: String, dir: &Path) {
+        self.clean_report = Some(report);
         self.save(dir);
     }
 
@@ -279,12 +286,23 @@ impl Report {
     }
 }
 
+/// `git -C dir`, pinned like retire's: no fsmonitor command, no hooks, no inherited index —
+/// a checkout's config is not trusted input.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = tokio::process::Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .await
         .map_err(|e| format!("git: {e}"))?;
@@ -644,11 +662,17 @@ async fn sweep_target_caches_with(
 /// A connected repo's own cleanup, `[sweep] clean` in its committed `.agent-fleet/fleet.toml`
 /// (#430): the disk sweep runs it in the checkout, at most once a pressure interval.
 const REPO_CLEAN_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// Each of a clean's stdout and stderr is cut off here.
+const CLEAN_OUT_CAP: u64 = 64 * 1024;
+/// The stderr tail a report line may carry.
+const CLEAN_TAIL: usize = 200;
 
-/// The `clean` argv `dir`'s committed `.agent-fleet/fleet.toml` declares; `None` when there is
-/// no file or no argv. Only this one key is read: the rest of the file belongs to the parsers
-/// that own it. An unreadable file or invalid TOML is `Err` — reported, never skipped.
-pub fn repo_clean(dir: &Path) -> anyhow::Result<Option<Vec<String>>> {
+/// The `clean` argv committed on `dir`'s default branch (`origin/HEAD`) — never the working
+/// tree's, which an agent edits (#430). No committed file or no argv is `None`. `Err` is a
+/// reported skip: argv[0] must be a path inside the checkout, and both it and
+/// `.agent-fleet/fleet.toml` must be tracked and unmodified — an uncommitted edit would
+/// otherwise become code the host runs.
+pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, String> {
     #[derive(serde::Deserialize)]
     struct Fleet {
         #[serde(default)]
@@ -659,19 +683,56 @@ pub fn repo_clean(dir: &Path) -> anyhow::Result<Option<Vec<String>>> {
         #[serde(default)]
         clean: Vec<String>,
     }
-    let file = dir.join(".agent-fleet/fleet.toml");
-    let src = match std::fs::read_to_string(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        r => r.with_context(|| format!("read {}", file.display()))?,
+    let key = "origin/HEAD:.agent-fleet/fleet.toml";
+    if git(dir, &["cat-file", "-e", key]).await.is_err() {
+        return Ok(None);
+    }
+    let src = git(dir, &["show", key]).await?;
+    let f: Fleet = toml::from_str(&src).map_err(|e| format!("{key}: {e}"))?;
+    let argv = f.sweep.clean;
+    let Some(prog) = argv.first() else {
+        return Ok(None);
     };
-    let f: Fleet = toml::from_str(&src).with_context(|| file.display().to_string())?;
-    Ok((!f.sweep.clean.is_empty()).then_some(f.sweep.clean))
+    let prog_path = Path::new(prog);
+    let root = std::fs::canonicalize(dir).map_err(|e| format!("checkout: {e}"))?;
+    let file = prog_path
+        .is_relative()
+        .then(|| std::fs::canonicalize(root.join(prog_path)))
+        .and_then(|r| r.ok())
+        .filter(|f| f.is_file() && f.starts_with(&root));
+    if file.is_none() {
+        return Err(format!("{prog}: not a file inside the checkout"));
+    }
+    // The committed tree only may run: a touched or untracked argv0 or fleet.toml stops it.
+    let dirty = git(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "--",
+            prog,
+            ".agent-fleet/fleet.toml",
+        ],
+    )
+    .await?;
+    if !dirty.trim().is_empty() {
+        return Err(format!(
+            "modified/untracked: {}",
+            dirty
+                .lines()
+                .map(|l| l.get(3..).unwrap_or(l).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(Some(argv))
 }
 
 /// Run one repo's declared `clean` in its checkout: the argv as committed, never through a
-/// shell, killed with its process group after `REPO_CLEAN_LIMIT`. `rep` gains a
-/// `clean <repo>: …` line with the exit status and the GB freed on the checkout's volume; a
-/// non-zero exit or a timeout is a line too — reported, never retried inside the sweep.
+/// shell, killed with its process group after `REPO_CLEAN_LIMIT`, output capped. `rep` gains
+/// a `clean <repo>: …` line with the exit status and the signed GB delta on the checkout's
+/// volume; a non-zero exit or a timeout is a line too — reported, never retried inside the
+/// sweep.
 pub async fn run_repo_clean(repo: &str, dir: &Path, argv: &[String], rep: &mut Report) {
     run_repo_clean_with(repo, dir, argv, REPO_CLEAN_LIMIT, rep, free_gb).await;
 }
@@ -689,8 +750,12 @@ async fn run_repo_clean_with(
     };
     let before = free(dir).ok();
     let mut c = tokio::process::Command::new(prog);
-    c.args(args).current_dir(dir);
-    let what = match crate::kill::limited(c, limit).await {
+    c.args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    let what = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
         Ok(o) if o.status.success() => "exit 0".to_string(),
         Ok(o) => {
             let status = o
@@ -698,20 +763,25 @@ async fn run_repo_clean_with(
                 .code()
                 .map_or_else(|| "killed".to_string(), |n| format!("exit {n}"));
             let tail = String::from_utf8_lossy(&o.stderr);
-            let tail = tail.trim().lines().last().unwrap_or_default();
+            let tail = tail
+                .trim()
+                .lines()
+                .next_back()
+                .unwrap_or_default()
+                .chars()
+                .take(CLEAN_TAIL)
+                .collect::<String>();
             format!("{status}: {tail}")
         }
         Err(e) => format!("{e:#}"),
     };
-    let freed = before
-        .and_then(|b| free(dir).ok().map(|a| a - b))
-        .map(|d| (d.max(0.0) * 1e9) as u64)
-        .unwrap_or(0);
+    let (freed, delta) = match before.and_then(|b| free(dir).ok().map(|a| a - b)) {
+        Some(d) if d >= 0.0 => ((d * 1e9) as u64, format!("freed {d:.1} GB")),
+        Some(d) => (0, format!("used {:.1} GB", -d)),
+        None => (0, "delta unproven".to_string()),
+    };
     rep.freed += freed;
-    rep.ran.push(format!(
-        "{repo}: {what}, freed {:.1} GB",
-        freed as f64 / 1e9
-    ));
+    rep.ran.push(format!("{repo}: {what}, {delta}"));
 }
 
 async fn uv_prune(rep: &mut Report) {
@@ -1506,31 +1576,84 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_repos_own_fleet_toml_declares_its_clean() {
-        let d = tmp("t430toml");
-        assert_eq!(repo_clean(&d).unwrap(), None, "no file, no clean");
-        let af = d.join(".agent-fleet");
-        std::fs::create_dir_all(&af).unwrap();
-        std::fs::write(af.join("fleet.toml"), "[chores]\n").unwrap();
-        assert_eq!(repo_clean(&d).unwrap(), None);
+    /// A repo whose committed `origin/HEAD` holds `.agent-fleet/fleet.toml` with
+    /// `[sweep] clean = ["./clean.sh", "x"]` and a tracked `clean.sh`.
+    fn repo_with_clean(root: &Path) -> PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        std::fs::write(repo.join("clean.sh"), "#!/bin/sh\n").unwrap();
         std::fs::write(
-            af.join("fleet.toml"),
-            "[sweep]\nclean = [\"./dev\", \"clean\", \"--yes\"]\n",
+            repo.join(".agent-fleet/fleet.toml"),
+            "[sweep]\nclean = [\"./clean.sh\", \"x\"]\n",
         )
         .unwrap();
-        assert_eq!(
-            repo_clean(&d).unwrap(),
-            Some(vec![
-                "./dev".to_string(),
-                "clean".to_string(),
-                "--yes".to_string()
-            ])
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-q", "-m", "c"]);
+        sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        sh(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
         );
-        std::fs::write(af.join("fleet.toml"), "[sweep]\nclean = []\n").unwrap();
-        assert_eq!(repo_clean(&d).unwrap(), None, "an empty argv is no clean");
-        std::fs::write(af.join("fleet.toml"), "[").unwrap();
-        assert!(repo_clean(&d).is_err());
+        repo
+    }
+
+    #[tokio::test]
+    async fn a_repos_clean_is_committed_and_an_uncommitted_edit_is_never_run() {
+        let root = tmp("t430toml");
+        let repo = repo_with_clean(&root);
+        assert_eq!(
+            repo_clean(&repo).await.unwrap(),
+            Some(vec!["./clean.sh".to_string(), "x".to_string()])
+        );
+        // A working-tree edit to either file is code the host must not run.
+        std::fs::write(repo.join("clean.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+        let e = repo_clean(&repo).await.unwrap_err();
+        assert!(e.contains("modified/untracked"), "{e}");
+        sh(&repo, &["checkout", "-q", "--", "clean.sh"]);
+        std::fs::write(
+            repo.join(".agent-fleet/fleet.toml"),
+            "[sweep]\nclean = [\"./clean.sh\"]\n",
+        )
+        .unwrap();
+        let e = repo_clean(&repo).await.unwrap_err();
+        assert!(e.contains("modified/untracked"), "{e}");
+        sh(&repo, &["checkout", "-q", "--", ".agent-fleet/fleet.toml"]);
+        // argv0 outside the checkout — absolute or escaping — is refused.
+        for argv0 in ["/etc/hostname", "../outside.sh"] {
+            std::fs::write(
+                repo.join(".agent-fleet/fleet.toml"),
+                format!("[sweep]\nclean = [\"{argv0}\"]\n"),
+            )
+            .unwrap();
+            sh(&repo, &["add", "-A"]);
+            sh(&repo, &["commit", "-q", "-m", "x"]);
+            sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            let e = repo_clean(&repo).await.unwrap_err();
+            assert!(e.contains("not a file inside the checkout"), "{e}");
+        }
+        // No committed fleet.toml — and no repository at all — is no clean.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        sh(&bare, &["init", "-q", "-b", "main"]);
+        sh(&bare, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        sh(&bare, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        sh(
+            &bare,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        assert_eq!(repo_clean(&bare).await.unwrap(), None);
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(repo_clean(&plain).await.unwrap(), None);
     }
 
     /// An executable `sh` script in `dir`; returns the argv word that runs it.
@@ -1572,6 +1695,23 @@ mod tests {
             rep.text("disk pressure").contains("clean owner/repo"),
             "{rep:?}"
         );
+        // The delta is signed: a clean that leaves less space free "used" it, not 0.
+        let down = std::cell::Cell::new(0);
+        let run2 = script(&d, "clean2.sh", "exit 0\n");
+        run_repo_clean_with(
+            "owner/repo",
+            &d,
+            &[run2],
+            Duration::from_secs(5),
+            &mut rep,
+            move |_: &Path| {
+                down.set(down.get() + 1);
+                Ok(if down.get() == 1 { 12.0 } else { 10.0 })
+            },
+        )
+        .await;
+        assert!(rep.ran[1].contains("used 2.0 GB"), "{rep:?}");
+        assert_eq!(rep.freed, 2_000_000_000, "{rep:?}");
     }
 
     #[tokio::test]
@@ -1579,6 +1719,7 @@ mod tests {
         let d = tmp("t430fail");
         let nonzero = script(&d, "no.sh", "echo why >&2\nexit 3\n");
         let hangs = script(&d, "hang.sh", "sleep 30\n");
+        let loud = script(&d, "loud.sh", "printf 'x%.0s' $(seq 300) >&2\nexit 3\n");
         let free = |_: &Path| Ok(10.0);
         let mut rep = Report::default();
         run_repo_clean_with(
@@ -1599,10 +1740,24 @@ mod tests {
             free,
         )
         .await;
+        run_repo_clean_with(
+            "owner/repo",
+            &d,
+            &[loud],
+            Duration::from_secs(5),
+            &mut rep,
+            free,
+        )
+        .await;
         assert!(
             rep.ran[0].contains("exit 3") && rep.ran[0].contains("why"),
             "{rep:?}"
         );
         assert!(rep.ran[1].contains("timed out"), "{rep:?}");
+        // The stderr tail is what a report line may carry — capped, not the whole stream.
+        assert!(
+            rep.ran[2].contains("exit 3") && !rep.ran[2].contains(&"x".repeat(CLEAN_TAIL + 1)),
+            "{rep:?}"
+        );
     }
 }

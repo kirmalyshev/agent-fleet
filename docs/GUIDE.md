@@ -198,7 +198,8 @@ retired as the TUI's `x` does it:
 PRs, one `gh pr list` per repository.
 
 A connected repository can also hand the host its own cleanup: `[sweep] clean = ["./dev",
-"clean", "--yes"]` in its committed `.agent-fleet/fleet.toml` (never the machine's). On a
+"clean", "--yes"]` in the `.agent-fleet/fleet.toml` committed on its default branch (never the
+machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is skipped). On a
 disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in the
 sweep's notice and `sweep-last.json`. A failing or hanging command is reported, not retried.

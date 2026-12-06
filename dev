@@ -19,5 +19,8 @@ set -eu
 case $1 in ls | clean)
   origin=$(git -C "$(dirname "$0")" remote get-url origin)
   set -- "$@" --repo "$(printf %s "$origin" | sed -E 's#(\.git)?/?$##; s#.*[:/]([^/:]+/[^/:]+)$#\1#')"
+  # An installed binary wins: a clean under disk pressure must not wait on a build.
+  command -v agent-fleet >/dev/null 2>&1 && exec agent-fleet dev "$@"
+  ;;
 esac
 exec cargo run -q --manifest-path "$(dirname "$0")/Cargo.toml" -- dev "$@"
