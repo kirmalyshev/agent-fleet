@@ -1,0 +1,687 @@
+//! Disk cleanup inside the host process (#424): extra worktrees and per-agent cargo targets an
+//! agent leaves behind, reaped when it retires, and the ones no living agent owns, swept under
+//! disk pressure and once a day. Every removal is proven first: nothing open in it, a clean
+//! tree, HEAD on a remote ref; what fails a proof is kept and named.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::scan::Probe;
+use crate::state::State;
+
+const FILE: &str = "agent-trees.json";
+/// The shortest gap between two sweeps that disk pressure triggers.
+const PRESSURE_EVERY: Duration = Duration::from_secs(30 * 60);
+const DAILY: Duration = Duration::from_secs(24 * 3600);
+/// An orphan tree must be untouched this long.
+const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
+/// An orphan cargo target must be older than this.
+const TARGET_IDLE: Duration = Duration::from_secs(3600);
+const UV_LIMIT: Duration = Duration::from_secs(120);
+const TARGET_PREFIX: &str = "agent-fleet-target-";
+
+/// Finds who has something under a path open. A plain `fn` so the host's scan future stays
+/// `Send` (a generic async closure there is not).
+pub type Prober =
+    for<'a> fn(&'a Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + 'a>>;
+
+pub fn real_probe(p: &Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
+    Box::pin(crate::scan::open_in(p))
+}
+
+/// The extra trees (git toplevels other than the agent's own worktree) each agent's processes
+/// have run in, by agent id.
+pub type Attribution = BTreeMap<String, BTreeSet<String>>;
+
+/// What `save` wrote; none, or unreadable (moved aside and logged), is empty.
+pub fn load(dir: &Path) -> Attribution {
+    let file = dir.join(FILE);
+    let text = match std::fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Attribution::new(),
+        Err(e) => {
+            eprintln!("agent-fleet host: {} unreadable: {e}", file.display());
+            return Attribution::new();
+        }
+        Ok(t) => t,
+    };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        let bad = dir.join(format!("{FILE}.bad-{}", chrono::Utc::now().timestamp()));
+        let kept = std::fs::rename(&file, &bad).map_or_else(
+            |r| format!("not moved aside: {r}"),
+            |()| format!("moved to {}", bad.display()),
+        );
+        eprintln!(
+            "agent-fleet host: {} unreadable ({kept}): {e}",
+            file.display()
+        );
+        Attribution::new()
+    })
+}
+
+pub fn save(dir: &Path, a: &Attribution) -> anyhow::Result<()> {
+    let tmp = dir.join(format!(".{FILE}.tmp"));
+    let mut f = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(a)?)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, dir.join(FILE))?;
+    Ok(())
+}
+
+/// Note `toplevels` (the git toplevels of one agent's process cwds) against `agent`: every
+/// linked worktree (`.git` is a file) that is not its `own` tree. Returns whether anything new
+/// was recorded.
+pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[String]) -> bool {
+    let mut new = false;
+    for t in toplevels {
+        if Some(t.as_str()) != own && Path::new(t).join(".git").is_file() {
+            new |= a.entry(agent.to_string()).or_default().insert(t.clone());
+        }
+    }
+    new
+}
+
+/// The git toplevel of `cwd`, canonical; none outside a repository.
+pub async fn toplevel(cwd: &str) -> Option<String> {
+    let t = git(Path::new(cwd), &["rev-parse", "--show-toplevel"])
+        .await
+        .ok()?;
+    Some(crate::scan::real(t.trim()))
+}
+
+/// The linked worktrees `git worktree list` names for the repository at `repo`.
+pub async fn linked_trees(repo: &str) -> Vec<PathBuf> {
+    let list = git(Path::new(repo), &["worktree", "list", "--porcelain"])
+        .await
+        .unwrap_or_default();
+    list.lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .filter(|p| p.join(".git").is_file())
+        .collect()
+}
+
+/// An agent that is gone for good: not up, no spawn in flight, and either a retire of it
+/// succeeded or it is down with its spawn answered.
+pub fn retired(s: &State, agent: &str) -> bool {
+    if crate::cache::in_use(s, agent) {
+        return false;
+    }
+    s.retires
+        .values()
+        .any(|r| r.request.agent == agent && r.result.as_ref().is_some_and(|x| x.ok))
+        || (s.gone.contains_key(agent)
+            && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result.is_some()))
+}
+
+/// When a sweep is due: disk pressure at most every 30 minutes, else once a day.
+#[derive(Default)]
+pub struct Schedule {
+    pressure: Option<Instant>,
+    daily: Option<Instant>,
+}
+
+impl Schedule {
+    pub fn due(&mut self, disk_pressure: bool, now: Instant) -> Option<&'static str> {
+        let past = |t: Option<Instant>, d| t.is_none_or(|t| now.duration_since(t) >= d);
+        if disk_pressure && past(self.pressure, PRESSURE_EVERY) {
+            self.pressure = Some(now);
+            self.daily = Some(now);
+            return Some("disk pressure");
+        }
+        if past(self.daily, DAILY) {
+            self.daily = Some(now);
+            return Some("daily");
+        }
+        None
+    }
+}
+
+/// What a reap or sweep did, for the log and the tell.
+#[derive(Default, Debug)]
+pub struct Report {
+    pub freed: u64,
+    pub removed: Vec<String>,
+    /// `(path, bytes, why)` of what a proof refused.
+    pub kept: Vec<(String, u64, String)>,
+}
+
+impl Report {
+    pub fn empty(&self) -> bool {
+        self.removed.is_empty() && self.kept.is_empty()
+    }
+
+    pub fn text(&self, why: &str) -> String {
+        let mut t = format!(
+            "disk sweep ({why}): freed {:.1} GB",
+            self.freed as f64 / 1e9
+        );
+        for r in &self.removed {
+            t.push_str(&format!("\nremoved {r}"));
+        }
+        for (p, b, w) in &self.kept {
+            t.push_str(&format!("\nkept {p} ({:.1} GB): {w}", *b as f64 / 1e9));
+        }
+        t
+    }
+}
+
+async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .await
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn newest_touch(tree: &Path) -> Option<SystemTime> {
+    [tree.to_path_buf(), tree.join(".git")]
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .max()
+}
+
+/// Whether `tree` may go: `Err(reason)` keeps it. `idle` is the age it must have reached.
+pub async fn judge(tree: &Path, probe: Prober, idle: Option<Duration>) -> Result<(), String> {
+    if let Some(idle) = idle {
+        let touched = newest_touch(tree).ok_or("unproven: no mtime")?;
+        if touched.elapsed().unwrap_or_default() < idle {
+            return Err("too new".into());
+        }
+    }
+    let p = probe(tree).await.map_err(|e| format!("unproven: {e}"))?;
+    if !p.holders.is_empty() {
+        return Err("in use".into());
+    }
+    if !git(tree, &["status", "--porcelain"])
+        .await?
+        .trim()
+        .is_empty()
+    {
+        return Err("dirty".into());
+    }
+    if git(tree, &["branch", "-r", "--contains", "HEAD"])
+        .await?
+        .trim()
+        .is_empty()
+    {
+        return Err("unpushed".into());
+    }
+    Ok(())
+}
+
+async fn remove_tree(tree: &Path) -> Result<(), String> {
+    let common = git(
+        tree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    let common = common.trim();
+    let run = async |args: &[&str]| {
+        let mut c = tokio::process::Command::new("git");
+        c.arg(format!("--git-dir={common}")).args(args);
+        let out = c.output().await.map_err(|e| format!("git: {e}"))?;
+        out.status.success().then_some(()).ok_or_else(|| {
+            format!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        })
+    };
+    run(&["worktree", "remove", "--force", &tree.to_string_lossy()]).await?;
+    run(&["worktree", "prune"]).await
+}
+
+/// Judge and remove one tree into `rep`.
+async fn reap_tree(tree: &Path, probe: Prober, idle: Option<Duration>, rep: &mut Report) {
+    let bytes = crate::tmpdir::size(tree);
+    let path = tree.display().to_string();
+    let verdict = match judge(tree, probe, idle).await {
+        Ok(()) => remove_tree(tree)
+            .await
+            .map_err(|e| format!("remove failed: {e}")),
+        Err(e) => Err(e),
+    };
+    match verdict {
+        Ok(()) => {
+            eprintln!("agent-fleet host: removed {path} ({bytes} bytes)");
+            rep.freed += bytes;
+            rep.removed
+                .push(format!("{path} ({:.1} GB)", bytes as f64 / 1e9));
+        }
+        Err(why) => rep.kept.push((path, bytes, why)),
+    }
+}
+
+/// Remove a cargo target dir when nothing is inside (and, with `idle`, it is old enough).
+async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mut Report) {
+    let path = dir.display().to_string();
+    let bytes = crate::tmpdir::size(dir);
+    if let Some(idle) = idle {
+        let new = std::fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() < idle);
+        if new {
+            rep.kept.push((path, bytes, "too new".into()));
+            return;
+        }
+    }
+    match crate::cache::remove_unused_with(dir, probe).await {
+        Ok(Some(f)) => {
+            eprintln!("agent-fleet host: removed {path} ({} bytes)", f.bytes);
+            rep.freed += f.bytes;
+            rep.removed
+                .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
+        }
+        Ok(None) => rep.kept.push((path, bytes, "in use".into())),
+        Err(e) => rep.kept.push((path, bytes, format!("unproven: {e}"))),
+    }
+}
+
+/// The per-agent cargo target of `name` under `cache`.
+fn target_of(cache: &Path, name: &str) -> PathBuf {
+    cache.join(format!("{TARGET_PREFIX}{name}"))
+}
+
+/// What a retired agent leaves: each attributed extra tree and its cargo target. The caller
+/// drops the agent's entry when `kept` is empty. Trees another living agent is attributed to
+/// are not this agent's to take.
+pub async fn reap_retired(
+    agent: &str,
+    attr: &Attribution,
+    live: &BTreeSet<String>,
+    cache: Option<&Path>,
+    probe: Prober,
+) -> Report {
+    let mut rep = Report::default();
+    for tree in attr.get(agent).into_iter().flatten() {
+        let tree = Path::new(tree);
+        let shared = attr
+            .iter()
+            .any(|(a, ts)| live.contains(a) && ts.contains(&tree.display().to_string()));
+        if !tree.exists() || shared {
+            continue;
+        }
+        reap_tree(tree, probe, None, &mut rep).await;
+    }
+    if let (Some(cache), Some(name)) = (cache, crate::cache::name_of(agent)) {
+        let t = target_of(cache, name);
+        if t.is_dir() {
+            reap_target(&t, probe, None, &mut rep).await;
+        }
+    }
+    rep
+}
+
+/// Everything no living agent owns: scratchpad trees (`trees`, already listed from the
+/// connected repos) under `scratch`, per-agent cargo targets, and the uv cache.
+pub async fn sweep_orphans(
+    trees: &[PathBuf],
+    scratch: &Path,
+    attr: &Attribution,
+    live: &BTreeSet<String>,
+    live_names: &BTreeSet<String>,
+    cache: Option<&Path>,
+    probe: Prober,
+) -> Report {
+    let mut rep = Report::default();
+    let scratch = std::fs::canonicalize(scratch).unwrap_or_else(|_| scratch.to_path_buf());
+    for tree in trees {
+        let tree = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.clone());
+        if !tree.starts_with(&scratch) || !tree.join(".git").is_file() {
+            continue;
+        }
+        let s = tree.display().to_string();
+        let owned = attr
+            .iter()
+            .any(|(a, ts)| live.contains(a) && ts.contains(&s));
+        if owned {
+            rep.kept.push((s, 0, "owned by a live agent".into()));
+            continue;
+        }
+        reap_tree(&tree, probe, Some(TREE_IDLE), &mut rep).await;
+    }
+    if let Some(cache) = cache {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(cache)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        for d in dirs {
+            // The shared `agent-fleet-target` has no `-` after the prefix and never matches.
+            let Some(name) = d
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(TARGET_PREFIX))
+                .filter(|n| !n.is_empty())
+            else {
+                continue;
+            };
+            if live_names.contains(name) {
+                continue;
+            }
+            reap_target(&d, probe, Some(TARGET_IDLE), &mut rep).await;
+        }
+    }
+    uv_prune(&mut rep).await;
+    rep
+}
+
+async fn uv_prune(rep: &mut Report) {
+    let mut c = tokio::process::Command::new("uv");
+    c.args(["cache", "prune"]);
+    match crate::kill::limited(c, UV_LIMIT).await {
+        Ok(o) if o.status.success() => rep.removed.push("uv cache pruned".into()),
+        Ok(o) => rep
+            .kept
+            .push(("uv cache".into(), 0, format!("prune {}", o.status))),
+        // uv absent from PATH is the normal case.
+        Err(e) if e.to_string().contains("No such file") => {}
+        Err(e) => rep
+            .kept
+            .push(("uv cache".into(), 0, format!("skipped: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("af-sweep-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    /// A repo with one commit and a linked tree `wt`; `pushed` puts HEAD on a remote ref.
+    fn repo_with_tree(root: &Path, wt: &str, pushed: bool) -> (PathBuf, PathBuf) {
+        let repo = root.join("repo");
+        if !repo.exists() {
+            std::fs::create_dir_all(&repo).unwrap();
+            sh(&repo, &["init", "-q", "-b", "main"]);
+            sh(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
+            sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        }
+        let tree = root.join(wt);
+        sh(
+            &repo,
+            &["worktree", "add", "-q", "--detach", &tree.to_string_lossy()],
+        );
+        if !pushed {
+            sh(&tree, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        }
+        (repo, tree)
+    }
+
+    fn idle_probe() -> Prober {
+        |_| Box::pin(async { Ok(Probe::default()) })
+    }
+
+    fn busy_probe() -> Prober {
+        |_| {
+            Box::pin(async {
+                Ok(Probe {
+                    holders: vec![1],
+                    unseen: vec![],
+                })
+            })
+        }
+    }
+
+    fn old(p: &Path) {
+        let t = SystemTime::now() - Duration::from_secs(8 * 3600);
+        for f in [p.to_path_buf(), p.join(".git")] {
+            if f.exists() {
+                std::fs::File::open(&f).unwrap().set_modified(t).unwrap();
+            }
+        }
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn attribution_records_extra_linked_trees_only() {
+        let root = tmp("attr");
+        let (_, extra) = repo_with_tree(&root, "extra", true);
+        let (_, own) = repo_with_tree(&root, "own", true);
+        let main = root.join("repo");
+        let mut a = Attribution::new();
+        let tops = [
+            extra.display().to_string(),
+            own.display().to_string(),
+            main.display().to_string(),
+        ];
+        assert!(record(
+            &mut a,
+            "agent:h/s/x-1",
+            Some(&own.display().to_string()),
+            &tops
+        ));
+        assert_eq!(a["agent:h/s/x-1"], set(&[&extra.display().to_string()]));
+        assert!(
+            !record(&mut a, "agent:h/s/x-1", None, &tops[..1]),
+            "nothing new the second time"
+        );
+    }
+
+    #[test]
+    fn attribution_file_roundtrips_and_a_bad_one_is_moved_aside() {
+        let d = tmp("file");
+        let mut a = Attribution::new();
+        a.entry("agent:h/s/x-1".into())
+            .or_default()
+            .insert("/t".into());
+        save(&d, &a).unwrap();
+        assert_eq!(load(&d), a);
+        std::fs::write(d.join(FILE), "{nope").unwrap();
+        assert!(load(&d).is_empty());
+        assert!(!d.join(FILE).exists());
+        assert!(
+            std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".bad-"))
+        );
+    }
+
+    #[test]
+    fn the_schedule_runs_on_pressure_every_30_minutes_and_daily() {
+        let mut s = Schedule::default();
+        let t0 = Instant::now();
+        assert_eq!(s.due(false, t0), Some("daily"), "first scan");
+        assert_eq!(
+            s.due(false, t0 + Duration::from_secs(60)),
+            None,
+            "no pressure, no sweep"
+        );
+        assert_eq!(
+            s.due(true, t0 + Duration::from_secs(60)),
+            Some("disk pressure")
+        );
+        assert_eq!(
+            s.due(true, t0 + Duration::from_secs(600)),
+            None,
+            "inside 30 minutes"
+        );
+        assert_eq!(
+            s.due(true, t0 + Duration::from_secs(60 + 1800)),
+            Some("disk pressure")
+        );
+        assert_eq!(
+            s.due(false, t0 + Duration::from_secs(60 + 1800 + 24 * 3600)),
+            Some("daily")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retire_reaps_clean_pushed_trees_and_the_target() {
+        let root = tmp("reap");
+        let (repo, tree) = repo_with_tree(&root, "extra", true);
+        let cache = root.join("cache");
+        let target = cache.join("agent-fleet-target-x-1");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(target.join("debug/f"), vec![0u8; 1000]).unwrap();
+        let agent = "agent:h/s/x-1";
+        let mut a = Attribution::new();
+        a.entry(agent.into())
+            .or_default()
+            .insert(tree.display().to_string());
+        let rep = reap_retired(agent, &a, &set(&[]), Some(&cache), idle_probe()).await;
+        assert!(!tree.exists() && !target.exists(), "{rep:?}");
+        assert!(rep.kept.is_empty(), "{rep:?}");
+        assert!(rep.freed >= 1000);
+        assert!(
+            !git(&repo, &["worktree", "list"])
+                .await
+                .unwrap()
+                .contains("extra")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retire_keeps_dirty_unpushed_and_busy_trees_with_the_reason() {
+        let root = tmp("keep");
+        let (_, dirty) = repo_with_tree(&root, "dirty", true);
+        std::fs::write(dirty.join("new.txt"), "x").unwrap();
+        let (_, unpushed) = repo_with_tree(&root, "unpushed", false);
+        let (_, busy) = repo_with_tree(&root, "busy", true);
+        let agent = "agent:h/s/x-1";
+        let mut a = Attribution::new();
+        for t in [&dirty, &unpushed] {
+            a.entry(agent.into())
+                .or_default()
+                .insert(t.display().to_string());
+        }
+        let rep = reap_retired(agent, &a, &set(&[]), None, idle_probe()).await;
+        let why: BTreeMap<_, _> = rep
+            .kept
+            .iter()
+            .map(|(p, _, w)| (p.clone(), w.clone()))
+            .collect();
+        assert_eq!(why[&dirty.display().to_string()], "dirty");
+        assert_eq!(why[&unpushed.display().to_string()], "unpushed");
+        assert!(dirty.exists() && unpushed.exists());
+        a.get_mut(agent).unwrap().clear();
+        a.get_mut(agent).unwrap().insert(busy.display().to_string());
+        let rep = reap_retired(agent, &a, &set(&[]), None, busy_probe()).await;
+        assert_eq!(rep.kept[0].2, "in use");
+        assert!(busy.exists());
+    }
+
+    #[tokio::test]
+    async fn the_orphan_sweep_honours_age_use_live_agents_and_the_shared_target() {
+        let root = tmp("orphan");
+        let scratch = root.join("claude-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (_, clean) = repo_with_tree(&scratch, "clean", true);
+        let (_, fresh) = repo_with_tree(&scratch, "fresh", true);
+        let (_, livetree) = repo_with_tree(&scratch, "live", true);
+        let (_, outside) = repo_with_tree(&root, "outside", true);
+        for t in [&clean, &livetree, &outside] {
+            old(t);
+        }
+        let mut a = Attribution::new();
+        a.entry("agent:h/s/live-1".into())
+            .or_default()
+            .insert(livetree.display().to_string());
+        let cache = root.join("cache");
+        for n in [
+            "agent-fleet-target",
+            "agent-fleet-target-dead-1",
+            "agent-fleet-target-live-1",
+            "agent-fleet-target-new-1",
+        ] {
+            std::fs::create_dir_all(cache.join(n)).unwrap();
+            std::fs::write(cache.join(n).join("f"), "x").unwrap();
+        }
+        for n in [
+            "agent-fleet-target",
+            "agent-fleet-target-dead-1",
+            "agent-fleet-target-live-1",
+        ] {
+            old(&cache.join(n));
+        }
+        let trees = [
+            clean.clone(),
+            fresh.clone(),
+            livetree.clone(),
+            outside.clone(),
+        ];
+        let rep = sweep_orphans(
+            &trees,
+            &scratch,
+            &a,
+            &set(&["agent:h/s/live-1"]),
+            &set(&["live-1"]),
+            Some(&cache),
+            idle_probe(),
+        )
+        .await;
+        assert!(!clean.exists(), "{rep:?}");
+        assert!(fresh.exists(), "too new");
+        assert!(livetree.exists(), "live agent's");
+        assert!(outside.exists(), "outside the scratchpad root");
+        assert!(!cache.join("agent-fleet-target-dead-1").exists());
+        assert!(cache.join("agent-fleet-target-live-1").exists());
+        assert!(
+            cache.join("agent-fleet-target-new-1").exists(),
+            "under an hour old"
+        );
+        assert!(
+            cache.join("agent-fleet-target").exists(),
+            "the shared target is never a candidate"
+        );
+        let rep = sweep_orphans(
+            &[clean],
+            &scratch,
+            &a,
+            &set(&[]),
+            &set(&[]),
+            None,
+            busy_probe(),
+        )
+        .await;
+        assert!(rep.removed.iter().all(|r| r.starts_with("uv")), "{rep:?}");
+    }
+
+    #[test]
+    fn retired_is_a_successful_retire_or_down_with_an_answered_spawn() {
+        let s = State::default();
+        assert!(!retired(&s, "agent:h/s/x-1"), "unknown is not retired");
+    }
+}

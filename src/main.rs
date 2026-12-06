@@ -29,6 +29,7 @@ mod state;
 mod stats;
 mod store;
 mod stuck;
+mod sweep;
 mod tick;
 mod tmpdir;
 mod tui;

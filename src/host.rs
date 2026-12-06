@@ -1625,6 +1625,128 @@ impl Host {
         }
     }
 
+    /// One tell from the host (#424): `to` is an agent id or the coordinator.
+    async fn tell(&self, to: String, kind: &str, text: String) {
+        let m = Known::MsgSent(crate::event::MsgSent {
+            to,
+            kind: kind.into(),
+            reference: "disk-sweep".into(),
+            text,
+            closes: Vec::new(),
+        });
+        if !self.publish(self.presence(m)).await {
+            eprintln!("agent-fleet host: the disk sweep's {kind} tell was not sent");
+        }
+    }
+
+    /// Attribute extra trees to agents, reap what retired agents left, and sweep orphans when
+    /// one is due (disk pressure, or daily). All removals run here, in the host.
+    async fn sweep_once(
+        &self,
+        sw: &mut Sweeps,
+        tops: &BTreeMap<String, BTreeSet<String>>,
+        repos: &[String],
+        state: &crate::state::State,
+    ) {
+        let mut changed = false;
+        for (agent, tops) in tops {
+            let own = crate::spawn::find_spawn(state, agent)
+                .and_then(|s| s.result.as_ref()?.worktree.as_deref().map(scan::real));
+            let tops: Vec<String> = tops.iter().cloned().collect();
+            changed |= crate::sweep::record(&mut sw.attr, agent, own.as_deref(), &tops);
+        }
+        let live: BTreeSet<String> = sw
+            .attr
+            .keys()
+            .chain(state.agents.keys())
+            .filter(|a| crate::cache::in_use(state, a))
+            .cloned()
+            .collect();
+        let cache = crate::cache::root();
+        let probe: crate::sweep::Prober = crate::sweep::real_probe;
+        let gone: Vec<String> = sw
+            .attr
+            .keys()
+            .filter(|a| crate::sweep::retired(state, a))
+            .cloned()
+            .collect();
+        for agent in gone {
+            let rep =
+                crate::sweep::reap_retired(&agent, &sw.attr, &live, cache.as_deref(), probe).await;
+            let kept: BTreeSet<&str> = rep.kept.iter().map(|(p, ..)| p.as_str()).collect();
+            if let Some(trees) = sw.attr.get_mut(&agent) {
+                trees.retain(|t| Path::new(t).exists() && kept.contains(t.as_str()));
+                if trees.is_empty() {
+                    sw.attr.remove(&agent);
+                }
+            }
+            changed = true;
+            let fresh: Vec<_> = rep
+                .kept
+                .iter()
+                .filter(|(p, ..)| sw.told.insert(format!("{agent} {p}")))
+                .collect();
+            if !fresh.is_empty() {
+                let lead = crate::spawn::find_spawn(state, &agent)
+                    .map_or_else(|| crate::event::COORDINATOR.into(), crate::spawn::lead_of);
+                let text = fresh
+                    .iter()
+                    .map(|(p, b, w)| {
+                        format!(
+                            "{agent} left {p} ({:.1} GB): {w}; not removed",
+                            *b as f64 / 1e9
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.tell(lead, "BLOCKED", text).await;
+            }
+            if !rep.removed.is_empty() {
+                self.tell(
+                    crate::event::COORDINATOR.into(),
+                    "INFO",
+                    rep.text(&format!("{agent} retired")),
+                )
+                .await;
+            }
+        }
+        if changed && let Err(e) = crate::sweep::save(&self.cfg.data_dir, &sw.attr) {
+            eprintln!("agent-fleet host: agent-trees.json: {e:#}");
+        }
+        let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
+            h.pressure(&crate::state::Limits::default())
+                .iter()
+                .any(|r| r.starts_with("disk free"))
+        });
+        let Some(why) = sw.schedule.due(disk, Instant::now()) else {
+            return;
+        };
+        let mut trees = Vec::new();
+        for repo in repos {
+            trees.extend(crate::sweep::linked_trees(repo).await);
+        }
+        // SAFETY: getuid only reads the process's real user id.
+        let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
+        let names: BTreeSet<String> = live
+            .iter()
+            .filter_map(|a| crate::cache::name_of(a).map(str::to_string))
+            .collect();
+        let rep = crate::sweep::sweep_orphans(
+            &trees,
+            &scratch,
+            &sw.attr,
+            &live,
+            &names,
+            cache.as_deref(),
+            probe,
+        )
+        .await;
+        if !rep.empty() {
+            self.tell(crate::event::COORDINATOR.into(), "INFO", rep.text(why))
+                .await;
+        }
+    }
+
     /// herdr's current list, reconciled against what the hub believes about this session: agents
     /// it has but herdr does not are marked down. Returns the panes to watch.
     async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
@@ -1946,6 +2068,7 @@ impl Host {
         let mut prev: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut hogwatch = crate::hog::Watch::default();
         let mut clones = CloneScan::default();
+        let mut sweeps = Sweeps::load(&self.cfg.data_dir);
         let mut quotas = Quotas::default();
         let mut rotate_cfg_warned = false;
         let start = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1954,7 +2077,7 @@ impl Host {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones).await {
+                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps).await {
                         bump(&self.n.herdr_errors);
                         eprintln!("agent-fleet host: scan: {err:#}");
                     }
@@ -2102,6 +2225,7 @@ impl Host {
         prev: &mut HashMap<String, (u64, Instant)>,
         hogwatch: &mut crate::hog::Watch,
         clones: &mut CloneScan,
+        sweeps: &mut Sweeps,
     ) -> Result<()> {
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
@@ -2123,6 +2247,8 @@ impl Host {
         }
         let mut agent_pids: HashSet<u32> = HashSet::new();
         let mut sampled = HashSet::new();
+        // Each agent's process cwds' git toplevels, for the extra-tree attribution (#424).
+        let mut tops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for a in list["agents"].as_array().into_iter().flatten() {
             let pane = a["pane_id"].as_str().unwrap_or_default();
             let cwd = a["foreground_cwd"]
@@ -2153,6 +2279,17 @@ impl Host {
             else {
                 continue;
             };
+            for dir in tree
+                .iter()
+                .filter_map(|p| procs.0.get(p))
+                .filter(|p| !p.deleted)
+                .filter_map(|p| p.cwd.clone())
+                .collect::<BTreeSet<_>>()
+            {
+                if let Some(t) = crate::sweep::toplevel(&dir).await {
+                    tops.entry(agent.clone()).or_default().insert(t);
+                }
+            }
             if let Some(repo) = match &cwd {
                 Some(c) => scan::repo_of(c).await,
                 None => None,
@@ -2214,6 +2351,7 @@ impl Host {
         // A gate run here over ssh leaves an agent-named linked tree of a second clone under
         // /tmp or the cache root: its clone joins, so doctor and a retire's sweep see the tree.
         repos.extend(clones.get(state, &agent_tree_roots()).await.iter().cloned());
+        let repo_list: Vec<String> = repos.iter().cloned().collect();
         let mut all = Vec::new();
         let mut unanswered: HashSet<String> = HashSet::new();
         let herdr = scan::herdr_worktrees();
@@ -2659,6 +2797,7 @@ impl Host {
             )
             .await;
         }
+        self.sweep_once(sweeps, &tops, &repo_list, state).await;
         Ok(())
     }
 
@@ -3638,6 +3777,24 @@ pub fn path_with_system_dirs(path: &std::ffi::OsStr) -> std::ffi::OsString {
         }
     }
     std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
+/// What the disk sweep remembers between scans (#424).
+struct Sweeps {
+    attr: crate::sweep::Attribution,
+    schedule: crate::sweep::Schedule,
+    /// Kept trees already told to a lead, so a dirty one is not told every scan.
+    told: HashSet<String>,
+}
+
+impl Sweeps {
+    fn load(dir: &Path) -> Self {
+        Self {
+            attr: crate::sweep::load(dir),
+            schedule: crate::sweep::Schedule::default(),
+            told: HashSet::new(),
+        }
+    }
 }
 
 /// The second-clone scan's cached result. The walk of /tmp, the temp dir and the cache root
