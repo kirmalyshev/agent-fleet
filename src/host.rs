@@ -1641,15 +1641,24 @@ impl Host {
         sent
     }
 
-    /// Attribute extra trees to agents, reap what retired agents left, and sweep orphans when
-    /// one is due (disk pressure, or daily). All removals run here, in the host.
+    /// Attribute extra trees to agents (inline: in memory plus one git call per cwd), then hand
+    /// the removals to a spawned task, so `lsof`, git and `uv cache prune` never block the scan
+    /// loop. At most one task runs at a time; its result is applied by a later scan.
     async fn sweep_once(
-        &self,
+        self: &Arc<Self>,
         sw: &mut Sweeps,
         tops: &BTreeMap<String, BTreeSet<String>>,
         repos: &[String],
         state: &crate::state::State,
     ) {
+        if sw.job.as_ref().is_some_and(|j| j.is_finished())
+            && let Some(job) = sw.job.take()
+        {
+            match job.await {
+                Ok(done) => sw.apply(done),
+                Err(e) => eprintln!("agent-fleet host: disk sweep task: {e}"),
+            }
+        }
         let herdr_root = scan::herdr_worktrees().map(|r| scan::real(&r.to_string_lossy()));
         let spawned_trees: HashSet<String> = state
             .spawns
@@ -1668,15 +1677,28 @@ impl Host {
                 .collect();
             sw.dirty |= crate::sweep::record(&mut sw.attr, agent, own.as_deref(), &tops);
         }
+        // Dirty until a save lands, so a failed one is retried on the next scan.
+        if sw.dirty {
+            match crate::sweep::save(&self.cfg.data_dir, &sw.attr) {
+                Ok(()) => sw.dirty = false,
+                Err(e) => eprintln!("agent-fleet host: agent-trees.json: {e:#}"),
+            }
+        }
+        if sw.job.is_some() {
+            return;
+        }
         let live: BTreeSet<String> = sw
             .attr
             .keys()
             .chain(state.agents.keys())
+            .chain(state.spawns.values().map(|s| &s.request.agent))
             .filter(|a| crate::cache::in_use(state, a))
             .cloned()
             .collect();
-        let cache = crate::cache::root();
-        let probe: crate::sweep::Prober = crate::sweep::real_probe;
+        let live_names: BTreeSet<String> = live
+            .iter()
+            .filter_map(|a| crate::cache::name_of(a).map(str::to_string))
+            .collect();
         // Retired agents with attributed trees, and those a retire answered here (their cargo
         // target needs no attribution).
         let gone: BTreeSet<String> = sw
@@ -1692,39 +1714,98 @@ impl Host {
             .filter(|a| crate::sweep::retired(state, a))
             .cloned()
             .collect();
-        for agent in gone {
-            let rep =
-                crate::sweep::reap_retired(&agent, &sw.attr, &live, cache.as_deref(), probe).await;
-            let kept: BTreeSet<&str> = rep.kept.iter().map(|(p, ..)| p.as_str()).collect();
-            if let Some(trees) = sw.attr.get_mut(&agent) {
-                trees.retain(|t| Path::new(t).exists() && kept.contains(t.as_str()));
-                if trees.is_empty() {
-                    sw.attr.remove(&agent);
-                }
-            }
-            sw.dirty = true;
+        let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
+            h.pressure(&crate::state::Limits::default())
+                .iter()
+                .any(|r| r.starts_with("disk free"))
+        });
+        let why = sw
+            .schedule
+            .due(disk, Utc::now().timestamp(), &self.cfg.data_dir);
+        if gone.is_empty() && why.is_none() {
+            return;
+        }
+        // SAFETY: getuid only reads the process's real user id.
+        let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut roots: Vec<PathBuf> = vec![canon(&scratch)];
+        roots.extend(agent_tree_roots().iter().map(|r| canon(r)));
+        let mut protected: BTreeSet<String> = spawned_trees.iter().cloned().collect();
+        protected.extend(repos.iter().map(|r| scan::real(r)));
+        protected.extend(tops.values().flatten().cloned());
+        let guard = crate::sweep::Guard {
+            roots,
+            protected,
+            never_under: herdr_root.iter().map(PathBuf::from).collect(),
+        };
+        let leads: BTreeMap<String, String> = gone
+            .iter()
+            .map(|a| {
+                let lead = crate::spawn::find_spawn(state, a)
+                    .map_or_else(|| crate::event::COORDINATOR.into(), crate::spawn::lead_of);
+                (a.clone(), lead)
+            })
+            .collect();
+        let job = SweepJob {
+            attr: sw.attr.clone(),
+            told: sw.told.clone(),
+            gone,
+            leads,
+            live,
+            live_names,
+            guard,
+            repos: repos.to_vec(),
+            scratch,
+            why,
+        };
+        let host = self.clone();
+        sw.job = Some(tokio::spawn(async move { host.run_sweep(job).await }));
+    }
+
+    /// The removals (see `sweep_once`): reap each retired agent, then sweep orphans when due.
+    async fn run_sweep(&self, job: SweepJob) -> SweepDone {
+        let cache = crate::cache::root();
+        let probe: crate::sweep::Prober = crate::sweep::real_probe;
+        let mut done = SweepDone::default();
+        for agent in &job.gone {
+            let rep = crate::sweep::reap_retired(
+                agent,
+                &job.attr,
+                &job.live,
+                &job.live_names,
+                &job.guard,
+                cache.as_deref(),
+                probe,
+            )
+            .await;
+            done.reaped.push((
+                agent.clone(),
+                rep.kept.iter().map(|(p, ..)| p.clone()).collect(),
+            ));
             let fresh: Vec<_> = rep
                 .kept
                 .iter()
-                .filter(|(p, ..)| !sw.told.contains(&format!("{agent} {p}")))
+                .filter(|(p, ..)| !job.told.contains(&format!("{agent} {p}")))
                 .collect();
             let news = !fresh.is_empty() || !rep.removed.is_empty();
             if !fresh.is_empty() {
-                let lead = crate::spawn::find_spawn(state, &agent)
-                    .map_or_else(|| crate::event::COORDINATOR.into(), crate::spawn::lead_of);
-                let text = fresh
-                    .iter()
-                    .map(|(p, b, w)| {
-                        format!(
-                            "{agent} left {p} ({:.1} GB): {w}; not removed",
-                            *b as f64 / 1e9
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let mut lines = Vec::new();
+                for (p, _, w) in &fresh {
+                    let dir = PathBuf::from(p);
+                    let b = tokio::task::spawn_blocking(move || crate::tmpdir::size(&dir))
+                        .await
+                        .unwrap_or(0);
+                    lines.push(format!(
+                        "{agent} left {p} ({:.1} GB): {w}; not removed",
+                        b as f64 / 1e9
+                    ));
+                }
                 // Marked told only once sent: a lost tell is tried again next scan.
-                if self.tell(lead, "BLOCKED", text).await {
-                    sw.told
+                if self
+                    .tell(job.leads[agent].clone(), "BLOCKED", lines.join("\n"))
+                    .await
+                {
+                    done.told
                         .extend(fresh.iter().map(|(p, ..)| format!("{agent} {p}")));
                 }
             }
@@ -1738,45 +1819,27 @@ impl Host {
                 .await;
             }
         }
-        // Dirty until a save lands, so a failed one is retried on the next scan.
-        if sw.dirty {
-            match crate::sweep::save(&self.cfg.data_dir, &sw.attr) {
-                Ok(()) => sw.dirty = false,
-                Err(e) => eprintln!("agent-fleet host: agent-trees.json: {e:#}"),
+        if let Some(why) = job.why {
+            let mut trees = Vec::new();
+            for repo in &job.repos {
+                trees.extend(crate::sweep::linked_trees(repo).await);
+            }
+            let rep = crate::sweep::sweep_orphans(
+                &trees,
+                &job.scratch,
+                &job.attr,
+                &job.live,
+                &job.live_names,
+                cache.as_deref(),
+                probe,
+            )
+            .await;
+            if !rep.empty() {
+                self.tell(crate::event::COORDINATOR.into(), "INFO", rep.text(why))
+                    .await;
             }
         }
-        let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
-            h.pressure(&crate::state::Limits::default())
-                .iter()
-                .any(|r| r.starts_with("disk free"))
-        });
-        let Some(why) = sw.schedule.due(disk, Instant::now()) else {
-            return;
-        };
-        let mut trees = Vec::new();
-        for repo in repos {
-            trees.extend(crate::sweep::linked_trees(repo).await);
-        }
-        // SAFETY: getuid only reads the process's real user id.
-        let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
-        let names: BTreeSet<String> = live
-            .iter()
-            .filter_map(|a| crate::cache::name_of(a).map(str::to_string))
-            .collect();
-        let rep = crate::sweep::sweep_orphans(
-            &trees,
-            &scratch,
-            &sw.attr,
-            &live,
-            &names,
-            cache.as_deref(),
-            probe,
-        )
-        .await;
-        if !rep.empty() {
-            self.tell(crate::event::COORDINATOR.into(), "INFO", rep.text(why))
-                .await;
-        }
+        done
     }
 
     /// herdr's current list, reconciled against what the hub believes about this session: agents
@@ -2253,7 +2316,7 @@ impl Host {
     }
 
     async fn scan_once(
-        &self,
+        self: &Arc<Self>,
         prev: &mut HashMap<String, (u64, Instant)>,
         hogwatch: &mut crate::hog::Watch,
         clones: &mut CloneScan,
@@ -3819,15 +3882,55 @@ struct Sweeps {
     told: HashSet<String>,
     /// `attr` changed and is not saved yet.
     dirty: bool,
+    /// The running removal task, at most one.
+    job: Option<tokio::task::JoinHandle<SweepDone>>,
+}
+
+/// What `run_sweep` is given: a snapshot, so the task never touches the scan's state.
+struct SweepJob {
+    attr: crate::sweep::Attribution,
+    told: HashSet<String>,
+    gone: BTreeSet<String>,
+    leads: BTreeMap<String, String>,
+    live: BTreeSet<String>,
+    live_names: BTreeSet<String>,
+    guard: crate::sweep::Guard,
+    repos: Vec<String>,
+    scratch: PathBuf,
+    why: Option<&'static str>,
+}
+
+/// What a sweep task found, applied by the next scan.
+#[derive(Default)]
+struct SweepDone {
+    /// Per reaped agent, the trees still kept.
+    reaped: Vec<(String, BTreeSet<String>)>,
+    /// `<agent> <path>` keys of BLOCKED tells that were sent.
+    told: Vec<String>,
 }
 
 impl Sweeps {
     fn load(dir: &Path) -> Self {
         Self {
             attr: crate::sweep::load(dir),
-            schedule: crate::sweep::Schedule::default(),
+            schedule: crate::sweep::Schedule::load(dir),
             told: HashSet::new(),
             dirty: false,
+            job: None,
+        }
+    }
+
+    /// Drop what a reap took from the attribution and remember what was told.
+    fn apply(&mut self, done: SweepDone) {
+        self.told.extend(done.told);
+        for (agent, kept) in done.reaped {
+            if let Some(trees) = self.attr.get_mut(&agent) {
+                trees.retain(|t| Path::new(t).exists() && kept.contains(t));
+                if trees.is_empty() {
+                    self.attr.remove(&agent);
+                }
+                self.dirty = true;
+            }
         }
     }
 }

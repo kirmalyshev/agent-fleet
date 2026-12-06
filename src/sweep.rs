@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use crate::scan::Probe;
 use crate::state::State;
@@ -67,13 +67,53 @@ pub fn save(dir: &Path, a: &Attribution) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `path` is a linked worktree: its `.git` is a file pointing into `<repo>/.git/worktrees`
+/// (a submodule's points into `modules`, a bare layout's primary tree has a directory).
+pub fn is_linked(path: &Path) -> bool {
+    std::fs::read_to_string(path.join(".git"))
+        .is_ok_and(|t| t.trim_start().starts_with("gitdir:") && t.contains("/worktrees/"))
+}
+
+/// Where a reap may take trees, and the trees no reap may take whoever recorded them.
+#[derive(Default)]
+pub struct Guard {
+    /// A tree must be under one of these (canonical): the scratchpad root and the places a
+    /// gate leaves an agent's extra tree.
+    pub roots: Vec<PathBuf>,
+    /// Canonical trees that are somebody's: herdr's, a spawn's, a connected checkout, any
+    /// tree a process is working in right now.
+    pub protected: BTreeSet<String>,
+    /// Directories whose trees are never taken (herdr's worktree directory).
+    pub never_under: Vec<PathBuf>,
+}
+
+impl Guard {
+    /// Checked at reap time, never trusted from the record: an old file or a record made
+    /// before the spawn result landed carries trees that are no agent's extra.
+    pub fn allows(&self, tree: &Path) -> Result<(), String> {
+        let real = std::fs::canonicalize(tree).map_err(|e| format!("unproven: {e}"))?;
+        if !self.roots.iter().any(|r| real.starts_with(r)) {
+            return Err("outside the scratch roots".into());
+        }
+        if self.protected.contains(&real.display().to_string())
+            || self.never_under.iter().any(|d| real.starts_with(d))
+        {
+            return Err("someone's working tree".into());
+        }
+        if !is_linked(&real) {
+            return Err("not a linked worktree".into());
+        }
+        Ok(())
+    }
+}
+
 /// Note `toplevels` (the git toplevels of one agent's process cwds) against `agent`: every
 /// linked worktree (`.git` is a file) that is not its `own` tree. Returns whether anything new
 /// was recorded.
 pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[String]) -> bool {
     let mut new = false;
     for t in toplevels {
-        if Some(t.as_str()) != own && Path::new(t).join(".git").is_file() {
+        if Some(t.as_str()) != own && is_linked(Path::new(t)) {
             new |= a.entry(agent.to_string()).or_default().insert(t.clone());
         }
     }
@@ -100,7 +140,7 @@ pub async fn linked_trees(repo: &str) -> Vec<PathBuf> {
     list.lines()
         .filter_map(|l| l.strip_prefix("worktree "))
         .map(PathBuf::from)
-        .filter(|p| p.join(".git").is_file())
+        .filter(|p| is_linked(p))
         .collect()
 }
 
@@ -128,26 +168,49 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
         && s.gone.get(agent).is_some_and(|t| now - *t >= DOWN_FOR))
 }
 
-/// When a sweep is due: disk pressure at most every 30 minutes, else once a day.
-#[derive(Default)]
+const LAST: &str = "sweep-last.json";
+
+/// When a sweep is due: disk pressure at most every 30 minutes, else once a day. The times are
+/// kept in a file, so a restarting host does not sweep on every start.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Schedule {
-    pressure: Option<Instant>,
-    daily: Option<Instant>,
+    pressure: Option<i64>,
+    daily: Option<i64>,
 }
 
 impl Schedule {
-    pub fn due(&mut self, disk_pressure: bool, now: Instant) -> Option<&'static str> {
-        let past = |t: Option<Instant>, d| t.is_none_or(|t| now.duration_since(t) >= d);
-        if disk_pressure && past(self.pressure, PRESSURE_EVERY) {
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(LAST))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, dir: &Path) {
+        let tmp = dir.join(format!(".{LAST}.tmp"));
+        let wrote = serde_json::to_vec(self)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(std::fs::write(&tmp, b)?))
+            .and_then(|()| Ok(std::fs::rename(&tmp, dir.join(LAST))?));
+        if let Err(e) = wrote {
+            eprintln!("agent-fleet host: {LAST}: {e:#}");
+        }
+    }
+
+    /// Whether a sweep is due at `now` (epoch seconds); the claim is saved under `dir`.
+    pub fn due(&mut self, disk_pressure: bool, now: i64, dir: &Path) -> Option<&'static str> {
+        let past = |t: Option<i64>, d: Duration| t.is_none_or(|t| now - t >= d.as_secs() as i64);
+        let why = if disk_pressure && past(self.pressure, PRESSURE_EVERY) {
             self.pressure = Some(now);
-            self.daily = Some(now);
-            return Some("disk pressure");
-        }
-        if past(self.daily, DAILY) {
-            self.daily = Some(now);
-            return Some("daily");
-        }
-        None
+            "disk pressure"
+        } else if past(self.daily, DAILY) {
+            "daily"
+        } else {
+            return None;
+        };
+        self.daily = Some(now);
+        self.save(dir);
+        Some(why)
     }
 }
 
@@ -200,8 +263,17 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// The newest mtime among the tree root, its `.git` file and its gitdir's HEAD, index and reflog:
+/// a commit, checkout or `git add` touches those, though not the root.
 fn newest_touch(tree: &Path) -> Option<SystemTime> {
-    [tree.to_path_buf(), tree.join(".git")]
+    let mut files = vec![tree.to_path_buf(), tree.join(".git")];
+    if let Ok(t) = std::fs::read_to_string(tree.join(".git"))
+        && let Some(dir) = t.trim().strip_prefix("gitdir:")
+    {
+        let dir = PathBuf::from(dir.trim());
+        files.extend(["HEAD", "index", "logs/HEAD"].map(|f| dir.join(f)));
+    }
+    files
         .iter()
         .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
         .max()
@@ -233,32 +305,20 @@ pub async fn judge(tree: &Path, probe: Prober, idle: Option<Duration>) -> Result
     {
         return Err("unpushed".into());
     }
+    if crate::retire::submodules_pushed(tree, false) == Some(false) {
+        return Err("a submodule with uncommitted or unpushed work".into());
+    }
     Ok(())
 }
 
 async fn remove_tree(tree: &Path) -> Result<(), String> {
-    let common = git(
-        tree,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .await?;
-    let common = common.trim();
-    let run = async |args: &[&str]| {
-        let mut c = tokio::process::Command::new("git");
-        c.arg(format!("--git-dir={common}")).args(args);
-        let out = c.output().await.map_err(|e| format!("git: {e}"))?;
-        out.status.success().then_some(()).ok_or_else(|| {
-            format!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-        })
-    };
-    // No --force: git itself refuses a tree that gained changes since the proof. Ignored
-    // files (build output) do not stop it.
-    run(&["worktree", "remove", &tree.to_string_lossy()]).await?;
-    run(&["worktree", "prune"]).await
+    // Its own repository's checkout: the tree may be a second clone's.
+    let main = crate::retire::main_of(tree).ok_or("no main checkout for it")?;
+    // No --force: git itself refuses a tree that gained changes since the proof. Ignored files
+    // (build output) do not stop it; no prune, which would drop other trees' metadata too.
+    git(&main, &["worktree", "remove", &tree.to_string_lossy()])
+        .await
+        .map(|_| ())
 }
 
 /// Judge and remove one tree into `rep`.
@@ -278,6 +338,8 @@ async fn reap_tree(tree: &Path, probe: Prober, idle: Option<Duration>, rep: &mut
             rep.removed
                 .push(format!("{path} ({:.1} GB)", bytes as f64 / 1e9));
         }
+        // A tree not yet old enough is no news, and the report does not repeat it.
+        Err(why) if why == "too new" => {}
         Err(why) => rep.kept.push((path, bytes, why)),
     }
 }
@@ -291,7 +353,6 @@ async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mu
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().unwrap_or_default() < idle);
         if new {
-            rep.kept.push((path, bytes, "too new".into()));
             return;
         }
     }
@@ -312,13 +373,15 @@ fn target_of(cache: &Path, name: &str) -> PathBuf {
     cache.join(format!("{TARGET_PREFIX}{name}"))
 }
 
-/// What a retired agent leaves: each attributed extra tree and its cargo target. The caller
-/// drops the agent's entry when `kept` is empty. Trees another living agent is attributed to
-/// are not this agent's to take.
+/// What a retired agent leaves: each attributed extra tree the `guard` allows, and its cargo
+/// target unless a live agent of the same short name uses it. The caller drops the agent's
+/// entry when `kept` is empty. Trees another living agent is attributed to are not its to take.
 pub async fn reap_retired(
     agent: &str,
     attr: &Attribution,
     live: &BTreeSet<String>,
+    live_names: &BTreeSet<String>,
+    guard: &Guard,
     cache: Option<&Path>,
     probe: Prober,
 ) -> Report {
@@ -331,9 +394,15 @@ pub async fn reap_retired(
         if !tree.exists() || shared {
             continue;
         }
+        if let Err(why) = guard.allows(tree) {
+            rep.kept.push((tree.display().to_string(), 0, why));
+            continue;
+        }
         reap_tree(tree, probe, None, &mut rep).await;
     }
-    if let (Some(cache), Some(name)) = (cache, crate::cache::name_of(agent)) {
+    if let (Some(cache), Some(name)) = (cache, crate::cache::name_of(agent))
+        && !live_names.contains(name)
+    {
         let t = target_of(cache, name);
         if t.is_dir() {
             reap_target(&t, probe, None, &mut rep).await;
@@ -357,7 +426,7 @@ pub async fn sweep_orphans(
     let scratch = std::fs::canonicalize(scratch).unwrap_or_else(|_| scratch.to_path_buf());
     for tree in trees {
         let tree = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.clone());
-        if !tree.starts_with(&scratch) || !tree.join(".git").is_file() {
+        if !tree.starts_with(&scratch) || !is_linked(&tree) {
             continue;
         }
         let s = tree.display().to_string();
@@ -365,7 +434,6 @@ pub async fn sweep_orphans(
             .iter()
             .any(|(a, ts)| live.contains(a) && ts.contains(&s));
         if owned {
-            rep.kept.push((s, 0, "owned by a live agent".into()));
             continue;
         }
         reap_tree(&tree, probe, Some(TREE_IDLE), &mut rep).await;
@@ -487,10 +555,22 @@ mod tests {
 
     fn old(p: &Path) {
         let t = SystemTime::now() - Duration::from_secs(8 * 3600);
-        for f in [p.to_path_buf(), p.join(".git")] {
-            if f.exists() {
-                std::fs::File::open(&f).unwrap().set_modified(t).unwrap();
-            }
+        let mut files = vec![p.to_path_buf(), p.join(".git")];
+        if let Ok(g) = std::fs::read_to_string(p.join(".git"))
+            && let Some(dir) = g.trim().strip_prefix("gitdir:")
+        {
+            files.extend(["HEAD", "index", "logs/HEAD"].map(|f| PathBuf::from(dir.trim()).join(f)));
+        }
+        for f in files.iter().filter(|f| f.exists()) {
+            std::fs::File::open(f).unwrap().set_modified(t).unwrap();
+        }
+    }
+
+    fn guard_for(root: &Path) -> Guard {
+        Guard {
+            roots: vec![root.to_path_buf()],
+            protected: BTreeSet::new(),
+            never_under: Vec::new(),
         }
     }
 
@@ -544,31 +624,21 @@ mod tests {
     }
 
     #[test]
-    fn the_schedule_runs_on_pressure_every_30_minutes_and_daily() {
+    fn the_schedule_runs_on_pressure_every_30_minutes_and_daily_and_survives_a_restart() {
+        let d = tmp("sched");
         let mut s = Schedule::default();
-        let t0 = Instant::now();
-        assert_eq!(s.due(false, t0), Some("daily"), "first scan");
+        assert_eq!(s.due(false, 1000, &d), Some("daily"), "first scan");
+        assert_eq!(s.due(false, 1060, &d), None, "no pressure, no sweep");
+        assert_eq!(s.due(true, 1060, &d), Some("disk pressure"));
+        assert_eq!(s.due(true, 1660, &d), None, "inside 30 minutes");
+        assert_eq!(s.due(true, 1060 + 1800, &d), Some("disk pressure"));
+        let day = 1060 + 1800 + 24 * 3600;
+        assert_eq!(s.due(false, day, &d), Some("daily"));
+        let mut again = Schedule::load(&d);
         assert_eq!(
-            s.due(false, t0 + Duration::from_secs(60)),
+            again.due(false, day + 60, &d),
             None,
-            "no pressure, no sweep"
-        );
-        assert_eq!(
-            s.due(true, t0 + Duration::from_secs(60)),
-            Some("disk pressure")
-        );
-        assert_eq!(
-            s.due(true, t0 + Duration::from_secs(600)),
-            None,
-            "inside 30 minutes"
-        );
-        assert_eq!(
-            s.due(true, t0 + Duration::from_secs(60 + 1800)),
-            Some("disk pressure")
-        );
-        assert_eq!(
-            s.due(false, t0 + Duration::from_secs(60 + 1800 + 24 * 3600)),
-            Some("daily")
+            "a restart is not a daily sweep"
         );
     }
 
@@ -585,7 +655,16 @@ mod tests {
         a.entry(agent.into())
             .or_default()
             .insert(tree.display().to_string());
-        let rep = reap_retired(agent, &a, &set(&[]), Some(&cache), idle_probe()).await;
+        let rep = reap_retired(
+            agent,
+            &a,
+            &set(&[]),
+            &set(&[]),
+            &guard_for(&root),
+            Some(&cache),
+            idle_probe(),
+        )
+        .await;
         assert!(!tree.exists() && !target.exists(), "{rep:?}");
         assert!(rep.kept.is_empty(), "{rep:?}");
         assert!(rep.freed >= 1000);
@@ -611,7 +690,16 @@ mod tests {
                 .or_default()
                 .insert(t.display().to_string());
         }
-        let rep = reap_retired(agent, &a, &set(&[]), None, idle_probe()).await;
+        let rep = reap_retired(
+            agent,
+            &a,
+            &set(&[]),
+            &set(&[]),
+            &guard_for(&root),
+            None,
+            idle_probe(),
+        )
+        .await;
         let why: BTreeMap<_, _> = rep
             .kept
             .iter()
@@ -622,7 +710,16 @@ mod tests {
         assert!(dirty.exists() && unpushed.exists());
         a.get_mut(agent).unwrap().clear();
         a.get_mut(agent).unwrap().insert(busy.display().to_string());
-        let rep = reap_retired(agent, &a, &set(&[]), None, busy_probe()).await;
+        let rep = reap_retired(
+            agent,
+            &a,
+            &set(&[]),
+            &set(&[]),
+            &guard_for(&root),
+            None,
+            busy_probe(),
+        )
+        .await;
         assert_eq!(rep.kept[0].2, "in use");
         assert!(busy.exists());
     }
@@ -822,6 +919,8 @@ mod tests {
             "agent:h/s/x-1",
             &a,
             &set(&["agent:h/s/y-1"]),
+            &set(&[]),
+            &guard_for(&root),
             None,
             idle_probe(),
         )
@@ -835,8 +934,107 @@ mod tests {
         a.entry("agent:h/s/x-1".into())
             .or_default()
             .insert(locked.display().to_string());
-        let rep = reap_retired("agent:h/s/x-1", &a, &set(&[]), None, idle_probe()).await;
+        let rep = reap_retired(
+            "agent:h/s/x-1",
+            &a,
+            &set(&[]),
+            &set(&[]),
+            &guard_for(&root),
+            None,
+            idle_probe(),
+        )
+        .await;
         assert!(locked.exists() && rep.removed.is_empty(), "{rep:?}");
         assert!(rep.kept[0].2.starts_with("remove failed"), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reap_only_takes_trees_the_guard_allows() {
+        let root = tmp("guard");
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (_, inside) = repo_with_tree(&scratch, "inside", true);
+        let (_, outside) = repo_with_tree(&root, "outside", true);
+        let (_, mine) = repo_with_tree(&scratch, "mine", true);
+        let g = Guard {
+            roots: vec![scratch.clone()],
+            protected: BTreeSet::from([mine.display().to_string()]),
+            never_under: Vec::new(),
+        };
+        let mut a = Attribution::new();
+        for t in [&inside, &outside, &mine] {
+            a.entry("agent:h/s/x-1".into())
+                .or_default()
+                .insert(t.display().to_string());
+        }
+        let rep = reap_retired(
+            "agent:h/s/x-1",
+            &a,
+            &set(&[]),
+            &set(&[]),
+            &g,
+            None,
+            idle_probe(),
+        )
+        .await;
+        assert!(!inside.exists(), "{rep:?}");
+        assert!(outside.exists(), "outside every root: {rep:?}");
+        assert!(mine.exists(), "protected: {rep:?}");
+        let why: Vec<&str> = rep.kept.iter().map(|k| k.2.as_str()).collect();
+        assert!(
+            why.contains(&"outside the scratch roots") && why.contains(&"someone's working tree"),
+            "{why:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_agent_of_the_same_short_name_keeps_the_target() {
+        let root = tmp("samename");
+        let cache = root.join("cache");
+        let t = cache.join("agent-fleet-target-x-1");
+        std::fs::create_dir_all(&t).unwrap();
+        let rep = reap_retired(
+            "agent:h/s1/x-1",
+            &Attribution::new(),
+            &set(&[]),
+            &set(&["x-1"]),
+            &guard_for(&root),
+            Some(&cache),
+            idle_probe(),
+        )
+        .await;
+        assert!(t.exists() && rep.empty(), "{rep:?}");
+    }
+
+    #[test]
+    fn a_commit_or_checkout_counts_as_a_touch_though_the_root_is_unchanged() {
+        let root = tmp("touch");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        old(&tree);
+        let gitdir = std::fs::read_to_string(tree.join(".git")).unwrap();
+        let gitdir = PathBuf::from(gitdir.trim().strip_prefix("gitdir:").unwrap().trim());
+        let long_ago = SystemTime::now() - Duration::from_secs(8 * 3600);
+        for f in ["HEAD", "index", "logs/HEAD"] {
+            if let Ok(h) = std::fs::File::open(gitdir.join(f)) {
+                h.set_modified(long_ago).unwrap();
+            }
+        }
+        assert!(newest_touch(&tree).unwrap() < SystemTime::now() - Duration::from_secs(7 * 3600));
+        std::fs::File::open(gitdir.join("HEAD"))
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
+        assert!(newest_touch(&tree).unwrap() > SystemTime::now() - Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_submodule_or_a_primary_tree_is_not_a_linked_worktree() {
+        let root = tmp("linked");
+        let (repo, tree) = repo_with_tree(&root, "t", true);
+        assert!(is_linked(&tree) && !is_linked(&repo));
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../repo/.git/modules/sub\n").unwrap();
+        assert!(!is_linked(&sub));
     }
 }
