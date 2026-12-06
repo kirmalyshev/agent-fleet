@@ -41,24 +41,21 @@ pub fn load(dir: &Path) -> Attribution {
     let file = dir.join(FILE);
     let text = match std::fs::read_to_string(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Attribution::new(),
-        Err(e) => {
-            eprintln!("agent-fleet host: {} unreadable: {e}", file.display());
-            return Attribution::new();
-        }
-        Ok(t) => t,
+        r => r.map_err(anyhow::Error::from),
     };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
-        let bad = dir.join(format!("{FILE}.bad-{}", chrono::Utc::now().timestamp()));
-        let kept = std::fs::rename(&file, &bad).map_or_else(
-            |r| format!("not moved aside: {r}"),
-            |()| format!("moved to {}", bad.display()),
-        );
-        eprintln!(
-            "agent-fleet host: {} unreadable ({kept}): {e}",
-            file.display()
-        );
-        Attribution::new()
-    })
+    text.and_then(|t| Ok(serde_json::from_str(&t)?))
+        .unwrap_or_else(|e| {
+            let bad = dir.join(format!("{FILE}.bad-{}", chrono::Utc::now().timestamp()));
+            let kept = std::fs::rename(&file, &bad).map_or_else(
+                |r| format!("not moved aside: {r}"),
+                |()| format!("moved to {}", bad.display()),
+            );
+            eprintln!(
+                "agent-fleet host: {} unreadable ({kept}): {e}",
+                file.display()
+            );
+            Attribution::new()
+        })
 }
 
 pub fn save(dir: &Path, a: &Attribution) -> anyhow::Result<()> {
@@ -93,9 +90,13 @@ pub async fn toplevel(cwd: &str) -> Option<String> {
 
 /// The linked worktrees `git worktree list` names for the repository at `repo`.
 pub async fn linked_trees(repo: &str) -> Vec<PathBuf> {
-    let list = git(Path::new(repo), &["worktree", "list", "--porcelain"])
-        .await
-        .unwrap_or_default();
+    let list = match git(Path::new(repo), &["worktree", "list", "--porcelain"]).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("agent-fleet host: disk sweep skipped {repo}: {e}");
+            return Vec::new();
+        }
+    };
     list.lines()
         .filter_map(|l| l.strip_prefix("worktree "))
         .map(PathBuf::from)
@@ -103,17 +104,28 @@ pub async fn linked_trees(repo: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// An agent that is gone for good: not up, no spawn in flight, and either a retire of it
-/// succeeded or it is down with its spawn answered.
+/// How long an agent must be down before its answered spawn counts as closed: a pane that
+/// left and is about to come back (`agent.down` for a shell, a herdr restart) is not retired.
+const DOWN_FOR: chrono::Duration = chrono::Duration::hours(1);
+
+/// An agent that is gone for good: not up, no spawn in flight, and either a successful retire
+/// newer than its latest spawn, or it has been down for an hour with its spawn answered.
 pub fn retired(s: &State, agent: &str) -> bool {
+    retired_at(s, agent, chrono::Utc::now())
+}
+
+fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     if crate::cache::in_use(s, agent) {
         return false;
     }
-    s.retires
-        .values()
-        .any(|r| r.request.agent == agent && r.result.as_ref().is_some_and(|x| x.ok))
-        || (s.gone.contains_key(agent)
-            && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result.is_some()))
+    let spawn = crate::spawn::find_spawn(s, agent);
+    let since = spawn.map(|sp| sp.since);
+    s.retires.values().any(|r| {
+        r.request.agent == agent
+            && r.result.as_ref().is_some_and(|x| x.ok)
+            && since.is_none_or(|t| r.since >= t)
+    }) || (spawn.is_some_and(|sp| sp.result.is_some())
+        && s.gone.get(agent).is_some_and(|t| now - *t >= DOWN_FOR))
 }
 
 /// When a sweep is due: disk pressure at most every 30 minutes, else once a day.
@@ -243,7 +255,9 @@ async fn remove_tree(tree: &Path) -> Result<(), String> {
             )
         })
     };
-    run(&["worktree", "remove", "--force", &tree.to_string_lossy()]).await?;
+    // No --force: git itself refuses a tree that gained changes since the proof. Ignored
+    // files (build output) do not stop it.
+    run(&["worktree", "remove", &tree.to_string_lossy()]).await?;
     run(&["worktree", "prune"]).await
 }
 
@@ -271,7 +285,7 @@ async fn reap_tree(tree: &Path, probe: Prober, idle: Option<Duration>, rep: &mut
 /// Remove a cargo target dir when nothing is inside (and, with `idle`, it is old enough).
 async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mut Report) {
     let path = dir.display().to_string();
-    let bytes = crate::tmpdir::size(dir);
+    let bytes = 0;
     if let Some(idle) = idle {
         let new = std::fs::metadata(dir)
             .and_then(|m| m.modified())
@@ -388,12 +402,22 @@ async fn uv_prune(rep: &mut Report) {
     let mut c = tokio::process::Command::new("uv");
     c.args(["cache", "prune"]);
     match crate::kill::limited(c, UV_LIMIT).await {
-        Ok(o) if o.status.success() => rep.removed.push("uv cache pruned".into()),
-        Ok(o) => rep
-            .kept
-            .push(("uv cache".into(), 0, format!("prune {}", o.status))),
-        // uv absent from PATH is the normal case.
-        Err(e) if e.to_string().contains("No such file") => {}
+        // What it freed is not measured: a success is only logged, not a report line.
+        Ok(o) if o.status.success() => eprintln!("agent-fleet host: uv cache pruned"),
+        Ok(o) => rep.kept.push((
+            "uv cache".into(),
+            0,
+            format!(
+                "prune {}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+        )),
+        Err(e)
+            if e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            }) => {}
         Err(e) => rep
             .kept
             .push(("uv cache".into(), 0, format!("skipped: {e}"))),
@@ -676,12 +700,143 @@ mod tests {
             busy_probe(),
         )
         .await;
-        assert!(rep.removed.iter().all(|r| r.starts_with("uv")), "{rep:?}");
+        assert!(rep.removed.is_empty(), "{rep:?}");
+    }
+
+    fn retire(agent: &str, ok: Option<bool>) -> crate::state::Retire {
+        crate::state::Retire {
+            request: crate::event::RetireRequested {
+                agent: agent.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            by: "agent:h/s/lead".into(),
+            project: "default".into(),
+            result: ok.map(|ok| crate::event::RetireResult {
+                agent: agent.into(),
+                ok,
+                text: String::new(),
+            }),
+            since: chrono::Utc::now(),
+        }
     }
 
     #[test]
-    fn retired_is_a_successful_retire_or_down_with_an_answered_spawn() {
-        let s = State::default();
-        assert!(!retired(&s, "agent:h/s/x-1"), "unknown is not retired");
+    fn retired_means_gone_for_good() {
+        let a = "agent:h/s/x-1";
+        let mut s = State::default();
+        assert!(!retired(&s, a), "unknown");
+        s.retires
+            .insert("r1".into(), retire("agent:h/s/other-1", Some(true)));
+        assert!(!retired(&s, a), "another agent's retire");
+        s.retires.insert("r2".into(), retire(a, None));
+        assert!(!retired(&s, a), "unanswered retire");
+        s.retires.insert("r2".into(), retire(a, Some(false)));
+        assert!(!retired(&s, a), "refused retire");
+        s.retires.insert("r2".into(), retire(a, Some(true)));
+        assert!(retired(&s, a), "successful retire");
+        let mut respawned = s.clone();
+        let mut newer = crate::cache::tests::spawn(a, "h", true);
+        newer.since = chrono::Utc::now() + chrono::Duration::minutes(5);
+        respawned.spawns.insert("n".into(), newer);
+        assert!(
+            !retired(&respawned, a),
+            "the retire is older than the latest spawn"
+        );
+        let mut up = s.clone();
+        up.agents.insert(
+            a.into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Idle,
+                since: chrono::Utc::now(),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        assert!(!retired(&up, a), "up again");
+        let mut respawn = s.clone();
+        let mut sp = crate::cache::tests::spawn(a, "h", true);
+        sp.result = None;
+        respawn.spawns.insert("p".into(), sp);
+        assert!(!retired(&respawn, a), "spawn in flight");
+        let mut down = State::default();
+        down.gone.insert(a.into(), chrono::Utc::now());
+        assert!(!retired(&down, a), "down, no spawn record");
+        down.spawns
+            .insert("p".into(), crate::cache::tests::spawn(a, "h", true));
+        assert!(!retired(&down, a), "down a moment: the pane may come back");
+        let later = chrono::Utc::now() + chrono::Duration::hours(2);
+        assert!(
+            retired_at(&down, a, later),
+            "down for hours with an answered spawn"
+        );
+        let mut open = State::default();
+        open.gone.insert(a.into(), chrono::Utc::now());
+        let mut sp = crate::cache::tests::spawn(a, "h", true);
+        sp.result = None;
+        open.spawns.insert("p".into(), sp);
+        assert!(
+            !retired_at(&open, a, later),
+            "down with an unanswered spawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_orphans_and_shared_trees_are_kept_and_a_failed_removal_is_kept() {
+        let root = tmp("busy");
+        let scratch = root.join("claude-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (_, busy) = repo_with_tree(&scratch, "busy", true);
+        old(&busy);
+        let cache = root.join("cache");
+        let dead = cache.join("agent-fleet-target-dead-1");
+        std::fs::create_dir_all(&dead).unwrap();
+        old(&dead);
+        let rep = sweep_orphans(
+            std::slice::from_ref(&busy),
+            &scratch,
+            &Attribution::new(),
+            &set(&[]),
+            &set(&[]),
+            Some(&cache),
+            busy_probe(),
+        )
+        .await;
+        assert!(busy.exists() && dead.exists(), "{rep:?}");
+        assert!(rep.kept.iter().all(|(_, _, w)| w == "in use"), "{rep:?}");
+        // A tree a live agent is also attributed to is not the retired agent's to take.
+        let (_, shared) = repo_with_tree(&root, "shared", true);
+        let mut a = Attribution::new();
+        for ag in ["agent:h/s/x-1", "agent:h/s/y-1"] {
+            a.entry(ag.into())
+                .or_default()
+                .insert(shared.display().to_string());
+        }
+        let rep = reap_retired(
+            "agent:h/s/x-1",
+            &a,
+            &set(&["agent:h/s/y-1"]),
+            None,
+            idle_probe(),
+        )
+        .await;
+        assert!(shared.exists() && rep.empty(), "{rep:?}");
+        // A removal git refuses lands in `kept`, never `removed`.
+        let (_, locked) = repo_with_tree(&root, "locked", true);
+        let (_, other) = (0, root.join("repo"));
+        sh(&other, &["worktree", "lock", &locked.to_string_lossy()]);
+        let mut a = Attribution::new();
+        a.entry("agent:h/s/x-1".into())
+            .or_default()
+            .insert(locked.display().to_string());
+        let rep = reap_retired("agent:h/s/x-1", &a, &set(&[]), None, idle_probe()).await;
+        assert!(locked.exists() && rep.removed.is_empty(), "{rep:?}");
+        assert!(rep.kept[0].2.starts_with("remove failed"), "{rep:?}");
     }
 }

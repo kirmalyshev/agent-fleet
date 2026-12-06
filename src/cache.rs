@@ -374,14 +374,14 @@ pub fn entries_in(s: &State, host: &str, root: &Path) -> Vec<Entry> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::event::{SpawnRequested, SpawnResult};
     use crate::state::{Spawn, State};
     use chrono::Utc;
     use std::path::Path;
 
-    fn spawn(agent: &str, host: &str, ok: bool) -> Spawn {
+    pub(crate) fn spawn(agent: &str, host: &str, ok: bool) -> Spawn {
         let name = agent.rsplit('/').next().unwrap().to_string();
         let session = agent.rsplit('/').nth(1).unwrap().to_string();
         Spawn {

@@ -1626,7 +1626,7 @@ impl Host {
     }
 
     /// One tell from the host (#424): `to` is an agent id or the coordinator.
-    async fn tell(&self, to: String, kind: &str, text: String) {
+    async fn tell(&self, to: String, kind: &str, text: String) -> bool {
         let m = Known::MsgSent(crate::event::MsgSent {
             to,
             kind: kind.into(),
@@ -1634,9 +1634,11 @@ impl Host {
             text,
             closes: Vec::new(),
         });
-        if !self.publish(self.presence(m)).await {
+        let sent = self.publish(self.presence(m)).await;
+        if !sent {
             eprintln!("agent-fleet host: the disk sweep's {kind} tell was not sent");
         }
+        sent
     }
 
     /// Attribute extra trees to agents, reap what retired agents left, and sweep orphans when
@@ -1648,12 +1650,23 @@ impl Host {
         repos: &[String],
         state: &crate::state::State,
     ) {
-        let mut changed = false;
+        let herdr_root = scan::herdr_worktrees().map(|r| scan::real(&r.to_string_lossy()));
+        let spawned_trees: HashSet<String> = state
+            .spawns
+            .values()
+            .filter_map(|s| s.result.as_ref()?.worktree.as_deref().map(scan::real))
+            .collect();
         for (agent, tops) in tops {
             let own = crate::spawn::find_spawn(state, agent)
                 .and_then(|s| s.result.as_ref()?.worktree.as_deref().map(scan::real));
-            let tops: Vec<String> = tops.iter().cloned().collect();
-            changed |= crate::sweep::record(&mut sw.attr, agent, own.as_deref(), &tops);
+            // Another agent's herdr worktree, or any tree under herdr's directory, is never an
+            // agent's "extra": only scratch trees and other checkouts' worktrees are.
+            let tops: Vec<String> = tops
+                .iter()
+                .filter(|t| !is_herdr_tree(t, herdr_root.as_deref(), &spawned_trees))
+                .cloned()
+                .collect();
+            sw.dirty |= crate::sweep::record(&mut sw.attr, agent, own.as_deref(), &tops);
         }
         let live: BTreeSet<String> = sw
             .attr
@@ -1664,9 +1677,18 @@ impl Host {
             .collect();
         let cache = crate::cache::root();
         let probe: crate::sweep::Prober = crate::sweep::real_probe;
-        let gone: Vec<String> = sw
+        // Retired agents with attributed trees, and those a retire answered here (their cargo
+        // target needs no attribution).
+        let gone: BTreeSet<String> = sw
             .attr
             .keys()
+            .chain(
+                state
+                    .retires
+                    .values()
+                    .filter(|r| r.request.host == self.cfg.host)
+                    .map(|r| &r.request.agent),
+            )
             .filter(|a| crate::sweep::retired(state, a))
             .cloned()
             .collect();
@@ -1680,12 +1702,13 @@ impl Host {
                     sw.attr.remove(&agent);
                 }
             }
-            changed = true;
+            sw.dirty = true;
             let fresh: Vec<_> = rep
                 .kept
                 .iter()
-                .filter(|(p, ..)| sw.told.insert(format!("{agent} {p}")))
+                .filter(|(p, ..)| !sw.told.contains(&format!("{agent} {p}")))
                 .collect();
+            let news = !fresh.is_empty() || !rep.removed.is_empty();
             if !fresh.is_empty() {
                 let lead = crate::spawn::find_spawn(state, &agent)
                     .map_or_else(|| crate::event::COORDINATOR.into(), crate::spawn::lead_of);
@@ -1699,9 +1722,14 @@ impl Host {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.tell(lead, "BLOCKED", text).await;
+                // Marked told only once sent: a lost tell is tried again next scan.
+                if self.tell(lead, "BLOCKED", text).await {
+                    sw.told
+                        .extend(fresh.iter().map(|(p, ..)| format!("{agent} {p}")));
+                }
             }
-            if !rep.removed.is_empty() {
+            if news {
+                // ponytail: a lost INFO is not retried; the removal is in the host log.
                 self.tell(
                     crate::event::COORDINATOR.into(),
                     "INFO",
@@ -1710,8 +1738,12 @@ impl Host {
                 .await;
             }
         }
-        if changed && let Err(e) = crate::sweep::save(&self.cfg.data_dir, &sw.attr) {
-            eprintln!("agent-fleet host: agent-trees.json: {e:#}");
+        // Dirty until a save lands, so a failed one is retried on the next scan.
+        if sw.dirty {
+            match crate::sweep::save(&self.cfg.data_dir, &sw.attr) {
+                Ok(()) => sw.dirty = false,
+                Err(e) => eprintln!("agent-fleet host: agent-trees.json: {e:#}"),
+            }
         }
         let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
             h.pressure(&crate::state::Limits::default())
@@ -3785,6 +3817,8 @@ struct Sweeps {
     schedule: crate::sweep::Schedule,
     /// Kept trees already told to a lead, so a dirty one is not told every scan.
     told: HashSet<String>,
+    /// `attr` changed and is not saved yet.
+    dirty: bool,
 }
 
 impl Sweeps {
@@ -3793,8 +3827,14 @@ impl Sweeps {
             attr: crate::sweep::load(dir),
             schedule: crate::sweep::Schedule::default(),
             told: HashSet::new(),
+            dirty: false,
         }
     }
+}
+
+/// Whether `tree` is herdr's own (under its worktree directory) or some spawn's worktree.
+fn is_herdr_tree(tree: &str, herdr_root: Option<&str>, spawned: &HashSet<String>) -> bool {
+    herdr_root.is_some_and(|r| Path::new(tree).starts_with(r)) || spawned.contains(tree)
 }
 
 /// The second-clone scan's cached result. The walk of /tmp, the temp dir and the cache root
