@@ -842,6 +842,13 @@ the host re-reads it each minute.
   check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache is told once, not every sweep. The removals and GB freed go
   in the INFO tell to the coordinator and in `report` of `sweep-last.json` (rewritten at every sweep). Low disk by this
   knob also starts a sweep, at most every 30 min.
+- `[sweep] clean` (a connected repo's committed `.agent-fleet/fleet.toml`; #430): the repo's own
+  cleanup argv, e.g. `["./dev", "clean", "--yes"]`. On a disk-pressure sweep, at most once per
+  30-minute interval, the host runs it in the repo's main checkout — argv as committed, never a
+  shell, 15-minute process-group limit — and each repo's exit status and the GB freed on its
+  volume join the same INFO tell and `report` of `sweep-last.json` as `clean owner/repo: …`
+  lines. A failing or hanging command is reported, never retried inside a sweep. In the
+  machine's fleet.toml the key parses but is never run.
 
 
 ## Signals

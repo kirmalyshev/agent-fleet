@@ -101,7 +101,7 @@ pub enum Cmd {
         repo: Option<String>,
         /// Stop the leftover processes (TERM, then KILL after 5 s), retire the worktrees
         /// (`.agent-fleet/hook retire`, else `git worktree remove`) and delete the branches.
-        #[arg(long)]
+        #[arg(long, visible_alias = "yes")]
         execute: bool,
     },
 }

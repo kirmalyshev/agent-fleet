@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
+use anyhow::Context as _;
+
 use crate::scan::Probe;
 use crate::state::State;
 
@@ -179,6 +181,9 @@ pub struct Schedule {
     /// The last sweep's removals and GB freed, as its notice told them (#428).
     #[serde(default)]
     report: Option<String>,
+    /// The last time the connected repos' own `[sweep] clean` commands ran (#430).
+    #[serde(default)]
+    clean: Option<i64>,
 }
 
 impl Schedule {
@@ -221,6 +226,21 @@ impl Schedule {
         self.save(dir);
         Some(why)
     }
+
+    /// Whether the repos' own `[sweep] clean` commands run at `now` (#430): only under disk
+    /// pressure, at most once a pressure interval. The claim is saved like `due`'s, so a host
+    /// restart does not rerun them.
+    pub fn clean_due(&mut self, disk_pressure: bool, now: i64, dir: &Path) -> bool {
+        let stale = self
+            .clean
+            .is_none_or(|t| now - t >= PRESSURE_EVERY.as_secs() as i64);
+        if !(disk_pressure && stale) {
+            return false;
+        }
+        self.clean = Some(now);
+        self.save(dir);
+        true
+    }
 }
 
 /// What a reap or sweep did, for the log and the tell.
@@ -230,11 +250,13 @@ pub struct Report {
     pub removed: Vec<String>,
     /// `(path, bytes, why)` of what a proof refused.
     pub kept: Vec<(String, u64, String)>,
+    /// Each repo's own `[sweep] clean`: `<repo>: <status>, freed <n> GB` (#430).
+    pub ran: Vec<String>,
 }
 
 impl Report {
     pub fn empty(&self) -> bool {
-        self.removed.is_empty() && self.kept.is_empty()
+        self.removed.is_empty() && self.kept.is_empty() && self.ran.is_empty()
     }
 
     pub fn text(&self, why: &str) -> String {
@@ -247,6 +269,9 @@ impl Report {
         }
         for (p, b, w) in &self.kept {
             t.push_str(&format!("\nkept {p} ({:.1} GB): {w}", *b as f64 / 1e9));
+        }
+        for r in &self.ran {
+            t.push_str(&format!("\nclean {r}"));
         }
         t
     }
@@ -612,6 +637,76 @@ async fn sweep_target_caches_with(
             reap_target(&d, probe, None, rep).await;
         }
     }
+}
+
+/// A connected repo's own cleanup, `[sweep] clean` in its committed `.agent-fleet/fleet.toml`
+/// (#430): the disk sweep runs it in the checkout, at most once a pressure interval.
+const REPO_CLEAN_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// The `clean` argv `dir`'s committed `.agent-fleet/fleet.toml` declares; `None` when there is
+/// no file or no argv. Only this one key is read: the rest of the file belongs to the parsers
+/// that own it. An unreadable file or invalid TOML is `Err` — reported, never skipped.
+pub fn repo_clean(dir: &Path) -> anyhow::Result<Option<Vec<String>>> {
+    #[derive(serde::Deserialize)]
+    struct Fleet {
+        #[serde(default)]
+        sweep: Sweep,
+    }
+    #[derive(Default, serde::Deserialize)]
+    struct Sweep {
+        #[serde(default)]
+        clean: Vec<String>,
+    }
+    let file = dir.join(".agent-fleet/fleet.toml");
+    let src = match std::fs::read_to_string(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        r => r.with_context(|| format!("read {}", file.display()))?,
+    };
+    let f: Fleet = toml::from_str(&src).with_context(|| file.display().to_string())?;
+    Ok((!f.sweep.clean.is_empty()).then_some(f.sweep.clean))
+}
+
+/// Run one repo's declared `clean` in its checkout: the argv as committed, never through a
+/// shell, killed with its process group after `REPO_CLEAN_LIMIT`. `rep` gains a
+/// `clean <repo>: …` line with the exit status and the GB freed on the checkout's volume; a
+/// non-zero exit or a timeout is a line too — reported, never retried inside the sweep.
+pub async fn run_repo_clean(repo: &str, dir: &Path, argv: &[String], rep: &mut Report) {
+    run_repo_clean_with(repo, dir, argv, REPO_CLEAN_LIMIT, rep, free_gb).await;
+}
+
+async fn run_repo_clean_with(
+    repo: &str,
+    dir: &Path,
+    argv: &[String],
+    limit: Duration,
+    rep: &mut Report,
+    free: impl Fn(&Path) -> Result<f64, String>,
+) {
+    let before = free(dir).ok();
+    let mut c = tokio::process::Command::new(&argv[0]);
+    c.args(&argv[1..]).current_dir(dir);
+    let what = match crate::kill::limited(c, limit).await {
+        Ok(o) if o.status.success() => "exit 0".to_string(),
+        Ok(o) => {
+            let status = o
+                .status
+                .code()
+                .map_or_else(|| "killed".to_string(), |n| format!("exit {n}"));
+            let tail = String::from_utf8_lossy(&o.stderr);
+            let tail = tail.trim().lines().last().unwrap_or_default();
+            format!("{status}: {tail}")
+        }
+        Err(e) => format!("{e:#}"),
+    };
+    let freed = before
+        .and_then(|b| free(dir).ok().map(|a| a - b))
+        .map(|d| (d.max(0.0) * 1e9) as u64)
+        .unwrap_or(0);
+    rep.freed += freed;
+    rep.ran.push(format!(
+        "{repo}: {what}, freed {:.1} GB",
+        freed as f64 / 1e9
+    ));
 }
 
 async fn uv_prune(rep: &mut Report) {
@@ -1388,5 +1483,121 @@ mod tests {
             cache.join(".c-target").exists(),
             "a dot-name is never taken"
         );
+    }
+
+    #[test]
+    fn a_repos_clean_runs_only_under_pressure_and_at_most_once_an_interval() {
+        let d = tmp("t430due");
+        let mut s = Schedule::default();
+        assert!(!s.clean_due(false, 1000, &d), "no pressure, no clean");
+        assert!(s.clean_due(true, 1000, &d));
+        assert!(!s.clean_due(true, 1001, &d), "inside the interval");
+        assert!(!s.clean_due(false, 1000 + 1800, &d), "still needs pressure");
+        assert!(s.clean_due(true, 1000 + 1800, &d));
+        let mut again = Schedule::load(&d);
+        assert!(
+            !again.clean_due(true, 1000 + 1801, &d),
+            "a restart keeps the claim"
+        );
+    }
+
+    #[test]
+    fn a_repos_own_fleet_toml_declares_its_clean() {
+        let d = tmp("t430toml");
+        assert_eq!(repo_clean(&d).unwrap(), None, "no file, no clean");
+        let af = d.join(".agent-fleet");
+        std::fs::create_dir_all(&af).unwrap();
+        std::fs::write(af.join("fleet.toml"), "[chores]\n").unwrap();
+        assert_eq!(repo_clean(&d).unwrap(), None);
+        std::fs::write(
+            af.join("fleet.toml"),
+            "[sweep]\nclean = [\"./dev\", \"clean\", \"--yes\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            repo_clean(&d).unwrap(),
+            Some(vec![
+                "./dev".to_string(),
+                "clean".to_string(),
+                "--yes".to_string()
+            ])
+        );
+        std::fs::write(af.join("fleet.toml"), "[sweep]\nclean = []\n").unwrap();
+        assert_eq!(repo_clean(&d).unwrap(), None, "an empty argv is no clean");
+        std::fs::write(af.join("fleet.toml"), "[").unwrap();
+        assert!(repo_clean(&d).is_err());
+    }
+
+    /// An executable `sh` script in `dir`; returns the argv word that runs it.
+    fn script(dir: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!("./{name}")
+    }
+
+    #[tokio::test]
+    async fn the_repo_clean_runs_its_argv_in_the_checkout_and_reports_status_and_gb() {
+        let d = tmp("t430run");
+        let run = script(&d, "clean.sh", "pwd > ran-here\nexit 0\n");
+        let calls = std::cell::Cell::new(0);
+        let free = move |_: &Path| {
+            calls.set(calls.get() + 1);
+            Ok(if calls.get() == 1 { 10.0 } else { 12.0 })
+        };
+        let mut rep = Report::default();
+        run_repo_clean_with(
+            "owner/repo",
+            &d,
+            &[run],
+            Duration::from_secs(5),
+            &mut rep,
+            free,
+        )
+        .await;
+        assert!(d.join("ran-here").exists(), "ran in the checkout: {rep:?}");
+        assert_eq!(rep.freed, 2_000_000_000, "{rep:?}");
+        assert!(!rep.empty());
+        assert!(
+            rep.ran[0].starts_with("owner/repo: exit 0") && rep.ran[0].contains("2.0 GB"),
+            "{rep:?}"
+        );
+        assert!(
+            rep.text("disk pressure").contains("clean owner/repo"),
+            "{rep:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_or_hanging_repo_clean_is_reported() {
+        let d = tmp("t430fail");
+        let nonzero = script(&d, "no.sh", "echo why >&2\nexit 3\n");
+        let hangs = script(&d, "hang.sh", "sleep 30\n");
+        let free = |_: &Path| Ok(10.0);
+        let mut rep = Report::default();
+        run_repo_clean_with(
+            "owner/repo",
+            &d,
+            &[nonzero],
+            Duration::from_secs(5),
+            &mut rep,
+            free,
+        )
+        .await;
+        run_repo_clean_with(
+            "owner/repo",
+            &d,
+            &[hangs],
+            Duration::from_millis(50),
+            &mut rep,
+            free,
+        )
+        .await;
+        assert!(
+            rep.ran[0].contains("exit 3") && rep.ran[0].contains("why"),
+            "{rep:?}"
+        );
+        assert!(rep.ran[1].contains("timed out"), "{rep:?}");
     }
 }

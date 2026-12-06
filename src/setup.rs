@@ -286,6 +286,11 @@ pub struct SweepConfig {
     /// Directory names under the cache root that may go; `*` matches any run of characters.
     #[serde(default = "default_target_cache_globs")]
     pub target_cache_globs: Vec<String>,
+    /// A connected repo's own cleanup: the argv the disk sweep runs in the checkout under
+    /// disk pressure (#430). Honored only from a checkout's committed
+    /// `.agent-fleet/fleet.toml`; in the machine file it is parsed but never run.
+    #[serde(default)]
+    pub clean: Vec<String>,
 }
 
 fn default_target_cache_free_gb() -> f64 {
@@ -306,6 +311,7 @@ impl Default for SweepConfig {
             target_cache_free_gb: default_target_cache_free_gb(),
             target_cache_max_age: default_target_cache_max_age(),
             target_cache_globs: default_target_cache_globs(),
+            clean: Vec::new(),
         }
     }
 }
@@ -321,6 +327,9 @@ impl SweepConfig {
             if g.contains('/') || g.chars().all(|c| c == '*') {
                 bail!("sweep.target_cache_globs {g:?}: a name with some literal text, no `/`");
             }
+        }
+        if self.clean.iter().any(|w| w.is_empty()) {
+            bail!("sweep.clean: no empty words");
         }
         Ok(())
     }

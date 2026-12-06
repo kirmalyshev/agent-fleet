@@ -1732,12 +1732,22 @@ impl Host {
                     .as_ref()
                     .is_ok_and(|c| c.short_on_disk(h.disk_free, h.disk_total))
         });
-        let why = sw
-            .schedule
-            .due(disk, Utc::now().timestamp(), &self.cfg.data_dir);
+        let now = Utc::now().timestamp();
+        let why = sw.schedule.due(disk, now, &self.cfg.data_dir);
         if gone.is_empty() && why.is_none() {
             return;
         }
+        // The repos' own `[sweep] clean` joins a due sweep under pressure, at most once an
+        // interval (#430).
+        let clean = why.is_some() && sw.schedule.clean_due(disk, now, &self.cfg.data_dir);
+        let checkouts: Vec<(String, PathBuf)> = self
+            .cfg
+            .checkouts_now()
+            .map(|c| c.into_iter().collect())
+            .unwrap_or_else(|e| {
+                eprintln!("agent-fleet host: disk sweep: connected repos: {e:#}");
+                Vec::new()
+            });
         // SAFETY: getuid only reads the process's real user id.
         let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -1770,6 +1780,8 @@ impl Host {
             repos: repos.to_vec(),
             scratch,
             why,
+            clean,
+            checkouts,
             target_cfg,
         };
         let host = self.clone();
@@ -1871,6 +1883,22 @@ impl Host {
             rep.freed += trep.freed;
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
+            if job.clean {
+                // Each repo once: two slugs may name one checkout.
+                let mut seen = BTreeSet::new();
+                for (repo, dir) in &job.checkouts {
+                    if !seen.insert(scan::real(&dir.to_string_lossy())) {
+                        continue;
+                    }
+                    match crate::sweep::repo_clean(dir) {
+                        Ok(Some(argv)) => {
+                            crate::sweep::run_repo_clean(repo, dir, &argv, &mut rep).await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => rep.ran.push(format!("{repo}: skipped: {e:#}")),
+                    }
+                }
+            }
             // Kept in sweep-last.json on every sweep, an empty one clearing the last.
             let text = rep.text(why);
             done.report = Some(text.clone());
@@ -4003,6 +4031,10 @@ struct SweepJob {
     repos: Vec<String>,
     scratch: PathBuf,
     why: Option<&'static str>,
+    /// The connected repos' own cleans run on this pass (a due sweep under disk pressure).
+    clean: bool,
+    /// The connected checkouts, `owner/repo` → main checkout.
+    checkouts: Vec<(String, PathBuf)>,
     target_cfg: Result<crate::setup::SweepConfig, String>,
 }
 
