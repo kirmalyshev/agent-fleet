@@ -48,6 +48,11 @@ impl Procs {
         let boot = std::fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|s| parse_btime(&s));
+        // The unit this scan itself runs in never exempts: a ready-script leftover
+        // reparented into the host's own service must stay provable.
+        let own = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|s| service_unit(&s));
         let mut all = HashMap::new();
         let Ok(dir) = std::fs::read_dir("/proc") else {
             return Self(all);
@@ -79,9 +84,12 @@ impl Procs {
                 .filter(|s| !s.is_empty());
             let started =
                 boot.and_then(|b| DateTime::from_timestamp(b + (boot_ticks / tick) as i64, 0));
-            let service = std::fs::read_to_string(entry.path().join("cgroup"))
-                .ok()
-                .and_then(|s| service_unit(&s));
+            let service = unless_own(
+                std::fs::read_to_string(entry.path().join("cgroup"))
+                    .ok()
+                    .and_then(|s| service_unit(&s)),
+                own.as_deref(),
+            );
             all.insert(
                 pid,
                 Proc {
@@ -942,7 +950,9 @@ pub fn service_unit(cgroup: &str) -> Option<String> {
 }
 
 /// `launchctl list`'s PID/Status/Label rows → pid → job label; the header and a job not
-/// running (pid `-`) have no pid and drop out.
+/// running (pid `-`) have no pid and drop out. `application.*` rows — every GUI app the
+/// person runs — and the fleet's own `agent-fleet.*` jobs are no service ownership:
+/// the first would exempt every agent, the second must stay provable itself.
 #[cfg(any(target_os = "macos", test))]
 pub fn launchd_units(s: &str) -> HashMap<u32, String> {
     s.lines()
@@ -951,35 +961,36 @@ pub fn launchd_units(s: &str) -> HashMap<u32, String> {
             let pid: u32 = f.next()?.trim().parse().ok()?;
             f.next()?;
             let label = f.next()?.trim();
-            (!label.is_empty()).then_some((pid, label.to_string()))
+            (!label.is_empty()
+                && !label.starts_with("application.")
+                && !label.starts_with("agent-fleet."))
+            .then_some((pid, label.to_string()))
         })
         .collect()
 }
 
-/// The unit `pid` belongs to: its own, else the nearest service-owned ancestor's — a
-/// launchd job's children are no rows of their own in `launchctl list`.
-pub fn service_of_tree(procs: &Procs, pid: u32) -> Option<&str> {
-    let mut at = Some(pid);
-    for _ in 0..64 {
-        let p = at.and_then(|p| procs.0.get(&p))?;
-        if let Some(u) = &p.service {
-            return Some(u);
-        }
-        at = Some(p.ppid);
-    }
-    None
+/// `unit`, unless it is the scanning process's own (`own`): whatever unit `agent-fleet`
+/// itself runs in — the host's service, a hub or tick job — never exempts a process
+/// from the proofs; a leftover reparented into it stays provable.
+#[cfg(any(target_os = "linux", test))]
+pub fn unless_own(unit: Option<String>, own: Option<&str>) -> Option<String> {
+    unit.filter(|u| own != Some(u.as_str()))
 }
 
-/// Every service-owned pid — and anything under one — dropped from `proved`: a process
-/// whose service manager owns it is intentional, never an orphan. Returns pid → unit
-/// for all of them, as `proc.service` reports it.
+/// Of the pids `proved`, drop every one a service manager owns: service-managed is
+/// intentional, never an orphan. Returns pid → unit for exactly the spared pids — the
+/// set `proc.service` reports.
 pub fn spare_services(procs: &Procs, proved: &mut HashMap<u32, String>) -> HashMap<u32, String> {
-    let serviced: HashMap<u32, String> = procs
-        .0
-        .keys()
-        .filter_map(|&pid| service_of_tree(procs, pid).map(|u| (pid, u.to_string())))
-        .collect();
-    proved.retain(|pid, _| !serviced.contains_key(pid));
+    let mut serviced = HashMap::new();
+    proved.retain(
+        |&pid, _| match procs.0.get(&pid).and_then(|p| p.service.as_deref()) {
+            Some(u) => {
+                serviced.insert(pid, u.to_string());
+                false
+            }
+            None => true,
+        },
+    );
     serviced
 }
 
@@ -3398,26 +3409,49 @@ mod tests {
         let list = "PID\tStatus\tLabel\n\
                     123\t0\tcom.example.srv\n\
                     -\t0\tcom.example.off\n\
-                    200\t-7\tcom.example.other\n";
+                    200\t-7\tcom.example.other\n\
+                    300\t0\tapplication.com.example.gui\n\
+                    400\t0\tagent-fleet.host\n";
         let u = launchd_units(list);
         assert_eq!(u[&123], "com.example.srv");
         assert_eq!(u[&200], "com.example.other");
-        assert_eq!(u.len(), 2, "no row for the header or a job not running");
+        assert_eq!(
+            u.len(),
+            2,
+            "no row for the header, a job not running, a GUI app or the fleet's own jobs"
+        );
     }
 
     #[test]
-    fn spare_services_pulls_service_owned_pids_and_their_offspring() {
+    fn the_scanners_own_unit_never_marks_a_process_service_owned() {
+        // Whatever unit `agent-fleet` itself runs in — the host's service — never
+        // exempts: a ready-script leftover reparented into it must stay provable.
+        let own = Some("agent-fleet.service");
+        assert_eq!(
+            unless_own(service_unit("0::/system.slice/x.service"), own),
+            Some("x.service".to_string())
+        );
+        assert_eq!(
+            unless_own(service_unit("0::/system.slice/agent-fleet.service"), own),
+            None
+        );
+    }
+
+    #[test]
+    fn spare_services_spares_only_proved_service_pids() {
         let srv = |ppid: u32, unit: Option<&str>| {
             let mut p = proc(ppid, 0, "/w/dv-9", false);
             p.service = unit.map(str::to_string);
             p
         };
-        // 10: a service unit's process; 11: its child outside launchctl's list (macOS
-        // names only the job's main pid); 12: an ordinary orphan.
+        // 10: a proved service unit's process; 11: a proved pid whose own leaf is a
+        // scope under that service — no service ownership; 12: an ordinary orphan;
+        // 13: a service pid nothing proved.
         let t = Procs(HashMap::from([
             (10, srv(1, Some("x.service"))),
             (11, srv(10, None)),
             (12, srv(1, None)),
+            (13, srv(1, Some("y.service"))),
         ]));
         let mut proved = HashMap::from([
             (10, "worktree retired".to_string()),
@@ -3427,10 +3461,14 @@ mod tests {
         let serviced = spare_services(&t, &mut proved);
         assert_eq!(
             serviced,
-            HashMap::from([(10, "x.service".to_string()), (11, "x.service".to_string())]),
-            "the child inherits its unit"
+            HashMap::from([(10, "x.service".to_string())]),
+            "only what it spared is reported"
         );
-        assert_eq!(proved.len(), 1);
+        assert_eq!(
+            proved.keys().copied().collect::<Vec<u32>>(),
+            [11, 12],
+            "a scope-leaf child of a .service stays provable"
+        );
     }
 
     #[test]

@@ -600,7 +600,7 @@ pub fn verdict_of(
     if let Some(k) = s.keep_of(host, pid, started, now) {
         return ("kept", Some(format!("{} — {}", k.why, k.agent)));
     }
-    if let Some(unit) = s.service_of(host, pid) {
+    if let Some(unit) = s.service_of(host, pid, started) {
         return ("kept", Some(format!("service {unit}")));
     }
     if let Some(o) = s.orphans.get(&format!("{host}:{pid}")) {
@@ -680,7 +680,7 @@ fn killable_pids(procs: &Procs, top: u32, pids: &[u32]) -> Result<Vec<u32>, Stri
                 ppid: x.ppid,
                 name: x.name.clone(),
                 args: x.args.clone(),
-                service: None,
+                service: x.service.clone(),
             };
             (p, proc)
         })
@@ -3094,6 +3094,7 @@ mod tests {
                 host: "h".into(),
                 pid: 77,
                 unit: "x.service".into(),
+                started: Some(at(-5)),
                 since: at(-5),
             },
         );
@@ -3101,6 +3102,8 @@ mod tests {
             verdict_of(&s, "h", 77, Some(at(-5)), at(0)),
             ("kept", Some("service x.service".into()))
         );
+        // the pid was reused: another process's start names no service
+        assert_eq!(verdict_of(&s, "h", 77, Some(at(-1)), at(0)).0, "no report");
         // a stale orphan record under a service report reads kept until the scan clears it
         s.orphans.insert(
             "h:77".into(),

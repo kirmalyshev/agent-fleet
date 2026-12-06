@@ -574,6 +574,9 @@ pub struct Service {
     pub pid: u32,
     /// The unit or label that owns it.
     pub unit: String,
+    /// The process's start time: `service_of` matches on it so a reused pid is not
+    /// covered.
+    pub started: Option<DateTime<Utc>>,
     /// First reported.
     pub since: DateTime<Utc>,
 }
@@ -1338,10 +1341,13 @@ impl State {
             .filter(|k| Some(k.started) == started && k.until.is_none_or(|u| u > now))
     }
 
-    /// The service unit that owns `<host>:<pid>`, when the host has reported one.
-    pub fn service_of(&self, host: &str, pid: u32) -> Option<&str> {
+    /// The service unit that owns `<host>:<pid>` when the record still names the live
+    /// process: `started` is the process's own start and `None` fails closed, as in
+    /// `keep_of`.
+    pub fn service_of(&self, host: &str, pid: u32, started: Option<DateTime<Utc>>) -> Option<&str> {
         self.services
             .get(&format!("{host}:{pid}"))
+            .filter(|s| s.started.is_some() && s.started == started)
             .map(|s| s.unit.as_str())
     }
 
@@ -2095,15 +2101,15 @@ impl State {
                 let key = format!("{}:{}", d.host, d.pid);
                 match &d.unit {
                     Some(unit) => {
-                        self.services
-                            .entry(key)
-                            .or_insert(Service {
-                                host: d.host.clone(),
-                                pid: d.pid,
-                                unit: unit.clone(),
-                                since: ts,
-                            })
-                            .unit = unit.clone();
+                        let s = self.services.entry(key).or_insert(Service {
+                            host: d.host.clone(),
+                            pid: d.pid,
+                            unit: unit.clone(),
+                            started: d.started,
+                            since: ts,
+                        });
+                        s.unit = unit.clone();
+                        s.started = d.started;
                     }
                     None => {
                         self.services.remove(&key);
@@ -3519,37 +3525,58 @@ mod tests {
     #[test]
     fn a_service_report_folds_only_from_its_own_host_and_clears() {
         let mut s = State::default();
-        let report = |kind, host: &str, pid: u32, unit: Option<&str>| {
+        let t0 = Utc::now();
+        let report = |kind, host: &str, pid: u32, unit: Option<&str>, started| {
             ev(
                 kind,
                 Known::ProcessService(ProcessService {
                     host: host.into(),
                     pid,
                     unit: unit.map(str::to_string),
+                    started,
                 }),
             )
             .into_event()
         };
-        s.apply(&report(ActorKind::Host, "h", 100, Some("x.service")));
+        s.apply(&report(
+            ActorKind::Host,
+            "h",
+            100,
+            Some("x.service"),
+            Some(t0),
+        ));
         assert_eq!(s.services["h:100"].unit, "x.service");
         // Only the host it names may report or clear: an agent, or another host, folds
         // nothing — a token must not spare a pid another host would prove an orphan.
-        s.apply(&report(ActorKind::Agent, "h", 101, Some("y.service")));
-        let mut foreign = report(ActorKind::Host, "h", 101, Some("y.service"));
+        s.apply(&report(
+            ActorKind::Agent,
+            "h",
+            101,
+            Some("y.service"),
+            Some(t0),
+        ));
+        let mut foreign = report(ActorKind::Host, "h", 101, Some("y.service"), Some(t0));
         foreign.actor.id = "host:other".into();
         s.apply(&foreign);
-        let mut own_other = report(ActorKind::Host, "other", 102, Some("z.service"));
+        let mut own_other = report(ActorKind::Host, "other", 102, Some("z.service"), Some(t0));
         own_other.actor.id = "host:other".into();
         s.apply(&own_other);
         assert!(!s.services.contains_key("h:101"));
         assert_eq!(s.services["other:102"].unit, "z.service");
+        // The record names the process it saw: a reused pid is no service's own.
+        assert_eq!(s.service_of("h", 100, Some(t0)), Some("x.service"));
+        assert_eq!(
+            s.service_of("h", 100, Some(t0 + chrono::Duration::seconds(1))),
+            None
+        );
+        assert_eq!(s.service_of("h", 100, None), None);
         // A re-report renames the unit, keeping the first `since`; none clears.
-        let rename = report(ActorKind::Host, "h", 100, Some("x2.service"));
+        let rename = report(ActorKind::Host, "h", 100, Some("x2.service"), Some(t0));
         let since = s.services["h:100"].since;
         s.apply(&rename);
         assert_eq!(s.services["h:100"].unit, "x2.service");
         assert_eq!(s.services["h:100"].since, since);
-        s.apply(&report(ActorKind::Host, "h", 100, None));
+        s.apply(&report(ActorKind::Host, "h", 100, None, None));
         assert!(!s.services.contains_key("h:100"));
         assert!(s.services.contains_key("other:102"));
     }

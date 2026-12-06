@@ -2853,11 +2853,17 @@ impl Host {
         for (&pid, unit) in &serviced {
             seen_services.insert(pid);
             let key = format!("{}:{pid}", self.cfg.host);
-            if state.services.get(&key).is_none_or(|s| s.unit != *unit) {
+            let started = procs.0.get(&pid).and_then(|p| p.started);
+            if state
+                .services
+                .get(&key)
+                .is_none_or(|s| s.unit != *unit || s.started != started)
+            {
                 self.publish(self.presence(Known::ProcessService(ProcessService {
                     host: self.cfg.host.clone(),
                     pid,
                     unit: Some(unit.clone()),
+                    started,
                 })))
                 .await;
             }
@@ -2868,6 +2874,7 @@ impl Host {
                     host: self.cfg.host.clone(),
                     pid: s.pid,
                     unit: None,
+                    started: None,
                 })))
                 .await;
             }

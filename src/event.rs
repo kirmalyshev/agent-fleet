@@ -853,10 +853,11 @@ pub struct ProcessOrphaned {
 }
 
 /// A process on the writer's host a service manager runs: a member of a systemd
-/// `*.service` cgroup on Linux, a job `launchctl list` names on macOS, or a descendant
-/// of either. Service-managed is intentional: the watch never proves it an orphan and
-/// `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process is gone or
-/// its cgroup moved.
+/// `*.service` cgroup on Linux (a `*.scope` — a login session, a pane — is never one),
+/// or a job `launchctl list` names on macOS. Reported only for pids an orphan proof
+/// would otherwise hold. Service-managed is intentional: the watch never proves it an
+/// orphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process
+/// is gone or its cgroup moved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessService {
@@ -865,6 +866,9 @@ pub struct ProcessService {
     /// The unit or label that owns it, e.g. `"nginx.service"`; absent clears the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// The process's start time: the record dies with the process it named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
 }
 
 /// An agent's declaration that a process on `host` it runs on purpose is not an orphan:

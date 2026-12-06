@@ -2516,6 +2516,7 @@ mod tests {
                 host: "h".into(),
                 pid: 100,
                 unit: "x.service".into(),
+                started: Some(now - Duration::minutes(5)),
                 since: now - Duration::minutes(5),
             },
         );

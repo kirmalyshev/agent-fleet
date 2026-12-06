@@ -1323,7 +1323,7 @@
         },
         "ProcessService": {
           "additionalProperties": false,
-          "description": "A process on the writer's host a service manager runs: a member of a systemd\n`*.service` cgroup on Linux, a job `launchctl list` names on macOS, or a descendant\nof either. Service-managed is intentional: the watch never proves it an orphan and\n`proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process is gone or\nits cgroup moved.",
+          "description": "A process on the writer's host a service manager runs: a member of a systemd\n`*.service` cgroup on Linux (a `*.scope` — a login session, a pane — is never one),\nor a job `launchctl list` names on macOS. Reported only for pids an orphan proof\nwould otherwise hold. Service-managed is intentional: the watch never proves it an\norphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process\nis gone or its cgroup moved.",
           "properties": {
             "host": {
               "type": "string"
@@ -1332,6 +1332,14 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "started": {
+              "description": "The process's start time: the record dies with the process it named.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "unit": {
               "description": "The unit or label that owns it, e.g. `\"nginx.service\"`; absent clears the record.",
@@ -4442,6 +4450,14 @@
               "description": "First reported.",
               "format": "date-time",
               "type": "string"
+            },
+            "started": {
+              "description": "The process's start time: `service_of` matches on it so a reused pid is not\ncovered.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "unit": {
               "description": "The unit or label that owns it.",

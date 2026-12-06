@@ -77,10 +77,20 @@ pub fn table() -> Result<Table> {
     }
     let mut t = parse_ps(&String::from_utf8_lossy(&out.stdout));
     #[cfg(target_os = "linux")]
-    for (&pid, p) in t.iter_mut() {
-        p.service = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+    {
+        // The unit this command itself runs in never exempts a pid from refusal's
+        // mirror image: the host's own service must not shield a leftover.
+        let own = std::fs::read_to_string("/proc/self/cgroup")
             .ok()
             .and_then(|s| crate::scan::service_unit(&s));
+        for (&pid, p) in t.iter_mut() {
+            p.service = crate::scan::unless_own(
+                std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .ok()
+                    .and_then(|s| crate::scan::service_unit(&s)),
+                own.as_deref(),
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -271,18 +281,11 @@ fn protected(t: &Table, me: u32, pid: u32) -> Option<String> {
     if let Some(w) = what(pid) {
         return Some(format!("pid {pid} ({}) is {w}", name(t, pid)));
     }
-    for p in std::iter::once(pid).chain(ancestors(t, pid)) {
-        if let Some(unit) = t.get(&p).and_then(|x| x.service.as_deref()) {
-            return Some(if p == pid {
-                format!("pid {pid} ({}) is service-managed by {unit}", name(t, pid))
-            } else {
-                format!(
-                    "pid {pid} ({}) runs under {p} ({}), service-managed by {unit}",
-                    name(t, pid),
-                    name(t, p)
-                )
-            });
-        }
+    if let Some(unit) = t.get(&pid).and_then(|x| x.service.as_deref()) {
+        return Some(format!(
+            "pid {pid} ({}) is service-managed by {unit}",
+            name(t, pid)
+        ));
     }
     t.keys()
         .copied()
@@ -1514,10 +1517,11 @@ mod tests {
     }
 
     #[test]
-    fn a_service_managers_process_and_its_offspring_are_refused() {
+    fn a_service_managers_process_is_refused_but_not_what_it_started() {
         let mut t = fleet();
-        // 600: a unit's main pid; 601: its child (a launchd job's children are no rows
-        // of their own). Both refuse outright, a proved orphan or hung report or not.
+        // 600: a unit's member pid — refused outright, a proof or hung report or not.
+        // 601: its child, out of the unit (a scope leaf, or no launchd row of its own):
+        // no service protects it; only the ordinary rules do.
         for (pid, ppid, unit) in [(600, 1, Some("x.service")), (601, 600, None)] {
             t.insert(
                 pid,
@@ -1531,8 +1535,13 @@ mod tests {
         }
         let why = judge(&t, ME, 600, |_| true).unwrap_err();
         assert!(why.contains("service-managed by x.service"), "{why}");
-        let why = judge(&t, ME, 601, |_| true).unwrap_err();
-        assert!(why.contains("runs under 600"), "{why}");
+        assert_eq!(
+            judge(&t, ME, 601, |_| true),
+            Ok(()),
+            "the child is provable and killable: no service protects it"
+        );
+        let why = judge(&t, ME, 601, |_| false).unwrap_err();
+        assert!(!why.contains("service-managed"), "{why}");
     }
 
     #[test]
