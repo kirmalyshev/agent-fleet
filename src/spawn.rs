@@ -89,6 +89,11 @@ pub struct FleetConfig {
     /// `[tells]`: host-wide doorbell delivery. Only the machine's fleet.toml sets it.
     #[serde(default)]
     pub tells: crate::setup::TellsConfig,
+    /// `[sweep]`: stale cargo target caches under disk pressure. Only the machine's fleet.toml
+    /// sets it; a checkout's is parsed off but never read.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub sweep: crate::setup::SweepConfig,
     /// `[coordinator]`: the root coordinator's upkeep. Only the machine's fleet.toml sets it;
     /// a checkout's is parsed off but never read.
     #[serde(default)]
@@ -337,6 +342,9 @@ impl FleetConfig {
             bail!("fleet.toml: slow.digest_at must be HH:MM");
         }
         self.tells
+            .check()
+            .map_err(|e| anyhow::anyhow!("fleet.toml: {e}"))?;
+        self.sweep
             .check()
             .map_err(|e| anyhow::anyhow!("fleet.toml: {e}"))?;
         self.coordinator

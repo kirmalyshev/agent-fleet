@@ -833,6 +833,15 @@ the host re-reads it each minute.
   min and gives its seat to the next line. The file is re-read before it is rewritten.
 - `[chores.sweep]` (`run` as an argument list, no shell; `every_min`, default 5; `on`: only that host runs it): run in the
   checkout, in the background, with a 15 min limit.
+- `[sweep]` (the machine's fleet.toml only; #428): standing cargo target caches under `~/.cache`.
+  While the host's free disk is under `target_cache_free_gb` (default 15), the disk sweep
+  removes each direct child directory of the cache root whose name matches `target_cache_globs`
+  (default `["*-target"]`, `*` any run of characters; a glob of only `*` or with `/` is
+  refused), whose newest mtime anywhere inside is older than `target_cache_max_age` (default
+  `"2d"`, `<n>d` or `<n>h`), and that nothing has open or runs from (the orphan sweep's
+  check). Symlinks and anything else under the cache root stay. The removals and GB freed go
+  in the INFO tell to the coordinator and in `report` of `sweep-last.json`. Low disk by this
+  knob also starts a sweep, at most every 30 min.
 
 
 ## Signals

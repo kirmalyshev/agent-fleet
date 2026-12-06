@@ -1658,7 +1658,7 @@ impl Host {
             && let Some(job) = sw.job.take()
         {
             match job.await {
-                Ok(done) => sw.apply(done),
+                Ok(done) => sw.apply(done, &self.cfg.data_dir),
                 Err(e) => eprintln!("agent-fleet host: disk sweep task: {e}"),
             }
         }
@@ -1717,10 +1717,24 @@ impl Host {
             .filter(|a| crate::sweep::retired(state, a))
             .cloned()
             .collect();
+        let target_cfg = self
+            .cfg
+            .config_dir
+            .as_deref()
+            .map(crate::setup::sweep_config)
+            .transpose()
+            .unwrap_or_else(|e| {
+                eprintln!("agent-fleet host: [sweep]: {e:#}; using defaults");
+                None
+            })
+            .unwrap_or_default();
+        // Short on disk by the host's floor, or under the target caches' own, larger limit.
         let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
             h.pressure(&crate::state::Limits::default())
                 .iter()
                 .any(|r| r.starts_with("disk free"))
+                || (h.disk_total > 0
+                    && (h.disk_free as f64) < target_cfg.target_cache_free_gb * 1e9)
         });
         let why = sw
             .schedule
@@ -1760,6 +1774,7 @@ impl Host {
             repos: repos.to_vec(),
             scratch,
             why,
+            target_cfg,
         };
         let host = self.clone();
         sw.job = Some(tokio::spawn(async move { host.run_sweep(job).await }));
@@ -1827,7 +1842,7 @@ impl Host {
             for repo in &job.repos {
                 trees.extend(crate::sweep::linked_trees(repo).await);
             }
-            let rep = crate::sweep::sweep_orphans(
+            let mut rep = crate::sweep::sweep_orphans(
                 &trees,
                 &job.scratch,
                 &job.attr,
@@ -1837,8 +1852,13 @@ impl Host {
                 probe,
             )
             .await;
+            if let Some(cache) = cache.as_deref() {
+                crate::sweep::sweep_target_caches(cache, &job.target_cfg, probe, &mut rep).await;
+            }
             if !rep.empty() {
-                self.tell(crate::event::COORDINATOR.into(), "INFO", rep.text(why))
+                let text = rep.text(why);
+                done.report = Some(text.clone());
+                self.tell(crate::event::COORDINATOR.into(), "INFO", text)
                     .await;
             }
         }
@@ -3963,6 +3983,7 @@ struct SweepJob {
     repos: Vec<String>,
     scratch: PathBuf,
     why: Option<&'static str>,
+    target_cfg: crate::setup::SweepConfig,
 }
 
 /// What a sweep task found, applied by the next scan.
@@ -3972,6 +3993,8 @@ struct SweepDone {
     reaped: Vec<(String, BTreeSet<String>)>,
     /// `<agent> <path>` keys of BLOCKED tells that were sent.
     told: Vec<String>,
+    /// The orphan and target-cache sweep's report, kept in `sweep-last.json`.
+    report: Option<String>,
 }
 
 impl Sweeps {
@@ -3986,8 +4009,11 @@ impl Sweeps {
     }
 
     /// Drop what a reap took from the attribution and remember what was told.
-    fn apply(&mut self, done: SweepDone) {
+    fn apply(&mut self, done: SweepDone, dir: &Path) {
         self.told.extend(done.told);
+        if let Some(r) = done.report {
+            self.schedule.note(r, dir);
+        }
         for (agent, kept) in done.reaped {
             if let Some(trees) = self.attr.get_mut(&agent) {
                 trees.retain(|t| Path::new(t).exists() && kept.contains(t));
