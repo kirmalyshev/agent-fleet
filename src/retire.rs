@@ -227,7 +227,7 @@ fn head_advertised(inner: &Path) -> bool {
 /// `git worktree remove` refuses a tree with any unless forced, and forcing deletes their
 /// commits with the tree.
 // ponytail: top-level submodules only; nested ones are read through their parent's status.
-fn submodules_pushed(wt: &Path, reviewer: bool) -> Option<bool> {
+pub(crate) fn submodules_pushed(wt: &Path, reviewer: bool) -> Option<bool> {
     let subs: Vec<PathBuf> = git(wt, &["ls-files", "-s"])
         .unwrap_or_default()
         .lines()
@@ -739,7 +739,7 @@ pub async fn sweep(
 }
 
 /// The main checkout of the repository a linked worktree belongs to.
-fn main_of(tree: &Path) -> Option<PathBuf> {
+pub(crate) fn main_of(tree: &Path) -> Option<PathBuf> {
     let common = git(
         tree,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

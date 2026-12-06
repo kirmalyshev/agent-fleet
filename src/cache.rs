@@ -179,7 +179,7 @@ pub async fn remove_unused(dir: &Path) -> Result<Option<Freed>, String> {
 /// The move closes the window the first probe leaves open (whatever opens the old name after
 /// it gets a fresh dir), and the second probe sees any holder that got in before it: open fds
 /// follow the rename. Busy or unproven then, it is moved back and left.
-async fn remove_unused_with(
+pub(crate) async fn remove_unused_with(
     dir: &Path,
     probe: impl AsyncFn(&Path) -> Result<crate::scan::Probe, String>,
 ) -> Result<Option<Freed>, String> {
@@ -374,14 +374,14 @@ pub fn entries_in(s: &State, host: &str, root: &Path) -> Vec<Entry> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::event::{SpawnRequested, SpawnResult};
     use crate::state::{Spawn, State};
     use chrono::Utc;
     use std::path::Path;
 
-    fn spawn(agent: &str, host: &str, ok: bool) -> Spawn {
+    pub(crate) fn spawn(agent: &str, host: &str, ok: bool) -> Spawn {
         let name = agent.rsplit('/').next().unwrap().to_string();
         let session = agent.rsplit('/').nth(1).unwrap().to_string();
         Spawn {
