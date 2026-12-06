@@ -94,7 +94,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
 | question | `ask.raised` | question, options[], recommendation?, context? | task | agent |
-| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest or `DEADLETTER`) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
+| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest or `DEADLETTER`), group? (a broadcast) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
 | | `msg.delivered` | to, observed, rung?, attempts? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
@@ -349,6 +349,24 @@ stops working or leaves the pane is taken back (the hook renames a file before r
 one of the two gets it) and the agent is rung as usual. A blocked agent waits. A failed ring is retried at most once a
 minute; if `msg.delivered` itself cannot be written, the message stays pending. `agent-fleet doctor`
 raises `undelivered` for an up recipient whose tell has waited 10 minutes.
+
+`agent-fleet broadcast <TYPE> <ref> <text>` tells an audience, with exactly one of `--all`,
+`--repo <owner/repo>`, `--holders <resource> [--host h]` (holders and waiters of a resource; a
+hold's cwd maps to the agent whose tree, spawned or first cwd, contains it) or `--host <h>`. It writes one
+`msg.sent` per up recipient, all with the same `group`; the sender is never a recipient. The text
+starts with `[1 of 4 via --repo o/r, by sender]`, so the doorbell and the digest show the
+audience. An agent's repo is its spawn's, else the connected repo whose checkout holds its tree,
+else `none`; an agent with no repo is only in `--all`, never in `--repo`, `--holders` or `--host`. `ps` shows the column. Only the root coordinator and
+domain leads broadcast. From any other agent the command writes one `ASK` to its lead (else the
+coordinator) with the audience, type and text, and the lead re-sends it if it agrees. The gate is the CLI's: `--as` or `AGENT_FLEET_AGENT` bypass it, which is enough against honest-but-sloppy agents, not against a deliberate one. A plain
+`tell` from such an agent is unchanged for its lead, the coordinator and an agent on its task (its
+lead or reports, an agent with the same lead, or the same repo and issue); to any other agent it is forwarded the same way once
+the same sender, type, ref and text went to 3 other agents in the last 10 minutes.
+
+A machine `fleet.toml` may set `[[locks]] name = "mac-sim"` with `notify = ["build-slot",
+"repo:o/r"]`. When the host sees that lock granted, it writes an `INFO` (holder, scope, since) to
+the holders and waiters of the listed resources and the agents of the listed repos, except the old and new
+holders' own agents, as one group. No `notify`, no broadcast.
 
 ### Read and retransmit
 

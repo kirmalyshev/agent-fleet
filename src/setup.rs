@@ -344,6 +344,33 @@ struct Machine {
     coordinator: CoordinatorConfig,
     #[serde(default)]
     coordinator_tick: TickConfig,
+    #[serde(default)]
+    locks: Vec<LockEntry>,
+}
+
+/// A `[[locks]]` entry: `notify` lists who hears when the host grants the lock called `name`.
+#[derive(Deserialize)]
+struct LockEntry {
+    name: String,
+    #[serde(default)]
+    notify: Vec<String>,
+}
+
+/// The `notify` list of each `[[locks]]` entry of the machine's `fleet.toml` in `dir`, by lock
+/// name. No file, no entry or no `notify`: no broadcast.
+pub fn lock_notify(dir: &Path) -> Result<BTreeMap<String, Vec<String>>> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    Ok(m.locks
+        .into_iter()
+        .filter(|l| !l.notify.is_empty())
+        .map(|l| (l.name, l.notify))
+        .collect())
 }
 
 /// The machine's coordinator rotation threshold in context tokens, when `[coordinator]`
@@ -757,6 +784,20 @@ pub fn skills_report(found: &[(&'static str, PathBuf, &'static str)]) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_notify_reads_the_locks_that_set_it() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(lock_notify(d.path()).unwrap().is_empty());
+        std::fs::write(
+            d.path().join("fleet.toml"),
+            "[[locks]]\nname = \"mac-sim\"\nnotify = [\"build-slot\", \"repo:o/r\"]\n[[locks]]\nname = \"quiet\"\n",
+        )
+        .unwrap();
+        let n = lock_notify(d.path()).unwrap();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n["mac-sim"], ["build-slot", "repo:o/r"]);
+    }
 
     #[test]
     fn the_coordinator_rotation_threshold_is_off_unless_the_machine_sets_it() {

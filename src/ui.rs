@@ -188,10 +188,10 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
     out
 }
 
-pub fn ps(s: &State, now: DateTime<Utc>) -> String {
+pub fn ps(s: &State, now: DateTime<Utc>, checkouts: &crate::broadcast::Checkouts) -> String {
     let mut out = format!(
-        "{:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} TASK\n",
-        "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING"
+        "{:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
+        "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
     );
     for (id, a) in &s.agents {
         let task = s
@@ -204,7 +204,7 @@ pub fn ps(s: &State, now: DateTime<Utc>) -> String {
         let role = s.roles.get(id);
         let _ = writeln!(
             out,
-            "{id:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {}",
+            "{id:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
             state_name(a.state),
             s.stuck.get(id).map(|st| st.cause.name()).unwrap_or(""),
             ago(now, a.since),
@@ -217,6 +217,7 @@ pub fn ps(s: &State, now: DateTime<Utc>) -> String {
                 (0, _) => String::new(),
                 (n, old) => format!("{n} ({})", old.map_or(String::new(), |o| ago(now, o))),
             },
+            crate::broadcast::repo_of(s, id, checkouts).unwrap_or_else(|| "none".into()),
             if task.is_empty() { "-" } else { &task }
         );
     }
@@ -419,7 +420,7 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
 pub fn board(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "== agents ({})", s.agents.len());
-    out.push_str(&ps(s, now));
+    out.push_str(&ps(s, now, &Default::default()));
     let _ = writeln!(
         out,
         "\n== tasks ({} open)",
@@ -752,7 +753,7 @@ mod tests {
             "agent:h/s/impl-1".into(),
             role(Level::Implementer, Some("agent:h/s/lead-a")),
         );
-        let out = ps(&s, now);
+        let out = ps(&s, now, &Default::default());
         assert!(out.lines().next().unwrap().contains("ROLE"));
         let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap_or("?");
         assert!(row("agent:h/s/root").contains("root      "));
@@ -783,7 +784,7 @@ mod tests {
                 since: now - chrono::Duration::minutes(12),
             },
         );
-        let out = ps(&s, now);
+        let out = ps(&s, now, &Default::default());
         assert!(out.contains("QUEUED"), "{out}");
         let line = out.lines().find(|l| l.contains("o/r#7")).unwrap();
         for want in ["01Q", "box #1", "12m", "lead", "disk free 1.0 GB"] {
@@ -819,7 +820,7 @@ mod tests {
                 started: None,
             },
         );
-        let out = ps(&s, now);
+        let out = ps(&s, now, &Default::default());
         assert!(out.contains("HOSTS"), "{out}");
         assert!(out.contains("20.0/8 (2.5/c)"), "{out}");
         assert!(out.contains("12.0/32.0 GB"), "{out}");
@@ -912,7 +913,7 @@ mod tests {
         };
         let s = State::fold(&[quota("claude", false), quota("devin", true)]);
         assert_eq!(s.quotas.len(), 2);
-        let out = ps(&s, now);
+        let out = ps(&s, now, &Default::default());
         assert!(out.contains("QUOTA"), "{out}");
         let row = |k: &str| out.lines().find(|l| l.contains(k)).unwrap_or("?");
         assert!(row("h:claude").contains("Pro"));
@@ -946,7 +947,7 @@ mod tests {
                 ..s.kept["h:55"].clone()
             },
         );
-        let out = ps(&s, now);
+        let out = ps(&s, now, &Default::default());
         assert!(out.contains("KEPT"), "{out}");
         let row = out.lines().find(|l| l.contains("h:55")).unwrap_or("?");
         assert!(
@@ -1103,7 +1104,7 @@ mod tests {
             );
         }
         assert_eq!(s.pending_for(id).0, 2);
-        let out = ps(&s, now);
+        let out = ps(&s, now, &Default::default());
         assert!(out.contains("PENDING") && out.contains("2 (7m)"), "{out}");
     }
 }

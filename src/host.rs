@@ -1399,6 +1399,7 @@ impl Host {
                 reference: name.into(),
                 text: text.clone(),
                 closes: Vec::new(),
+                group: None,
             });
             if !self.publish(self.presence(m)).await {
                 eprintln!(
@@ -1612,6 +1613,7 @@ impl Host {
             reference,
             text: text.into(),
             closes: Vec::new(),
+            group: None,
         });
         if !self
             .publish(Envelope::new(
@@ -1633,6 +1635,7 @@ impl Host {
             reference: "disk-sweep".into(),
             text,
             closes: Vec::new(),
+            group: None,
         });
         let sent = self.publish(self.presence(m)).await;
         if !sent {
@@ -2907,6 +2910,7 @@ impl Host {
             for (name, dir) in &self.cfg.locks {
                 let now = scan::read_lock(dir);
                 let mut ok = true;
+                let mut grants = Vec::new();
                 for c in scan::lock_changes(seen.get(name), &now) {
                     let hold = |h: &scan::Hold| ResourceHold {
                         host: self.cfg.host.clone(),
@@ -2929,12 +2933,73 @@ impl Host {
                         scan::LockChange::Taken(h) => Known::ResourceTaken(hold(h)),
                         scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold(h)),
                     };
+                    let taken = match &c {
+                        scan::LockChange::Taken(h) => Some(hold(h)),
+                        _ => None,
+                    };
                     ok &= self.publish(self.presence(body)).await;
+                    grants.extend(taken);
+                }
+                // Silent on the first read after start (a lock already held is not a grant), and
+                // until the whole batch is written: a retried batch would notify twice.
+                if ok && seen.contains_key(name) {
+                    for t in &grants {
+                        self.notify_grant(name, t).await;
+                    }
                 }
                 if ok {
                     seen.insert(name.clone(), now);
                 }
             }
+        }
+    }
+
+    /// `[[locks]] notify` in fleet.toml: INFO to the holders and waiters of the listed resources
+    /// and the agents of its `repo:` entries, one `msg.sent` each, sharing one group id.
+    async fn notify_grant(&self, name: &str, hold: &ResourceHold) {
+        let Some(dir) = self.cfg.config_dir.as_deref() else {
+            return;
+        };
+        let notify = match crate::setup::lock_notify(dir) {
+            Ok(mut n) => n.remove(name).unwrap_or_default(),
+            Err(err) => {
+                eprintln!("agent-fleet host: [[locks]] notify: {err:#}");
+                return;
+            }
+        };
+        if notify.is_empty() {
+            return;
+        }
+        let view = match self.view() {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("agent-fleet host: [[locks]] notify {name}: replica: {err:#}");
+                return;
+            }
+        };
+        let checkouts = match crate::setup::registered(dir) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("agent-fleet host: [[locks]] notify {name}: {err:#}");
+                return;
+            }
+        };
+        let h = crate::state::Hold::from(hold);
+        let Some((to, text)) = crate::broadcast::lock_notice(
+            &view.state,
+            &self.cfg.host,
+            name,
+            &h,
+            &notify,
+            &checkouts,
+        ) else {
+            return;
+        };
+        let via = format!("lock {name}");
+        let group = ulid::Ulid::new().to_string();
+        let by = self.actor().id;
+        for m in crate::broadcast::letters(&to, &via, &by, "INFO", name, &text, &group) {
+            self.publish(self.presence(Known::MsgSent(m))).await;
         }
     }
 
@@ -4516,6 +4581,7 @@ pub(crate) mod tests {
                 reference: "x".into(),
                 text: "hi".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         )
     }
@@ -4551,6 +4617,7 @@ pub(crate) mod tests {
                 reference: "owner/repo#1".into(),
                 text: text.into(),
                 closes: Vec::new(),
+                group: None,
             }),
         )
         .into_event();
@@ -6330,6 +6397,7 @@ pub(crate) mod tests {
                 reference: "task:p/1".into(),
                 text: "hi".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         )
         .into_event();
@@ -6406,6 +6474,7 @@ pub(crate) mod tests {
                     reference: format!("r{n}"),
                     text: "x".into(),
                     closes: Vec::new(),
+                    group: None,
                 }),
             )
             .into_event();

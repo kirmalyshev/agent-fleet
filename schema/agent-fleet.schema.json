@@ -1029,6 +1029,13 @@
               },
               "type": "array"
             },
+            "group": {
+              "description": "A broadcast: every recipient's `msg.sent` shares this id (`agent-fleet broadcast`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "description": "What the recipient should do, e.g. `REVIEW`, `FYI`, `UNBLOCKED`.",
               "type": "string"
@@ -4049,6 +4056,39 @@
           ],
           "type": "object"
         },
+        "RecentTell": {
+          "description": "One agent's `msg.sent`, kept for `broadcast::LOOP_WINDOW`.",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "ref": {
+              "default": "",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "ts": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "kind",
+            "text",
+            "ts"
+          ],
+          "type": "object"
+        },
         "RefusedKill": {
           "properties": {
             "by": {
@@ -5435,6 +5475,14 @@
           "default": {},
           "description": "Read doorbells by the id of their `msg.sent`, kept for 24 h after the read.",
           "type": "object"
+        },
+        "recent_tells": {
+          "default": [],
+          "description": "Agents' tells of the last `broadcast::LOOP_WINDOW`, for the same-text loop guard.",
+          "items": {
+            "$ref": "#/$defs/RecentTell"
+          },
+          "type": "array"
         },
         "refused_kills": {
           "default": [],

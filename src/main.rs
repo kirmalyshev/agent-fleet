@@ -1,5 +1,6 @@
 mod adopt;
 mod bench;
+mod broadcast;
 mod cache;
 mod chores;
 mod client;
@@ -446,6 +447,28 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it)
+    /// or `--host`. Only the root coordinator and domain leads send it; from any other agent it
+    /// goes to its lead as one `ASK` carrying the audience, type and text.
+    Broadcast {
+        #[arg(long, conflicts_with_all = ["repo", "holders", "host"])]
+        all: bool,
+        /// Every agent of this `owner/repo`.
+        #[arg(long, value_name = "OWNER/REPO", conflicts_with = "holders")]
+        repo: Option<String>,
+        /// The holders and waiters of this resource (a lock the hosts watch).
+        #[arg(long, value_name = "RESOURCE")]
+        holders: Option<String>,
+        /// Every agent on this host; with `--holders`, only that host's resource.
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        #[arg(value_name = "TYPE")]
+        kind: String,
+        #[arg(value_name = "REF")]
+        reference: String,
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+        text: Vec<String>,
+    },
     /// Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered
     /// or not, oldest first with its original sender and time; each is then acked (`msg.read`),
     /// so it stops being rung again. Run it at every turn start.
@@ -524,6 +547,7 @@ impl tui::Fleet for Ctx {
             reference: "tui".into(),
             text: text.to_string(),
             closes: Vec::new(),
+            group: None,
         };
         self.write(Envelope::new(
             self.me().await?,
@@ -1512,6 +1536,7 @@ async fn main() -> Result<()> {
                         reference: "coordinator-rotate".into(),
                         text: text.clone(),
                         closes: Vec::new(),
+                        group: None,
                     });
                     if let Err(w) = ctx
                         .write(Envelope::new(me.clone(), &ctx.cli.project, body))
@@ -1676,6 +1701,7 @@ async fn main() -> Result<()> {
                     reference: tick::TICK_REF.into(),
                     text: tick::wake_prompt(&changes, &snap),
                     closes: Vec::new(),
+                    group: None,
                 });
                 let by = Actor {
                     kind: ActorKind::Host,
@@ -1830,7 +1856,12 @@ async fn main() -> Result<()> {
                 println!("{mark} {name:<20} {hub}");
             }
         }
-        Cmd::Ps => print!("{}", ui::ps(&ctx.state().await?, now)),
+        Cmd::Ps => {
+            let checkouts = spawn::machine_dir(&ctx.cli.instance)
+                .and_then(|d| setup::registered(&d).ok())
+                .unwrap_or_default();
+            print!("{}", ui::ps(&ctx.state().await?, now, &checkouts))
+        }
         Cmd::SelfUpdate => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.
@@ -3255,6 +3286,87 @@ async fn main() -> Result<()> {
             let state = ctx.state().await?;
             print!("{}", ui::outbox(&state, &me.id, chrono::Utc::now()));
         }
+        Cmd::Broadcast {
+            all,
+            repo,
+            holders,
+            host,
+            kind,
+            reference,
+            text,
+        } => {
+            let audience = match (all, repo, holders, host) {
+                (true, None, None, None) => broadcast::Audience::All,
+                (false, Some(r), None, None) => broadcast::Audience::Repo(r.clone()),
+                (false, None, Some(h), host) => broadcast::Audience::Holders {
+                    resource: h.clone(),
+                    host: host.clone(),
+                },
+                (false, None, None, Some(h)) => broadcast::Audience::Host(h.clone()),
+                _ => {
+                    bail!("name exactly one audience: --all, --repo, --holders [--host] or --host")
+                }
+            };
+            let (state, replica) = ctx.snapshot_state().await?;
+            if let Some(note) = &replica {
+                eprintln!("agent-fleet: {note}");
+            }
+            let me = ctx.me().await?;
+            let checkouts = match spawn::machine_dir(&ctx.cli.instance) {
+                Some(d) => setup::registered(&d)?,
+                None => Default::default(),
+            };
+            let to = broadcast::resolve(&state, &audience, &me.id, &checkouts);
+            if to.is_empty() {
+                bail!(
+                    "nobody to tell: no agent that is up matches {}",
+                    audience.via()
+                );
+            }
+            let said = text.join(" ");
+            let via = audience.via();
+            if me.kind == event::ActorKind::Agent && !broadcast::may_broadcast(&state, &me.id) {
+                let Some(ask) =
+                    broadcast::forward(&state, &me.id, &via, to.len(), kind, reference, &said)
+                else {
+                    bail!("no lead or coordinator to forward the proposed broadcast to");
+                };
+                let lead = ask.to.clone();
+                ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(ask)))
+                    .await?;
+                println!(
+                    "not sent: only the coordinator and domain leads broadcast; proposed to {} as an ASK ({} agents, {via})",
+                    short(&lead),
+                    to.len()
+                );
+                return Ok(());
+            }
+            let group = ulid::Ulid::new().to_string();
+            let letters = broadcast::letters(&to, &via, &me.id, kind, reference, &said, &group);
+            let total = letters.len();
+            let mut failed = Vec::new();
+            for m in letters {
+                let to = m.to.clone();
+                if let Err(e) = ctx
+                    .write(Envelope::new(
+                        me.clone(),
+                        &ctx.cli.project,
+                        Known::MsgSent(m),
+                    ))
+                    .await
+                {
+                    failed.push(format!("{} ({e:#})", short(&to)));
+                }
+            }
+            if !failed.is_empty() {
+                bail!(
+                    "broadcast {group}: {}/{total} written; failed: {}",
+                    total - failed.len(),
+                    failed.join(", ")
+                );
+            }
+            println!("broadcast {group}: {total} agents ({via})");
+        }
         Cmd::Tell {
             agent,
             kind,
@@ -3267,6 +3379,45 @@ async fn main() -> Result<()> {
                 eprintln!("agent-fleet: {note}");
             }
             let to = tell_to(&state, agent)?;
+            let said = text.join(" ");
+            {
+                let me = ctx.me().await?;
+                if me.kind == event::ActorKind::Agent
+                    && broadcast::is_loop(
+                        &state,
+                        &me.id,
+                        &to,
+                        kind,
+                        reference,
+                        &said,
+                        chrono::Utc::now(),
+                    )
+                {
+                    let n = broadcast::LOOP_LIMIT;
+                    match broadcast::loop_forward(
+                        &state,
+                        &me.id,
+                        kind,
+                        reference,
+                        &said,
+                        chrono::Utc::now(),
+                    ) {
+                        Some(ask) => {
+                            let lead = ask.to.clone();
+                            ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(ask)))
+                                .await?;
+                            println!(
+                                "not sent: the same {kind} already went to {n} other agents; forwarded to {} as an ASK",
+                                short(&lead)
+                            );
+                        }
+                        None => println!(
+                            "not sent: the same {kind} already went to {n} other agents and your lead was told; a broadcast is for them to send"
+                        ),
+                    }
+                    return Ok(());
+                }
+            }
             let busy = state
                 .recipient(&to)
                 .and_then(|r| state.agents.get(r))
@@ -3279,7 +3430,6 @@ async fn main() -> Result<()> {
                 });
             let waiting = state.pending_for(&to).0 + 1;
             let me = ctx.me().await?;
-            let said = text.join(" ");
             // The replica never sees the acks `read` spooled, so it cannot gate: let it through.
             let gated = if replica.is_some() {
                 eprintln!("agent-fleet: unread tells not checked (hub unreachable)");
@@ -3313,6 +3463,7 @@ async fn main() -> Result<()> {
                 reference: reference.clone(),
                 text,
                 closes: Vec::new(),
+                group: None,
             };
             ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(body)))
                 .await?;
@@ -3462,6 +3613,7 @@ async fn tell_root(ctx: &Ctx, s: &state::State, key: &str, text: &str) -> String
             reference: key.into(),
             text: format!("{key} has no live agent: {text}"),
             closes: Vec::new(),
+            group: None,
         };
         ctx.write(Envelope::new(
             ctx.me().await?,
@@ -3534,6 +3686,7 @@ mod tests {
                     reference: "r".into(),
                     text: id.into(),
                     closes: Vec::new(),
+                    group: None,
                 }),
             )
         };
@@ -3607,6 +3760,7 @@ mod tests {
                     reference: "r".into(),
                     text: id.into(),
                     closes: Vec::new(),
+                    group: None,
                 }),
             )
         };

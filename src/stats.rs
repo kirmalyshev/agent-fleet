@@ -523,6 +523,7 @@ mod tests {
                     reference: "x".into(),
                     text: "t".into(),
                     closes: Vec::new(),
+                    group: None,
                 }),
             )
         };
@@ -587,6 +588,7 @@ mod tests {
                 reference: "x".into(),
                 text: "t".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         );
         let send = at(send, t0);

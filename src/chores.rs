@@ -599,6 +599,7 @@ async fn nudge(
                         reference: name.to_string(),
                         text: format!("{name}: {why}; nothing sent. Clear it by hand."),
                         closes: Vec::new(),
+                        group: None,
                     })))
                     .await;
                 }

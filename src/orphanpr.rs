@@ -889,6 +889,7 @@ mod tests {
                 reference: key.into(),
                 text: "t".into(),
                 closes: Vec::new(),
+                group: None,
             }),
         );
         e.ts = at;

@@ -872,6 +872,7 @@ mod tests {
                         reference: "o/r#1".into(),
                         text: "done".into(),
                         closes: Vec::new(),
+                        group: None,
                     }),
                     None,
                 ),

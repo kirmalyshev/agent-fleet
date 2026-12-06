@@ -750,6 +750,9 @@ pub struct MsgSent {
     /// queue by this one event.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closes: Vec<String>,
+    /// A broadcast: every recipient's `msg.sent` shares this id (`agent-fleet broadcast`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// The `msg.sent` named by `re` reached the agent, which then turned `observed`.
@@ -1567,6 +1570,7 @@ mod tests {
                     reference: "x".into(),
                     text: "t".into(),
                     closes: Vec::new(),
+                    group: None,
                 }),
             );
             parse_strict(&serde_json::to_value(e).unwrap())
