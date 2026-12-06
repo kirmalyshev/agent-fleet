@@ -847,8 +847,9 @@ the host re-reads it each minute.
   "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in
   the repo's main checkout on its own task (never inside the reaping job) — argv as committed,
   never a shell, 15-minute process-group limit, capped output. argv[0] must be a path inside
-  the checkout that is tracked and unmodified, as must the fleet.toml itself — a working-tree
-  edit to either is `skipped: modified/untracked`, never run — and each repo's exit status and
+  the checkout that is tracked, unmodified, not ignored and identical to the default branch's
+  (`git diff --quiet origin/HEAD`), as must the fleet.toml itself — a working-tree difference
+  is `skipped`, never run — and each repo's exit status and
   the signed GB delta on its volume join the same INFO tell and `clean_report` of
   `sweep-last.json` as `clean owner/repo: …` lines. A failing or hanging command is reported,
   never retried inside a sweep. In the machine's fleet.toml the key parses but is never run.

@@ -703,12 +703,14 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, String> {
     if file.is_none() {
         return Err(format!("{prog}: not a file inside the checkout"));
     }
-    // The committed tree only may run: a touched or untracked argv0 or fleet.toml stops it.
+    // The committed tree only may run: a touched, untracked or ignored argv0 or fleet.toml
+    // stops it.
     let dirty = git(
         dir,
         &[
             "status",
             "--porcelain",
+            "--ignored",
             "--",
             prog,
             ".agent-fleet/fleet.toml",
@@ -724,6 +726,14 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+    }
+    // A checkout may sit on another branch whose argv0 is not the default branch's; what runs
+    // is what the repo committed there, nothing else.
+    if git(dir, &["diff", "--quiet", "origin/HEAD", "--", prog])
+        .await
+        .is_err()
+    {
+        return Err(format!("{prog}: differs from default branch"));
     }
     Ok(Some(argv))
 }
@@ -1654,6 +1664,39 @@ mod tests {
         let plain = root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(repo_clean(&plain).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_argv0_that_differs_from_the_default_branch_is_skipped() {
+        let root = tmp("t430diff");
+        let repo = repo_with_clean(&root);
+        // The checkout sits on a branch whose clean.sh is not the default branch's — clean
+        // index, wrong content.
+        sh(&repo, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(repo.join("clean.sh"), "#!/bin/sh\necho side\n").unwrap();
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-q", "-m", "side"]);
+        let e = repo_clean(&repo).await.unwrap_err();
+        assert!(e.contains("differs from default branch"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_ignored_argv0_is_skipped() {
+        let root = tmp("t430ignored");
+        let repo = repo_with_clean(&root);
+        // ignored.sh exists but neither status (without --ignored) nor diff names it.
+        std::fs::write(repo.join("ignored.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "ignored.sh\n").unwrap();
+        std::fs::write(
+            repo.join(".agent-fleet/fleet.toml"),
+            "[sweep]\nclean = [\"./ignored.sh\"]\n",
+        )
+        .unwrap();
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-q", "-m", "i"]);
+        sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let e = repo_clean(&repo).await.unwrap_err();
+        assert!(e.contains("modified/untracked"), "{e}");
     }
 
     /// An executable `sh` script in `dir`; returns the argv word that runs it.
