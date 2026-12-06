@@ -327,15 +327,19 @@ impl SweepConfig {
 
     pub fn max_age(&self) -> Result<std::time::Duration> {
         let a = self.target_cache_max_age.trim();
-        let (n, unit) = a.split_at(a.len().saturating_sub(1));
-        let n: u64 = n
-            .parse()
-            .map_err(|_| anyhow::anyhow!("sweep.target_cache_max_age {a:?}: use <n>d or <n>h"))?;
-        match unit {
-            "d" => Ok(std::time::Duration::from_secs(n * 86_400)),
-            "h" => Ok(std::time::Duration::from_secs(n * 3_600)),
-            _ => bail!("sweep.target_cache_max_age {a:?}: use <n>d or <n>h"),
-        }
+        let bad = || anyhow::anyhow!("sweep.target_cache_max_age {a:?}: use <n>d or <n>h");
+        let (n, secs) = match (a.strip_suffix('d'), a.strip_suffix('h')) {
+            (Some(n), _) => (n, 86_400),
+            (_, Some(n)) => (n, 3_600),
+            _ => return Err(bad()),
+        };
+        let n: u64 = n.parse().map_err(|_| bad())?;
+        Ok(std::time::Duration::from_secs(n.saturating_mul(secs)))
+    }
+
+    /// Whether a host with `free` of `total` bytes is short enough for a target-cache sweep.
+    pub fn short_on_disk(&self, free: u64, total: u64) -> bool {
+        total > 0 && (free as f64) < self.target_cache_free_gb * 1e9
     }
 }
 
@@ -952,9 +956,15 @@ digest_sec = 0
         let c = sweep_config(dir.path()).unwrap();
         assert_eq!(c.target_cache_free_gb, 30.0);
         assert_eq!(c.max_age().unwrap().as_secs(), 12 * 3_600);
+        assert!(c.short_on_disk(29_999_999_999, 1), "just under 30 GB");
+        assert!(!c.short_on_disk(30_000_000_000, 1), "at the limit");
+        assert!(!c.short_on_disk(0, 0), "no disk sample yet");
         for bad in [
             "target_cache_free_gb = -1",
             "target_cache_max_age = \"soon\"",
+            "target_cache_max_age = \"2д\"",
+            "target_cache_max_age = \"\"",
+            "target_cache_max_age = \"d\"",
             "target_cache_globs = [\"*\"]",
             "target_cache_globs = [\"../x-*\"]",
         ] {

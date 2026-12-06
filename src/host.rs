@@ -1717,24 +1717,20 @@ impl Host {
             .filter(|a| crate::sweep::retired(state, a))
             .cloned()
             .collect();
-        let target_cfg = self
-            .cfg
-            .config_dir
-            .as_deref()
-            .map(crate::setup::sweep_config)
-            .transpose()
-            .unwrap_or_else(|e| {
-                eprintln!("agent-fleet host: [sweep]: {e:#}; using defaults");
-                None
-            })
-            .unwrap_or_default();
+        // A broken [sweep] never falls back to the defaults, which are the most eager settings:
+        // the target-cache sweep is skipped and the notice says so.
+        let target_cfg = match self.cfg.config_dir.as_deref() {
+            None => Ok(crate::setup::SweepConfig::default()),
+            Some(d) => crate::setup::sweep_config(d).map_err(|e| format!("{e:#}")),
+        };
         // Short on disk by the host's floor, or under the target caches' own, larger limit.
         let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
             h.pressure(&crate::state::Limits::default())
                 .iter()
                 .any(|r| r.starts_with("disk free"))
-                || (h.disk_total > 0
-                    && (h.disk_free as f64) < target_cfg.target_cache_free_gb * 1e9)
+                || target_cfg
+                    .as_ref()
+                    .is_ok_and(|c| c.short_on_disk(h.disk_free, h.disk_total))
         });
         let why = sw
             .schedule
@@ -1852,8 +1848,19 @@ impl Host {
                 probe,
             )
             .await;
-            if let Some(cache) = cache.as_deref() {
-                crate::sweep::sweep_target_caches(cache, &job.target_cfg, probe, &mut rep).await;
+            match (&job.target_cfg, cache.as_deref()) {
+                (Ok(c), Some(cache)) => {
+                    crate::sweep::sweep_target_caches(cache, c, probe, &mut rep).await;
+                }
+                (Err(e), _) => {
+                    eprintln!("agent-fleet host: [sweep]: {e}");
+                    rep.kept.push((
+                        "target caches".into(),
+                        0,
+                        format!("skipped, [sweep] config: {e}"),
+                    ));
+                }
+                _ => {}
             }
             if !rep.empty() {
                 let text = rep.text(why);
@@ -3983,7 +3990,7 @@ struct SweepJob {
     repos: Vec<String>,
     scratch: PathBuf,
     why: Option<&'static str>,
-    target_cfg: crate::setup::SweepConfig,
+    target_cfg: Result<crate::setup::SweepConfig, String>,
 }
 
 /// What a sweep task found, applied by the next scan.

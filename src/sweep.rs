@@ -497,6 +497,8 @@ fn keep_target_cache(
 ) -> Option<&'static str> {
     if free_gb >= cfg.target_cache_free_gb {
         Some("disk is not short")
+    } else if cfg.max_age().is_err() {
+        Some("max age unreadable")
     } else if cfg.max_age().is_ok_and(|m| age < m) {
         Some("too new")
     } else if in_use {
@@ -506,19 +508,20 @@ fn keep_target_cache(
     }
 }
 
-/// The newest mtime anywhere in `dir` (symlinks not followed); none when nothing is readable.
-fn newest_under(dir: &Path) -> Option<SystemTime> {
-    let mut newest = std::fs::symlink_metadata(dir).ok()?.modified().ok();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Ok(m) = e.metadata() else { continue };
-        let t = if m.is_dir() {
-            newest_under(&e.path())
+/// The newest mtime anywhere in `dir` (symlinks not followed). Any entry it cannot read makes
+/// the age unproven: `Err`.
+fn newest_under(dir: &Path) -> std::io::Result<SystemTime> {
+    let mut newest = std::fs::symlink_metadata(dir)?.modified()?;
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let t = if e.file_type()?.is_dir() {
+            newest_under(&e.path())?
         } else {
-            m.modified().ok()
+            e.metadata()?.modified()?
         };
         newest = newest.max(t);
     }
-    newest
+    Ok(newest)
 }
 
 /// Drop the standing cargo target caches (`~/.cache/*-target` by default) a host no longer
@@ -531,16 +534,41 @@ pub async fn sweep_target_caches(
     probe: Prober,
     rep: &mut Report,
 ) {
-    let Ok(s) = rustix::fs::statvfs(cache) else {
-        return;
+    let s = match rustix::fs::statvfs(cache) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "agent-fleet host: target caches: statvfs {}: {e}",
+                cache.display()
+            );
+            rep.kept.push((
+                cache.display().to_string(),
+                0,
+                format!("target caches skipped: statvfs: {e}"),
+            ));
+            return;
+        }
     };
     let free_gb = (s.f_bavail * s.f_frsize) as f64 / 1e9;
     if free_gb >= cfg.target_cache_free_gb {
         return;
     }
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(cache)
-        .into_iter()
-        .flatten()
+    let rd = match std::fs::read_dir(cache) {
+        Ok(rd) => rd,
+        Err(e) => {
+            eprintln!(
+                "agent-fleet host: target caches: read {}: {e}",
+                cache.display()
+            );
+            rep.kept.push((
+                cache.display().to_string(),
+                0,
+                format!("target caches skipped: {e}"),
+            ));
+            return;
+        }
+    };
+    let mut dirs: Vec<PathBuf> = rd
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter(|e| {
@@ -552,9 +580,12 @@ pub async fn sweep_target_caches(
         .collect();
     dirs.sort();
     for d in dirs {
-        let age = newest_under(&d)
-            .and_then(|t| t.elapsed().ok())
-            .unwrap_or_default();
+        // A cache whose age cannot be proven (unreadable entry, a time in the future) stays.
+        let Some(age) = newest_under(&d).ok().and_then(|t| t.elapsed().ok()) else {
+            rep.kept
+                .push((d.display().to_string(), 0, "age unproven".into()));
+            continue;
+        };
         // In use is proven by the reap itself (the same probe as the orphan sweep).
         if keep_target_cache(free_gb, cfg, age, false).is_none() {
             reap_target(&d, probe, None, rep).await;
@@ -1164,10 +1195,10 @@ mod tests {
 
     #[test]
     fn a_glob_matches_whole_names_with_star_runs() {
-        assert!(glob_match("*-target", "calodex-target"));
+        assert!(glob_match("*-target", "proj-target"));
         assert!(glob_match("*-target", "agent-fleet-target"));
         assert!(!glob_match("*-target", "target"));
-        assert!(!glob_match("*-target", "calodex-target-old"));
+        assert!(!glob_match("*-target", "proj-target-old"));
         assert!(glob_match("a*b*c", "aXbYc"));
         assert!(!glob_match("a*b*c", "aXbY"));
         assert!(glob_match("exact", "exact"));
@@ -1240,5 +1271,71 @@ mod tests {
         let mut rep = Report::default();
         sweep_target_caches(&cache, &c, idle_probe(), &mut rep).await;
         assert!(rep.empty() && busy.exists());
+    }
+    #[test]
+    fn the_last_report_is_kept_beside_the_schedule_and_an_old_file_still_loads() {
+        let d = tmp("t28note");
+        let mut s = Schedule::default();
+        assert_eq!(s.due(true, 1000, &d), Some("disk pressure"));
+        s.note("disk sweep (x): freed 1.0 GB".into(), &d);
+        let mut again = Schedule::load(&d);
+        assert_eq!(
+            again.report.as_deref(),
+            Some("disk sweep (x): freed 1.0 GB")
+        );
+        assert_eq!(again.due(true, 1060, &d), None, "the note kept the times");
+        std::fs::write(d.join(LAST), r#"{"pressure":1000,"daily":1000}"#).unwrap();
+        let mut old = Schedule::load(&d);
+        assert_eq!(
+            old.due(true, 1060, &d),
+            None,
+            "a file without `report` keeps its times"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_report_names_each_target_cache_removed_and_the_gb_freed() {
+        let root = tmp("t28text");
+        let cache = root.join("cache");
+        let d = cache.join("proj-target");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f"), vec![0u8; 2_000_000]).unwrap();
+        ancient(&d.join("f"));
+        ancient(&d);
+        let mut c = cfg28();
+        c.target_cache_free_gb = 1e12;
+        let mut rep = Report::default();
+        sweep_target_caches(&cache, &c, idle_probe(), &mut rep).await;
+        assert!(!rep.empty());
+        let text = rep.text("disk pressure");
+        assert!(
+            text.contains("proj-target (0.0 GB)") && text.contains("freed 0.0 GB"),
+            "{text}"
+        );
+    }
+    #[tokio::test]
+    async fn a_cache_whose_age_or_limit_is_unproven_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("t28unproven");
+        let cache = root.join("cache");
+        let d = cache.join("p-target");
+        std::fs::create_dir_all(d.join("sealed")).unwrap();
+        ancient(&d);
+        let mut c = cfg28();
+        c.target_cache_free_gb = 1e12;
+        std::fs::set_permissions(d.join("sealed"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut rep = Report::default();
+        sweep_target_caches(&cache, &c, idle_probe(), &mut rep).await;
+        std::fs::set_permissions(d.join("sealed"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(d.exists(), "{rep:?}");
+        assert!(
+            rep.kept.iter().any(|(_, _, w)| w == "age unproven"),
+            "{rep:?}"
+        );
+        c.target_cache_max_age = "soon".into();
+        assert_eq!(
+            keep_target_cache(1.0, &c, 9 * DAY, false),
+            Some("max age unreadable")
+        );
     }
 }
