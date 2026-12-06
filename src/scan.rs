@@ -2512,13 +2512,18 @@ mod tests {
     async fn a_process_running_a_binary_from_the_dir_holds_it() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(tmp.path()).unwrap();
-        let bin = dir.join("sleeper");
+        // Named `sleep`: a multicall coreutils picks its program from argv[0] and exits otherwise.
+        let bin = dir.join("sleep");
         std::fs::copy("/bin/sleep", &bin).unwrap();
         let mut child = std::process::Command::new(&bin)
             .arg("30")
             .current_dir("/")
             .spawn()
             .unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the child is still running"
+        );
         let probe = open_in(&dir).await;
         let _ = child.kill();
         let _ = child.wait();
