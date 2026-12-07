@@ -1340,16 +1340,6 @@ impl State {
         }
     }
 
-    /// The agent holding the root-coordinator role, latest declared, up or not: where every
-    /// lead chain in the fleet tree ends.
-    fn root_holder(&self) -> Option<&str> {
-        self.roles
-            .iter()
-            .filter(|(_, r)| r.level == Level::RootCoordinator)
-            .max_by_key(|(_, r)| r.since)
-            .map(|(id, _)| id.as_str())
-    }
-
     /// `id`'s lead in the tree: its declared role's lead, else its spawn record's
     /// (`spawn::lead_of`, which falls back to `coordinator`).
     fn tree_lead(&self, id: &str) -> Option<String> {
@@ -1359,17 +1349,21 @@ impl State {
         self.spawn_of(id).map(crate::spawn::lead_of)
     }
 
-    /// In the fleet tree: the root coordinator, or an agent whose lead chain — declared
-    /// role's lead, else its spawn record's — reaches it. A pane `agent.up` with no spawn
-    /// record and no role, or one whose chain dead-ends short of the root, is outside it:
-    /// never in a broadcast audience and never rung on the fleet's own initiative — see
-    /// `outside_tree`.
+    /// In the fleet tree: a root-coordinator role holder, or an agent whose lead chain —
+    /// declared role's lead, else its spawn record's — reaches one. A pane `agent.up` with
+    /// no spawn record and no role, or one whose chain dead-ends short of the root, is
+    /// outside it: never in a broadcast audience and never rung on the fleet's own
+    /// initiative — see `outside_tree`.
     pub fn in_tree(&self, id: &str) -> bool {
-        let root = self.root_holder();
         let mut seen: Vec<String> = vec![id.to_string()];
         let mut at = id.to_string();
         loop {
-            if at == COORDINATOR || Some(at.as_str()) == root {
+            if at == COORDINATOR
+                || self
+                    .roles
+                    .get(&at)
+                    .is_some_and(|r| r.level == Level::RootCoordinator)
+            {
                 return true;
             }
             let Some(next) = self.tree_lead(&at) else {

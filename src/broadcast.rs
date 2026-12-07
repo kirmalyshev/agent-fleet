@@ -501,7 +501,7 @@ mod tests {
         );
         let out = resolve(&s, &aud, "", &c);
         assert_eq!((out.to.is_empty(), out.skipped), (true, 1));
-        // A role makes it managed: it joins --all again.
+        // A role whose chain reaches the root puts it in the tree: it joins --all again.
         role(
             &mut s,
             "agent:h2/s/obs",
@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn a_hand_started_agent_takes_its_repo_and_holds_from_its_first_cwd() {
         let mut s = fleet();
-        // hand-started (no spawn record) but in the fleet: a role makes it managed.
+        // hand-started (no spawn record) but in the fleet: a chained role puts it in the tree.
         role(
             &mut s,
             "agent:h2/s/obs",
@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn an_agent_with_no_repo_is_only_in_all_even_when_it_holds_a_lock() {
         let mut s = fleet();
-        // managed (a role) but with no repo anywhere: still only --all reaches it.
+        // in the tree (a role chained to the root) but with no repo: still only --all reaches it.
         role(
             &mut s,
             "agent:h2/s/obs",

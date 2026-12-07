@@ -891,7 +891,10 @@ pub enum Act {
 }
 
 fn tell(s: &State, id: &str, kind: StuckCause, text: String) -> Option<Act> {
-    let to = crate::doctor::escalate(s, id)?;
+    // A lead outside the fleet tree is never rung on the fleet's own initiative.
+    let to = crate::doctor::escalate(s, id)
+        .filter(|l| s.in_tree(l))
+        .or_else(|| s.coordinator())?;
     Some(Act::Tell {
         to: to.to_string(),
         kind: kind.name().to_uppercase(),
@@ -2296,16 +2299,22 @@ mod tests {
 
     fn state_with_lead() -> State {
         let mut s = State::default();
-        s.roles.insert(
-            "agent:h/s/a".into(),
-            crate::state::Role {
-                level: Level::Implementer,
-                lead: Some("agent:h/s/lead".into()),
-                domain: None,
-                by: "agent:h/s/x".into(),
-                since: Utc::now(),
-            },
-        );
+        for (id, level, lead) in [
+            ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/root", Level::RootCoordinator, None),
+        ] {
+            s.roles.insert(
+                id.into(),
+                crate::state::Role {
+                    level,
+                    lead: lead.map(Into::into),
+                    domain: None,
+                    by: "agent:h/s/x".into(),
+                    since: Utc::now(),
+                },
+            );
+        }
         s
     }
 

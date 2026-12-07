@@ -647,8 +647,10 @@ pub fn notice_recipients(
     // A pane outside the fleet tree cannot act for the fleet: the escalation hears about
     // its processes as if it were down.
     let live = agent.filter(|a| s.agents.contains_key(*a) && s.in_tree(a));
+    // The escalation itself must be in the tree too: an outside lead is never auto-rung.
     let all: Vec<String> = recipients(s, agent)
         .into_iter()
+        .filter(|to| s.in_tree(to))
         .filter(|to| Some(to.as_str()) != agent || live.is_some())
         .collect();
     let Some(agent) = live else { return all };
@@ -2792,7 +2794,7 @@ mod tests {
     #[test]
     fn a_process_notice_for_an_unmanaged_pane_goes_to_the_escalation_at_once() {
         let mut s = notice_state();
-        // Up but unmanaged — no spawn record, no role: it cannot act for the fleet, so the
+        // Up but outside the tree — no spawn record, no role: it cannot act for the fleet, so the
         // notice escalates at once instead of ringing it.
         s.roles.remove("agent:h/s/worker");
         assert_eq!(

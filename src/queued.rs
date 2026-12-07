@@ -312,7 +312,7 @@ mod tests {
         let q = queued("box", "agent:box/s/me", 1, Utc::now());
         // Not up at all: the tell still waits for it, as before.
         assert_eq!(tell_to(&s, &q), "agent:box/s/me");
-        // Up but unmanaged (no spawn record, no role): the coordinator hears instead.
+        // Up but outside the fleet tree (no spawn record, no role): the coordinator hears.
         s.agents.insert(
             "agent:box/s/me".into(),
             crate::state::Agent {

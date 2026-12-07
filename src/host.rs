@@ -4861,7 +4861,7 @@ pub(crate) mod tests {
         host_with_delivered_prog(dir, status, ago_min, rings, read, "claude", true).await
     }
     /// As `host_with_delivered`, the agent being a `program`; `managed` gives it a role
-    /// (without one — no spawn record, no role — the pane is unmanaged).
+    /// chained to a root (without one the pane is outside the fleet tree).
     async fn host_with_delivered_prog(
         dir: &Path,
         status: &str,
@@ -5739,7 +5739,7 @@ pub(crate) mod tests {
         let (host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
         let lead = json!({ "name": "lead", "agent": "claude", "agent_status": "idle" });
         host.agent_up("w:2", &lead).await;
-        // The sender is fleet-managed (a role): the UNREAD letter may ring it.
+        // The sender is in the fleet tree (a role chained to the root): the UNREAD letter may ring it.
         for (agent, level, lead) in [
             ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
             ("agent:h/s/root", Level::RootCoordinator, None),

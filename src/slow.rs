@@ -181,9 +181,8 @@ pub fn due(
         let Some(rung) = rung else { continue };
         // A role lead goes through `escalate`, which passes a dead one up its chain.
         let lead = lead_of(s, owner, t);
-        // An owner outside the fleet tree is never rung: the notice goes straight to the
-        // lead and the coordinator.
-        let recipients = [Some(owner).filter(|o| s.in_tree(o)), lead, s.coordinator()];
+        // An owner — and an escalation — outside the fleet tree is never rung.
+        let recipients = [Some(owner), lead, s.coordinator()].map(|o| o.filter(|t| s.in_tree(t)));
         let text = text(s, owner, assigned_at, expect, now);
         let mut seen = std::collections::BTreeSet::new();
         for to in recipients
