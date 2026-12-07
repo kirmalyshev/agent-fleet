@@ -1526,10 +1526,17 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
     }
     // A spawn in flight keeps its claim too: a handoff's request names the tree; a fresh
     // spawn's marker names the agent while its path is still unrecorded; and an answered
-    // spawn whose agent is not up yet has a tree still being landed in. An agent that is
-    // down lands no more: its stale claim blocks nothing (#438).
+    // spawn whose agent is not up yet has a tree still being landed in. An agent that went
+    // down after that record lands no more: its stale claim blocks nothing (#438). One that
+    // was down BEFORE the spawn — the record is newer than the death — is still claimed: a
+    // respawn was asked for and may come up.
     let marked = crate::scan::marked_agent(&wt);
-    let dead = |s: &crate::state::Spawn| h.state.gone.contains_key(&s.request.agent);
+    let dead = |s: &crate::state::Spawn| {
+        h.state
+            .gone
+            .get(&s.request.agent)
+            .is_some_and(|t| *t >= s.answered.unwrap_or(s.since))
+    };
     if let Some(s) = h.state.spawns.values().find(|s| match &s.result {
         None => {
             !dead(s)
@@ -3282,6 +3289,55 @@ mod tests {
             assert!(done.ok, "{shape}: {}", done.text);
             assert!(!f.wt.exists(), "{shape}");
         }
+        // …but a spawn recorded after the down — a respawn asked for — still claims the
+        // tree: its request is newer than the death, so it may yet come up.
+        let f = fx();
+        f.mark("agent:h/s/dv-9");
+        let mut s = crate::state::State::default();
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn {
+                request: crate::event::SpawnRequested {
+                    expect: None,
+                    name: "dv-9".into(),
+                    agent: "agent:h/s/dv-9".into(),
+                    host: "h".into(),
+                    session: "s".into(),
+                    repo: "o/r".into(),
+                    issue: None,
+                    branch: "b".into(),
+                    profile: "p".into(),
+                    brief: String::new(),
+                    level: None,
+                    lead: None,
+                    worktree: Some(f.wt().to_string()),
+                    replaces: None,
+                    in_place: false,
+                    why: String::new(),
+                },
+                by: "x".into(),
+                project: "p".into(),
+                result: None,
+                since: chrono::Utc::now(),
+                answered: None,
+            },
+        );
+        s.gone.insert(
+            "agent:h/s/dv-9".into(),
+            chrono::Utc::now() - chrono::Duration::hours(1),
+        );
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(!done.ok, "{}", done.text);
+        assert!(done.text.contains("a spawn in flight"), "{}", done.text);
+        assert!(f.wt.exists());
     }
 
     #[tokio::test]
