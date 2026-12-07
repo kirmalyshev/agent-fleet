@@ -911,9 +911,30 @@ pub struct Dead<'a> {
     pub holders: &'a [u32],
     /// Shell pids of panes no agent runs in.
     pub shell_panes: &'a BTreeSet<u32>,
-    /// Same-uid pids `open_in` could not read at all (`Probe::unseen` already drops
-    /// foreign-uid daemons, as the orphan `judge` does).
+    /// Same-uid pids `open_in` could not read that started at or after the tree's birth —
+    /// `unseen_after`'s count (`Probe::unseen` already drops foreign-uid daemons, as the
+    /// orphan `judge` does).
     pub unseen: usize,
+}
+
+/// Of `unseen` — same-uid pids the probe could not read — how many started at or after the
+/// tree's birth `born`. A daemon older than the tree cannot have entered it; one that
+/// started inside its lifetime — or whose start is unknown — may hold it (#438).
+pub fn unseen_after(
+    procs: &crate::scan::Procs,
+    unseen: &[u32],
+    born: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    unseen
+        .iter()
+        .filter(|&&p| {
+            procs
+                .0
+                .get(&p)
+                .and_then(|p| p.started)
+                .is_none_or(|st| st >= born)
+        })
+        .count()
 }
 
 /// Whether the tree `d` describes may be retired now (#438); `Err(why)` keeps it. `down`
@@ -950,8 +971,8 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
             return Err(format!("pid {pid} ({what}) in it is no idle shell"));
         }
     }
-    // We should be able to read our own: a same-uid process /proc hides is odd and may
-    // hold the tree — fail closed (#438).
+    // We should be able to read our own: a same-uid process /proc hides that started
+    // after the tree was made is odd and may hold it — fail closed (#438).
     if d.unseen > 0 {
         return Err(format!(
             "unproven: {} unreadable process{} of this uid",
@@ -2114,8 +2135,36 @@ mod tests {
                 "pid {pid}"
             );
         }
-        // A same-uid process the probe could not read keeps the tree — unseen is odd,
-        // not proof of absence (#438).
+        // A same-uid process the probe could not read that postdates the tree's birth
+        // keeps it — unseen is odd, not proof of absence (#438).
         assert!(v(dead, Some("feat"), "t1", &[], 0, &[10], 1).is_err());
+    }
+
+    #[test]
+    fn an_unseen_pid_keeps_the_tree_only_when_started_after_it() {
+        let now = chrono::Utc::now();
+        let born = now - chrono::Duration::hours(2);
+        let proc = |pid: u32, started| crate::scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 0,
+            name: "x".into(),
+            cwd: None,
+            deleted: false,
+            args: None,
+            started,
+            pgid: Some(pid),
+            zombie: false,
+            service: None,
+        };
+        let procs = crate::scan::Procs(std::collections::HashMap::from([
+            (1, proc(1, Some(now - chrono::Duration::hours(9)))),
+            (2, proc(2, Some(now - chrono::Duration::hours(1)))),
+        ]));
+        // Started before the tree was made it cannot have entered it; started inside
+        // its lifetime — or start unknown (pid 9 is not even in the table) — it keeps it.
+        assert_eq!(unseen_after(&procs, &[1], born), 0);
+        assert_eq!(unseen_after(&procs, &[2], born), 1);
+        assert_eq!(unseen_after(&procs, &[9], born), 1);
     }
 }

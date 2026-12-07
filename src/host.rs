@@ -2153,7 +2153,6 @@ impl Host {
             };
             // `unseen` counts only same-uid processes the probe could not read — other
             // uids' hardened daemons never land in it, as the orphan `judge` ignores.
-            // One of ours we cannot inspect may hold the tree: `dead_tree` fails closed.
             if !wtl.contains_key(repo) {
                 let v = herdr_call(
                     &self.cfg.herdr_socket,
@@ -2189,6 +2188,32 @@ impl Host {
                 .find(|w| w["path"].as_str().is_some_and(|p| scan::real(p) == t))
                 .filter(|w| w["label"].as_str().is_some_and(|l| wants.contains(l)))
                 .and_then(|w| w["open_workspace_id"].as_str());
+            // The earliest moment the tree provably existed — the oldest claiming
+            // spawn's landing (its request while in flight), or the spawn marker's
+            // mtime when no spawn claims it.
+            let born = state
+                .spawns
+                .values()
+                .filter(|s| {
+                    os.contains(&s.request.agent)
+                        && (s
+                            .request
+                            .worktree
+                            .as_deref()
+                            .is_some_and(|w| scan::real(w) == t)
+                            || s.result
+                                .as_ref()
+                                .and_then(|r| r.worktree.as_deref())
+                                .is_some_and(|w| scan::real(w) == t))
+                })
+                .map(|s| s.answered.unwrap_or(s.since))
+                .min()
+                .or_else(|| {
+                    scan::worktree_gitdir(&t)
+                        .and_then(|g| std::fs::metadata(g.join(scan::SPAWN_MARK)).ok())
+                        .and_then(|m| m.modified().ok())
+                        .map(chrono::DateTime::<chrono::Utc>::from)
+                });
             let shorts: HashSet<&str> = os.iter().map(|o| crate::spawn::short(o)).collect();
             // An idle shell counts only in a pane tied to a dead owner — the pane-name
             // memory, or the worktree's label on the workspace it sits in. A shell in any
@@ -2204,6 +2229,11 @@ impl Host {
                 .map(|(pid, p)| (*pid, p.pane.as_str()))
                 .collect();
             let shell_panes: BTreeSet<u32> = tied.keys().copied().collect();
+            // A same-uid unreadable pid keeps the tree only when it started at or
+            // after its birth — session daemons older than it cannot have entered.
+            let unseen = born.map_or(probe.unseen.len(), |b| {
+                crate::sweep::unseen_after(&procs, &probe.unseen, b)
+            });
             if let Err(why) = crate::sweep::dead_tree(
                 &crate::sweep::Dead {
                     down: Some(down),
@@ -2213,7 +2243,7 @@ impl Host {
                     ahead,
                     holders: &probe.holders,
                     shell_panes: &shell_panes,
-                    unseen: probe.unseen.len(),
+                    unseen,
                 },
                 &procs,
                 after,
@@ -7953,14 +7983,15 @@ pub(crate) mod tests {
         unsafe {
             libc::kill(sh4 as i32, libc::SIGKILL);
         }
-        // Same-uid processes /proc hides fail closed: undumpable session daemons
-        // (ssh-agent, gpg-agent) exist on desktop hosts, so the retire case only runs
-        // where the ambient probe is clean; the guard's keep is asserted either way.
-        if scan::open_in(&root)
+        // A same-uid process /proc hides keeps the tree only when it started after the
+        // spawn landed: session daemons older than it cannot have entered it. The retire
+        // case runs wherever nothing unreadable postdates it; the keep asserts either way.
+        let procs = scan::Procs::read();
+        let ambient = scan::open_in(&root)
             .await
-            .map(|p| !p.unseen.is_empty())
-            .unwrap_or(false)
-        {
+            .map(|p| p.unseen)
+            .unwrap_or_default();
+        if crate::sweep::unseen_after(&procs, &ambient, old) > 0 {
             unsafe {
                 libc::kill(sh1 as i32, libc::SIGKILL);
             }
