@@ -291,6 +291,10 @@ pub struct SweepConfig {
     /// `.agent-fleet/fleet.toml`; in the machine file it is parsed but never run.
     #[serde(default)]
     pub clean: Vec<String>,
+    /// How long a fleet-made worktree's agent must be down before the disk sweep may retire
+    /// the tree (#438): `<n>d` or `<n>h`, at least 1h.
+    #[serde(default = "default_dead_tree_after")]
+    pub dead_tree_after: String,
 }
 
 fn default_target_cache_free_gb() -> f64 {
@@ -305,6 +309,10 @@ fn default_target_cache_globs() -> Vec<String> {
     vec!["*-target".into()]
 }
 
+fn default_dead_tree_after() -> String {
+    "6h".into()
+}
+
 impl Default for SweepConfig {
     fn default() -> Self {
         Self {
@@ -312,6 +320,7 @@ impl Default for SweepConfig {
             target_cache_max_age: default_target_cache_max_age(),
             target_cache_globs: default_target_cache_globs(),
             clean: Vec::new(),
+            dead_tree_after: default_dead_tree_after(),
         }
     }
 }
@@ -331,12 +340,14 @@ impl SweepConfig {
         if self.clean.iter().any(|w| w.is_empty()) {
             bail!("sweep.clean: no empty words");
         }
+        self.dead_tree_after()?;
         Ok(())
     }
 
-    pub fn max_age(&self) -> Result<std::time::Duration> {
-        let a = self.target_cache_max_age.trim();
-        let bad = || anyhow::anyhow!("sweep.target_cache_max_age {a:?}: use <n>d or <n>h");
+    /// A `<n>d`/`<n>h` string as a duration, with `what` naming the key in the error.
+    fn age_of(what: &str, a: &str) -> Result<std::time::Duration> {
+        let a = a.trim();
+        let bad = || anyhow::anyhow!("sweep.{what} {a:?}: use <n>d or <n>h");
         let (n, secs) = match (a.strip_suffix('d'), a.strip_suffix('h')) {
             (Some(n), _) => (n, 86_400),
             (_, Some(n)) => (n, 3_600),
@@ -344,11 +355,20 @@ impl SweepConfig {
         };
         let n: u64 = n.parse().map_err(|_| bad())?;
         let age = std::time::Duration::from_secs(n.saturating_mul(secs));
-        // A floor: an hour-old cache may still be a build in the making.
         if age < std::time::Duration::from_secs(3_600) {
-            bail!("sweep.target_cache_max_age {a:?}: at least 1h");
+            bail!("sweep.{what} {a:?}: at least 1h");
         }
         Ok(age)
+    }
+
+    /// How long a dead agent's worktree must stand before the sweep may take it.
+    pub fn dead_tree_after(&self) -> Result<std::time::Duration> {
+        Self::age_of("dead_tree_after", &self.dead_tree_after)
+    }
+
+    pub fn max_age(&self) -> Result<std::time::Duration> {
+        // The floor: an hour-old cache may still be a build in the making.
+        Self::age_of("target_cache_max_age", &self.target_cache_max_age)
     }
 
     /// Whether a host with `free` of `total` bytes is short enough for a target-cache sweep.

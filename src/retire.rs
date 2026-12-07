@@ -951,6 +951,42 @@ impl Clean {
     }
 }
 
+/// The sweep's retire of a dead agent's tree (#438): as `guarded`, but the proved shell
+/// `panes` (bare restored shells — never a pane an agent runs in) are closed once the read
+/// says Go, so the shells they held leave before `finish` looks. A refusal or a pane that
+/// will not close leaves everything alone.
+pub async fn guarded_panes(
+    plan: &Plan<'_>,
+    wt: &str,
+    decide: Option<Decide>,
+    wait: Duration,
+    panes: &[String],
+    sock: &Path,
+) -> Result<(Outcome, Clean)> {
+    let tree = Path::new(wt);
+    if !tree.exists() {
+        return Ok((Outcome::Gone, Clean::default()));
+    }
+    let (_a, b) = locks(plan.checkout, tree, wait).await?;
+    match assess(plan, wt, decide) {
+        Ready::Gone => Ok((Outcome::Gone, Clean::default())),
+        Ready::Kept => Ok((Outcome::Kept, Clean::default())),
+        Ready::Refused(why) => Ok((Outcome::Refused(why), Clean::default())),
+        Ready::Go => {
+            for p in panes {
+                crate::host::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": p }))
+                    .await
+                    .with_context(|| {
+                        format!("refusing to retire {wt}: pane {p} did not close; nothing removed")
+                    })?;
+            }
+            finish(plan, wt, decide, &b).await.with_context(|| {
+                format!("the panes are closed but {wt} was not removed; retry with `agent-fleet retire --worktree {wt}`")
+            })
+        }
+    }
+}
+
 /// After `assess` said Go (and the caller did what it does first, e.g. close the pane): reads
 /// the tree again — the agent may have written since — stashes if told to, and runs the hook,
 /// with `--decide=delete` when changes were accepted (the dirt, nothing else: the hook's own
@@ -1490,18 +1526,23 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
     }
     // A spawn in flight keeps its claim too: a handoff's request names the tree; a fresh
     // spawn's marker names the agent while its path is still unrecorded; and an answered
-    // spawn whose agent is not up yet has a tree still being landed in.
+    // spawn whose agent is not up yet has a tree still being landed in. An agent that is
+    // down lands no more: its stale claim blocks nothing (#438).
     let marked = crate::scan::marked_agent(&wt);
+    let dead = |s: &crate::state::Spawn| h.state.gone.contains_key(&s.request.agent);
     if let Some(s) = h.state.spawns.values().find(|s| match &s.result {
         None => {
-            s.request
-                .worktree
-                .as_deref()
-                .is_some_and(|w| crate::scan::real(w) == wt)
-                || marked.as_deref() == Some(s.request.agent.as_str())
+            !dead(s)
+                && (s
+                    .request
+                    .worktree
+                    .as_deref()
+                    .is_some_and(|w| crate::scan::real(w) == wt)
+                    || marked.as_deref() == Some(s.request.agent.as_str()))
         }
         Some(r) if r.ok => {
             !h.state.agents.contains_key(&s.request.agent)
+                && !dead(s)
                 && (marked.as_deref() == Some(s.request.agent.as_str())
                     || r.worktree
                         .as_deref()
@@ -3176,6 +3217,110 @@ mod tests {
         });
         let done = run!();
         assert!(done.ok, "{}", done.text);
+    }
+
+    #[tokio::test]
+    async fn a_retire_by_worktree_path_passes_a_gone_agents_stale_claim() {
+        // #438: every claim shape — a handoff's path, a fresh spawn's marker, an answered
+        // spawn not up — lapses once the claiming agent is down; it lands no more.
+        for shape in ["handoff", "marker", "answered"] {
+            let f = fx();
+            f.mark("agent:h/s/dv-9");
+            let mut s = crate::state::State::default();
+            let (worktree, result) = match shape {
+                "handoff" => (Some(f.wt().to_string()), None),
+                "marker" => (None, None),
+                _ => (
+                    None,
+                    Some(crate::event::SpawnResult {
+                        agent: "agent:h/s/dv-9".into(),
+                        ok: true,
+                        pane: Some("p".into()),
+                        worktree: Some(f.wt().to_string()),
+                        error: None,
+                    }),
+                ),
+            };
+            s.spawns.insert(
+                "e1".into(),
+                crate::state::Spawn {
+                    request: crate::event::SpawnRequested {
+                        expect: None,
+                        name: "dv-9".into(),
+                        agent: "agent:h/s/dv-9".into(),
+                        host: "h".into(),
+                        session: "s".into(),
+                        repo: "o/r".into(),
+                        issue: None,
+                        branch: "b".into(),
+                        profile: "p".into(),
+                        brief: String::new(),
+                        level: None,
+                        lead: None,
+                        worktree,
+                        replaces: None,
+                        in_place: false,
+                        why: String::new(),
+                    },
+                    by: "x".into(),
+                    project: "p".into(),
+                    result,
+                    since: chrono::Utc::now(),
+                    answered: None,
+                },
+            );
+            s.gone.insert("agent:h/s/dv-9".into(), chrono::Utc::now());
+            let done = run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+            })
+            .await;
+            assert!(done.ok, "{shape}: {}", done.text);
+            assert!(!f.wt.exists(), "{shape}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sweeps_retire_closes_the_proved_shell_panes_then_stashes_and_removes() {
+        // Go: the pane is closed first, the dirt stashed, the tree removed.
+        let f = fx();
+        f.dirty();
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (outcome, _) = guarded_panes(
+            &f.plan(),
+            f.wt(),
+            Some(Decide::Stash),
+            WAIT,
+            &["p9".into()],
+            &sock,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Stashed(_)), "{outcome:?}");
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert!(!f.wt.exists());
+        // A refusal closes nothing: the pane and the tree are left alone.
+        let f = fx();
+        sh(&f.wt, &["checkout", "-q", "--detach"]);
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "no branch"]);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (outcome, _) = guarded_panes(
+            &no_hook(&f),
+            f.wt(),
+            Some(Decide::Stash),
+            WAIT,
+            &["p9".into()],
+            &sock,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(f.wt.exists());
     }
 
     #[tokio::test]

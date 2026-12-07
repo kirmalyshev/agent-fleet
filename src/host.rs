@@ -1865,8 +1865,12 @@ impl Host {
         }
         if let Some(why) = job.why {
             let mut trees = Vec::new();
+            let mut made = Vec::new();
             for repo in &job.repos {
-                trees.extend(crate::sweep::linked_trees(repo).await);
+                for t in crate::sweep::linked_trees(repo).await {
+                    trees.push(t.clone());
+                    made.push((t, repo.clone()));
+                }
             }
             let mut rep = crate::sweep::sweep_orphans(
                 &trees,
@@ -1901,6 +1905,19 @@ impl Host {
             rep.freed += trep.freed;
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
+            // Dead agents' own worktrees the fleet made (#438): the same due sweep retires
+            // each one proved safe, a `removed`/`kept` line apiece in this report. A broken
+            // `[sweep]` is said by the "target caches" line above.
+            if let Ok(c) = &job.target_cfg {
+                match c.dead_tree_after() {
+                    Ok(after) => self.retire_dead(&mut rep, &made, after).await,
+                    Err(e) => rep.kept.push((
+                        "dead worktrees".into(),
+                        0,
+                        format!("skipped, [sweep] dead_tree_after: {e:#}"),
+                    )),
+                }
+            }
             // Kept in sweep-last.json on every sweep, an empty one clearing the last.
             let text = rep.text(why);
             done.report = Some(text.clone());
@@ -1944,6 +1961,346 @@ impl Host {
         self.tell(crate::event::COORDINATOR.into(), "INFO", text.clone())
             .await;
         Some(text)
+    }
+
+    /// The bare panes herdr keeps — restored shells with no agent in them — as shell pid →
+    /// pane id. A failure means none are proved: every tree a holder sits in is kept.
+    async fn shell_panes(&self) -> HashMap<u32, String> {
+        let mut out = HashMap::new();
+        let Ok(list) = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await else {
+            return out;
+        };
+        for a in list["agents"].as_array().into_iter().flatten() {
+            if !a["agent"].is_null() {
+                continue;
+            }
+            let Some(pane) = a["pane_id"].as_str() else {
+                continue;
+            };
+            let info = herdr_call(
+                &self.cfg.herdr_socket,
+                "pane.process_info",
+                json!({ "pane_id": pane }),
+            )
+            .await;
+            if let Some(pid) = info
+                .ok()
+                .and_then(|i| i["process_info"]["shell_pid"].as_u64())
+            {
+                out.insert(pid as u32, pane.to_string());
+            }
+        }
+        out
+    }
+
+    /// A due sweep's retire of dead agents' own worktrees (#438), one `removed`/`kept` line
+    /// per candidate in `made` (linked worktree → its repo). A tree goes only when the fleet
+    /// made it — a spawn record or the marker names an owner — every owner is provably down
+    /// past `after`, its commits are safe (`sweep::dead_tree`), and `open_in` finds only
+    /// idle pane shells inside; those panes are then closed, uncommitted changes stashed as
+    /// a patch under the data dir, and the tree removed. A stale spawn record of a gone
+    /// agent still claiming the tree is resolved failed first, so it stops naming the path.
+    async fn retire_dead(
+        &self,
+        rep: &mut crate::sweep::Report,
+        made: &[(PathBuf, String)],
+        after: Duration,
+    ) {
+        let state = match self.view() {
+            Ok(v) => v.state.clone(),
+            Err(e) => {
+                eprintln!("agent-fleet host: dead worktrees skipped, no view: {e:#}");
+                return;
+            }
+        };
+        let now = Utc::now();
+        // The agents a spawn record ties to each tree on this host: `true` marks an answered
+        // spawn's tree (the fleet made it); an in-flight request still claims the path and
+        // its agent's death must be proved too.
+        let mut owned: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+        for s in state.spawns.values() {
+            if s.request.host != self.cfg.host {
+                continue;
+            }
+            for (w, made_it) in [
+                (s.request.worktree.as_deref(), false),
+                (
+                    s.result
+                        .as_ref()
+                        .filter(|r| r.ok)
+                        .and_then(|r| r.worktree.as_deref()),
+                    true,
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(w, m)| w.map(|w| (w, m)))
+            {
+                let e = owned.entry(scan::real(w)).or_default();
+                e.0 |= made_it;
+                if !e.1.contains(&s.request.agent) {
+                    e.1.push(s.request.agent.clone());
+                }
+            }
+        }
+        let shells = self.shell_panes().await;
+        let shell_panes: BTreeSet<u32> = shells.keys().copied().collect();
+        let procs = tokio::task::spawn_blocking(scan::Procs::read)
+            .await
+            .unwrap_or_default();
+        let mut prs: HashMap<String, Result<Vec<crate::worktree::Pr>, String>> = HashMap::new();
+        let mut seen = HashSet::new();
+        for (tree, repo) in made {
+            let t = scan::real(&tree.to_string_lossy());
+            if !seen.insert(t.clone()) || !tree.exists() {
+                continue;
+            }
+            let marked = scan::marked_agent(&t);
+            let (spawned, mut os) = owned.get(&t).cloned().unwrap_or_default();
+            if let Some(a) = &marked
+                && !os.contains(a)
+            {
+                os.push(a.clone());
+            }
+            if (!spawned && marked.is_none() && !scan::fleet_marked(&t, Some(repo)))
+                || os.is_empty()
+            {
+                continue; // not the fleet's, or nobody it can prove dead
+            }
+            let down = crate::sweep::owners_down(&state, &os, now);
+            let tip = crate::worktree::git(tree, &["rev-parse", "HEAD"]);
+            let ahead =
+                crate::worktree::git(tree, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+                    .and_then(|a| a.trim().parse::<u64>().ok());
+            let (tip, ahead) = match (tip, ahead) {
+                (Some(t), Some(a)) => (t, a),
+                _ => {
+                    rep.kept
+                        .push((t.clone(), 0, "unproven: its HEAD is unreadable".into()));
+                    continue;
+                }
+            };
+            let branch = crate::worktree::git(tree, &["symbolic-ref", "-q", "--short", "HEAD"])
+                .filter(|b| !b.is_empty());
+            let mut list: &[crate::worktree::Pr] = &[];
+            if ahead > 0 {
+                let Some(slug) = crate::spawn::slug_of(Path::new(repo)) else {
+                    rep.kept.push((
+                        t.clone(),
+                        0,
+                        "unproven: commits on no remote and its repo's slug is unknown".into(),
+                    ));
+                    continue;
+                };
+                match prs
+                    .entry(slug.clone())
+                    .or_insert_with(|| crate::worktree::prs(&slug).map_err(|e| format!("{e:#}")))
+                {
+                    Ok(l) => list = l,
+                    Err(e) => {
+                        rep.kept.push((
+                            t.clone(),
+                            0,
+                            format!("unproven: its PRs are unreadable: {e}"),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let probe = match scan::open_in(tree).await {
+                Ok(p) => p,
+                Err(e) => {
+                    rep.kept.push((t.clone(), 0, format!("unproven: {e}")));
+                    continue;
+                }
+            };
+            // An unreadable process cannot be proved an idle shell: keep.
+            if !probe.unseen.is_empty() {
+                rep.kept.push((
+                    t.clone(),
+                    0,
+                    format!("unproven: {} process(es) unreadable", probe.unseen.len()),
+                ));
+                continue;
+            }
+            if let Err(why) = crate::sweep::dead_tree(
+                &crate::sweep::Dead {
+                    down,
+                    branch: branch.as_deref(),
+                    tip: &tip,
+                    prs: list,
+                    ahead,
+                    holders: &probe.holders,
+                    shell_panes: &shell_panes,
+                },
+                &procs,
+                after,
+            ) {
+                let dir = tree.clone();
+                let b = tokio::task::spawn_blocking(move || crate::tmpdir::size(&dir))
+                    .await
+                    .unwrap_or(0);
+                rep.kept.push((t.clone(), b, why));
+                continue;
+            }
+            // Go: a stale spawn record of an agent that is gone stops claiming the path first,
+            // so `retire --worktree` no longer finds a spawn in flight for it.
+            for (id, s) in state.spawns.iter() {
+                if s.result.is_some() || s.request.host != self.cfg.host {
+                    continue;
+                }
+                let claims = s
+                    .request
+                    .worktree
+                    .as_deref()
+                    .is_some_and(|w| scan::real(w) == t)
+                    || marked.as_deref() == Some(s.request.agent.as_str());
+                let stale = crate::sweep::dead_for(&state, &s.request.agent, now)
+                    .is_some_and(|d| d >= after);
+                if claims && stale {
+                    self.publish(
+                        self.presence(Known::SpawnResult(SpawnResult {
+                            agent: s.request.agent.clone(),
+                            ok: false,
+                            pane: None,
+                            worktree: None,
+                            error: Some("the agent is gone; its stale claim is resolved".into()),
+                        }))
+                        .re(id),
+                    )
+                    .await;
+                }
+            }
+            // The plan `retire --worktree` builds: a repo with no fleet.toml retires with the
+            // defaults (`git worktree remove`, base origin/main); one that does not parse is
+            // an error, not silently skipped. `stash` so nothing left uncommitted is lost.
+            let cfg = if Path::new(repo).join(".agent-fleet/fleet.toml").exists()
+                || self
+                    .cfg
+                    .config_dir
+                    .as_deref()
+                    .is_some_and(|m| m.join("fleet.toml").exists())
+            {
+                match crate::spawn::load_in(Path::new(repo), self.cfg.config_dir.as_deref()) {
+                    Ok((c, _)) => Some(c),
+                    Err(e) => {
+                        rep.kept
+                            .push((t.clone(), 0, format!("unproven: its fleet.toml: {e:#}")));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let agent = marked
+                .clone()
+                .or_else(|| os.first().cloned())
+                .unwrap_or_default();
+            let base = cfg
+                .as_ref()
+                .map_or_else(|| "origin/main".to_string(), |c| c.base.clone());
+            let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+            let patches = match crate::retire::patches_dir(
+                cfg.as_ref().and_then(|c| c.retire_patches.as_deref()),
+                home.as_deref(),
+                &self.cfg.data_dir,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    rep.kept.push((t.clone(), 0, format!("unproven: {e:#}")));
+                    continue;
+                }
+            };
+            let cache = crate::cache::root()
+                .map(|r| crate::cache::owned_by(&state, &self.cfg.host, &r, &agent, false))
+                .unwrap_or_default();
+            let extra = crate::retire::extras(
+                &state,
+                &crate::retire::clones(&state, &self.cfg.host, Path::new(repo)),
+                &t,
+                &agent,
+            );
+            let slug = crate::spawn::slug_of(Path::new(repo));
+            let merged = |sha: &str| {
+                slug.as_deref()
+                    .is_some_and(|r| crate::retire::merged_head(r, sha))
+            };
+            let reviewer = state
+                .spawns
+                .values()
+                .filter(|s| {
+                    s.result
+                        .as_ref()
+                        .and_then(|r| r.worktree.as_deref())
+                        .is_some_and(|w| scan::real(w) == t)
+                })
+                .max_by_key(|s| s.since)
+                .or_else(|| {
+                    marked
+                        .as_deref()
+                        .and_then(|a| crate::spawn::find_spawn(&state, a))
+                })
+                .is_some_and(crate::review::made);
+            let decide_cmd = format!("agent-fleet retire --worktree {t}");
+            let plan = crate::retire::Plan {
+                checkout: Path::new(repo),
+                script: cfg.as_ref().and_then(|c| c.retire.as_deref()),
+                base: &base,
+                patches: &patches,
+                decide_cmd: &decide_cmd,
+                cache: &cache,
+                extra: &extra,
+                merged: &merged,
+                reviewer,
+            };
+            let panes: Vec<String> = probe
+                .holders
+                .iter()
+                .filter_map(|p| shells.get(p).cloned())
+                .collect();
+            let outcome = crate::retire::guarded_panes(
+                &plan,
+                &t,
+                Some(crate::retire::Decide::Stash),
+                crate::retire::WAIT,
+                &panes,
+                &self.cfg.herdr_socket,
+            )
+            .await;
+            match outcome {
+                Ok((
+                    o @ (crate::retire::Outcome::Retired | crate::retire::Outcome::Stashed(_)),
+                    clean,
+                )) => {
+                    let stash = match &o {
+                        crate::retire::Outcome::Stashed(f) => {
+                            format!("; changes stashed in {}", f.display())
+                        }
+                        _ => String::new(),
+                    };
+                    let freed = clean.freed.unwrap_or(0) + clean.extra_freed + clean.cache_freed;
+                    rep.freed += freed;
+                    let tail = clean.text();
+                    rep.removed.push(format!(
+                        "{t} ({:.1} GB){stash}{}",
+                        freed as f64 / 1e9,
+                        if tail.is_empty() {
+                            tail
+                        } else {
+                            format!(" ({tail})")
+                        }
+                    ));
+                    eprintln!(
+                        "agent-fleet host: dead worktree {t} retired ({:.1} GB){stash}",
+                        freed as f64 / 1e9
+                    );
+                }
+                Ok((crate::retire::Outcome::Refused(why), _)) => {
+                    rep.kept.push((t.clone(), 0, why));
+                }
+                Ok((crate::retire::Outcome::Kept | crate::retire::Outcome::Gone, _)) => {}
+                Err(e) => rep.kept.push((t.clone(), 0, format!("{e:#}"))),
+            }
+        }
     }
 
     /// herdr's current list, reconciled against what the hub believes about this session: agents
