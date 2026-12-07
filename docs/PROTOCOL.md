@@ -354,11 +354,15 @@ raises `undelivered` for an up recipient whose tell has waited 10 minutes.
 
 `agent-fleet broadcast <TYPE> <ref> <text>` tells an audience, with exactly one of `--all`,
 `--repo <owner/repo>`, `--holders <resource> [--host h]` (holders and waiters of a resource; a
-hold's cwd maps to the agent whose tree, spawned or first cwd, contains it) or `--host <h>`. It writes one
+hold's cwd maps to the agent whose tree, spawned or first cwd, contains it), `--host <h>` or
+`--leads` (the up root coordinator and the domain and implementation leads). It writes one
 `msg.sent` per up recipient, all with the same `group`; the sender is never a recipient. The text
 starts with `[1 of 4 via --repo o/r, by sender]`, so the doorbell and the digest show the
 audience. An agent's repo is its spawn's, else the connected repo whose checkout holds its tree,
-else `none`; an agent with no repo is only in `--all`, never in `--repo`, `--holders` or `--host`. `ps` shows the column. Only the root coordinator and
+else `none`; an agent with no repo is only in `--all` or `--leads`, never in `--repo`, `--holders` or `--host`. `ps` shows the column. No audience ever
+includes an **unmanaged pane** — an `agent.up` with no spawn record and no role, a session
+someone runs by hand: each is skipped, and the summary line counts them
+(`3 agents (--all), 1 unmanaged pane skipped`). Only the root coordinator and
 domain leads broadcast. From any other agent the command writes one `ASK` to its lead (else the
 coordinator) with the audience, type and text, and the lead re-sends it if it agrees. The gate is the CLI's: `--as` or `AGENT_FLEET_AGENT` bypass it, which is enough against honest-but-sloppy agents, not against a deliberate one. A plain
 `tell` from such an agent is unchanged for its lead, the coordinator and an agent on its task (its
@@ -387,9 +391,11 @@ retransmit, written as another `msg.delivered`) 5 min after its delivery, then 1
 60 min after each further one, at most 6 deliveries in all; then it stays unread on the board. A
 retransmit follows the rules of a first ring, except that its old ring on the screen proves
 nothing: once typed it counts as rung, and it is typed at most once per backoff step, even when
-its `msg.delivered` has to be written again.
+its `msg.delivered` has to be written again. A tell to an unmanaged pane is rung once, never
+retransmitted.
 A tell (delivered or not) to a `working` agent still unread 10 min after it was sent goes back to
-its sender, if the sender is up: the recipient's host writes, once, a `msg.sent` to the sender with
+its sender, if the sender is up and managed (an unmanaged pane is never rung, even back): the
+recipient's host writes, once, a `msg.sent` to the sender with
 kind `UNREAD`, `re` = the tell, the tell's ref, and the text `[unread <age>: <recipient> is working
 and has not read it] <TYPE> <ref>: <text>`. The tell stays queued; that one event only marks it
 (state `escalated`, dropped with the tell), and its id is derived from the tell's id and `UNREAD`,
@@ -757,8 +763,13 @@ the same lookup. A lead the log never saw up is still addressed. With `auto_reti
 uncommitted work and rings the lead. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from its lead after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
-lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record (started by hand)
-gets one `UNMANAGED` ring and is listed by `doctor` as `unmanaged`; it is never auto-retired —
+lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand,
+outside the fleet) is an **unmanaged pane**: its lead gets one `UNMANAGED` ring and `doctor` lists it
+as `unmanaged`. From then on the fleet never rings it on its own — no broadcast audience names
+it, and no IDLE/SLOW/STALLED push, lock or process notice, STILL-WAITING or UNREAD letter,
+digest or unread retransmit reaches it; a stuck `continue` or handoff becomes a tell to the
+escalation instead, and a `SLOW` notice for its task starts at its lead. Only a `tell` that names
+it is delivered, and that once — its unread tells are never re-rung. It is never auto-retired —
 `agent-fleet retire --worktree <path>` removes its tree by hand, under the same locks, refusals
 and leftover stops a recorded retire runs — a main checkout, a live agent's tree and one a
 spawn in flight claims still refuse, and so does any tree the fleet cannot prove it made (no

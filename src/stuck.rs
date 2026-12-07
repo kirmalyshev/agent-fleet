@@ -1546,7 +1546,7 @@ pub async fn check(
         },
         &cause,
         ep,
-    ) && let Some(act) = downgrade(host.cfg.stuck_act, s, id, &cause, act)
+    ) && let Some(act) = downgrade(host.cfg.stuck_act, s.managed(id), s, id, &cause, act)
     {
         run(host, s, events, id, a, &cause, act).await;
     }
@@ -1567,11 +1567,19 @@ async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episod
     eps.remove(id);
 }
 
-/// With `--stuck-act` off the host never types into an agent and never hands its work off:
-/// each would-be action becomes one tell to the lead of what it would have done. `None`
-/// when there is nobody to tell.
-fn downgrade(act_ok: bool, s: &State, id: &str, cause: &Cause, act: Act) -> Option<Act> {
-    if act_ok {
+/// With `--stuck-act` off, or for an unmanaged pane (up, no spawn record, no role — never
+/// typed into on the fleet's own initiative), the host never types into an agent and never
+/// hands its work off: each would-be action becomes one tell to the lead of what it would
+/// have done. `None` when there is nobody to tell.
+fn downgrade(
+    act_ok: bool,
+    managed: bool,
+    s: &State,
+    id: &str,
+    cause: &Cause,
+    act: Act,
+) -> Option<Act> {
+    if act_ok && managed {
         return Some(act);
     }
     let name = crate::host::short(id);
@@ -1580,12 +1588,12 @@ fn downgrade(act_ok: bool, s: &State, id: &str, cause: &Cause, act: Act) -> Opti
         Act::Handoff { to, extra } => format!("{name} would be handed to {to} ({extra})"),
         Act::Continue => format!("{name} would get a `continue` ({})", cause.detail),
     };
-    tell(
-        s,
-        id,
-        cause.kind,
-        format!("{text} — stuck actions are off (--stuck-act)"),
-    )
+    let why = if managed {
+        "stuck actions are off (--stuck-act)"
+    } else {
+        "the pane is unmanaged"
+    };
+    tell(s, id, cause.kind, format!("{text} — {why}"))
 }
 
 async fn run(

@@ -181,7 +181,9 @@ pub fn due(
         let Some(rung) = rung else { continue };
         // A role lead goes through `escalate`, which passes a dead one up its chain.
         let lead = lead_of(s, owner, t);
-        let recipients = [Some(owner), lead, s.coordinator()];
+        // An unmanaged owner (a pane someone runs by hand) is never rung: the notice goes
+        // straight to the lead and the coordinator.
+        let recipients = [Some(owner).filter(|o| s.managed(o)), lead, s.coordinator()];
         let text = text(s, owner, assigned_at, expect, now);
         let mut seen = std::collections::BTreeSet::new();
         for to in recipients
@@ -739,6 +741,28 @@ mod tests {
         let s = fold(&events);
         assert!(due_at(&s, &events, 100).is_empty(), "strictly past");
         assert_eq!(due_at(&s, &events, 101)[0].to, WORKER);
+    }
+
+    #[test]
+    fn an_unmanaged_owner_is_never_rung_and_the_notice_starts_at_its_lead() {
+        // WORKER is `agent.up` only — no spawn record, no role: a pane someone runs by hand.
+        let events: Vec<Event> = fixture()
+            .into_iter()
+            .filter(|e| e.id != "role-worker")
+            .collect();
+        let s = fold(&events);
+        assert!(
+            due_at(&s, &events, 61).is_empty(),
+            "rung 0 was the owner alone"
+        );
+        assert_eq!(
+            due_at(&s, &events, 91)
+                .iter()
+                .map(|n| n.to.as_str())
+                .collect::<Vec<_>>(),
+            vec![LEAD],
+            "its first rung is the lead's"
+        );
     }
 
     #[test]

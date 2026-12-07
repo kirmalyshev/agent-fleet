@@ -465,11 +465,11 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it)
-    /// or `--host`. Only the root coordinator and domain leads send it; from any other agent it
-    /// goes to its lead as one `ASK` carrying the audience, type and text.
+    /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it),
+    /// `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other
+    /// agent it goes to its lead as one `ASK` carrying the audience, type and text.
     Broadcast {
-        #[arg(long, conflicts_with_all = ["repo", "holders", "host"])]
+        #[arg(long, conflicts_with_all = ["repo", "holders", "host", "leads"])]
         all: bool,
         /// Every agent of this `owner/repo`.
         #[arg(long, value_name = "OWNER/REPO", conflicts_with = "holders")]
@@ -480,6 +480,9 @@ enum Cmd {
         /// Every agent on this host; with `--holders`, only that host's resource.
         #[arg(long, value_name = "HOST")]
         host: Option<String>,
+        /// The root coordinator and the domain and implementation leads that are up.
+        #[arg(long, conflicts_with_all = ["all", "repo", "holders", "host"])]
+        leads: bool,
         #[arg(value_name = "TYPE")]
         kind: String,
         #[arg(value_name = "REF")]
@@ -3442,21 +3445,23 @@ async fn main() -> Result<()> {
             repo,
             holders,
             host,
+            leads,
             kind,
             reference,
             text,
         } => {
-            let audience = match (all, repo, holders, host) {
-                (true, None, None, None) => broadcast::Audience::All,
-                (false, Some(r), None, None) => broadcast::Audience::Repo(r.clone()),
-                (false, None, Some(h), host) => broadcast::Audience::Holders {
+            let audience = match (all, repo, holders, host, leads) {
+                (true, None, None, None, false) => broadcast::Audience::All,
+                (false, Some(r), None, None, false) => broadcast::Audience::Repo(r.clone()),
+                (false, None, Some(h), host, false) => broadcast::Audience::Holders {
                     resource: h.clone(),
                     host: host.clone(),
                 },
-                (false, None, None, Some(h)) => broadcast::Audience::Host(h.clone()),
-                _ => {
-                    bail!("name exactly one audience: --all, --repo, --holders [--host] or --host")
-                }
+                (false, None, None, Some(h), false) => broadcast::Audience::Host(h.clone()),
+                (false, None, None, None, true) => broadcast::Audience::Leads,
+                _ => bail!(
+                    "name exactly one audience: --all, --repo, --holders [--host], --host or --leads"
+                ),
             };
             let (state, replica) = ctx.snapshot_state().await?;
             if let Some(note) = &replica {
@@ -3467,18 +3472,27 @@ async fn main() -> Result<()> {
                 Some(d) => setup::registered(&d)?,
                 None => Default::default(),
             };
-            let to = broadcast::resolve(&state, &audience, &me.id, &checkouts);
-            if to.is_empty() {
+            let out = broadcast::resolve(&state, &audience, &me.id, &checkouts);
+            if out.to.is_empty() {
                 bail!(
-                    "nobody to tell: no agent that is up matches {}",
-                    audience.via()
+                    "nobody to tell: no agent that is up matches {}{}",
+                    audience.via(),
+                    if out.skipped > 0 {
+                        format!(
+                            " ({} unmanaged pane{} skipped)",
+                            out.skipped,
+                            if out.skipped == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
             }
             let said = text.join(" ");
             let via = audience.via();
             if me.kind == event::ActorKind::Agent && !broadcast::may_broadcast(&state, &me.id) {
                 let Some(ask) =
-                    broadcast::forward(&state, &me.id, &via, to.len(), kind, reference, &said)
+                    broadcast::forward(&state, &me.id, &via, out.to.len(), kind, reference, &said)
                 else {
                     bail!("no lead or coordinator to forward the proposed broadcast to");
                 };
@@ -3488,12 +3502,12 @@ async fn main() -> Result<()> {
                 println!(
                     "not sent: only the coordinator and domain leads broadcast; proposed to {} as an ASK ({} agents, {via})",
                     short(&lead),
-                    to.len()
+                    out.to.len()
                 );
                 return Ok(());
             }
             let group = ulid::Ulid::new().to_string();
-            let letters = broadcast::letters(&to, &via, &me.id, kind, reference, &said, &group);
+            let letters = broadcast::letters(&out.to, &via, &me.id, kind, reference, &said, &group);
             let total = letters.len();
             let mut failed = Vec::new();
             for m in letters {
@@ -3516,7 +3530,16 @@ async fn main() -> Result<()> {
                     failed.join(", ")
                 );
             }
-            println!("broadcast {group}: {total} agents ({via})");
+            let skipped = if out.skipped == 0 {
+                String::new()
+            } else {
+                format!(
+                    ", {} unmanaged pane{} skipped",
+                    out.skipped,
+                    if out.skipped == 1 { "" } else { "s" }
+                )
+            };
+            println!("broadcast {group}: {total} agents ({via}){skipped}");
         }
         Cmd::Tell {
             agent,

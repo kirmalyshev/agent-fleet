@@ -1005,6 +1005,9 @@ impl State {
                     && now - m.since >= UNREAD_ESCALATE
                     && !m.expired(now)
                     && self.agents.contains_key(&m.from)
+                    // An unmanaged pane (up, no spawn record, no role) is never rung on the
+                    // fleet's own initiative.
+                    && self.managed(&m.from)
             })
             .filter_map(|(id, m)| {
                 let to = self.recipient(&m.to)?;
@@ -1335,6 +1338,20 @@ impl State {
             COORDINATOR => self.coordinator(),
             _ => Some(to),
         }
+    }
+
+    /// Fleet-managed: the fleet spawned the agent, or it holds a role. `agent.up` alone is only
+    /// a pane someone runs by hand — see `unmanaged_pane`.
+    pub fn managed(&self, id: &str) -> bool {
+        self.spawn_of(id).is_some() || self.roles.contains_key(id)
+    }
+
+    /// A pane that is up but the fleet does not run: no spawn record, no role. No broadcast
+    /// audience may name it and no fleet nudge (a digest, an unread retransmit, an
+    /// IDLE/SLOW/STALLED push or a lock notice) may ring it; only a `tell` that names it
+    /// reaches it.
+    pub fn unmanaged_pane(&self, id: &str) -> bool {
+        self.agents.contains_key(id) && !self.managed(id)
     }
 
     /// The latest `spawn.requested` for `agent`, if the fleet spawned it.
@@ -5025,6 +5042,7 @@ mod tests {
             let events = [
                 up(worker, AgentState::Working),
                 up(lead, AgentState::Idle),
+                role(lead, Level::DomainLead),
                 tell(kind),
             ];
             let s = State::fold(&events);
@@ -5034,6 +5052,7 @@ mod tests {
         let events = [
             up(worker, AgentState::Working),
             up(lead, AgentState::Idle),
+            role(lead, Level::DomainLead),
             tell("TASK"),
         ];
         let s = State::fold(&events);
@@ -5106,13 +5125,18 @@ mod tests {
         };
         up(&mut s, "agent:h/s/a", "working");
         up(&mut s, "agent:h/s/lead", "idle");
+        s.apply(&role("agent:h/s/lead", Level::DomainLead));
         s.msgs
             .insert("old".into(), msg("agent:h/s/lead", "ASK", 11));
         s.msgs
             .insert("young".into(), msg("agent:h/s/lead", "ASK", 9));
-        // Nobody to tell: a sender that is not up.
+        // Nobody to tell: a sender that is not up, or one that is up but unmanaged (no spawn
+        // record, no role): the fleet never rings it on its own.
         s.msgs
             .insert("orphan".into(), msg("agent:h/s/gone", "ASK", 30));
+        up(&mut s, "agent:h/s/stray", "idle");
+        s.msgs
+            .insert("stray".into(), msg("agent:h/s/stray", "ASK", 30));
         // Nothing for the sender to act on: a status report, or the fleet's own letters.
         s.msgs
             .insert("report".into(), msg("agent:h/s/lead", "DONE", 30));
@@ -6278,6 +6302,41 @@ mod tests {
             }),
         )
         .into_event()
+    }
+
+    #[test]
+    fn a_pane_with_neither_a_spawn_nor_a_role_is_unmanaged() {
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/stray".into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Idle,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.unmanaged_pane("agent:h/s/stray"));
+        assert!(!s.managed("agent:h/s/stray"));
+        // A role makes it managed; a name that is not up at all is no pane.
+        s.apply(&role("agent:h/s/stray", Level::Implementer));
+        assert!(s.managed("agent:h/s/stray"));
+        assert!(!s.unmanaged_pane("agent:h/s/stray"));
+        assert!(!s.unmanaged_pane("agent:h/s/ghost"));
+        assert!(!s.managed("agent:h/s/ghost"));
+        // And so does a spawn record.
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req)));
+        s.apply(&req.into_event());
+        assert!(s.managed("agent:h/s/dv-1"));
     }
 
     fn ask_by(agent: &str, q: &str) -> Event {

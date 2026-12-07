@@ -32,6 +32,8 @@ pub enum Audience {
     },
     /// The agents on one host.
     Host(String),
+    /// The root coordinator and the domain and implementation leads that are up.
+    Leads,
 }
 
 impl Audience {
@@ -49,6 +51,7 @@ impl Audience {
                 host: Some(h),
             } => format!("--holders {resource} --host {h}"),
             Self::Host(h) => format!("--host {h}"),
+            Self::Leads => "--leads".into(),
         }
     }
 }
@@ -103,8 +106,18 @@ fn holders(s: &State, resource: &str, host: Option<&str>) -> BTreeSet<String> {
     out
 }
 
-/// The up agents `audience` names, the sender never among them.
-pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkouts) -> Vec<String> {
+/// What `resolve` found: `to`, the up managed agents `audience` names (the sender never one),
+/// and `skipped`, how many up panes it named but dropped as unmanaged.
+#[derive(Debug, Default)]
+pub struct Out {
+    pub to: Vec<String>,
+    pub skipped: usize,
+}
+
+/// The up managed agents `audience` names, the sender never among them. An unmanaged pane
+/// (`agent.up` with no spawn record and no role — a session someone runs by hand) is skipped
+/// and counted in `skipped`.
+pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkouts) -> Out {
     let hit: BTreeSet<String> = match audience {
         Audience::All => s.agents.keys().cloned().collect(),
         Audience::Repo(r) => s
@@ -120,13 +133,40 @@ pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkou
             .filter(|(_, a)| a.host == *h)
             .map(|(id, _)| id.clone())
             .collect(),
+        Audience::Leads => s
+            .roles
+            .iter()
+            .filter(|(id, r)| {
+                s.agents.contains_key(*id)
+                    && matches!(
+                        r.level,
+                        Level::RootCoordinator | Level::DomainLead | Level::ImplementationLead
+                    )
+            })
+            .map(|(id, _)| id.clone())
+            .collect(),
     };
-    // An agent with no repo (an in-place session of an unconnected project) is only in `--all`.
-    let wants_repo = !matches!(audience, Audience::All);
-    hit.into_iter()
-        .filter(|a| a != sender && s.agents.contains_key(a))
-        .filter(|a| !wants_repo || repo_of(s, a, checkouts).is_some())
-        .collect()
+    // An agent with no repo (an in-place session of an unconnected project) is only in `--all`
+    // or `--leads`.
+    let wants_repo = matches!(
+        audience,
+        Audience::Repo(_) | Audience::Holders { .. } | Audience::Host(_)
+    );
+    let mut out = Out::default();
+    for a in hit {
+        if a == sender || !s.agents.contains_key(&a) {
+            continue;
+        }
+        if !s.managed(&a) {
+            out.skipped += 1;
+            continue;
+        }
+        if wants_repo && repo_of(s, &a, checkouts).is_none() {
+            continue;
+        }
+        out.to.push(a);
+    }
+    out
 }
 
 /// Root coordinator and domain lead broadcast; every other agent is forwarded to its lead.
@@ -302,11 +342,11 @@ pub fn lock_notice(
     let mut to: BTreeSet<String> = BTreeSet::new();
     for n in notify {
         match n.strip_prefix("repo:") {
-            Some(r) => to.extend(resolve(s, &Audience::Repo(r.into()), "", checkouts)),
+            Some(r) => to.extend(resolve(s, &Audience::Repo(r.into()), "", checkouts).to),
             None => to.extend(holders(s, n, Some(host))),
         }
     }
-    to.retain(|a| repo_of(s, a, checkouts).is_some());
+    to.retain(|a| s.managed(a) && repo_of(s, a, checkouts).is_some());
     let at = |h: &Hold| h.cwd.as_deref().and_then(|c| agent_at(s, host, c));
     let me = at(hold);
     let old = s
@@ -413,36 +453,102 @@ mod tests {
     }
 
     #[test]
-    fn repo_none_is_only_in_all_and_the_sender_is_never_a_recipient() {
+    fn an_unmanaged_pane_is_in_no_audience_and_the_sender_is_never_a_recipient() {
         let s = fleet();
         let c = Checkouts::new();
         let me = "agent:h1/s/boss";
+        // obs is `agent.up` only: no spawn record, no role — a pane someone runs by hand.
+        let out = resolve(&s, &Audience::Repo("o/r".into()), me, &c);
         assert_eq!(
-            ids(resolve(&s, &Audience::Repo("o/r".into()), me, &c)),
-            ["a", "b"]
+            (ids(out.to), out.skipped),
+            (vec!["a".to_string(), "b".to_string()], 0)
         );
+        let out = resolve(&s, &Audience::All, me, &c);
         assert_eq!(
-            ids(resolve(&s, &Audience::All, me, &c)),
-            ["a", "b", "c", "obs"]
+            (ids(out.to), out.skipped),
+            (vec!["a".to_string(), "b".to_string(), "c".to_string()], 1)
         );
+        let out = resolve(&s, &Audience::Host("h2".into()), me, &c);
+        assert_eq!((ids(out.to), out.skipped), (vec!["c".to_string()], 1));
+        let out = resolve(&s, &Audience::Repo("o/r".into()), "agent:h1/s/a", &c);
+        assert_eq!((ids(out.to), out.skipped), (vec!["b".to_string()], 0));
+        // A repo or a lock it sits in does not save it either.
+        let mut s = fleet();
+        s.first_cwd.insert("agent:h2/s/obs".into(), "/co/r".into());
+        let c = Checkouts::from([("o/r".to_string(), PathBuf::from("/co/r"))]);
+        let out = resolve(&s, &Audience::Repo("o/r".into()), "", &c);
         assert_eq!(
-            ids(resolve(&s, &Audience::Host("h2".into()), me, &c)),
-            ["c"]
+            (ids(out.to), out.skipped),
+            (vec!["a".to_string(), "b".to_string()], 1)
         );
+        let aud = Audience::Holders {
+            resource: "sim".into(),
+            host: None,
+        };
+        s.resources.insert(
+            "h2:sim".into(),
+            Resource {
+                host: "h2".into(),
+                resource: "sim".into(),
+                holder: None,
+                waiting: vec![Hold {
+                    pid: 1,
+                    cwd: Some("/co/r/x".into()),
+                    scope: None,
+                    since: now(),
+                }],
+            },
+        );
+        let out = resolve(&s, &aud, "", &c);
+        assert_eq!((out.to.is_empty(), out.skipped), (true, 1));
+        // A role makes it managed: it joins --all again.
+        role(&mut s, "agent:h2/s/obs", Level::Implementer, None);
+        let out = resolve(&s, &Audience::All, "", &c);
         assert_eq!(
-            ids(resolve(
-                &s,
-                &Audience::Repo("o/r".into()),
-                "agent:h1/s/a",
-                &c
-            )),
-            ["b"]
+            (ids(out.to), out.skipped),
+            (
+                vec![
+                    "a".to_string(),
+                    "b".to_string(),
+                    "boss".to_string(),
+                    "c".to_string(),
+                    "obs".to_string()
+                ],
+                0
+            )
         );
+    }
+
+    #[test]
+    fn leads_is_the_root_coordinator_and_the_domain_and_implementation_leads() {
+        let mut s = fleet();
+        role(&mut s, "agent:h1/s/b", Level::DomainLead, None);
+        role(
+            &mut s,
+            "agent:h2/s/c",
+            Level::ImplementationLead,
+            Some("agent:h1/s/b"),
+        );
+        let c = Checkouts::new();
+        let out = resolve(&s, &Audience::Leads, "", &c);
+        assert_eq!(
+            ids(out.to),
+            ["b", "boss", "c"],
+            "no implementer, no unmanaged pane"
+        );
+        // The sender is never a recipient; a lead that is down is out too.
+        let out = resolve(&s, &Audience::Leads, "agent:h1/s/boss", &c);
+        assert_eq!(ids(out.to), ["b", "c"]);
+        s.agents.remove("agent:h2/s/c");
+        let out = resolve(&s, &Audience::Leads, "", &c);
+        assert_eq!(ids(out.to), ["b", "boss"]);
     }
 
     #[test]
     fn a_hand_started_agent_takes_its_repo_and_holds_from_its_first_cwd() {
         let mut s = fleet();
+        // hand-started (no spawn record) but in the fleet: a role makes it managed.
+        role(&mut s, "agent:h2/s/obs", Level::Implementer, None);
         s.first_cwd
             .insert("agent:h2/s/obs".into(), "/co/r/sub".into());
         s.first_cwd.insert("agent:h1/s/boss".into(), "/co/r".into());
@@ -480,7 +586,7 @@ mod tests {
             resource: "sim".into(),
             host: None,
         };
-        assert_eq!(ids(resolve(&s, &aud, "", &c)), ["obs"]);
+        assert_eq!(ids(resolve(&s, &aud, "", &c).to), ["obs"]);
     }
 
     #[test]
@@ -532,12 +638,12 @@ mod tests {
             resource: "sim".into(),
             host: Some("h1".into()),
         };
-        assert_eq!(ids(resolve(&s, &aud, "agent:h1/s/boss", &c)), ["a", "b"]);
+        assert_eq!(ids(resolve(&s, &aud, "agent:h1/s/boss", &c).to), ["a", "b"]);
         let other = Audience::Holders {
             resource: "sim".into(),
             host: Some("h2".into()),
         };
-        assert!(resolve(&s, &other, "agent:h1/s/boss", &c).is_empty());
+        assert!(resolve(&s, &other, "agent:h1/s/boss", &c).to.is_empty());
     }
 
     #[test]
@@ -681,6 +787,8 @@ mod tests {
     #[test]
     fn an_agent_with_no_repo_is_only_in_all_even_when_it_holds_a_lock() {
         let mut s = fleet();
+        // managed (a role) but with no repo anywhere: still only --all reaches it.
+        role(&mut s, "agent:h2/s/obs", Level::Implementer, None);
         s.first_cwd
             .insert("agent:h2/s/obs".into(), "/home/me".into());
         let hold = |cwd: &str| Hold {
@@ -703,12 +811,12 @@ mod tests {
             resource: "sim".into(),
             host: None,
         };
-        assert_eq!(ids(resolve(&s, &aud, "", &c)), ["c"]);
+        assert_eq!(ids(resolve(&s, &aud, "", &c).to), ["c"]);
         assert_eq!(
-            ids(resolve(&s, &Audience::Host("h2".into()), "", &c)),
+            ids(resolve(&s, &Audience::Host("h2".into()), "", &c).to),
             ["c"]
         );
-        assert!(ids(resolve(&s, &Audience::All, "", &c)).contains(&"obs".to_string()));
+        assert!(ids(resolve(&s, &Audience::All, "", &c).to).contains(&"obs".to_string()));
         let notify = vec!["sim".to_string()];
         // c is the old holder and obs has no repo: nobody is left to hear
         assert!(lock_notice(&s, "h2", "sim", &hold("/elsewhere"), &notify, &c).is_none());

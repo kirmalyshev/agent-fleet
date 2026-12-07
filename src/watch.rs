@@ -644,7 +644,9 @@ pub fn notice_recipients(
     now: DateTime<Utc>,
     about: Option<&str>,
 ) -> Vec<String> {
-    let live = agent.filter(|a| s.agents.contains_key(*a));
+    // An unmanaged pane (up, no spawn record, no role) cannot act for the fleet: the
+    // escalation hears about its processes as if it were down.
+    let live = agent.filter(|a| s.agents.contains_key(*a) && s.managed(a));
     let all: Vec<String> = recipients(s, agent)
         .into_iter()
         .filter(|to| Some(to.as_str()) != agent || live.is_some())
@@ -2784,6 +2786,19 @@ mod tests {
         assert!(
             route(Some(" is an orphan: launcher dead —")).len() > 1,
             "the old one escalates"
+        );
+    }
+
+    #[test]
+    fn a_process_notice_for_an_unmanaged_pane_goes_to_the_escalation_at_once() {
+        let mut s = notice_state();
+        // Up but unmanaged — no spawn record, no role: it cannot act for the fleet, so the
+        // notice escalates at once instead of ringing it.
+        s.roles.remove("agent:h/s/worker");
+        assert_eq!(
+            notice_routing(&s, &[], Some("agent:h/s/worker"), "ORPHAN"),
+            vec!["agent:h/s/root"],
+            "the pane is never rung; with no lead the root hears"
         );
     }
 
