@@ -1796,6 +1796,24 @@ impl Host {
                 (a.clone(), lead)
             })
             .collect();
+        // Leftover transcripts sit under the roots the fleet's trees grow in (#443): the
+        // fleet roots, the scratch root, herdr's worktree dir and every parent a recorded
+        // spawn created — or was asked to create — its tree in: the backlog dead folders
+        // gather under.
+        let mut transcript_roots: Vec<PathBuf> = spawned_trees
+            .iter()
+            .map(String::as_str)
+            .chain(
+                state
+                    .spawns
+                    .values()
+                    .filter_map(|s| s.request.worktree.as_deref()),
+            )
+            .filter_map(|t| Path::new(t).parent().map(Path::to_path_buf))
+            .collect();
+        transcript_roots.extend(herdr_root.iter().map(PathBuf::from));
+        transcript_roots.sort();
+        transcript_roots.dedup();
         let job = SweepJob {
             attr: sw.attr.clone(),
             told: sw.told.clone(),
@@ -1812,6 +1830,7 @@ impl Host {
                 checkouts.iter().map(|(_, c)| c),
                 self.cfg.config_dir.as_deref(),
             ),
+            transcript_roots,
         };
         let host = self.clone();
         sw.job = Some(tokio::spawn(async move { host.run_sweep(job).await }));
@@ -1953,10 +1972,12 @@ impl Host {
                         .iter()
                         .map(|p| crate::transcripts::encode(p))
                         .collect();
-                    // Under-root is checked on the naive decode too: raw and canonical roots.
+                    // Under-root is checked on the naive decode too: raw and canonical roots,
+                    // plus the parents the fleet's recorded trees grew in.
                     let mut roots = job.guard.roots.clone();
                     roots.extend(agent_tree_roots());
                     roots.push(crate::transcripts::scratch_root());
+                    roots.extend(job.transcript_roots.iter().cloned());
                     // The scratch root is a scan dir as well: its per-worktree dirs are
                     // leftovers under the same naming.
                     let mut tdirs = job.transcript_dirs.clone();
@@ -4651,6 +4672,9 @@ struct SweepJob {
     /// The claude `projects` dirs the transcript sweep scans (#443): the default's plus each
     /// claude profile's resolved config dir across the served checkouts.
     transcript_dirs: Vec<PathBuf>,
+    /// Roots beyond the guard's fleet roots where fleet worktrees grew (#443): herdr's
+    /// worktree dir and the parents of every recorded spawn tree.
+    transcript_roots: Vec<PathBuf>,
 }
 
 /// What a sweep task found, applied by the next scan.

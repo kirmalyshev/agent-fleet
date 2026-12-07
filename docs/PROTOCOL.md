@@ -1160,11 +1160,13 @@ With `[retire] transcripts = "delete"` in the fleet.toml that routed the agent (
 `"keep"`), a claude agent's retire also takes its Claude Code transcript leftovers: the folder
 under `projects` of the profile's config dir — `CLAUDE_CONFIG_DIR` as the spawn resolved it, the
 default `~/.claude` when the profile unsets or never sets it — whose name is the retired
-worktree path encoded the way claude writes it (`/` and `.` both to `-`), plus the same-named
+worktree path encoded the way claude writes it (every character that is not an ASCII letter or
+digit a `-`), plus the same-named
 dir under the per-uid scratch root. A folder goes by its exact name only, never a prefix, and
 only when every path its name encodes is gone — one that also names a live checkout stays, as
-does anything while `transcripts` keeps its default. What went adds `transcripts freed <bytes>`
-to the retire line.
+does anything while `transcripts` keeps its default, and as does any name a decode cannot
+prove (non-ASCII, or at claude's truncation length where a hash joins). What went adds
+`transcripts freed <bytes>` to the retire line.
 
 A retire that succeeds then writes one `trees.requested` for each other host up (a `host.health` in
 the last 3 minutes): an agent runs gates on another host over ssh. That host takes the agent's

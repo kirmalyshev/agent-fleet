@@ -1,16 +1,23 @@
 //! Claude Code's per-directory leftovers under `[retire] transcripts = "delete"` (#443): the
 //! transcript folder `<config dir>/projects/<enc>` and the scratch dir `<scratch>/<enc>`,
-//! where `<enc>` is the directory's canonical path with `/` and `.` turned into `-`.
-//! The encoding loses which `-` was a separator: `-x-a-b` is `/x/a/b`, `/x/a-b` and `/x/a.b`
-//! alike — so a folder goes only when no decoding still exists, which is proved by matching
-//! each level's real directory entries by their own encoding, never by guessing.
+//! where `<enc>` is the directory's canonical path with every character that is not an ASCII
+//! letter or digit turned into `-` (so `_` and ` ` are `-` too, not only `/` and `.`).
+//! The encoding loses which `-` was a separator: `-x-a-b` is `/x/a/b`, `/x/a-b`, `/x/a.b`,
+//! `/x/a_b` and `/x/a b` alike — so a folder goes only when no decoding still exists, which is
+//! proved by matching each level's real directory entries by their own encoding, never by
+//! guessing.
 
 use std::path::{Path, PathBuf};
 
-/// The folder name for `path` under `<config dir>/projects/` and the scratch root: every `/`
-/// and `.` a `-`.
+/// Claude's truncation length: at it the folder name picks up a hash we cannot decode.
+const MAX_NAME: usize = 200;
+
+/// The folder name for `path` under `<config dir>/projects/` and the scratch root: every char
+/// that is not an ASCII letter or digit a `-`.
 pub fn encode(path: &str) -> String {
-    path.replace(['/', '.'], "-")
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 /// The claude config dir the agent ran with: `CLAUDE_CONFIG_DIR` from the pane's environment
@@ -33,29 +40,60 @@ pub fn scratch_root() -> PathBuf {
     PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }))
 }
 
+/// The encodings a directory entry named `name` could have produced: the per-char one claude
+/// documents, and for a non-ASCII name also the per-UTF-8-byte one — an accented byte-pair
+/// gives `--`, so both spellings must be tried before a decoding is called absent.
+fn encodings(name: &str) -> Vec<String> {
+    if name.is_ascii() {
+        return vec![encode(name)];
+    }
+    let per_byte: String = name
+        .as_bytes()
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_alphanumeric() {
+                b as char
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    vec![encode(name), per_byte]
+}
+
 /// Whether any directory entry under `dir` encodes to `rest`, recursing a level whenever an
-/// entry's own encoding is a `-`-terminated prefix of `rest`. An unreadable directory answers
-/// "found": a removal that cannot prove a decoding absent keeps the folder.
+/// entry's encoding is a `-`-terminated prefix of `rest`. An unreadable directory answers
+/// "found", and so does a non-UTF-8 entry name — its spelling cannot be disproved: a removal
+/// that cannot prove a decoding absent keeps the folder.
 fn decodes_in(dir: &Path, rest: &str) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return true;
     };
     rd.flatten().any(|e| {
-        let enc = encode(&e.file_name().to_string_lossy());
-        if enc == rest {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
             return true;
-        }
-        e.path().is_dir()
-            && rest.len() > enc.len()
-            && rest.starts_with(&enc)
-            && rest.as_bytes()[enc.len()] == b'-'
-            && decodes_in(&e.path(), &rest[enc.len() + 1..])
+        };
+        let dir = e.path();
+        encodings(name).iter().any(|enc| {
+            enc == rest
+                || (dir.is_dir()
+                    && rest.len() > enc.len()
+                    && rest.starts_with(enc.as_str())
+                    && rest.as_bytes()[enc.len()] == b'-'
+                    && decodes_in(&dir, &rest[enc.len() + 1..]))
+        })
     })
 }
 
 /// Whether some existing path encodes to `name`: the leading `-` is `/`, then each `-` may be
-/// a separator, a `.` or a real dash — the directory listing settles which.
+/// a separator, a `.`, or a real dash or underscore — the directory listing settles which. A
+/// name claude could not have written plainly — non-ASCII, or at the truncation length where a
+/// hash joins — is unprovable and so counts as live: the folder stays.
 pub fn exists(name: &str) -> bool {
+    if !name.is_ascii() || name.len() >= MAX_NAME {
+        return true;
+    }
     name.strip_prefix('-')
         .is_some_and(|rest| !rest.is_empty() && decodes_in(Path::new("/"), rest))
 }
@@ -305,10 +343,12 @@ profile = "sonnet"
     }
 
     #[test]
-    fn encode_turns_slashes_and_dots_into_dashes() {
+    fn encode_turns_every_non_alphanumeric_into_a_dash() {
         assert_eq!(encode("/a/b.c/d-e"), "-a-b-c-d-e");
         assert_eq!(encode("/x"), "-x");
         assert_eq!(encode("a/b"), "a-b");
+        // `/`, `.`, ` `, `_`, `:` — one `-` each, as claude writes them.
+        assert_eq!(encode("/x/a b_c:d"), "-x-a-b-c-d");
     }
 
     #[test]
@@ -331,19 +371,47 @@ profile = "sonnet"
     fn a_name_decodes_when_any_path_it_encodes_exists() {
         let d = tempdir().unwrap();
         let root = canon(d.path());
-        for p in ["a-b", "c.d", "e/f", "g h"] {
+        for p in ["a-b", "c.d", "e/f", "g h", "i_j"] {
             std::fs::create_dir_all(root.join(p)).unwrap();
         }
         // `-…-a-b` decodes to `<root>/a-b` (a real dash), though `<root>/a/b` is absent.
         assert!(exists(&enc(&root.join("a-b"))));
         assert!(exists(&enc(&root.join("c.d"))));
         assert!(exists(&enc(&root.join("e/f"))));
-        // Spaces and case survive the encoding untouched.
+        // A space or an underscore encodes to `-` like the separators do: the live `g h` and
+        // `i_j` decode to their own names, `-…-g-h` and `-…-i-j`.
         assert!(exists(&enc(&root.join("g h"))));
+        assert!(exists(&enc(&root.join("i_j"))));
         assert!(!exists(&enc(&root.join("gone"))));
         // A name with no leading dash is no absolute path's encoding.
         assert!(!exists("a-b"));
         assert!(!exists("-"));
+        // A name too long for a plain decode (a hash joins at the limit), or one claude could
+        // not have written in ASCII, counts as live.
+        assert!(exists(&format!("-{}", "a".repeat(200))));
+        assert!(exists(&format!("-{}-x", "a".repeat(199))));
+        assert!(exists("-wé"));
+    }
+
+    #[test]
+    fn a_live_underscore_or_space_path_keeps_the_shared_name() {
+        let d = tempdir().unwrap();
+        let root = canon(d.path());
+        let projects = root.join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        // `<root>/a-b`, `<root>/a b`, `<root>/a_b`, `<root>/a/b` and `<root>/a.b` all encode
+        // to one name; while any of them lives the folder stays.
+        let folder = projects.join(enc(&root.join("a-b")));
+        std::fs::create_dir_all(&folder).unwrap();
+        for live in ["a_b", "a b"] {
+            std::fs::create_dir_all(root.join(live)).unwrap();
+            assert_eq!(remove_dead(&folder), None, "{live} lives: kept");
+            std::fs::remove_dir_all(root.join(live)).unwrap();
+        }
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        assert_eq!(remove_dead(&folder), None);
+        std::fs::remove_dir_all(root.join("a")).unwrap();
+        assert_eq!(remove_dead(&folder), Some(0), "every decoding gone");
     }
 
     #[test]
@@ -378,14 +446,16 @@ profile = "sonnet"
         let root = canon(d.path());
         let projects = root.join("projects");
         std::fs::create_dir_all(&projects).unwrap();
-        // Retiring `<root>/a` must never take the folder of `<root>/a-b` or `<root>/a/b`.
-        for p in ["a", "a-b", "a/b"] {
-            std::fs::create_dir_all(projects.join(enc(&root.join(p)))).unwrap();
-        }
+        // Retiring `<root>/a` must never take the folder `<root>/a-b`, `<root>/a/b` and
+        // `<root>/a.b` share under claude's encoding — one name, one folder.
+        assert_eq!(enc(&root.join("a-b")), enc(&root.join("a/b")));
+        assert_eq!(enc(&root.join("a-b")), enc(&root.join("a.b")));
         let gone = projects.join(enc(&root.join("a")));
+        let shared = projects.join(enc(&root.join("a-b")));
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
         assert_eq!(remove_dead(&gone), Some(0));
-        assert!(projects.join(enc(&root.join("a-b"))).is_dir());
-        assert!(projects.join(enc(&root.join("a/b"))).is_dir());
+        assert!(shared.is_dir());
     }
 
     #[test]
@@ -429,6 +499,31 @@ profile = "sonnet"
         assert!(!projects.join(enc(&fleet_root.join("dead/b"))).exists());
         assert!(projects.join(enc(&fleet_root.join("live"))).is_dir());
         assert!(projects.join(enc(&root.join("elsewhere/dead"))).is_dir());
+    }
+
+    #[test]
+    fn a_root_ends_at_a_dash_boundary_never_a_prefix() {
+        let d = tempdir().unwrap();
+        let root = canon(d.path());
+        let fleet_root = root.join("scratch");
+        let projects = root.join("cfg/projects");
+        std::fs::create_dir_all(&fleet_root).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        // `<root>/scratchx` is outside root `<root>/scratch` though the names share a bare
+        // prefix: only a `-` boundary decodes a path under the root.
+        let inside = projects.join(enc(&fleet_root.join("dead")));
+        let outside = projects.join(enc(&root.join("scratchx/dead")));
+        for f in [&inside, &outside] {
+            std::fs::create_dir_all(f).unwrap();
+        }
+        let got = sweep(
+            std::slice::from_ref(&projects),
+            std::slice::from_ref(&fleet_root),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(got, Swept { count: 1, bytes: 0 });
+        assert!(!inside.exists());
+        assert!(outside.is_dir(), "outside the root's dash boundary: kept");
     }
 
     #[test]
