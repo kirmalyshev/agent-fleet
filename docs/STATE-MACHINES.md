@@ -26,11 +26,15 @@ separate booleans. Existing code is not rewritten for this rule alone.
 State with more than one writer, such as a database column, keeps the one table, and each writer
 asks it. A bulk write also names the source states in its condition.
 
+The event fold (`State::apply`) reads a log that is already written, so there it refuses by
+leaving the state as it is, or by recording the event as refused.
+
 A late event needs an attempt id only if a thing can be tried again. If every retry is a new
 object, a final state already refuses the late event.
 
 ## Test it
 
 Try every state with every event and compare with a list of the legal moves written in the test,
-so a move added by accident fails. Add one test for a late event of an older attempt: the pair
+so a move added by accident fails. Add every new state and event to the test's lists: the
+compiler does not ask for it. Add one test for a late event of an older attempt: the pair
 looks legal, and only the id refuses it.
