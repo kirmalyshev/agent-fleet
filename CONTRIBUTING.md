@@ -98,7 +98,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
 | `src/scorecard.rs` | `stats`: the per-profile scorecard (speed, quality, predictability), pure over the event log. |
 | `build.rs` | Embeds the commit the binary is built from. |
-| `tests/` | Tests that run the built binary, and the README diagram check. |
+| `tests/` | Tests that run the built binary, the README diagram check, and the [state machine example](docs/STATE-MACHINES.md). |
 | `docs/images/` | Screenshots, and the README's animated diagrams: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. |
 
 ## Conventions
@@ -109,7 +109,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
   last step is done.
 - **The reducer is pure**: no I/O, no clock. Test it by folding events.
 - **Tests live next to the code** they cover, in a `#[cfg(test)]` module. Tests that need the
-  built binary go in `tests/`. Use temp directories, never a real data or config directory.
+  built binary, and standalone examples, go in `tests/`. Use temp directories, never a real data or config directory.
 - **Docs change in the same commit as the code.** `docs/PROTOCOL.md` describes what the code
   does; a behaviour change without its PROTOCOL.md change is not done. If a command's `--help`
   changes, update the command table in
