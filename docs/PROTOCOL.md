@@ -862,6 +862,19 @@ the host re-reads it each minute.
   check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache is told once, not every sweep. The removals and GB freed go
   in the INFO tell to the coordinator and in `report` of `sweep-last.json` (rewritten at every sweep). Low disk by this
   knob also starts a sweep, at most every 30 min.
+- `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
+  also retires a dead agent's own worktree — one a spawn record or the marker names, never a
+  tree the fleet did not make — once every agent the record or marker names has been down that
+  long (`agent.down`, or the last spawn activity of an agent never up; a newer spawn means it
+  may come back, and an up agent's or an unnamed tree is never touched), its HEAD has no
+  commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
+  branch (an open PR keeps it), and every process rooted in it is the login shell of a pane
+  no agent runs in, childless — any other process keeps it. Such a tree's pane is closed,
+  its uncommitted changes stashed as a patch under `retired-patches` in the data dir (the
+  `retire_patches` override applies), and the tree retired the way `retire --worktree`
+  does it — hook and all; a spawn record of a gone agent still claiming the path is resolved
+  failed first, so it stops refusing `retire --worktree`. Each removal and each kept tree —
+  with why — is a line in the same INFO tell and `sweep-last.json`.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g. `["./dev", "clean",
   "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in

@@ -204,6 +204,16 @@ disk-pressure sweep, at most once every 30 minutes, the host runs it in the main
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in the
 sweep's notice and `sweep-last.json`. A failing or hanging command is reported, not retried.
 
+A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
+`"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
+long and not come back, with no commit on no remote — or its tip the head of a merged or
+closed PR — and nothing rooted in it but the idle login shell of a pane no agent runs in.
+The pane is closed, uncommitted changes are stashed as a patch under the data dir
+(`retired-patches`, or the `retire_patches` override), the tree is retired like
+`retire --worktree`, and a stale spawn record of the gone agent is resolved failed so it no
+longer blocks a retire of the path. Every removal and every kept tree — with the reason — is
+a line in the sweep's notice and `sweep-last.json`.
+
 ## Per-worktree dev environments
 
 A repository with an `.agent-fleet/dev.toml` gets a dev environment per worktree: each worktree

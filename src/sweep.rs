@@ -820,6 +820,169 @@ async fn uv_prune(rep: &mut Report) {
     }
 }
 
+/// How long `agent` has been dead at `now` (#438): its `agent.down` (`gone`), or — never
+/// up — its latest spawn record's activity, whichever is later, so a respawn already
+/// requested is not dead. `None` while it is up, or nothing remembers a down: an owner a
+/// marker names with no record and no `gone` is unproven, not dead-forever.
+pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    if s.agents.contains_key(agent) {
+        return None;
+    }
+    let spawn = crate::spawn::find_spawn(s, agent);
+    let last = [
+        s.gone.get(agent).copied(),
+        spawn
+            .and_then(|sp| sp.answered)
+            .or(spawn.map(|sp| sp.since)),
+    ]
+    .into_iter()
+    .flatten()
+    .max()?;
+    (now - last).to_std().ok()
+}
+
+/// The shortest stretch every one of `owners` has been dead at `now`; `None` while one is
+/// up or its death is unproven.
+pub fn owners_down(
+    s: &State,
+    owners: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    owners.iter().map(|a| dead_for(s, a, now)).min().flatten()
+}
+
+/// The shell names an idle restored pane's root may be: argv[0] `-<shell>`.
+const LOGIN_SHELLS: &[&str] = &["zsh", "bash", "sh", "fish"];
+
+/// Whether `pid` is an expendable pane shell (#438): a login shell — argv[0] `-<shell>` —
+/// with no live children, that is the shell of a pane no agent runs in (`shell_panes`).
+/// Anything else — a process of a pane's agent, a login shell in a person's own session, a
+/// shell that forked — keeps its tree.
+pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u32>) -> bool {
+    if !shell_panes.contains(&pid) {
+        return false;
+    }
+    let Some(p) = procs.0.get(&pid) else {
+        return false;
+    };
+    let login = p
+        .args
+        .as_deref()
+        .and_then(|a| a.split_whitespace().next())
+        .and_then(|a0| a0.strip_prefix('-'))
+        .and_then(|n| n.rsplit('/').next())
+        .is_some_and(|n| LOGIN_SHELLS.contains(&n));
+    login && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
+}
+
+/// Whether a dead tree's commits outlive its removal (#438): `ahead` counts HEAD commits on
+/// no remote ref — none, or HEAD is the tip of one of `prs` merged or closed for `branch`.
+/// An open PR, a detached HEAD, or a PR head the tree has moved past is no proof.
+pub fn commits_safe(
+    branch: Option<&str>,
+    tip: &str,
+    prs: &[crate::worktree::Pr],
+    ahead: u64,
+) -> bool {
+    if ahead == 0 {
+        return true;
+    }
+    let Some(b) = branch else {
+        return false;
+    };
+    prs.iter()
+        .any(|p| p.branch == b && p.tip == tip && p.state != "OPEN")
+}
+
+/// What the sweep read of one dead candidate's tree (#438); every field a proof point.
+pub struct Dead<'a> {
+    /// `owners_down`'s: how long every owner has been down, `None` while one is up or its
+    /// death is unproven.
+    pub down: Option<Duration>,
+    /// Its branch, `None` detached.
+    pub branch: Option<&'a str>,
+    /// Its HEAD.
+    pub tip: &'a str,
+    /// The repo's PRs, read only when `ahead` is not 0.
+    pub prs: &'a [crate::worktree::Pr],
+    /// HEAD commits on no remote ref.
+    pub ahead: u64,
+    /// The pids `open_in` proved inside.
+    pub holders: &'a [u32],
+    /// Shell pids of panes no agent runs in.
+    pub shell_panes: &'a BTreeSet<u32>,
+    /// Same-uid pids `open_in` could not read that started at or after the tree's birth —
+    /// `unseen_after`'s count (`Probe::unseen` already drops foreign-uid daemons, as the
+    /// orphan `judge` does).
+    pub unseen: usize,
+}
+
+/// Of `unseen` — same-uid pids the probe could not read — how many started at or after the
+/// tree's birth `born`. A daemon older than the tree cannot have entered it; one that
+/// started inside its lifetime — or whose start is unknown — may hold it (#438).
+pub fn unseen_after(
+    procs: &crate::scan::Procs,
+    unseen: &[u32],
+    born: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    unseen
+        .iter()
+        .filter(|&&p| {
+            procs
+                .0
+                .get(&p)
+                .and_then(|p| p.started)
+                .is_none_or(|st| st >= born)
+        })
+        .count()
+}
+
+/// Whether the tree `d` describes may be retired now (#438); `Err(why)` keeps it. `down`
+/// must reach `after`; everything unproven keeps it.
+pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> Result<(), String> {
+    let down = d.down.ok_or("its agent is up or unproven")?;
+    if down < after {
+        return Err(format!(
+            "down only {}",
+            crate::ui::dur(down.as_millis() as u64)
+        ));
+    }
+    if !commits_safe(d.branch, d.tip, d.prs, d.ahead) {
+        return Err(if d.branch.is_none() {
+            format!(
+                "{} commit{} on no branch",
+                d.ahead,
+                if d.ahead == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "{} commit{} on no remote and no merged or closed PR",
+                d.ahead,
+                if d.ahead == 1 { "" } else { "s" }
+            )
+        });
+    }
+    for &pid in d.holders {
+        if !idle_shell(procs, pid, d.shell_panes) {
+            let what = procs
+                .0
+                .get(&pid)
+                .map_or_else(|| "a process".into(), |p| p.name.clone());
+            return Err(format!("pid {pid} ({what}) in it is no idle shell"));
+        }
+    }
+    // We should be able to read our own: a same-uid process /proc hides that started
+    // after the tree was made is odd and may hold it — fail closed (#438).
+    if d.unseen > 0 {
+        return Err(format!(
+            "unproven: {} unreadable process{} of this uid",
+            d.unseen,
+            if d.unseen == 1 { "" } else { "es" }
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1802,5 +1965,206 @@ mod tests {
             rep.ran[2].contains("exit 3") && !rep.ran[2].contains(&"x".repeat(CLEAN_TAIL + 1)),
             "{rep:?}"
         );
+    }
+
+    /// A `Procs` table of `(pid, ppid, name, argv)`, all rooted in `/w/t`.
+    fn procs_of(rows: &[(u32, u32, &str, &str)]) -> crate::scan::Procs {
+        crate::scan::Procs(
+            rows.iter()
+                .map(|&(pid, ppid, name, args)| {
+                    (
+                        pid,
+                        crate::scan::Proc {
+                            ppid,
+                            cpu_ms: 0,
+                            rss_kb: 0,
+                            name: name.into(),
+                            cwd: Some("/w/t".into()),
+                            deleted: false,
+                            args: Some(args.into()),
+                            started: None,
+                            pgid: Some(pid),
+                            zombie: false,
+                            service: None,
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn spawn_of(agent: &str, since: chrono::DateTime<chrono::Utc>) -> crate::state::Spawn {
+        crate::state::Spawn {
+            request: crate::event::SpawnRequested {
+                name: "x".into(),
+                agent: agent.into(),
+                host: "h".into(),
+                session: "s".into(),
+                repo: "o/r".into(),
+                issue: None,
+                branch: "b".into(),
+                profile: "p".into(),
+                brief: "b".into(),
+                level: None,
+                lead: None,
+                worktree: None,
+                in_place: false,
+                replaces: None,
+                expect: None,
+                why: String::new(),
+            },
+            by: "agent:h/s/q".into(),
+            project: "p".into(),
+            result: None,
+            since,
+            answered: None,
+        }
+    }
+
+    #[test]
+    fn dead_for_measures_the_down_and_a_later_spawn_is_not_dead() {
+        let now = chrono::Utc::now();
+        let mut s = crate::state::State::default();
+        let a = "agent:h/s/x";
+        // Nothing remembers it: unproven, not dead.
+        assert_eq!(dead_for(&s, a, now), None);
+        // An agent never up but spawned long ago: its request's ts is the proof.
+        s.spawns
+            .insert("e0".into(), spawn_of(a, now - chrono::Duration::hours(7)));
+        assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 7 * 3600);
+        // A later activity — a `gone` more recent than the request — is what counts.
+        s.gone.insert(a.into(), now - chrono::Duration::hours(2));
+        assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 2 * 3600);
+        // A respawn already requested: it may come back, it is not dead-yet.
+        s.spawns.insert(
+            "e1".into(),
+            spawn_of(a, now - chrono::Duration::minutes(30)),
+        );
+        assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 30 * 60);
+        // Up is never dead.
+        s.agents.insert(
+            a.into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Working,
+                since: now,
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        assert_eq!(dead_for(&s, a, now), None);
+    }
+
+    #[test]
+    fn a_dead_tree_goes_only_when_every_proof_holds() {
+        let after = Duration::from_secs(6 * 3600);
+        let dead = Some(Duration::from_secs(7 * 3600));
+        // 10: an agent-less pane's idle login shell; 11: a process in it; 12: a pane shell
+        // that forked 13; 14: a login shell no pane holds; 15: a non-login shell argv.
+        let procs = procs_of(&[
+            (10, 2, "zsh", "-zsh"),
+            (11, 2, "vim", "vim a.rs"),
+            (12, 2, "zsh", "-zsh"),
+            (13, 12, "sleep", "sleep 9"),
+            (14, 2, "zsh", "-zsh"),
+            (15, 2, "zsh", "zsh"),
+        ]);
+        let panes = BTreeSet::from([10, 12, 15]);
+        let prs = |state: &str| {
+            vec![crate::worktree::Pr {
+                branch: "feat".into(),
+                state: state.into(),
+                tip: "t1".into(),
+                number: 7,
+            }]
+        };
+        let (open, merged, closed) = (prs("OPEN"), prs("MERGED"), prs("CLOSED"));
+        let v = |down: Option<Duration>,
+                 branch: Option<&'static str>,
+                 tip: &'static str,
+                 prs: &[crate::worktree::Pr],
+                 ahead: u64,
+                 holders: &[u32],
+                 unseen: usize| {
+            dead_tree(
+                &Dead {
+                    down,
+                    branch,
+                    tip,
+                    prs,
+                    ahead,
+                    holders,
+                    shell_panes: &panes,
+                    unseen,
+                },
+                &procs,
+                after,
+            )
+        };
+        // Dead, nothing unpushed, only the idle shell inside: the tree may go.
+        assert!(v(dead, Some("feat"), "t1", &[], 0, &[10], 0).is_ok());
+        // A live agent keeps its tree, and one down too recently keeps it too.
+        assert!(v(None, Some("feat"), "t1", &[], 0, &[10], 0).is_err());
+        assert!(
+            v(
+                Some(Duration::from_secs(60)),
+                Some("feat"),
+                "t1",
+                &[],
+                0,
+                &[10],
+                0
+            )
+            .is_err()
+        );
+        // Commits ahead with an open PR keep it; a merged or closed PR at its tip does not.
+        assert!(v(dead, Some("feat"), "t1", &open, 2, &[10], 0).is_err());
+        assert!(v(dead, Some("feat"), "t1", &merged, 2, &[10], 0).is_ok());
+        assert!(v(dead, Some("feat"), "t1", &closed, 2, &[10], 0).is_ok());
+        // A PR head the tree has moved past is no proof, and nor is a detached HEAD.
+        assert!(v(dead, Some("feat"), "t2", &merged, 2, &[10], 0).is_err());
+        assert!(v(dead, None, "t1", &merged, 2, &[10], 0).is_err());
+        // A non-shell process, a shell that forked, a shell in no agent-less pane, and a
+        // non-login shell: each keeps the tree.
+        for pid in [11, 12, 14, 15] {
+            assert!(
+                v(dead, Some("feat"), "t1", &[], 0, &[pid], 0).is_err(),
+                "pid {pid}"
+            );
+        }
+        // A same-uid process the probe could not read that postdates the tree's birth
+        // keeps it — unseen is odd, not proof of absence (#438).
+        assert!(v(dead, Some("feat"), "t1", &[], 0, &[10], 1).is_err());
+    }
+
+    #[test]
+    fn an_unseen_pid_keeps_the_tree_only_when_started_after_it() {
+        let now = chrono::Utc::now();
+        let born = now - chrono::Duration::hours(2);
+        let proc = |pid: u32, started| crate::scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 0,
+            name: "x".into(),
+            cwd: None,
+            deleted: false,
+            args: None,
+            started,
+            pgid: Some(pid),
+            zombie: false,
+            service: None,
+        };
+        let procs = crate::scan::Procs(std::collections::HashMap::from([
+            (1, proc(1, Some(now - chrono::Duration::hours(9)))),
+            (2, proc(2, Some(now - chrono::Duration::hours(1)))),
+        ]));
+        // Started before the tree was made it cannot have entered it; started inside
+        // its lifetime — or start unknown (pid 9 is not even in the table) — it keeps it.
+        assert_eq!(unseen_after(&procs, &[1], born), 0);
+        assert_eq!(unseen_after(&procs, &[2], born), 1);
+        assert_eq!(unseen_after(&procs, &[9], born), 1);
     }
 }

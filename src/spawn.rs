@@ -1514,7 +1514,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn label_of(r: &SpawnRequested) -> String {
+pub(crate) fn label_of(r: &SpawnRequested) -> String {
     match r.issue {
         Some(i) => format!("{} #{i}", r.name),
         None => r.name.clone(),
