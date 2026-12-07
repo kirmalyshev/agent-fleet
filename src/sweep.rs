@@ -89,13 +89,17 @@ pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[
     new
 }
 
-/// When `tree`'s git admin dir says it was made: the birth time, else the mtime — the earliest
-/// provable on a filesystem keeping none.
+/// When `tree`'s git admin dir says it was made: its birth time, else the mtime of
+/// `commondir` — a file git writes once at creation and never touches again; the dir's own
+/// mtime shifts as files land beside it and proves nothing. `None` when neither reads.
 pub fn made_at(tree: &str) -> Option<SystemTime> {
     let gd = crate::scan::worktree_gitdir(tree)?;
-    std::fs::metadata(gd)
-        .ok()
-        .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+    std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
+        std::fs::metadata(gd.join("commondir"))
+            .ok()?
+            .modified()
+            .ok()
+    })
 }
 
 /// The stretch `agent` was last up: `agents.since`..`now` while it is, else its latest answered
@@ -124,10 +128,43 @@ fn up_since(
     (up <= down).then_some((up, down))
 }
 
+/// Whether `made_at` puts `tree`'s creation inside `agent`'s last up stretch (#442): the
+/// proof every marker and every unmarked record needs — a tree an agent merely `cd`'d into,
+/// or one made before it was up, is nobody's.
+pub fn made_while_up(
+    s: &State,
+    agent: &str,
+    tree: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(made) = made_at(tree).map(chrono::DateTime::<chrono::Utc>::from) else {
+        return false;
+    };
+    let Some((up, down)) = up_since(s, agent, now) else {
+        return false;
+    };
+    up <= made && made <= down
+}
+
+/// `agent` holds a standing-lead role: leads retire only with `--replace-lead`, so nothing
+/// is ever attributed or marked for one.
+fn is_lead(s: &State, agent: &str) -> bool {
+    matches!(
+        s.roles.get(agent).map(|r| r.level),
+        Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
+    )
+}
+
+/// Whether the marker may be written for `agent` on `tree` (#442): `made_while_up` proves
+/// the tree was created while the agent was up, and never for a lead.
+pub fn markable(s: &State, agent: &str, tree: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    !is_lead(s, agent) && made_while_up(s, agent, tree, now)
+}
+
 /// The one agent of `host` a still-unmarked linked worktree of a connected repo belongs to
 /// (#442): its directory or branch `named_for` exactly one of the host's agents — two
-/// claimants make it nobody's — and `made_at` puts its creation inside the up stretch
-/// `up_since` proves. The caller then attributes and `mark`s it.
+/// claimants make it nobody's, and a lead never claims — and `made_while_up` proves it.
+/// The caller then attributes and `mark`s it.
 pub fn claim(
     s: &State,
     host: &str,
@@ -144,6 +181,7 @@ pub fn claim(
     for id in ids
         .into_iter()
         .filter(|id| crate::state::agent_host(id) == Some(host))
+        .filter(|id| !is_lead(s, id))
     {
         let Some(name) = crate::cache::name_of(id) else {
             continue;
@@ -159,9 +197,7 @@ pub fn claim(
         }
     }
     let agent = claimant?;
-    let made: chrono::DateTime<chrono::Utc> = made_at(tree)?.into();
-    let (up, down) = up_since(s, agent, now)?;
-    (up <= made && made <= down).then(|| agent.to_string())
+    markable(s, agent, tree, now).then(|| agent.to_string())
 }
 
 /// The fleet marker `spawn` writes, here naming the agent `claim` or a cwd sighting attributed

@@ -1713,6 +1713,7 @@ impl Host {
             .values()
             .filter_map(|s| s.result.as_ref()?.worktree.as_deref().map(scan::real))
             .collect();
+        let now = Utc::now();
         for (agent, tops) in tops {
             let own = crate::spawn::find_spawn(state, agent)
                 .and_then(|s| s.result.as_ref()?.worktree.as_deref().map(scan::real));
@@ -1724,13 +1725,23 @@ impl Host {
                 .cloned()
                 .collect();
             sw.dirty |= crate::sweep::record(&mut sw.attr, agent, own.as_deref(), &tops);
+            // A sighting alone never writes the marker — a worker may only have `cd`'d in:
+            // it lands when the tree was provably made while this agent was up, never for a
+            // lead. The record above stands either way.
+            for t in &tops {
+                if scan::marked_agent(t).is_none()
+                    && sw.attr.get(agent).is_some_and(|s| s.contains(t))
+                    && crate::sweep::markable(state, agent, t, now)
+                {
+                    crate::sweep::mark(t, agent);
+                }
+            }
         }
         // The other attribution of #442: a linked worktree of a scanned repo with no fleet
         // marker, whose directory or branch names exactly one of this host's agents and whose
         // gitdir was made while it was up, is that agent's extra tree — recorded like a cwd
         // sighting and marked so every later path treats it as fleet-made. A herdr worktree
         // or a spawn's is nobody's extra, as the cwd sighting above filters them.
-        let now = Utc::now();
         for (t, branch) in named {
             if is_herdr_tree(t, herdr_root.as_deref(), &spawned_trees)
                 || sw.attr.values().any(|s| s.contains(t))
@@ -1744,19 +1755,6 @@ impl Host {
                 sw.dirty |=
                     crate::sweep::record(&mut sw.attr, &agent, None, std::slice::from_ref(t));
                 crate::sweep::mark(t, &agent);
-            }
-        }
-        // Every attributed tree of a connected repo carries the marker naming its agent: the
-        // `retire --worktree` refusal and the dead-tree sweep then take it as the fleet's.
-        let canon: HashSet<String> = repos.iter().map(|r| scan::real(r)).collect();
-        for (agent, set) in &sw.attr {
-            for t in set {
-                if scan::marked_agent(t).is_none()
-                    && crate::retire::main_of(Path::new(t))
-                        .is_some_and(|m| canon.contains(&scan::real(&m.to_string_lossy())))
-                {
-                    crate::sweep::mark(t, agent);
-                }
             }
         }
         // Dirty until a save lands, so a failed one is retried on the next scan.
@@ -2638,6 +2636,11 @@ impl Host {
             unsafe { libc::getuid() }
         ))];
         roots.extend(agent_tree_roots());
+        // The trees below are canonicalized; the roots must be too — on macOS `/tmp` is a
+        // symlink and a bare `starts_with` would never match.
+        for r in &mut roots {
+            *r = std::fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+        }
         for p in trees {
             let tree = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
             let t = tree.to_string_lossy().into_owned();
@@ -2659,17 +2662,20 @@ impl Host {
             if spawned.contains(&t) {
                 continue;
             }
-            // Only a proven fleet-made extra goes: the marker names this agent, or an
-            // older record — checked against the scratch roots it could only have come
-            // from — stands in for it. Anything else stays.
-            let fleet_made =
-                marked.as_deref() == Some(agent) || roots.iter().any(|r| tree.starts_with(r));
+            // Only a proven fleet-made extra goes: the marker names this agent — it was
+            // written only under `made_while_up`'s proof — or an unmarked record passes the
+            // same check here: inside the scratch roots it could only have come from, and
+            // made while the agent was up. Anything else stays.
+            let under_roots = roots.iter().any(|r| tree.starts_with(r));
+            let fleet_made = marked.as_deref() == Some(agent)
+                || (under_roots && crate::sweep::made_while_up(&state, agent, &t, cx.now));
             if !fleet_made {
-                rep.kept.push((
-                    t,
-                    0,
-                    "unproven: outside the scratch roots and unmarked".into(),
-                ));
+                let why = if under_roots {
+                    "unproven: unmarked and not made while it was up"
+                } else {
+                    "unproven: outside the scratch roots and unmarked"
+                };
+                rep.kept.push((t, 0, why.into()));
                 continue;
             }
             let born = crate::sweep::made_at(&t).map(chrono::DateTime::<chrono::Utc>::from);
@@ -8307,8 +8313,9 @@ pub(crate) mod tests {
 
     /// #442, the attribution half: a linked worktree of a connected repo whose directory
     /// names the one up agent here — its gitdir made while the agent was up — joins
-    /// `agent-trees.json` with the fleet marker on it, as a cwd sighting does; an already
-    /// sighted tree of a connected repo gets the marker too.
+    /// `agent-trees.json` with the fleet marker on it, and so does a cwd-sighted tree under
+    /// the same proof. One made before the agent came up keeps its record but no marker,
+    /// and survives its retire; a lead is never a claimant at all.
     #[tokio::test]
     async fn a_scan_attributes_and_marks_an_agents_own_worktree() {
         let dir = tempfile::tempdir().unwrap();
@@ -8324,10 +8331,12 @@ pub(crate) mod tests {
                 .success();
             assert!(ok, "{args:?}");
         };
-        // Two extra trees of the same connected repo: `x-1-side` names the agent, `by-cwd`
-        // a process's cwd already attributed to it.
+        // `x-1-side` names the agent; `by-cwd` a process cwd attributes to it; `pre-up` was
+        // made before the agent sighted to it came up; `lead-1-check` names a lead.
         let wt = root.join("x-1-side");
         let wt2 = root.join("by-cwd");
+        let wt3 = root.join("pre-up");
+        let wt4 = root.join("lead-1-check");
         git(&[
             "worktree",
             "add",
@@ -8344,6 +8353,22 @@ pub(crate) mod tests {
             "-b",
             "other",
         ]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            wt3.to_str().unwrap(),
+            "-b",
+            "pre-up",
+        ]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            wt4.to_str().unwrap(),
+            "-b",
+            "lead-1-check",
+        ]);
         // `sweep-last.json` claims nothing is due, so this pass spawns no removal task.
         std::fs::write(
             dir.path().join("sweep-last.json"),
@@ -8351,39 +8376,77 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut state = crate::state::State::default();
-        state.agents.insert(
-            "agent:h/s/x-1".into(),
-            crate::state::Agent {
-                host: "h".into(),
-                kind: None,
-                pane: None,
-                state: crate::event::AgentState::Working,
-                // Up since before the trees above were made: both are inside its up stretch.
+        let mut up_an_hour = |id: &str, since: chrono::DateTime<Utc>| {
+            state.agents.insert(
+                id.into(),
+                crate::state::Agent {
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: crate::event::AgentState::Working,
+                    since,
+                    worked: None,
+                    finished: None,
+                    usage: None,
+                },
+            );
+        };
+        // Up since before the trees above were made: both of x-1's sit inside its stretch.
+        up_an_hour("agent:h/s/x-1", Utc::now() - chrono::Duration::hours(1));
+        // Up only now: `pre-up`, made before, is outside its stretch — a sighting alone
+        // proves nothing.
+        up_an_hour("agent:h/s/old", Utc::now());
+        // A lead, up as long as x-1: naming it still claims nothing.
+        up_an_hour("agent:h/s/lead-1", Utc::now() - chrono::Duration::hours(1));
+        state.roles.insert(
+            "agent:h/s/lead-1".into(),
+            crate::state::Role {
+                level: crate::event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/lead-1".into(),
                 since: Utc::now() - chrono::Duration::hours(1),
-                worked: None,
-                finished: None,
-                usage: None,
             },
         );
         let mut sw = Sweeps::load(dir.path());
-        sw.attr
-            .entry("agent:h/s/x-1".into())
-            .or_default()
-            .insert(wt2.to_string_lossy().into_owned());
-        let repos = vec![repo.to_string_lossy().into_owned()];
-        let named: BTreeMap<String, Option<String>> = [(
-            wt.to_string_lossy().into_owned(),
-            Some("x-1-side".to_string()),
-        )]
+        let tops: BTreeMap<String, BTreeSet<String>> = [
+            (
+                "agent:h/s/x-1".to_string(),
+                BTreeSet::from([wt2.to_string_lossy().into_owned()]),
+            ),
+            (
+                "agent:h/s/old".to_string(),
+                BTreeSet::from([wt3.to_string_lossy().into_owned()]),
+            ),
+        ]
         .into_iter()
         .collect();
-        host.sweep_once(&mut sw, &BTreeMap::new(), &repos, &named, &state)
+        let repos = vec![repo.to_string_lossy().into_owned()];
+        let named: BTreeMap<String, Option<String>> = [
+            (
+                wt.to_string_lossy().into_owned(),
+                Some("x-1-side".to_string()),
+            ),
+            (
+                wt4.to_string_lossy().into_owned(),
+                Some("lead-1-check".to_string()),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        host.sweep_once(&mut sw, &tops, &repos, &named, &state)
             .await;
-        assert!(
-            sw.attr["agent:h/s/x-1"].contains(&wt.to_string_lossy().into_owned()),
-            "the name-matched tree is attributed: {:?}",
-            sw.attr
-        );
+        for (a, t) in [
+            ("agent:h/s/x-1", &wt),
+            ("agent:h/s/x-1", &wt2),
+            ("agent:h/s/old", &wt3),
+        ] {
+            assert!(
+                sw.attr[a].contains(&t.to_string_lossy().into_owned()),
+                "{t:?} is recorded for {a}: {:?}",
+                sw.attr
+            );
+        }
         for t in [&wt, &wt2] {
             assert_eq!(
                 scan::marked_agent(&t.to_string_lossy()).as_deref(),
@@ -8391,18 +8454,43 @@ pub(crate) mod tests {
                 "{t:?} carries the fleet marker"
             );
         }
+        assert!(
+            scan::marked_agent(&wt3.to_string_lossy()).is_none(),
+            "made before the agent was up: no marker"
+        );
+        assert!(
+            scan::marked_agent(&wt4.to_string_lossy()).is_none()
+                && !sw
+                    .attr
+                    .values()
+                    .any(|s| s.contains(&wt4.to_string_lossy().into_owned())),
+            "a lead claims and marks nothing: {:?}",
+            sw.attr
+        );
         let saved = crate::sweep::load(dir.path());
         assert!(saved["agent:h/s/x-1"].contains(&wt.to_string_lossy().into_owned()));
         assert!(
             !sw.dirty && sw.job.is_none(),
             "attribution saved, nothing due"
         );
+        // The unproven record also survives the agent's retire.
+        let mut rep = crate::sweep::Report::default();
+        host.reap_extras(&mut rep, &sw.attr, &BTreeSet::new(), "agent:h/s/old")
+            .await;
+        assert!(wt3.exists(), "unproven, so kept: {rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(p, _, w)| p.contains("pre-up") && w.contains("not made while it was up")),
+            "{rep:?}"
+        );
     }
 
     /// #442, the retire half: a retired agent's attributed extra trees go under the same
-    /// guards as its own tree — the marker naming it, or a pre-marker record the scratch
-    /// roots vouch for. Another agent's marker, a live co-claimant, and a spawn's own tree
-    /// are never its retire's to take.
+    /// guards as its own tree — the marker naming it, or a record under the scratch roots
+    /// provably made while it was up. Another agent's marker, a live co-claimant, a
+    /// spawn's own tree, and a record outside the up stretch are never its retire's to
+    /// take.
     #[tokio::test]
     async fn a_retired_agents_extra_trees_go_with_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -8412,7 +8500,8 @@ pub(crate) mod tests {
         // Marked for dv — wherever it sits, the marker makes it fleet-made.
         let (_co, wt) = repo_tree(&root, "extra");
         crate::sweep::mark(&wt.to_string_lossy(), dv);
-        // An unmarked record from before the marker existed: the scratch roots stand in.
+        // An unmarked record from before the marker existed: under the scratch roots and
+        // provably made while the agent was up, it still goes.
         let (_co2, wt2) = repo_tree(&root, "legacy");
         // Marked for another agent: its own retire's, not dv's.
         let (_co3, wt3) = repo_tree(&root, "other");
@@ -8423,6 +8512,14 @@ pub(crate) mod tests {
         // A spawn's own tree: its own spawn's retire's, never an extra's.
         let (co5, wt5) = repo_tree(&root, "spawned");
         crate::sweep::mark(&wt5.to_string_lossy(), dv);
+        // fx2's unmarked extra, under the roots but made after its stretch ended: kept.
+        let (_co6, wt6) = repo_tree(&root, "stale");
+        // Outside the scratch roots only the marker's proof takes a tree: `out` retires,
+        // `bare` is kept.
+        let out_root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let (_co7, wt7) = repo_tree(&out_root.path().canonicalize().unwrap(), "out");
+        crate::sweep::mark(&wt7.to_string_lossy(), dv);
+        let (_co8, wt8) = repo_tree(&out_root.path().canonicalize().unwrap(), "bare");
         let old = chrono::Utc::now() - chrono::Duration::hours(8);
         let host_actor = || Actor {
             kind: ActorKind::Host,
@@ -8435,7 +8532,8 @@ pub(crate) mod tests {
                 .append(&e.into_event())
                 .unwrap()
         };
-        // dv came up and went down 8 h ago; a spawn record ties wt5 to a live agent.
+        // dv came up 9 h ago and went down just now — the trees above were made inside its
+        // stretch. fx2 came up and went down 8 h ago — wt6, made now, is outside it.
         for (kind, ts) in [
             (
                 Known::AgentUp(AgentUp {
@@ -8452,6 +8550,23 @@ pub(crate) mod tests {
                     agent: dv.into(),
                     reason: Some("gone".into()),
                 }),
+                chrono::Utc::now(),
+            ),
+            (
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/fx2".into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Working,
+                    pane: Some("w:8".into()),
+                }),
+                old - chrono::Duration::hours(1),
+            ),
+            (
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/s/fx2".into(),
+                    reason: Some("gone".into()),
+                }),
                 old,
             ),
         ] {
@@ -8459,42 +8574,62 @@ pub(crate) mod tests {
             u.ts = ts;
             put(u);
         }
-        let req: SpawnRequested = serde_json::from_value(json!({
-            "name": "lv2", "agent": "agent:h/s/lv2", "host": "h", "session": "s",
-            "repo": "o/r", "issue": 1, "branch": "feat", "profile": "p", "brief": "x",
-            "why": "t"
-        }))
-        .unwrap();
-        let mut ask = Envelope::new(
-            Actor {
-                kind: ActorKind::Agent,
-                id: "agent:h/s/lead".into(),
-            },
-            "p",
-            Known::SpawnRequested(Box::new(req)),
-        );
-        ask.ts = old;
-        let mut res = Envelope::new(
-            host_actor(),
-            "p",
-            Known::SpawnResult(SpawnResult {
-                agent: "agent:h/s/lv2".into(),
-                ok: true,
-                pane: Some("w:10".into()),
-                worktree: Some(wt5.to_string_lossy().into_owned()),
-                error: None,
-            }),
-        )
-        .re(&ask.id);
-        res.ts = old;
-        put(ask);
-        put(res);
+        // Spawn records prove both agents' stretches; lv2's also ties wt5 to a live agent.
+        for (name, agent, wt, ts) in [
+            (
+                "dv",
+                dv,
+                root.join("dv-own"),
+                old - chrono::Duration::hours(1),
+            ),
+            ("lv2", "agent:h/s/lv2", wt5.clone(), old),
+            (
+                "fx2",
+                "agent:h/s/fx2",
+                root.join("fx2-own"),
+                old - chrono::Duration::hours(1),
+            ),
+        ] {
+            let req: SpawnRequested = serde_json::from_value(json!({
+                "name": name, "agent": agent, "host": "h", "session": "s",
+                "repo": "o/r", "issue": 1, "branch": "feat", "profile": "p", "brief": "x",
+                "why": "t"
+            }))
+            .unwrap();
+            let mut ask = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(req)),
+            );
+            ask.ts = ts;
+            let mut res = Envelope::new(
+                host_actor(),
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    agent: agent.into(),
+                    ok: true,
+                    pane: Some("w:10".into()),
+                    worktree: Some(wt.to_string_lossy().into_owned()),
+                    error: None,
+                }),
+            )
+            .re(&ask.id);
+            res.ts = ts;
+            put(ask);
+            put(res);
+        }
         let mut attr: crate::sweep::Attribution = BTreeMap::new();
-        for t in [&wt, &wt2, &wt3, &wt4, &wt5] {
+        for t in [&wt, &wt2, &wt3, &wt4, &wt5, &wt7, &wt8] {
             attr.entry(dv.into())
                 .or_default()
                 .insert(t.to_string_lossy().into_owned());
         }
+        attr.entry("agent:h/s/fx2".into())
+            .or_default()
+            .insert(wt6.to_string_lossy().into_owned());
         attr.entry("agent:h/s/lv".into())
             .or_default()
             .insert(wt4.to_string_lossy().into_owned());
@@ -8502,10 +8637,24 @@ pub(crate) mod tests {
         let mut rep = crate::sweep::Report::default();
         host.reap_extras(&mut rep, &attr, &live, dv).await;
         assert!(!wt.exists(), "marked for it: {rep:?}");
-        assert!(!wt2.exists(), "under the scratch roots: {rep:?}");
+        assert!(
+            !wt2.exists(),
+            "under the roots, made while it was up: {rep:?}"
+        );
         assert!(wt3.exists(), "another agent's marker");
         assert!(wt4.exists(), "a live co-claimant: {rep:?}");
         assert!(wt5.exists(), "a spawn's own tree");
+        assert!(
+            !wt7.exists(),
+            "marked, so outside the roots is fine: {rep:?}"
+        );
+        assert!(wt8.exists(), "unmarked and outside the roots: {rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(p, _, w)| p.contains("bare-wt") && w.contains("outside the scratch roots")),
+            "{rep:?}"
+        );
         assert!(
             rep.removed.iter().any(|r| r.contains("extra-wt")),
             "{rep:?}"
@@ -8525,6 +8674,16 @@ pub(crate) mod tests {
             "silently skipped, not a keep: {rep:?}"
         );
         assert!(co5.exists(), "the repo stays");
+        // An unmarked record outside the agent's up stretch is nobody's: kept, and said.
+        host.reap_extras(&mut rep, &attr, &live, "agent:h/s/fx2")
+            .await;
+        assert!(wt6.exists(), "made outside its stretch: {rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(p, _, w)| p.contains("stale-wt") && w.contains("not made while it was up")),
+            "{rep:?}"
+        );
     }
 
     /// #442, the keep: an extra tree whose commits sit on no remote — and whose repo names

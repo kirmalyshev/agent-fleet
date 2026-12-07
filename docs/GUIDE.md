@@ -216,10 +216,11 @@ a line in the sweep's notice and `sweep-last.json`.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or
-branch names exactly that one agent and it was made while the agent was up — attribution
-writes the same marker a spawn would. The agent's retire then takes them under the same
-guards; a kept one's commits and uncommitted work leave as patches under `retired-patches`
-first, and the kept line names them.
+branch names exactly that one agent. The fleet marker is written only when the tree provably
+dates from while the agent was up — a tree it merely entered or one made before it came up
+is nobody's. The agent's retire then takes them under the same guards; a kept one's commits
+and uncommitted work leave as patches under `retired-patches` first, and the kept line
+names them.
 
 ## Per-worktree dev environments
 
