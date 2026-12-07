@@ -1217,9 +1217,10 @@ pub fn rooted_in(dir: &Path) -> Vec<u32> {
 }
 
 /// What an open-file probe saw: `holders` have their cwd or an open file under the dir;
-/// `unseen` are this user's processes whose cwd and fds could not be read (non-dumpable: an
+/// `unseen` are same-uid processes whose cwd and fds could not be read (non-dumpable: an
 /// ssh-agent, a browser sandbox helper) and whose command line and environment do not name
-/// the dir either. A caller reports them; they do not stop a removal.
+/// the dir either. Other uids' unreadable processes — hardened system daemons — never
+/// land here. A caller reports or fails closed on them; they never count as holders.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Probe {
     pub holders: Vec<u32>,
@@ -1292,6 +1293,16 @@ fn blob_names_dir(blob: &[u8], dir: &str) -> bool {
     })
 }
 
+/// Whether a `/proc/*/status` body names `uid` as real and effective owner: ours may hold
+/// our dirs, a setuid binary runs as its owner. No `Uid:` line fails closed as ours (#438).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn uid_owned(status: &str, uid: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .is_none_or(|u| u.split_whitespace().take(2).all(|x| x == uid))
+}
+
 #[cfg(target_os = "linux")]
 fn linux_open_in(dir: &Path) -> Result<Probe, String> {
     use std::io::ErrorKind;
@@ -1300,16 +1311,10 @@ fn linux_open_in(dir: &Path) -> Result<Probe, String> {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() }.to_string();
     // Real and effective uid both this user's: a process that may hold this user's dirs.
-    // A setuid one runs as its owner.
-    let mine = |pid: u32| {
-        std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .ok()
-            .and_then(|st| {
-                st.lines()
-                    .find_map(|l| l.strip_prefix("Uid:"))
-                    .map(|u| u.split_whitespace().take(2).all(|x| x == uid))
-            })
-            .unwrap_or(true)
+    // An unreadable status fails closed as ours.
+    let mine = |pid: u32| match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(st) => uid_owned(&st, &uid),
+        Err(_) => true,
     };
     let mut probe = Probe::default();
     let mut saw_me = false;
@@ -3526,5 +3531,18 @@ mod tests {
         let n = dir_bytes(dir.path()).unwrap();
         assert!(n >= 4096, "{n}");
         assert!(dir_bytes(&dir.path().join("none")).is_none());
+    }
+
+    #[test]
+    fn uid_owned_counts_only_same_uid_procs_as_unseen() {
+        let body = "Name:\tssh-agent\nUid:\t1000\t1000\t1000\t1000\n";
+        // Ours and unreadable: lands in `unseen`, keeps the tree (#438).
+        assert!(uid_owned(body, "1000"));
+        // A hardened daemon of another uid is ignored, as the orphan `judge` does.
+        assert!(!uid_owned("Uid:\t0\t0\t0\t0\n", "1000"));
+        // A setuid binary's effective owner counts, not ours.
+        assert!(!uid_owned("Uid:\t1000\t0\t0\t0\n", "1000"));
+        // No `Uid:` line at all fails closed as ours.
+        assert!(uid_owned("Name:\todd\n", "1000"));
     }
 }

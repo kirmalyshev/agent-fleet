@@ -2151,9 +2151,9 @@ impl Host {
                     continue;
                 }
             };
-            // `unseen` — processes the probe could not read at all — is not proof of a
-            // holder either: hardened daemons (ssh-agent, gpg-agent) read as unseen on
-            // every host and sit in no worktree, same as the orphan sweep's `judge`.
+            // `unseen` counts only same-uid processes the probe could not read — other
+            // uids' hardened daemons never land in it, as the orphan `judge` ignores.
+            // One of ours we cannot inspect may hold the tree: `dead_tree` fails closed.
             if !wtl.contains_key(repo) {
                 let v = herdr_call(
                     &self.cfg.herdr_socket,
@@ -2213,6 +2213,7 @@ impl Host {
                     ahead,
                     holders: &probe.holders,
                     shell_panes: &shell_panes,
+                    unseen: probe.unseen.len(),
                 },
                 &procs,
                 after,
@@ -7952,16 +7953,37 @@ pub(crate) mod tests {
         unsafe {
             libc::kill(sh4 as i32, libc::SIGKILL);
         }
-        assert!(!wt1.exists(), "{:?}", rep.removed);
-        assert!(
-            rep.removed.iter().any(|l| l.contains("ret-wt")),
-            "{:?}",
-            rep
-        );
+        // Same-uid processes /proc hides fail closed: undumpable session daemons
+        // (ssh-agent, gpg-agent) exist on desktop hosts, so the retire case only runs
+        // where the ambient probe is clean; the guard's keep is asserted either way.
+        if scan::open_in(&root)
+            .await
+            .map(|p| !p.unseen.is_empty())
+            .unwrap_or(false)
+        {
+            unsafe {
+                libc::kill(sh1 as i32, libc::SIGKILL);
+            }
+            assert!(wt1.exists(), "{:?}", rep.removed);
+            assert!(
+                rep.kept
+                    .iter()
+                    .any(|(p, _, w)| p.contains("ret-wt") && w.contains("unreadable")),
+                "{:?}",
+                rep
+            );
+        } else {
+            assert!(!wt1.exists(), "{:?}", rep.removed);
+            assert!(
+                rep.removed.iter().any(|l| l.contains("ret-wt")),
+                "{:?}",
+                rep
+            );
+            assert_eq!(*fake.closed.lock().unwrap(), vec!["w9".to_string()]);
+        }
         for keep in [&wt2, &wt3, &wt4, &wt5] {
             assert!(keep.exists(), "{keep:?}");
         }
-        assert_eq!(*fake.closed.lock().unwrap(), vec!["w9".to_string()]);
         let kept: Vec<&str> = rep.kept.iter().map(|(p, _, _)| p.as_str()).collect();
         assert!(
             kept.iter().any(|p| p.contains("foreign-wt")),

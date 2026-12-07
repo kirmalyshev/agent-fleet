@@ -911,6 +911,9 @@ pub struct Dead<'a> {
     pub holders: &'a [u32],
     /// Shell pids of panes no agent runs in.
     pub shell_panes: &'a BTreeSet<u32>,
+    /// Same-uid pids `open_in` could not read at all (`Probe::unseen` already drops
+    /// foreign-uid daemons, as the orphan `judge` does).
+    pub unseen: usize,
 }
 
 /// Whether the tree `d` describes may be retired now (#438); `Err(why)` keeps it. `down`
@@ -946,6 +949,15 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
                 .map_or_else(|| "a process".into(), |p| p.name.clone());
             return Err(format!("pid {pid} ({what}) in it is no idle shell"));
         }
+    }
+    // We should be able to read our own: a same-uid process /proc hides is odd and may
+    // hold the tree — fail closed (#438).
+    if d.unseen > 0 {
+        return Err(format!(
+            "unproven: {} unreadable process{} of this uid",
+            d.unseen,
+            if d.unseen == 1 { "" } else { "es" }
+        ));
     }
     Ok(())
 }
@@ -2054,7 +2066,8 @@ mod tests {
                  tip: &'static str,
                  prs: &[crate::worktree::Pr],
                  ahead: u64,
-                 holders: &[u32]| {
+                 holders: &[u32],
+                 unseen: usize| {
             dead_tree(
                 &Dead {
                     down,
@@ -2064,15 +2077,16 @@ mod tests {
                     ahead,
                     holders,
                     shell_panes: &panes,
+                    unseen,
                 },
                 &procs,
                 after,
             )
         };
         // Dead, nothing unpushed, only the idle shell inside: the tree may go.
-        assert!(v(dead, Some("feat"), "t1", &[], 0, &[10]).is_ok());
+        assert!(v(dead, Some("feat"), "t1", &[], 0, &[10], 0).is_ok());
         // A live agent keeps its tree, and one down too recently keeps it too.
-        assert!(v(None, Some("feat"), "t1", &[], 0, &[10]).is_err());
+        assert!(v(None, Some("feat"), "t1", &[], 0, &[10], 0).is_err());
         assert!(
             v(
                 Some(Duration::from_secs(60)),
@@ -2080,24 +2094,28 @@ mod tests {
                 "t1",
                 &[],
                 0,
-                &[10]
+                &[10],
+                0
             )
             .is_err()
         );
         // Commits ahead with an open PR keep it; a merged or closed PR at its tip does not.
-        assert!(v(dead, Some("feat"), "t1", &open, 2, &[10]).is_err());
-        assert!(v(dead, Some("feat"), "t1", &merged, 2, &[10]).is_ok());
-        assert!(v(dead, Some("feat"), "t1", &closed, 2, &[10]).is_ok());
+        assert!(v(dead, Some("feat"), "t1", &open, 2, &[10], 0).is_err());
+        assert!(v(dead, Some("feat"), "t1", &merged, 2, &[10], 0).is_ok());
+        assert!(v(dead, Some("feat"), "t1", &closed, 2, &[10], 0).is_ok());
         // A PR head the tree has moved past is no proof, and nor is a detached HEAD.
-        assert!(v(dead, Some("feat"), "t2", &merged, 2, &[10]).is_err());
-        assert!(v(dead, None, "t1", &merged, 2, &[10]).is_err());
+        assert!(v(dead, Some("feat"), "t2", &merged, 2, &[10], 0).is_err());
+        assert!(v(dead, None, "t1", &merged, 2, &[10], 0).is_err());
         // A non-shell process, a shell that forked, a shell in no agent-less pane, and a
         // non-login shell: each keeps the tree.
         for pid in [11, 12, 14, 15] {
             assert!(
-                v(dead, Some("feat"), "t1", &[], 0, &[pid]).is_err(),
+                v(dead, Some("feat"), "t1", &[], 0, &[pid], 0).is_err(),
                 "pid {pid}"
             );
         }
+        // A same-uid process the probe could not read keeps the tree — unseen is odd,
+        // not proof of absence (#438).
+        assert!(v(dead, Some("feat"), "t1", &[], 0, &[10], 1).is_err());
     }
 }
