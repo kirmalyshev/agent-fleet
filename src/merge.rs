@@ -71,26 +71,31 @@ pub fn config_of(src: &str) -> Result<Config> {
     Ok(c)
 }
 
-/// `VERDICT: READY <head>` as the last non-blank line of the PR's last comment (`*` and
-/// backticks around it are fine), with the head's full sha. Err says why not.
-pub fn verdict(last_comment: Option<&str>, head: &str) -> Result<(), String> {
-    let want = format!("VERDICT: READY {}", head.to_ascii_lowercase());
-    let Some(c) = last_comment else {
+/// The kept `review.verdict` for `<repo>#<pr>`, `READY`: its sha and writer. Err says why not:
+/// none on the hub, one whose writer the fold refused (the PR's own implementer is named), or
+/// a `CHANGES`. The comments the command posts are the human-readable trail only: every fleet
+/// agent posts under one GitHub account, so a `VERDICT:` comment's author cannot say whose
+/// verdict it is (#434).
+fn verdict<'a>(
+    repo: &str,
+    pr: u64,
+    state: Option<&'a crate::state::State>,
+) -> Result<(&'a str, &'a str), String> {
+    let Some(state) = state else {
+        return Err("the hub is unreadable, so no `review.verdict` proves anything; retry".into());
+    };
+    let key = crate::state::State::verdict_key(repo, pr);
+    let Some(v) = state.verdicts.get(&key) else {
         return Err(format!(
-            "the PR has no comments; want `{want}` as its last one"
+            "no verdict on the hub: the PR's reviewer or a lead writes one with `agent-fleet verdict {key} READY <sha>`"
         ));
     };
-    let last = c
-        .lines()
-        .rev()
-        .map(|l| l.trim_matches(|ch: char| ch.is_whitespace() || ch == '*' || ch == '`'))
-        .find(|l| !l.is_empty())
-        .unwrap_or_default();
-    match last.strip_prefix("VERDICT: READY ") {
-        Some(s) if s.to_ascii_lowercase() == want["VERDICT: READY ".len()..] => Ok(()),
-        _ => Err(format!(
-            "the PR's last comment ends {last:?}, not `{want}` (the head's full sha)"
-        )),
+    if let Some(why) = &v.refused {
+        return Err(format!("the verdict by {} is refused: {why}", v.by));
+    }
+    match v.verdict {
+        crate::event::Verdict::Changes => Err(format!("CHANGES at {} by {}", sha8(&v.sha), v.by)),
+        crate::event::Verdict::Ready => Ok((v.sha.as_str(), v.by.as_str())),
     }
 }
 
@@ -183,6 +188,11 @@ pub fn head_matches(head: &str, sha: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A fresh read of the hub's state (`Ask::hub_now`). The returned future owns what it reads
+/// with, so it is `'static`.
+pub type HubNow = dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>>
+    + Sync;
+
 /// One merge to run on this host.
 pub struct Ask<'a> {
     /// The `gh` binary (`AGENT_FLEET_GH`, else `gh`).
@@ -193,9 +203,14 @@ pub struct Ask<'a> {
     pub allow_pin_rewind: Option<&'a str>,
     /// `--skip-review`: why a due independent review may be missing.
     pub skip_review: Option<&'a str>,
-    /// The hub's state: reviewer spawns and the READYs that cause them. `None` means it is
-    /// unreadable, which refuses the merge unless `--skip-review` overrides.
+    /// The hub's state: the `review.verdict` the gate reads, reviewer spawns and the READYs
+    /// that cause them. `None` means it is unreadable, which refuses the merge unless
+    /// `--skip-review` overrides.
     pub hub: Option<&'a crate::state::State>,
+    /// A fresh hub read for after the gate: `hub`'s snapshot is minutes old by then, and a
+    /// verdict written meanwhile (a CHANGES, a READY at another sha) must still refuse. `None`
+    /// reuses `hub`; a read that fails refuses.
+    pub hub_now: Option<&'a HubNow>,
     /// This machine's checkout of `repo`, asked for when a gate is configured or a READY
     /// must be carried across merges of the base.
     pub checkout: &'a (dyn Fn() -> Result<PathBuf> + Sync),
@@ -398,24 +413,6 @@ async fn comment_rows(a: &Ask<'_>) -> Result<Vec<(String, String)>> {
     Ok(comments)
 }
 
-/// The last issue comment that is not a reviewer's `REVIEW: <sha> <n findings>` (#369) by an
-/// owner, member or collaborator: those are no verdict and must not hide one.
-fn last_comment(comments: &[(String, String)]) -> Option<&(String, String)> {
-    comments
-        .iter()
-        .rev()
-        .find(|(body, who)| !(is_review(body) && REVIEWERS.contains(&who.as_str())))
-}
-
-/// A reviewer's comment: its last non-blank line starts `REVIEW:`.
-fn is_review(body: &str) -> bool {
-    body.lines()
-        .rev()
-        .map(|l| l.trim_matches(|ch: char| ch.is_whitespace() || ch == '*' || ch == '`'))
-        .find(|l| !l.is_empty())
-        .is_some_and(|l| l.starts_with("REVIEW:"))
-}
-
 /// The sha a strict `REVIEW: <sha> <n> findings` last line names, and its findings count.
 /// Prefixes are 7 to 40 hex digits of `sha`, the same rule as the merge's approved sha.
 fn review_at(body: &str, sha: &str) -> Option<u64> {
@@ -447,50 +444,27 @@ fn review_findings(comments: &[(String, String)], sha: &str) -> Option<u64> {
     })
 }
 
-/// The verdict check. Ok is the sha the READY named — the head itself, or the ancestor a clean
-/// base-merge chain carried it from — plus the comments already read, so the review gate does
-/// not ask GitHub for them again.
+/// The verdict check: the hub's kept `review.verdict` (a comment never proves one, #434). Ok
+/// is the sha the READY named — the head itself, or the ancestor a clean base-merge chain
+/// carried it from — and `say` has already printed who gave it.
 async fn approved(
     a: &Ask<'_>,
+    state: Option<&crate::state::State>,
     base: &str,
     head: &str,
     say: &(dyn Fn(String) + Sync),
-) -> Result<(String, Vec<(String, String)>)> {
-    let comments = comment_rows(a).await?;
-    let last = last_comment(&comments);
-    if let Some((_, who)) = &last
-        && !REVIEWERS.contains(&who.as_str())
-    {
-        bail!(
-            "#{}: the PR's last comment is by a {who}, not an owner, member or collaborator: it is no verdict",
-            a.pr
-        );
-    }
-    let body = last.map(|(b, _)| b.as_str());
-    match verdict(body, head) {
-        Ok(()) => Ok((head.to_string(), comments)),
-        Err(e) => match ready_at_other(body, head) {
-            // A READY still counts when the head only moved by clean merges of the base.
-            Some(x) => {
-                carried(a, base, head, &x, say).await?;
-                Ok((x, comments))
-            }
-            None => Err(anyhow!("#{}: {e}", a.pr)),
-        },
-    }
-}
-
-/// `VERDICT: READY <full sha>` on the comment's last line, at a sha that is not `head`: the
-/// verdict `carried` may still honour.
-fn ready_at_other(body: Option<&str>, head: &str) -> Option<String> {
-    let last = body?
-        .lines()
-        .rev()
-        .map(|l| l.trim_matches(|ch: char| ch.is_whitespace() || ch == '*' || ch == '`'))
-        .find(|l| !l.is_empty())?;
-    let s = last.strip_prefix("VERDICT: READY ")?.trim();
-    (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) && !s.eq_ignore_ascii_case(head))
-        .then(|| s.to_ascii_lowercase())
+) -> Result<String> {
+    let (x, by) = verdict(a.repo, a.pr, state).map_err(|e| anyhow!("#{}: {e}", a.pr))?;
+    // A READY still counts when the head only moved by clean merges of the base.
+    let at = if x.eq_ignore_ascii_case(head) {
+        head.to_string()
+    } else {
+        let x = x.to_string();
+        carried(a, base, head, &x, say).await?;
+        x
+    };
+    say(format!("#{}: READY at {} by {}", a.pr, sha8(&at), by));
+    Ok(at)
 }
 
 /// The first 9 chars of a sha, for messages.
@@ -657,11 +631,11 @@ fn ran_for(now: DateTime<Utc>, since: DateTime<Utc>) -> String {
 
 /// The independent-review gate. `sha` is the sha the READY named, which is the merge head except
 /// when the verdict carried across clean base merges. Nothing changes when the hub shows neither
-/// a reviewer nor a fresh READY from a profile with `review`; an unreadable hub refuses.
-fn review_gate(
+/// a reviewer nor a fresh READY from a profile with `review`; an unreadable hub refuses. The
+/// PR's comments are read only once a review proves due: their `REVIEW:` line accounts for it.
+async fn review_gate(
     a: &Ask<'_>,
     sha: &str,
-    comments: &[(String, String)],
     cfg: &ReviewConfig,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
@@ -680,7 +654,7 @@ fn review_gate(
     let Some(due) = review_due(state, a.repo, a.pr, sha, cfg, now) else {
         return Ok(());
     };
-    if let Some(n) = review_findings(comments, sha) {
+    if let Some(n) = review_findings(&comment_rows(a).await?, sha) {
         say(format!("#{p}: review at {at}: {n} findings", p = a.pr));
         return Ok(());
     }
@@ -1392,6 +1366,50 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
+/// Post the `VERDICT:` trail comment `agent-fleet verdict` leaves on the PR. It proves nothing —
+/// the gate reads the `review.verdict` event — so it names its writer for the humans reading it.
+/// The `VERDICT:` line stays last, as readers that still scan comments expect it.
+pub async fn post_verdict(
+    gh_bin: &str,
+    repo: &str,
+    pr: u64,
+    v: crate::event::Verdict,
+    sha: &str,
+    by: &str,
+) -> Result<()> {
+    let v = match v {
+        crate::event::Verdict::Ready => "READY",
+        crate::event::Verdict::Changes => "CHANGES",
+    };
+    let path = format!("repos/{repo}/issues/{pr}/comments");
+    let body = format!("by {by}\n\nVERDICT: {v} {sha}");
+    gh(
+        gh_bin,
+        &["api", "-X", "POST", &path, "-f", &format!("body={body}")],
+        &[],
+    )
+    .await
+    .with_context(|| format!("#{pr}: could not post the verdict comment"))?;
+    Ok(())
+}
+
+/// `run`'s refusal when the PR's lifecycle already ended — `CLOSED`, or `MERGED` at another
+/// head — so there is nothing to merge. The caller writes `merge.done` for it, spending the
+/// PR's kept verdict and implementer binding.
+#[derive(Debug)]
+pub struct NotOpen {
+    pub pr: u64,
+    pub state: String,
+}
+
+impl std::fmt::Display for NotOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{} is {}, not open", self.pr, self.state)
+    }
+}
+
+impl std::error::Error for NotOpen {}
+
 /// Every check, then `gh pr merge`. Err is the refusal, as `agent-fleet merge` prints it.
 pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     let n = a.pr;
@@ -1405,13 +1423,17 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         });
     }
     if pr.state != "OPEN" {
-        bail!("#{n} is {}, not open", pr.state);
+        return Err(NotOpen {
+            pr: n,
+            state: pr.state,
+        }
+        .into());
     }
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
     let head = pr.head;
     let cfg = base_config(a.gh, a.repo, &pr.base).await?;
-    let (approved_sha, comments) = approved(a, &pr.base, &head, say).await?;
-    review_gate(a, &approved_sha, &comments, &cfg.review, say)?;
+    let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
+    review_gate(a, &approved_sha, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
@@ -1428,8 +1450,8 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         Some(g) => run_gate(a, g, &pr.base, &head, say).await?,
         None => required_checks(a, say).await?,
     }
-    // Again right before the merge: the gate takes minutes, and a push or a BLOCK posted
-    // meanwhile must still stop it.
+    // Again right before the merge: the gate takes minutes, and a push or a verdict written
+    // meanwhile (a CHANGES, a READY at another sha) must still stop it.
     let now = pr_view(a).await?;
     if now.head != head {
         bail!(
@@ -1437,7 +1459,11 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
             now.head
         );
     }
-    let (approved_sha, _) = approved(a, &pr.base, &head, say).await?;
+    let fresh = match &a.hub_now {
+        Some(f) => f().await,
+        None => a.hub.cloned(),
+    };
+    let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, say).await?;
     let nn = n.to_string();
     gh(
         a.gh,
@@ -1624,6 +1650,7 @@ pub fn serve(
                 allow_pin_rewind: None,
                 skip_review: None,
                 hub: None,
+                hub_now: None,
                 checkout: &none,
                 tick: Duration::from_secs(1),
             };
@@ -1670,6 +1697,19 @@ pub fn serve(
                 .and_then(|mut c| c.remove(&r.repo));
             let co = || checkout(&r.repo, machine.as_deref(), here.clone());
             let said = std::sync::Mutex::new(Vec::<String>::new());
+            let hub_now = {
+                let client = host.client.clone();
+                move || {
+                    let client = client.clone();
+                    Box::pin(async move { client.state().await.ok() })
+                        as std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = Option<crate::state::State>>
+                                    + Send,
+                            >,
+                        >
+                }
+            };
             let ask = Ask {
                 gh: &gh,
                 repo: &r.repo,
@@ -1678,6 +1718,7 @@ pub fn serve(
                 allow_pin_rewind: r.allow_pin_rewind.as_deref(),
                 skip_review: r.skip_review.as_deref(),
                 hub: Some(&view.state),
+                hub_now: Some(&hub_now),
                 checkout: &co,
                 tick: Duration::from_secs(1),
             };
@@ -1702,6 +1743,22 @@ pub fn serve(
                     true
                 }
                 Err(e) => {
+                    // A closed PR's merge lifecycle is over: spend its kept verdict and
+                    // implementer binding, as a merge does.
+                    if e.downcast_ref::<NotOpen>().is_some() {
+                        host.publish(Envelope::new(
+                            host.actor(),
+                            &m.project,
+                            crate::event::Known::MergeDone(crate::event::MergeDone {
+                                repo: r.repo.clone(),
+                                pr: r.pr,
+                                sha: r.sha.clone(),
+                                commit: None,
+                                skip_review: None,
+                            }),
+                        ))
+                        .await;
+                    }
                     text.push(format!("{e:#}"));
                     false
                 }
@@ -1795,8 +1852,11 @@ esac
         fn calls(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
         }
+        fn head(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("head")).unwrap()
+        }
         async fn run(&self, sha: &str, allow: Option<&str>) -> (Result<Merged>, Vec<String>) {
-            let state = crate::state::State::default();
+            let state = verdict_state(&self.head());
             self.run_review(sha, allow, None, Some(&state)).await
         }
 
@@ -1806,6 +1866,17 @@ esac
             allow: Option<&str>,
             skip_review: Option<&str>,
             hub: Option<&crate::state::State>,
+        ) -> (Result<Merged>, Vec<String>) {
+            self.run_inner(sha, allow, skip_review, hub, None).await
+        }
+
+        async fn run_inner(
+            &self,
+            sha: &str,
+            allow: Option<&str>,
+            skip_review: Option<&str>,
+            hub: Option<&crate::state::State>,
+            hub_now: Option<&HubNow>,
         ) -> (Result<Merged>, Vec<String>) {
             let gh = self.dir.path().join("gh").display().to_string();
             let checkout = self.dir.path().join("checkout");
@@ -1819,12 +1890,34 @@ esac
                 allow_pin_rewind: allow,
                 skip_review,
                 hub,
+                hub_now,
                 checkout: &co,
                 tick: Duration::ZERO,
             };
             let r = run(&a, &|l| said.lock().unwrap().push(l)).await;
             (r, said.into_inner().unwrap())
         }
+    }
+
+    /// A hub state whose kept verdict for o/r#7 is `v` at `sha`, written by a lead.
+    fn verdict_state_at(v: crate::event::Verdict, sha: &str) -> crate::state::State {
+        let mut state = crate::state::State::default();
+        state.verdicts.insert(
+            "o/r#7".into(),
+            crate::state::Verdict {
+                verdict: v,
+                sha: sha.to_ascii_lowercase(),
+                by: "agent:h/s/lead".into(),
+                refused: None,
+                since: chrono::Utc::now(),
+            },
+        );
+        state
+    }
+
+    /// A hub state whose kept verdict for o/r#7 is a lead's READY at `sha`.
+    fn verdict_state(sha: &str) -> crate::state::State {
+        verdict_state_at(crate::event::Verdict::Ready, sha)
     }
 
     #[test]
@@ -1895,42 +1988,52 @@ esac
     }
 
     #[tokio::test]
-    async fn a_reviewer_comment_ending_review_after_the_verdict_is_skipped() {
+    async fn a_comment_is_trail_only_the_hub_verdict_decides() {
+        // #434: a `VERDICT: READY` comment is no verdict — the PR the issue saw merged on the
+        // implementer's own comment. Only the hub's `review.verdict` counts.
         let f = Fake::new();
-        let ready = format!("ok\nVERDICT: READY {H}");
-        let review = format!("1. nit\n\n`REVIEW: {H} 1 findings`\n");
-        f.comments(&[(&ready, "OWNER"), (&review, "OWNER")]);
-        let r = f.run(H, None).await.0;
-        assert!(r.is_ok(), "{r:?}");
-        // A REVIEW alone is no verdict.
-        let f = Fake::new();
-        f.comments(&[("lgtm", "OWNER"), (&review, "OWNER")]);
-        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
-        assert!(e.contains("last comment ends \"lgtm\""), "{e}");
-        // A human comment between the verdict and a REVIEW still refuses.
+        f.comment(&format!("ok\nVERDICT: READY {H}"), "OWNER");
+        let (r, _) = f
+            .run_review(H, None, None, Some(&crate::state::State::default()))
+            .await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("no verdict on the hub"), "{e}");
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        // Any comment mix is fine once the hub's verdict is there: it is the trail.
         let f = Fake::new();
         f.comments(&[
-            (&ready, "OWNER"),
-            ("hold: found a bug", "OWNER"),
-            (&review, "OWNER"),
+            ("lgtm", "NONE"),
+            ("hold: found a bug", "NONE"),
+            (&format!("VERDICT: BLOCK {H} flaky"), "NONE"),
         ]);
-        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
-        assert!(e.contains("hold: found a bug"), "{e}");
-        // A passer-by's verdict stays refused when an owner's REVIEW follows it.
+        let (r, _) = f.run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+        // A CHANGES the hub keeps refuses, and says who asked for them.
         let f = Fake::new();
-        f.comments(&[(&ready, "NONE"), (&review, "OWNER")]);
-        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
-        assert!(e.contains("not an owner, member or collaborator"), "{e}");
-        // Only a REVIEW: no verdict.
+        let state = verdict_state_at(crate::event::Verdict::Changes, H);
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(
+            e.contains(&format!("CHANGES at {} by agent:h/s/lead", &H[..8])),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        // A refused verdict names its writer: the fold kept the implementer's verdict as
+        // refused, with why.
         let f = Fake::new();
-        f.comments(&[(&review, "OWNER")]);
-        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
-        assert!(e.contains("no comments"), "{e}");
-        // A passer-by's REVIEW is not skipped: it still stops the merge.
-        let f = Fake::new();
-        f.comments(&[(&ready, "OWNER"), (&review, "NONE")]);
-        let e = format!("{:#}", f.run(H, None).await.0.unwrap_err());
-        assert!(e.contains("not an owner, member or collaborator"), "{e}");
+        let mut state = verdict_state(H);
+        let v = state.verdicts.get_mut("o/r#7").unwrap();
+        v.by = "agent:h/s/dv-7".into();
+        v.refused = Some("agent:h/s/dv-7 is o/r#7's implementer".into());
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(
+            e.contains("the verdict by agent:h/s/dv-7 is refused")
+                && e.contains("o/r#7's implementer"),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
     }
 
     /// A spawn as `review::serve` writes it for this PR at `sha`.
@@ -1967,31 +2070,35 @@ esac
         }
     }
 
-    fn with_spawn(sp: crate::state::Spawn) -> crate::state::State {
-        let mut state = crate::state::State::default();
+    /// A hub state with the lead's READY verdict at `sha` and `sp` on top.
+    fn with_spawn_at(sp: crate::state::Spawn, sha: &str) -> crate::state::State {
+        let mut state = verdict_state(sha);
         state.spawns.insert("sp".into(), sp);
         state
     }
 
+    fn with_spawn(sp: crate::state::Spawn) -> crate::state::State {
+        with_spawn_at(sp, H)
+    }
+
     #[tokio::test]
-    async fn an_unreadable_hub_refuses_unless_skip_review_says_why() {
+    async fn an_unreadable_hub_refuses_the_verdict_first() {
         let f = Fake::new();
         let (r, _) = f.run_review(H, None, None, None).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(
-            e.contains(
-                "cannot read the hub to check the due review; retry or --skip-review <reason>"
-            ),
+            e.contains("the hub is unreadable, so no `review.verdict` proves anything"),
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
-
+        // --skip-review excuses a missing review, never a verdict the hub cannot prove.
         let f = Fake::new();
         let (r, _) = f
             .run_review(H, None, Some("lead reviewed it by hand"), None)
             .await;
-        assert!(r.is_ok(), "{r:?}");
-        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("the hub is unreadable"), "{e}");
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
     }
 
     #[tokio::test]
@@ -2018,6 +2125,11 @@ esac
             said.iter()
                 .any(|l| l.contains("review at 01234567: 3 findings")),
             "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|l| l.contains("READY at 01234567 by agent:h/s/lead")),
+            "merge says who gave the verdict: {said:?}"
         );
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
     }
@@ -2076,12 +2188,12 @@ esac
         );
     }
 
-    /// A worker spawn and its fresh READY in the hub state.
+    /// A worker spawn, its fresh READY and a lead's verdict at `H` in the hub state.
     fn worker_ready_state(profile_toml: &str) -> (Fake, crate::state::State) {
         let f = Fake::new();
         f.put("fleet.toml", profile_toml);
         let worker = "agent:h/s/dv-7";
-        let mut state = crate::state::State::default();
+        let mut state = verdict_state(H);
         state.reports.insert(
             worker.into(),
             crate::state::Report {
@@ -2133,22 +2245,30 @@ esac
         refused(Fake::new(), "abcdef12", "head moved").await;
         refused(Fake::new(), "xyz", "not a sha").await;
 
+        // No verdict on the hub: comments are the trail only, whatever they say (#434).
         let f = Fake::new();
-        f.comment(&format!("VERDICT: READY {H}\nnit: later"), "OWNER");
-        refused(f, H, "last comment").await;
+        let (r, _) = f
+            .run_review(H, None, None, Some(&crate::state::State::default()))
+            .await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("no verdict on the hub"));
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
 
+        // A kept CHANGES — a veto anyone may write — stops the merge (#434).
         let f = Fake::new();
-        let ready = format!("VERDICT: READY {H}");
-        f.comments(&[(&ready, "OWNER"), ("nit: on page two", "OWNER")]);
-        refused(f, H, "last comment").await;
-
-        let f = Fake::new();
-        f.comment(&format!("VERDICT: READY {H}"), "NONE");
-        refused(f, H, "not an owner, member or collaborator").await;
-
-        let f = Fake::new();
-        f.put("comment", "null");
-        refused(f, H, "no comments").await;
+        let (r, _) = f
+            .run_review(
+                H,
+                None,
+                None,
+                Some(&verdict_state_at(crate::event::Verdict::Changes, H)),
+            )
+            .await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(
+            e.contains("CHANGES at") && e.contains("by agent:h/s/lead"),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
 
         let f = Fake::new();
         f.put("config_err", "gh: Server Error (HTTP 500)");
@@ -2324,7 +2444,6 @@ esac
             sh(co, &["push", "-q", "-f", "origin", "HEAD:refs/pull/7/head"]);
             sh(co, &["checkout", "-q", "main"]);
             f.put("head", &h);
-            f.comment(&format!("ok\nVERDICT: READY {x}"), "OWNER");
             (h, x)
         };
 
@@ -2334,7 +2453,7 @@ esac
         let (h, x) = approved_at_x(&f, &co, &|co| {
             sh(co, &["merge", "-q", "--no-edit", "main"]);
         });
-        let state = with_spawn(reviewer_spawn(&x, None));
+        let state = with_spawn_at(reviewer_spawn(&x, None), &x);
         let ready = format!("ok\nVERDICT: READY {x}");
         let review = format!("looks good\nREVIEW: {x} 0 findings");
         f.comments(&[(&ready, "OWNER"), (&review, "OWNER")]);
@@ -2351,7 +2470,7 @@ esac
         // ... and across a chain of them.
         let f = Fake::new();
         let co = pair(&f);
-        let (h, _) = approved_at_x(&f, &co, &|co| {
+        let (h, x) = approved_at_x(&f, &co, &|co| {
             for _ in 0..3 {
                 sh(co, &["merge", "-q", "--no-edit", "main"]);
                 sh(co, &["checkout", "-q", "main"]);
@@ -2361,19 +2480,19 @@ esac
                 sh(co, &["merge", "-q", "--no-edit", "main"]);
             }
         });
-        let (r, _) = f.run(&h, None).await;
+        let (r, _) = f.run_review(&h, None, None, Some(&verdict_state(&x))).await;
         assert!(r.is_ok(), "{r:?}");
 
         // A hand-edited merge (its tree is not merge-tree's) does not carry.
         let f = Fake::new();
         let co = pair(&f);
-        let (h, _) = approved_at_x(&f, &co, &|co| {
+        let (h, x) = approved_at_x(&f, &co, &|co| {
             sh(co, &["merge", "-q", "--no-commit", "main"]);
             std::fs::write(co.join("edited"), "by hand").unwrap();
             sh(co, &["add", "edited"]);
             sh(co, &["commit", "-q", "-m", "merged, and touched"]);
         });
-        let (r, _) = f.run(&h, None).await;
+        let (r, _) = f.run_review(&h, None, None, Some(&verdict_state(&x))).await;
         assert!(
             format!("{:#}", r.as_ref().unwrap_err()).contains("not the clean auto-merge"),
             "{r:?}"
@@ -2383,10 +2502,10 @@ esac
         // A plain commit on top of X is not a merge to carry over.
         let f = Fake::new();
         let co = pair(&f);
-        let (h, _) = approved_at_x(&f, &co, &|co| {
+        let (h, x) = approved_at_x(&f, &co, &|co| {
             sh(co, &["commit", "-q", "--allow-empty", "-m", "not a merge"]);
         });
-        let (r, _) = f.run(&h, None).await;
+        let (r, _) = f.run_review(&h, None, None, Some(&verdict_state(&x))).await;
         assert!(
             format!("{:#}", r.as_ref().unwrap_err()).contains("not a two-parent merge"),
             "{r:?}"
@@ -2395,13 +2514,13 @@ esac
         // A merge whose other parent never landed on the base does not carry.
         let f = Fake::new();
         let co = pair(&f);
-        let (h, _) = approved_at_x(&f, &co, &|co| {
+        let (h, x) = approved_at_x(&f, &co, &|co| {
             sh(co, &["checkout", "-q", "-b", "topic"]);
             sh(co, &["commit", "-q", "--allow-empty", "-m", "topic"]);
             sh(co, &["checkout", "-q", "feat"]);
             sh(co, &["merge", "-q", "--no-ff", "--no-edit", "topic"]);
         });
-        let (r, _) = f.run(&h, None).await;
+        let (r, _) = f.run_review(&h, None, None, Some(&verdict_state(&x))).await;
         assert!(
             format!("{:#}", r.as_ref().unwrap_err()).contains("not on origin/main"),
             "{r:?}"
@@ -2410,8 +2529,9 @@ esac
         // A READY at a sha that is not an ancestor of the head does not carry.
         let f = Fake::new();
         pair(&f);
-        f.comment(&format!("ok\nVERDICT: READY {}", "f".repeat(40)), "OWNER");
-        let (r, _) = f.run(H, None).await;
+        let (r, _) = f
+            .run_review(H, None, None, Some(&verdict_state(&"f".repeat(40))))
+            .await;
         assert!(
             format!("{:#}", r.as_ref().unwrap_err()).contains("does not carry"),
             "{r:?}"
@@ -2420,7 +2540,7 @@ esac
         // More than 50 commits between the verdict and the head refuse to be walked.
         let f = Fake::new();
         let co = pair(&f);
-        let (h, _) = approved_at_x(&f, &co, &|co| {
+        let (h, x) = approved_at_x(&f, &co, &|co| {
             for _ in 0..51 {
                 sh(co, &["checkout", "-q", "main"]);
                 sh(co, &["commit", "-q", "--allow-empty", "-m", "m"]);
@@ -2429,20 +2549,26 @@ esac
             }
             sh(co, &["push", "-q", "-f", "origin", "main"]);
         });
-        let (r, _) = f.run(&h, None).await;
+        let (r, _) = f.run_review(&h, None, None, Some(&verdict_state(&x))).await;
         assert!(
             format!("{:#}", r.as_ref().unwrap_err()).contains("more than 50"),
             "{r:?}"
         );
 
-        // A BLOCK as the last comment is never carried past.
+        // A CHANGES the hub keeps is never carried past.
         let f = Fake::new();
         let co = pair(&f);
         let (h, _) = approved_at_x(&f, &co, &|co| {
             sh(co, &["merge", "-q", "--no-edit", "main"]);
         });
-        f.comment(&format!("VERDICT: BLOCK {h} flaky"), "OWNER");
-        let (r, _) = f.run(&h, None).await;
+        let (r, _) = f
+            .run_review(
+                &h,
+                None,
+                None,
+                Some(&verdict_state_at(crate::event::Verdict::Changes, &h)),
+            )
+            .await;
         assert!(r.is_err());
         assert!(!f.calls().contains("pr merge"));
     }
@@ -2525,7 +2651,7 @@ esac
             crate::write_script(
                 &g,
                 &format!(
-                    "#!/bin/sh\necho \"gate $1 $AGENT_FLEET_MERGE_PR\"\ntouch {d}/gated\n[ -f {d}/comment2 ] && cp {d}/comment2 {d}/comment\nexit {exit}\n",
+                    "#!/bin/sh\necho \"gate $1 $AGENT_FLEET_MERGE_PR\"\ntouch {d}/gated\nexit {exit}\n",
                     d = f.dir.path().display()
                 ),
             );
@@ -2580,12 +2706,20 @@ esac
         assert!(format!("{:#}", r.unwrap_err()).contains("head moved during the gate"));
         assert!(!f.calls().contains("pr merge"));
 
-        // A BLOCK posted while the gate runs stops the merge.
+        // A CHANGES written while the gate runs stops the merge: the verdict is re-read.
         let f = gated(0);
-        let block = serde_json::to_string(&(format!("VERDICT: BLOCK {H} flaky"), "OWNER")).unwrap();
-        f.put("comment2", &block);
-        let (r, _) = f.run(H, None).await;
-        assert!(format!("{:#}", r.unwrap_err()).contains("last comment"));
+        let changes = verdict_state_at(crate::event::Verdict::Changes, H);
+        let hub_now = move || {
+            let s = changes.clone();
+            Box::pin(async move { Some(s) })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+                >
+        };
+        let (r, _) = f
+            .run_inner(H, None, None, Some(&verdict_state(H)), Some(&hub_now))
+            .await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("CHANGES"));
         assert!(!f.calls().contains("pr merge"));
 
         // The PR's own branch rewrote the gate: a checkout off the base branch still does not
@@ -2805,28 +2939,6 @@ esac
         );
         let full = "brief = \"b.md\"\n[merge]\ngate = \"g.sh\"\n[profiles.x]\nkind = \"claude\"\n[[rules]]\nprofile = \"x\"\n";
         crate::spawn::FleetConfig::parse(full).expect("spawn reads a fleet.toml with [merge]");
-    }
-
-    #[test]
-    fn only_a_full_sha_ready_as_the_last_comment_passes() {
-        let ok = format!("Looks good.\n\n**`VERDICT: READY {H}`**\n\n");
-        assert_eq!(verdict(Some(&ok), H), Ok(()));
-        assert_eq!(
-            verdict(Some(&format!("VERDICT: READY {}", H.to_uppercase())), H),
-            Ok(())
-        );
-        for bad in [
-            format!("VERDICT: READY {}", &H[..9]),
-            format!("VERDICT: BLOCK {H} tests fail"),
-            format!("VERDICT: READY {H}\nthanks"),
-            format!("VERDICT: READY {H} and more"),
-            "lgtm".into(),
-        ] {
-            assert!(verdict(Some(&bad), H).is_err(), "{bad}");
-        }
-        let other = "1111111111111111111111111111111111111111";
-        assert!(verdict(Some(&format!("VERDICT: READY {other}")), H).is_err());
-        assert!(verdict(None, H).is_err(), "no comments");
     }
 
     #[test]

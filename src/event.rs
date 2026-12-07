@@ -284,6 +284,8 @@ pub enum Known {
     MergeResult(MergeResult),
     #[serde(rename = "merge.done")]
     MergeDone(MergeDone),
+    #[serde(rename = "review.verdict")]
+    ReviewVerdict(ReviewVerdict),
     #[serde(rename = "agent.unmanaged")]
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
@@ -1183,7 +1185,7 @@ pub struct MergeResult {
     pub text: String,
 }
 
-/// A PR merged by `agent-fleet merge`.
+/// A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MergeDone {
@@ -1198,6 +1200,29 @@ pub struct MergeDone {
     /// `--skip-review`: why a due independent review was missing, when it was overridden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_review: Option<String>,
+}
+
+/// What a `review.verdict` says of the sha it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Ready,
+    Changes,
+}
+
+/// A verdict on a PR at a sha, written by `agent-fleet verdict` (which also posts the
+/// `VERDICT:` comment, the human-readable trail). `merge` reads this event's fold, not the
+/// comment's text: every fleet agent posts under one GitHub account, so a comment's author
+/// cannot say whose verdict it is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewVerdict {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The head sha the verdict names (7 to 40 hex digits).
+    pub sha: String,
+    pub verdict: Verdict,
 }
 
 /// `agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and
@@ -1285,6 +1310,7 @@ impl Known {
             Self::MergeRequested(_) => "merge.requested",
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
+            Self::ReviewVerdict(_) => "review.verdict",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
@@ -1329,9 +1355,11 @@ impl Known {
             | Self::MergeResult(_)
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_) => &[Host],
-            Self::AskRaised(_) | Self::Handoff(_) | Self::MsgRead(_) | Self::ProcessKept(_) => {
-                &[Agent]
-            }
+            Self::AskRaised(_)
+            | Self::Handoff(_)
+            | Self::MsgRead(_)
+            | Self::ProcessKept(_)
+            | Self::ReviewVerdict(_) => &[Agent],
             Self::AgentSignal(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],

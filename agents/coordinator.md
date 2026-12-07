@@ -46,11 +46,14 @@ Each turn, in this order:
 ## Merging
 
 - An unread STOP or HOLD tell must be read, and obeyed, before any merge.
-- Merge only through `agent-fleet merge <owner/repo>#<pr> <sha>`, where `<sha>` is the head that
-  carries a `VERDICT: READY <sha>` review comment. A new head needs a new verdict, except a
-  clean merge of main.
+- Merge only through `agent-fleet merge <owner/repo>#<pr> <sha>`, where `<sha>` is the head the
+  hub's `review.verdict` names. Give the verdict yourself with `agent-fleet verdict
+  <owner/repo>#<pr> READY|CHANGES <sha>` — it logs the event the gate reads and posts the
+  `VERDICT:` comment — but only on a review that exists: the host's reviewer reported, or a
+  lead reviewed, at that sha. A new head needs a new verdict, except a clean merge of main.
 - Never `gh pr merge`. A red gate is a fix, not a retry.
-- You do not review code yourself. The implementer's own review subagents post the verdict.
+- You do not review code yourself. The host's reviewer reviews; its verdict or a lead's counts,
+  the implementer's own never does.
 
 ## When a gate is red
 

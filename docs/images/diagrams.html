@@ -311,7 +311,7 @@ var STEPPERS = {
     '<b>Issue.</b> One GitHub issue: what to do and when it counts as done.',
     '<b>Spawn.</b> <code>agent-fleet spawn owner/repo#123</code>: the rules pick the agent and host; it gets a worktree, a branch, a pane and its brief.',
     '<b>Work.</b> The agent writes code and tests in its own worktree, out of the others\' way.',
-    '<b>PR and verdict.</b> The agent opens a PR; a reviewer ends it with <code>VERDICT: READY &lt;full head sha&gt;</code>.',
+    '<b>PR and verdict.</b> The agent opens a PR; a reviewer or a lead ends it with <code>agent-fleet verdict owner/repo#123 READY &lt;full head sha&gt;</code>.',
     '<b>Gate and merge.</b> <code>agent-fleet merge</code> runs the repository\'s gate. Green: squash-merge. Red: no merge, back to work.',
     '<b>Retire.</b> <code>agent-fleet retire</code> closes the pane and removes the worktree. Uncommitted work is shown, never deleted silently.'
   ], render: function (fig, i, f) {
