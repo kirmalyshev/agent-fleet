@@ -875,6 +875,18 @@ the host re-reads it each minute.
   does it — hook and all; a spawn record of a gone agent still claiming the path is resolved
   failed first, so it stops refusing `retire --worktree`. Each removal and each kept tree —
   with why — is a line in the same INFO tell and `sweep-last.json`.
+- An agent's own `git worktree add` trees are the fleet's too (#442): a linked worktree of a
+  connected repo with no marker is attributed to an agent when a pane process's cwd proved it
+  already (the `agent-trees.json` record) or its directory or branch names exactly one agent of
+  this host (`<name>`, `<name>-…`, `<name>.…`; two claimants make it nobody's) and its git
+  admin dir was made while that agent was up — attribution then writes the marker naming the
+  agent, so `retire --worktree` and every later path treat the tree as fleet-made. Once an
+  agent's retire answers, its attributed extra trees retire on the next scan under the same
+  guards as its own tree (a live agent attributed to the same tree keeps it, another agent's
+  marker or a spawn's own tree is never taken; a pre-marker record is only believed under the
+  scratch roots an agent's own `git worktree add` lands in). A kept extra tree is never the
+  only copy of its work: unpushed commits and uncommitted changes leave first as two
+  fixed-name patches under `retired-patches`, and the kept line names them.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g. `["./dev", "clean",
   "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in

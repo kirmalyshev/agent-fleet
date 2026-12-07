@@ -373,6 +373,18 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
     Ok(file)
 }
 
+/// The `ahead` commits `rev-list HEAD --not --remotes` counts, as one `git am` patch under
+/// `dir` — a kept extra tree's unpushed work is never the only copy (#442). A fixed name:
+/// each scan rewrites it rather than piling patches up.
+pub(crate) fn stash_commits(wt: &Path, ahead: u64, dir: &Path, name: &str) -> Result<PathBuf> {
+    let patch = git(wt, &["format-patch", "--stdout", &format!("-{ahead}")])
+        .context("git format-patch failed")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let file = dir.join(format!("{}-commits.patch", name.replace('/', "-")));
+    std::fs::write(&file, patch).with_context(|| format!("write {}", file.display()))?;
+    Ok(file)
+}
+
 /// An exclusive flock on `path`, waiting up to `wait`. `what` names the holder in the refusal.
 pub(crate) async fn lock_file(path: &Path, wait: Duration, what: &str) -> Result<Held> {
     let f = std::fs::OpenOptions::new()
@@ -808,7 +820,7 @@ pub enum Ready {
     Refused(String),
 }
 
-fn branch_of(tree: &Path) -> String {
+pub(crate) fn branch_of(tree: &Path) -> String {
     git(tree, &["symbolic-ref", "-q", "--short", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
