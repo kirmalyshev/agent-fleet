@@ -604,18 +604,6 @@ pub fn verdict_of(
         return ("kept", Some(format!("service {unit}")));
     }
     if let Some(o) = s.orphans.get(&format!("{host}:{pid}")) {
-        // A descendant of a kept process inside its declared tree reads kept until the
-        // host's scan clears the record — the records alone (`_|_`) decide here.
-        if let Some(k) = s.covering_keep(
-            host,
-            pid,
-            started.or(o.started),
-            o.cwd.as_deref(),
-            |_| true,
-            now,
-        ) {
-            return ("kept", Some(format!("{} — {}", k.why, k.agent)));
-        }
         return ("orphan", Some(o.why.clone()));
     }
     for r in s.resources.values().filter(|r| r.host == host) {
@@ -1191,14 +1179,19 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     let kept_at = Utc::now();
     for o in s.orphans.values().filter(|o| o.host == me) {
         // A pid a live keep covers is no orphan: the kept process itself, or a descendant
-        // inside its declared cwd tree that started after it.
+        // inside its declared cwd tree that started at or after it.
         let p = procs.0.get(&o.pid);
         if s.covering_keep(
             &me,
             o.pid,
             p.and_then(|p| p.started).or(o.started),
             p.and_then(|p| p.cwd.as_deref()).or(o.cwd.as_deref()),
-            |k| procs.under_any(o.pid, &HashSet::from([k])),
+            // the kept pid must still run the process the keep named — a reused keep
+            // pid covers nothing — and `o.pid` descend from it
+            |k| {
+                procs.0.get(&k.pid).and_then(|p| p.started) == Some(k.started)
+                    && procs.under_any(o.pid, &HashSet::from([k.pid]))
+            },
             kept_at,
         )
         .is_some()
@@ -3118,8 +3111,8 @@ mod tests {
         );
         assert_eq!(verdict_of(&s, "h", 55, Some(at(-5)), at(0)).0, "kept");
         assert_eq!(verdict_of(&s, "h", 55, Some(at(-1)), at(0)).0, "orphan");
-        // a descendant of the kept process inside its declared tree reads kept too; one
-        // outside it still reads orphan
+        // a descendant's record reads orphan here — only the host's scan, with real
+        // parentage, clears a covered descendant: the records alone prove nothing
         s.orphans.insert(
             "h:56".into(),
             crate::state::Orphan {
@@ -3131,8 +3124,6 @@ mod tests {
                 started: Some(at(-4)),
             },
         );
-        assert_eq!(verdict_of(&s, "h", 56, Some(at(-4)), at(0)).0, "kept");
-        s.orphans.get_mut("h:56").unwrap().cwd = Some("/tmp".into());
         assert_eq!(verdict_of(&s, "h", 56, Some(at(-4)), at(0)).0, "orphan");
         s.orphans.remove("h:56");
         // past until it lapses

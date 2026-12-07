@@ -599,8 +599,8 @@ pub struct Kept {
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: `keep_of` matches on it so a reused pid is not covered.
     pub started: DateTime<Utc>,
-    /// Where the process ran when declared: a descendant inside this tree, started after
-    /// the kept process, is covered by the same keep.
+    /// Where the process ran when declared: a descendant inside this tree, started at or
+    /// after the kept process, is covered by the same keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// When declared.
@@ -698,6 +698,10 @@ pub struct Queued {
 /// How long an answered spawn stays in the state, measured against later events' `ts` (the
 /// reducer has no clock).
 pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
+/// How long an `until`-less keep holds past its owner's `agent.down`: a little over two
+/// host scans (`SCAN_EVERY`), so a restart or reboot gap cannot orphan what it covers.
+pub const KEEP_DOWN_GRACE: chrono::Duration = chrono::Duration::minutes(11);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Msg {
@@ -1350,28 +1354,35 @@ impl State {
     }
 
     /// Whether a keep still holds at `now`: a keep with an `until` holds to its deadline —
-    /// even while the owning agent is down — and one without lasts only while the owner is
-    /// up. The owner's retire drops the record itself.
+    /// even while the owning agent is down — and one without lasts while the owner is up,
+    /// plus `KEEP_DOWN_GRACE` past its `agent.down` so a restart or reboot gap cannot
+    /// orphan what it covers. The owner's retire drops the record itself.
     pub fn keep_live(&self, k: &Kept, now: DateTime<Utc>) -> bool {
         match k.until {
             Some(u) => u > now,
-            None => self.agents.contains_key(&k.agent),
+            None => {
+                self.agents.contains_key(&k.agent)
+                    || self
+                        .gone
+                        .get(&k.agent)
+                        .is_some_and(|t| now - *t <= KEEP_DOWN_GRACE)
+            }
         }
     }
 
     /// The live keep covering `pid` on `host`: `keep_of` for the pid itself, or a keep on
     /// a process `under` reports it descended from — inside that keep's declared `cwd`
-    /// tree, started after the kept process. `under` answers "is `pid` under kept pid _"
-    /// where a process table exists; a caller with only the records passes `|_| true` and
-    /// lets the declared tree and the start order decide — erring toward cover until the
-    /// host's own scan settles the record.
+    /// tree, started at or after it (one-second start times make a child born in the same
+    /// second indistinguishable). `under` answers "is `pid` under the kept process": the
+    /// caller with the process table also proves the kept pid still runs the process the
+    /// keep named — a reused keep pid covers nothing.
     pub fn covering_keep(
         &self,
         host: &str,
         pid: u32,
         started: Option<DateTime<Utc>>,
         cwd: Option<&str>,
-        under: impl Fn(u32) -> bool,
+        under: impl Fn(&Kept) -> bool,
         now: DateTime<Utc>,
     ) -> Option<&Kept> {
         if let Some(k) = self.keep_of(host, pid, started, now) {
@@ -1384,11 +1395,11 @@ impl State {
             k.host == host
                 && k.pid != pid
                 && self.keep_live(k, now)
-                && under(k.pid)
+                && under(k)
                 && k.cwd
                     .as_deref()
                     .is_some_and(|d| crate::scan::inside(cwd, d))
-                && started > k.started
+                && started >= k.started
         })
     }
 
@@ -3396,13 +3407,14 @@ mod tests {
                 since: t0,
             },
         );
-        let desc = |k: u32| k == 60;
+        let desc = |k: &Kept| k.pid == 60;
         // the kept pid itself
         assert!(
             s.covering_keep("h", 60, Some(t0), Some("/repo"), |_| false, now)
                 .is_some()
         );
-        // a descendant: under the kept pid, inside the declared tree, started after it
+        // a descendant: under the kept pid, inside the declared tree, started after it —
+        // a child born in the same second counts too (start times are one-second)
         assert!(
             s.covering_keep(
                 "h",
@@ -3413,6 +3425,11 @@ mod tests {
                 now
             )
             .is_some()
+        );
+        assert!(
+            s.covering_keep("h", 61, Some(t0), Some("/repo/backend"), desc, now)
+                .is_some(),
+            "a same-second child is covered"
         );
         // a reparented stray inside the tree, started after — the table says it is not
         // under the kept pid, so it still proves
@@ -3467,8 +3484,41 @@ mod tests {
             )
             .is_none()
         );
-        // a keep lapsed with its owner down covers nothing
+        // an owner down inside the grace still covers — a restart or a reboot gap is no
+        // proof
+        let mut down = agent_ev(Known::AgentDown(AgentDown {
+            agent: "agent:h/s/a".into(),
+            reason: None,
+        }))
+        .into_event();
+        down.ts = now - KEEP_DOWN_GRACE / 2;
+        s.apply(&down);
+        assert!(
+            s.covering_keep("h", 60, Some(t0), Some("/repo"), |_| false, now)
+                .is_some(),
+            "a down inside the grace keeps the cover"
+        );
+        // back up inside the window and it holds again — down+up inside grace is no proof
+        let mut up = agent_ev(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Working,
+            pane: None,
+        }))
+        .into_event();
+        up.ts = now - KEEP_DOWN_GRACE / 4;
+        s.apply(&up);
+        assert!(
+            s.covering_keep("h", 60, Some(t0), Some("/repo"), |_| false, now)
+                .is_some()
+        );
+        // a keep lapsed with its owner down past the grace covers nothing
         s.agents.remove("agent:h/s/a");
+        s.gone.insert(
+            "agent:h/s/a".into(),
+            now - KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
+        );
         assert!(
             s.covering_keep("h", 60, Some(t0), Some("/repo"), desc, now)
                 .is_none()

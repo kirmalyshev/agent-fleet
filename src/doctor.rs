@@ -652,15 +652,13 @@ pub fn killable(
     out
 }
 
-/// A live keep covering the proved process answers the record — the host's scan clears
-/// the record itself, so neither a finding nor a kill proof is drawn from it meanwhile.
-/// Cover is the keep on the pid itself (same start) or one the record reads as an
-/// ancestor's: inside the kept process's declared cwd tree, started after it. Doctor has
-/// no process table to walk real parentage (`_|_` answers true), so it errs toward the
-/// declared tree.
+/// A live keep on the proved pid itself (same start) answers the record — the host's
+/// scan clears a covered descendant's record, so neither a finding nor a kill proof is
+/// drawn meanwhile. Doctor has no process table: a descendant cover needs real
+/// parentage, which only the scan can prove — anything else inside the kept tree keeps
+/// proving.
 fn covered_by_keep(s: &State, o: &crate::state::Orphan, now: DateTime<Utc>) -> bool {
-    s.covering_keep(&o.host, o.pid, o.started, o.cwd.as_deref(), |_| true, now)
-        .is_some()
+    s.keep_of(&o.host, o.pid, o.started, now).is_some()
 }
 
 /// A keep on `<host>:<pid>` that still holds — the pid's own start is not checked here:
@@ -2564,12 +2562,72 @@ mod tests {
             },
         );
         // proofs folded before the keep covered them: the kept pid itself, a descendant
-        // inside its declared cwd tree, and a stray that started before it — only the
-        // first two are covered
+        // inside its declared cwd tree, a stray that started before it, and one started
+        // after it but not under the kept pid
         for (pid, cwd, started) in [
             (60, "/repo", t0),
             (61, "/repo/backend", t0 + Duration::minutes(1)),
             (70, "/repo/tmp", t0 - Duration::minutes(1)),
+            (71, "/repo/also", t0 + Duration::minutes(2)),
+        ] {
+            s.orphans.insert(
+                format!("h:{pid}"),
+                crate::state::Orphan {
+                    host: "h".into(),
+                    pid,
+                    cwd: Some(cwd.into()),
+                    why: "group leader dead".into(),
+                    since: now,
+                    started: Some(started),
+                },
+            );
+        }
+        // doctor has no process table: only the kept pid's own record is answered here —
+        // every stray inside the tree, before or after the keep, keeps proving until the
+        // host's scan (real parentage) clears a covered descendant's record
+        let f = findings(&s, now);
+        let orphans = f
+            .iter()
+            .filter(|f| f.kind == "orphan")
+            .map(|f| f.subject.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(orphans, ["h:61", "h:70", "h:71"], "{f:?}");
+        assert_eq!(
+            killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
+            vec![61, 70, 71]
+        );
+        assert!(crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
+        // the host's scan spares what the keep truly covers and clears those records
+        s.orphans.remove("h:60");
+        s.orphans.remove("h:61");
+        let f = findings(&s, now);
+        let orphans = f
+            .iter()
+            .filter(|f| f.kind == "orphan")
+            .map(|f| f.subject.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(orphans, ["h:70", "h:71"], "{f:?}");
+        assert_eq!(
+            killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
+            vec![70, 71]
+        );
+        // a transient owner down inside the grace still covers: a restart or a reboot
+        // gap proves nothing
+        s.agents.remove("agent:h/s/gate");
+        s.gone.insert(
+            "agent:h/s/gate".into(),
+            now - crate::state::KEEP_DOWN_GRACE / 2,
+        );
+        assert!(crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
+        // past the grace the keep lapses: ORPHAN returns with the kill lines, and `ps`
+        // drops the KEPT line
+        s.gone.insert(
+            "agent:h/s/gate".into(),
+            now - crate::state::KEEP_DOWN_GRACE - Duration::minutes(1),
+        );
+        for (pid, cwd, started) in [
+            (60, "/repo", t0),
+            (61, "/repo/backend", t0 + Duration::minutes(1)),
         ] {
             s.orphans.insert(
                 format!("h:{pid}"),
@@ -2589,25 +2647,10 @@ mod tests {
             .filter(|f| f.kind == "orphan")
             .map(|f| f.subject.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(orphans, ["h:70"], "{f:?}");
+        assert_eq!(orphans, ["h:60", "h:61", "h:70", "h:71"], "{f:?}");
         assert_eq!(
             killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
-            vec![70]
-        );
-        assert!(crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
-        // the keep lapses with its owner down (no `until`): ORPHAN returns with the kill
-        // line, and `ps` drops the KEPT line
-        s.agents.remove("agent:h/s/gate");
-        let f = findings(&s, now);
-        let orphans = f
-            .iter()
-            .filter(|f| f.kind == "orphan")
-            .map(|f| f.subject.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(orphans, ["h:60", "h:61", "h:70"], "{f:?}");
-        assert_eq!(
-            killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
-            vec![60, 61, 70]
+            vec![60, 61, 70, 71]
         );
         assert!(!crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
     }

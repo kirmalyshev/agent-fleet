@@ -626,9 +626,9 @@ how many worktrees may hold any of a set of resources at once.
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
-| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself). A proof a still-live `proc.kept` answers — the kept pid itself, or a descendant inside its declared cwd tree started after it — is no finding and no killable pid |
-| `kept` | a `proc.kept` still holding (an `until` keep to its deadline, an `until`-less one while its owner is up), with the pid, its `why`, the owner — and the writer when it was the owner's lead or the lead naming an owner for an unowned pid — and `until` when set; or a `proc.service` ownership, shown `service <unit>`; either carries no kill hint |
-| `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan it carries the kill command, and once the host stopped one it stays visible for an hour |
+| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself). A proof a still-live `proc.kept` on the same pid answers is no finding and no killable pid — a covered descendant's record stands until the host's scan clears it |
+| `kept` | a `proc.kept` still holding (an `until` keep to its deadline, an `until`-less one while its owner is up or only briefly down), with the pid, its `why`, the owner — and the writer when it was the owner's lead or the lead naming an owner for an unowned pid — and `until` when set; or a `proc.service` ownership, shown `service <unit>`; either carries no kill hint |
+| `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan and no member is named by a `proc.kept` record — one lapsed only by its owner being down never licences a stop — it carries the kill command, and once the host stopped one it stays visible for an hour |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
 | `undelivered` | tells to an up recipient pending 10 min (a `coordinator` tell counts for its holder); one per recipient, with the count, the oldest, and what the recipient is doing |
 | `queued` | a process waiting 10 min for a resource, with who holds it |
@@ -1192,10 +1192,10 @@ never proves it killable — the tree's own agent can still `kill` the stray its
 A process a `proc.kept` still covers — the pid's start time still the one it declared, and
 the keep holding — carries no proof at all: the scan reports nothing for it, a stale
 record clears, and no hot group can stop through it. A descendant of the kept process,
-inside its declared `cwd` tree and started after it, is covered the same; a reparented
-stray that shares the tree but not the parentage still proves. Where only the records are
-read — `doctor`'s findings, `proc`'s verdict — the declared tree and the start order stand
-in for real parentage. Nor does a process with a live
+inside its declared `cwd` tree and started at or after it, is covered the same — only the
+scan, walking real parentage, clears its record; where only the records are read —
+`doctor`'s findings, `proc`'s verdict — a keep answers for the pid it names alone, so a
+reparented stray that shares the tree but not the parentage keeps proving. Nor does a process with a live
 `agent-fleet` process at or under it, or anything under such a process: a shell backgrounded
 around `agent-fleet merge … | tail` waits on it; once that child exits, the other proofs apply
 again (#377). `agent-fleet keep <pid> --why
@@ -1206,8 +1206,9 @@ agents the hub knows up, on any host: an agent whose pane is on another host kee
 one, the job it started here over ssh. An id the hub does not know is refused. The write uses
 this host's token: a host-scoped token (`agent:<host>`) posts only as this host's agents, so a
 keep for an agent of another host needs a token that may post as it. The keep ends when `until` passes, when the pid is reused,
-or when the owning agent retires, and one without an `until` also lapses while the owning
-agent is down — holding again if the agent comes back — and `ps`, `doctor` (a `kept` finding) and `agent-fleet
+or when the owning agent retires, and one without an `until` also lapses once the owning
+agent has been down for `KEEP_DOWN_GRACE` — a little over two scans, so a restart or a
+reboot gap is no proof — holding again if the agent comes back — and `ps`, `doctor` (a `kept` finding) and `agent-fleet
 proc` show it while it holds.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
@@ -1280,11 +1281,11 @@ An orphan proved by a
 dead lock owner also lists the simulators booted on the host, which may keep its holder alive,
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings
 (subject `<host>:<pid>`), `agent-fleet kill` accepts its pids as above, and `agent-fleet proc
-<pid>` prints what the log says of a pid on this host: `hung`, `kept` (a `proc.kept` still
-covering it — itself or a descendant inside its declared cwd tree — and a stale orphan
-record under a live keep reads `kept` until the scan clears it,
+<pid>` prints what the log says of a pid on this host: `hung`, `kept` (a `proc.kept` on
+the pid itself still holding — a stale orphan record under it reads `kept` until the
+scan clears it —
 or a `proc.service` ownership, shown `service <unit>`),
-`orphan`, `waiting`, `no report` or `gone`. Apart from a hog group whose every member is a proved orphan, nothing is killed
+`orphan`, `waiting`, `no report` or `gone`. Apart from a hog group whose every member is a proved orphan and none still named by a `proc.kept` record, nothing is killed
 automatically.
 
 ## Spawning

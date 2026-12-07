@@ -2870,8 +2870,9 @@ impl Host {
         proved.retain(|p, _| procs.0.get(p).is_none_or(|x| !x.zombie));
         let now = chrono::Utc::now();
         // What a live keep covers is no orphan — the kept pid, or a descendant inside its
-        // declared cwd tree that started after it: it carries no proof, so the reports skip
-        // it, no hot-group stop can prove it killable, and a stale record clears below.
+        // declared cwd tree that started at or after it: it carries no proof, so the
+        // reports skip it, no hot-group stop can prove it killable, and a stale record
+        // clears below.
         proved.retain(|pid, _| {
             state
                 .covering_keep(
@@ -2879,7 +2880,12 @@ impl Host {
                     *pid,
                     procs.0.get(pid).and_then(|p| p.started),
                     procs.0.get(pid).and_then(|p| p.cwd.as_deref()),
-                    |k| procs.under_any(*pid, &HashSet::from([k])),
+                    // the kept pid must still run the process the keep named — a reused
+                    // keep pid covers nothing — and `pid` descend from it
+                    |k| {
+                        procs.0.get(&k.pid).and_then(|p| p.started) == Some(k.started)
+                            && procs.under_any(*pid, &HashSet::from([k.pid]))
+                    },
                     now,
                 )
                 .is_none()
@@ -2968,7 +2974,15 @@ impl Host {
                 stopped_at: None,
             };
             self.publish(self.presence(Known::ProcessHog(report))).await;
-            if !crate::hog::orphan_group(&hog, &proved) {
+            // A member still named by a `proc.kept` record is never stopped: a keep
+            // lapsed only by its owner going down — the owner may return — is no
+            // license to kill what it covered.
+            if !crate::hog::orphan_group(&hog, &proved)
+                || hog
+                    .pids
+                    .iter()
+                    .any(|pid| state.kept.contains_key(&format!("{}:{pid}", self.cfg.host)))
+            {
                 continue;
             }
             let targets: Vec<scan::Leftover> = hog

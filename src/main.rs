@@ -241,9 +241,10 @@ enum Cmd {
         grace: u64,
     },
     /// Declare a process on this host intentional: it — and a descendant inside the
-    /// declared working tree that started after it — gets no ORPHAN verdict or kill
+    /// declared working tree that started at or after it — gets no ORPHAN verdict or kill
     /// suggestion while the keep holds — until `--until` passes, the pid is reused, the
-    /// owning agent retires, or, with no `--until` set, the owner goes down. Only the agent
+    /// owning agent retires, or, with no `--until` set, the owner stays down past a
+    /// restart's length. Only the agent
     /// whose assigned worktree it runs in, or its
     /// lead, may keep it. A process no worktree owns is kept for `--for` — default: the
     /// caller — and only the named agent itself, a domain-lead or the root-coordinator may
