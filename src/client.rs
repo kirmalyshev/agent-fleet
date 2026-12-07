@@ -202,6 +202,7 @@ impl Drop for Held {
     }
 }
 
+#[derive(Clone)]
 pub struct Client {
     base: String,
     token: String,

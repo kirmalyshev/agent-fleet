@@ -470,7 +470,7 @@ pub fn render(s: &Scorecard) -> String {
     }
     out.push_str(
         "\nlegend: speed = minutes from spawn to the first OPEN / MERGED|DONE tell. fix rounds = FIX tells per\n\
-         spawn (a proxy: PR verdicts are not in the log). BLOCKED = BLOCKED tells. quota stops = `agent.stuck` records with cause quota.\n\
+         spawn (a proxy: a `review.verdict` says the verdict, not which round it was). BLOCKED = BLOCKED tells. quota stops = `agent.stuck` records with cause quota.\n\
          gate reds = failed `merge.requested` results per spawn that opened a PR (a local merge writes no such event). fix-up = a newer spawn on the same issue\n\
          within 7d of a finish. interventions = IDLE, STALLED, UNREAD, HUNG and stuck (not waiting, held or resource) events per agent-hour.\n\
          quota = points the program's busiest quota window rose over the agent's life (shared by concurrent\n\

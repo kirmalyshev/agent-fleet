@@ -54,8 +54,9 @@ profile at its cap or out of quota hands the work to its fallback.
 
 ![The six steps of a task: issue, spawn, work, PR with verdict, gate and merge, retire; a red gate sends the agent back to work](docs/images/task-life.gif)
 
-One issue, one branch, one pull request. `merge` needs a `VERDICT: READY <full head sha>` and a
-green gate; `retire` then closes the pane and removes the worktree.
+One issue, one branch, one pull request. `merge` needs a READY verdict on the hub
+(`agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`, from the reviewer or a lead —
+never the implementer) and a green gate; `retire` then closes the pane and removes the worktree.
 
 ![A tell as a doorbell: msg.sent reaches the hub, the recipient's host types it into the pane, sees the agent start working and writes msg.delivered; the agent marks it read](docs/images/doorbell.gif)
 

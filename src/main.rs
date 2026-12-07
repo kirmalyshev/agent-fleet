@@ -415,9 +415,24 @@ enum Cmd {
         /// The agent's name.
         name: String,
     },
-    /// Merge an approved PR: only when the PR's last comment ends `VERDICT: READY <full head
-    /// sha>` (a READY at an ancestor sha carries across clean merges of the base), its head is
-    /// still `sha`, no submodule pin moves backwards, and the repository's gate
+    /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
+    /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
+    /// The fold counts it when the writer is the reviewer the host spawned for the PR at this
+    /// sha, or a lead or root; the PR's own implementer's verdict is refused, naming its
+    /// writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the
+    /// pane's agent; a `--as` that disagrees is refused.
+    Verdict {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// `READY` or `CHANGES`.
+        verdict: String,
+        /// The reviewed head's full sha (40 hex digits).
+        sha: String,
+    },
+    /// Merge an approved PR: only when the hub keeps a `review.verdict` READY at the head sha
+    /// (a READY at an ancestor sha carries across clean merges of the base) written by the PR's
+    /// reviewer, a lead or a root — never by the PR's own implementer — its head is still `sha`,
+    /// no submodule pin moves backwards, and the repository's gate
     /// (`[merge] gate` in the base branch's fleet.toml) or else its required checks pass (a
     /// required check cancelled before any step of its job ran is re-run once per merge); then
     /// `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host` names the host
@@ -955,6 +970,11 @@ impl Ctx {
                 id: id.clone(),
             });
         }
+        self.pane_agent().await
+    }
+
+    /// The agent this herdr pane holds, answered by herdr itself.
+    async fn pane_agent(&self) -> Result<Actor> {
         if let (Ok("1"), Ok(pane), Ok(session), Ok(sock)) = (
             std::env::var("HERDR_ENV").as_deref(),
             std::env::var("HERDR_PANE_ID"),
@@ -977,6 +997,26 @@ impl Ctx {
             });
         }
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
+    }
+
+    /// Who `verdict` writes as. The hub does not authenticate the writer per agent, so in a
+    /// herdr pane the verdict pins the pane's own agent — a `--as` or `AGENT_FLEET_AGENT`
+    /// that disagrees is refused rather than let an agent write in another's name.
+    async fn verdict_me(&self) -> Result<Actor> {
+        let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
+            && std::env::var("HERDR_PANE_ID").is_ok()
+            && std::env::var("HERDR_SESSION").is_ok()
+            && std::env::var("HERDR_SOCKET_PATH").is_ok();
+        if !in_pane {
+            return self.me().await;
+        }
+        let pane = self.pane_agent().await?;
+        if let Some(id) = &self.cli.me
+            && id != &pane.id
+        {
+            bail!("--as {id} disagrees with this pane's agent {}", pane.id);
+        }
+        Ok(pane)
     }
 
     /// The hub's state, or the local replica's when the hub is unreachable.
@@ -3201,6 +3241,78 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Cmd::Verdict {
+            target,
+            verdict,
+            sha,
+        } => {
+            let (repo, Some(pr)) = spawn::parse_target(target)? else {
+                bail!("not <owner/repo>#<pr>: {target}");
+            };
+            let v = match verdict.to_ascii_lowercase().as_str() {
+                "ready" => event::Verdict::Ready,
+                "changes" => event::Verdict::Changes,
+                _ => bail!("the verdict is READY or CHANGES, not {verdict:?}"),
+            };
+            if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("{sha:?} is not the head's full sha (40 hex digits)");
+            }
+            let me = ctx.verdict_me().await?;
+            ctx.write(Envelope::new(
+                me.clone(),
+                &ctx.cli.project,
+                Known::ReviewVerdict(event::ReviewVerdict {
+                    repo: repo.clone(),
+                    pr,
+                    sha: sha.clone(),
+                    verdict: v,
+                }),
+            ))
+            .await?;
+            // The fold judges the writer, so a verdict is only a verdict when the fold keeps
+            // it — a refused one's comment is never posted, and a kept refused record names
+            // its reason.
+            let key = state::State::verdict_key(&repo, pr);
+            let s = ctx.state().await.with_context(|| {
+                format!("wrote the verdict but cannot confirm the fold keeps it: {key}")
+            })?;
+            let is_mine = |k: &state::Verdict| {
+                k.by == me.id
+                    && k.refused.is_none()
+                    && k.verdict == v
+                    && k.sha.eq_ignore_ascii_case(sha)
+            };
+            match s.verdicts.get(&key) {
+                Some(k) if is_mine(k) => {}
+                Some(k) if k.by == me.id => bail!(
+                    "the verdict is refused: {}",
+                    k.refused
+                        .as_deref()
+                        .unwrap_or("an older verdict of yours stands")
+                ),
+                Some(k) => bail!(
+                    "the kept verdict for {key} is {} at {} by {}{}; this one counts for nothing",
+                    match k.verdict {
+                        event::Verdict::Ready => "READY",
+                        event::Verdict::Changes => "CHANGES",
+                    },
+                    &k.sha[..8.min(k.sha.len())],
+                    k.by,
+                    k.refused
+                        .as_ref()
+                        .map(|w| format!(" (refused: {w})"))
+                        .unwrap_or_default()
+                ),
+                None => bail!(
+                    "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
+                ),
+            }
+            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            // The trail names only the agent's short name: the full id carries a hostname
+            // this public repository must not get.
+            let short = me.id.rsplit('/').next().unwrap_or(&me.id);
+            merge::post_verdict(&gh, &repo, pr, v, sha, short).await?;
+        }
         Cmd::Merge {
             target,
             sha,
@@ -3239,6 +3351,21 @@ async fn main() -> Result<()> {
             let here = git_toplevel().ok().map(PathBuf::from);
             let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
             let hub = ctx.state().await.ok();
+            let hub_now = {
+                let client = ctx.client().ok();
+                move || {
+                    let client = client.clone();
+                    Box::pin(async move {
+                        match client {
+                            Some(c) => c.state().await.ok(),
+                            None => None,
+                        }
+                    })
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = Option<State>> + Send>,
+                        >
+                }
+            };
             let ask = merge::Ask {
                 gh: &gh,
                 repo: &repo,
@@ -3247,6 +3374,7 @@ async fn main() -> Result<()> {
                 allow_pin_rewind: allow_pin_rewind.as_deref(),
                 skip_review: skip_review.as_deref(),
                 hub: hub.as_ref(),
+                hub_now: Some(&hub_now),
                 checkout: &co,
                 tick: std::time::Duration::from_secs(1),
             };
@@ -3265,6 +3393,25 @@ async fn main() -> Result<()> {
                     }
                 }
                 Err(e) => {
+                    // A closed PR's merge lifecycle is over: spend its kept verdict and
+                    // implementer binding, as a merge does.
+                    if e.downcast_ref::<merge::NotOpen>().is_some() {
+                        let body = Known::MergeDone(event::MergeDone {
+                            repo: repo.clone(),
+                            pr,
+                            sha: sha.clone(),
+                            commit: None,
+                            skip_review: None,
+                        });
+                        if let Err(e) = async {
+                            ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+                                .await
+                        }
+                        .await
+                        {
+                            eprintln!("merge.done was not logged: {e:#}");
+                        }
+                    }
                     eprintln!("{e:#}");
                     std::process::exit(1);
                 }

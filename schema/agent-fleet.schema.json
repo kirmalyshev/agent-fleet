@@ -875,7 +875,7 @@
         },
         "MergeDone": {
           "additionalProperties": false,
-          "description": "A PR merged by `agent-fleet merge`.",
+          "description": "A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.",
           "properties": {
             "commit": {
               "description": "The merge commit on the base branch, when `gh` reported it.",
@@ -1565,6 +1565,35 @@
           ],
           "type": "object"
         },
+        "ReviewVerdict": {
+          "additionalProperties": false,
+          "description": "A verdict on a PR at a sha, written by `agent-fleet verdict` (which also posts the\n`VERDICT:` comment, the human-readable trail). `merge` reads this event's fold, not the\ncomment's text: every fleet agent posts under one GitHub account, so a comment's author\ncannot say whose verdict it is.",
+          "properties": {
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "sha": {
+              "description": "The head sha the verdict names (7 to 40 hex digits).",
+              "type": "string"
+            },
+            "verdict": {
+              "$ref": "#/$defs/Verdict"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "sha",
+            "verdict"
+          ],
+          "type": "object"
+        },
         "SpawnQueued": {
           "additionalProperties": false,
           "description": "A spawn refused because its host is over its load, disk, memory or swap limit, kept for the\nhost it was asked on to start once the limits allow (`queued::serve`). The actor is the\nrequester: the start is written as it, and its lead hears of one that cannot start.",
@@ -2027,6 +2056,14 @@
             "ok"
           ],
           "type": "object"
+        },
+        "Verdict": {
+          "description": "What a `review.verdict` says of the sha it names.",
+          "enum": [
+            "ready",
+            "changes"
+          ],
+          "type": "string"
         },
         "WorktreeGone": {
           "additionalProperties": false,
@@ -2842,6 +2879,22 @@
             },
             "type": {
               "const": "merge.done",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ReviewVerdict"
+            },
+            "type": {
+              "const": "review.verdict",
               "type": "string"
             }
           },
@@ -5206,6 +5259,48 @@
           ],
           "type": "object"
         },
+        "Verdict": {
+          "description": "A `review.verdict` the fold kept for `<repo>#<pr>`: the accepted one, or a refused one\nkept so `merge` can name its writer.",
+          "properties": {
+            "by": {
+              "description": "The event's writer.",
+              "type": "string"
+            },
+            "refused": {
+              "description": "Why it does not count; absent: it stands (`merge` refuses with it).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sha": {
+              "description": "The sha the verdict names, lowercased.",
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "verdict": {
+              "$ref": "#/$defs/Verdict2"
+            }
+          },
+          "required": [
+            "verdict",
+            "sha",
+            "by",
+            "since"
+          ],
+          "type": "object"
+        },
+        "Verdict2": {
+          "description": "What a `review.verdict` says of the sha it names.",
+          "enum": [
+            "ready",
+            "changes"
+          ],
+          "type": "string"
+        },
         "Waiting": {
           "description": "An agent's last `BLOCKED` or `QUESTION`, open until the lead tells it anything or it works.",
           "properties": {
@@ -5569,6 +5664,14 @@
           "description": "Processes each host proved orphaned, keyed `<host>:<pid>`.",
           "type": "object"
         },
+        "pr_implementers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "The agent whose READY tell named each `<owner/repo>#<pr>`, kept until the PR's\n`merge.done`: durable proof of the implementer for the verdict fold — reports are\noverwritten by the next tell, `recent_tells` ages out and finished spawns prune.",
+          "type": "object"
+        },
         "queued": {
           "additionalProperties": {
             "$ref": "#/$defs/Queued"
@@ -5741,6 +5844,14 @@
           },
           "default": {},
           "description": "Self-update requests by their `update.requested` id, kept for 24 h.",
+          "type": "object"
+        },
+        "verdicts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Verdict"
+          },
+          "default": {},
+          "description": "The `review.verdict` kept for each `<owner/repo>#<pr>`: the accepted one, else the\nnewest refused one, so `merge` can name its writer.",
           "type": "object"
         },
         "waiting": {
