@@ -1957,7 +1957,11 @@ impl Host {
                     let mut roots = job.guard.roots.clone();
                     roots.extend(agent_tree_roots());
                     roots.push(crate::transcripts::scratch_root());
-                    let got = crate::transcripts::sweep(&job.transcript_dirs, &roots, &claimed);
+                    // The scratch root is a scan dir as well: its per-worktree dirs are
+                    // leftovers under the same naming.
+                    let mut tdirs = job.transcript_dirs.clone();
+                    tdirs.push(job.scratch.clone());
+                    let got = crate::transcripts::sweep(&tdirs, &roots, &claimed);
                     rep.freed += got.bytes;
                     rep.transcripts = got;
                 }

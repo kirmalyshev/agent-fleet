@@ -888,8 +888,9 @@ the host re-reads it each minute.
   never retried inside a sweep. In the machine's fleet.toml the key parses but is never run.
 - `[retire] transcripts` (the machine's fleet.toml; `script` shares the table): with `"delete"`
   a due disk sweep also takes dead claude transcript folders — every `projects` dir of the
-  default config dir and each claude profile's, the folders named an encoded path under the
-  host's agent-tree roots or the per-uid scratch root whose decoded paths are all gone and whose
+  default config dir and each claude profile's, and the per-uid scratch root itself; the
+  folders named an encoded path under the
+  host's agent-tree roots or the scratch root whose decoded paths are all gone and whose
   name no live agent's tree claims. The count and bytes join the sweep notice. The folder a
   live agent's retire takes is under the same switch, read from the fleet.toml that routed the
   agent (a checkout's own file replaces the machine's wholesale, as for every key).
