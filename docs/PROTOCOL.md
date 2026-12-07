@@ -770,7 +770,8 @@ lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coor
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
 chain (its role's lead, else its spawn record's) reaches the root: its lead gets one `UNMANAGED`
 ring and `doctor` lists it
-as `unmanaged`. The fleet never rings an outside-the-tree pane on its own — no broadcast audience names
+as `unmanaged` (an agent such a pane spawns joins the tree under the coordinator, not under it).
+The fleet never rings an outside-the-tree pane on its own — no broadcast audience names
 it, and no IDLE/SLOW/STALLED push, lock or process notice, STILL-WAITING or UNREAD letter,
 digest or unread retransmit reaches it; a stuck `continue` or handoff becomes a tell to the
 escalation instead, and a `SLOW` notice for its task starts at its lead. Only a `tell` that names

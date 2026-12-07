@@ -8,7 +8,7 @@ use std::time::Duration as Wait;
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::event::{COORDINATOR, Known, MsgSent, SpawnUnqueued, Unqueued, is_agent_id};
+use crate::event::{Known, MsgSent, SpawnUnqueued, Unqueued};
 use crate::host::Host;
 use crate::state::{Queued, State};
 
@@ -179,18 +179,8 @@ async fn unqueue(host: &Host, id: &str, outcome: Unqueued, detail: String) {
     }
 }
 
-/// Who a queued spawn's outcome tell goes to: its requester — unless that pane is outside
-/// the fleet tree: the fleet never rings it on its own, the coordinator hears.
-fn tell_to(s: &State, q: &Queued) -> String {
-    if is_agent_id(&q.by) && !s.outside_tree(&q.by) {
-        q.by.clone()
-    } else {
-        COORDINATOR.into()
-    }
-}
-
 async fn tell(host: &Host, s: &State, q: &Queued, text: String) -> bool {
-    let to = tell_to(s, q);
+    let to = s.outcome_recipient(&q.by);
     host.publish(host.presence(Known::MsgSent(MsgSent {
         to,
         kind: "SPAWN-FAILED".into(),
@@ -311,7 +301,7 @@ mod tests {
         let mut s = State::default();
         let q = queued("box", "agent:box/s/me", 1, Utc::now());
         // Not up at all: the tell still waits for it, as before.
-        assert_eq!(tell_to(&s, &q), "agent:box/s/me");
+        assert_eq!(s.outcome_recipient(&q.by), "agent:box/s/me");
         // Up but outside the fleet tree (no spawn record, no role): the coordinator hears.
         s.agents.insert(
             "agent:box/s/me".into(),
@@ -326,7 +316,7 @@ mod tests {
                 usage: None,
             },
         );
-        assert_eq!(tell_to(&s, &q), COORDINATOR);
+        assert_eq!(s.outcome_recipient(&q.by), crate::event::COORDINATOR);
         // A role alone does not save it: the chain must reach the root.
         s.roles.insert(
             "agent:box/s/me".into(),
@@ -338,7 +328,7 @@ mod tests {
                 since: Utc::now(),
             },
         );
-        assert_eq!(tell_to(&s, &q), COORDINATOR);
+        assert_eq!(s.outcome_recipient(&q.by), crate::event::COORDINATOR);
         s.roles.insert(
             "agent:box/s/root".into(),
             crate::state::Role {
@@ -350,7 +340,7 @@ mod tests {
             },
         );
         s.roles.get_mut("agent:box/s/me").unwrap().lead = Some("agent:box/s/root".into());
-        assert_eq!(tell_to(&s, &q), "agent:box/s/me");
+        assert_eq!(s.outcome_recipient(&q.by), "agent:box/s/me");
     }
 
     #[test]

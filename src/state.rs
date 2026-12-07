@@ -1341,12 +1341,29 @@ impl State {
     }
 
     /// `id`'s lead in the tree: its declared role's lead, else its spawn record's
-    /// (`spawn::lead_of`, which falls back to `coordinator`).
+    /// (`spawn::lead_of`, which falls back to `coordinator`). A requester pane that is
+    /// itself outside the fleet — an agent id with no role and no spawn — acts for the
+    /// coordinator: the spawn joins the tree under it.
     fn tree_lead(&self, id: &str) -> Option<String> {
         if let Some(l) = self.roles.get(id).and_then(|r| r.lead.as_deref()) {
             return Some(l.to_string());
         }
-        self.spawn_of(id).map(crate::spawn::lead_of)
+        let l = crate::spawn::lead_of(self.spawn_of(id)?);
+        if l != COORDINATOR && !self.roles.contains_key(&l) && self.spawn_of(&l).is_none() {
+            return Some(COORDINATOR.into());
+        }
+        Some(l)
+    }
+
+    /// Who a fleet-initiated outcome tell (`SPAWN-FAILED` and the like) goes to: `by` itself,
+    /// unless it is an up pane outside the tree — the fleet never rings that on its own,
+    /// the coordinator hears instead. A `by` that is no agent id is the coordinator's too.
+    pub fn outcome_recipient(&self, by: &str) -> String {
+        if crate::event::is_agent_id(by) && !self.outside_tree(by) {
+            by.to_string()
+        } else {
+            COORDINATOR.into()
+        }
     }
 
     /// In the fleet tree: a root-coordinator role holder, or an agent whose lead chain —
@@ -6378,8 +6395,9 @@ mod tests {
         assert!(!s.outside_tree("agent:h/s/stray"));
         assert!(!s.outside_tree("agent:h/s/ghost"));
         assert!(!s.in_tree("agent:h/s/ghost"));
-        // A spawn record's lead is the same chain: here its requester is the root.
-        s.apply(&role("agent:h/s/a", Level::RootCoordinator));
+        // A spawn record's lead is the same chain — and a requester pane that is itself
+        // outside the fleet (no role, no spawn) acts for the coordinator: the spawn joins
+        // the tree under it. `agent:h/s/a` here has no role and no spawn.
         let req: SpawnRequested = serde_json::from_value(serde_json::json!({
             "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
             "branch": "b", "profile": "p", "brief": "x", "why": "t"
@@ -6388,6 +6406,16 @@ mod tests {
         let req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req)));
         s.apply(&req.into_event());
         assert!(s.in_tree("agent:h/s/dv-1"));
+        // A requester WITH a role passes its own chain through: a dead end stays outside.
+        let mut s2 = State::default();
+        s2.apply(&role("agent:h/s/a", Level::Implementer));
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        s2.apply(&ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req))).into_event());
+        assert!(!s2.in_tree("agent:h/s/dv-1"));
         // A cycle in the chain never counts as reaching the root.
         let mut s = State::default();
         s.apply(&role_led(
