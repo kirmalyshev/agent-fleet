@@ -850,6 +850,10 @@ pub struct ProcessOrphaned {
     /// When the proof first held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
+    /// The proved process's start time: a keep answers only the process it named, and a
+    /// descendant cover reads the start order from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
 }
 
 /// A process on the writer's host a service manager runs: a member of a systemd
@@ -873,10 +877,12 @@ pub struct ProcessService {
 
 /// An agent's declaration that a process on `host` it runs on purpose is not an orphan:
 /// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid
-/// is reused (`started` no longer matches), or the owning `agent` retires. Written by the
-/// owning agent or its lead — or, for a process no worktree owns, by the agent named in
-/// `--for` itself, a domain-lead or the root-coordinator (`agent` is then `--for` or the
-/// caller). A second keep for the same `<host>:<pid>` replaces the first.
+/// is reused (`started` no longer matches), the owning `agent` retires, or — with no `until`
+/// set — the owning agent stays down past a restart's length. A descendant inside the
+/// declared `cwd` tree, started at or after the kept process, shares the cover. Written by the owning agent or its lead — or,
+/// for a process no worktree owns, by the agent named in `--for` itself, a domain-lead or
+/// the root-coordinator (`agent` is then `--for` or the caller). A second keep for the same
+/// `<host>:<pid>` replaces the first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessKept {
@@ -891,6 +897,10 @@ pub struct ProcessKept {
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: the keep dies with the process it named.
     pub started: DateTime<Utc>,
+    /// Where the process ran when declared: a descendant inside this tree, started at or
+    /// after the kept process, is covered by the same keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
@@ -1715,6 +1725,7 @@ mod tests {
                     why: "review server".into(),
                     until: None,
                     started: Utc::now(),
+                    cwd: None,
                 }),
             )
         };
