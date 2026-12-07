@@ -2098,8 +2098,8 @@ impl Host {
         repo: &str,
         claim: &Candidacy,
     ) {
-        // A kept extra tree's work leaves as patches before its reason lands (#442): the
-        // `keep` of every early refusal names them, so the tree is never the only copy.
+        // A kept extra tree's work leaves as patches before its reason lands (#442): every
+        // refusal goes through `keep`, so the tree is never the only copy.
         let keep = |rep: &mut crate::sweep::Report, ahead: Option<u64>, why: String| {
             let mut why = why;
             if claim.stash_kept
