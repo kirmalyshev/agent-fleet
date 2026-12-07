@@ -29,6 +29,10 @@ asks it. A bulk write also names the source states in its condition.
 The event fold (`State::apply`) reads a log that is already written, so there it refuses by
 leaving the state as it is, or by recording the event as refused.
 
+A state that a retry starts from, idle or reset included, keeps the last attempt and accepts only
+a newer one. In the example `Queued` accepts any number only because nothing returns to it; a move
+back to `Queued` would have to give it the last attempt.
+
 A late event needs an attempt id only if a thing can be tried again. If every retry is a new
 object, a final state already refuses the late event.
 
