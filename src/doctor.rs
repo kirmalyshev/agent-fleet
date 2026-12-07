@@ -2309,10 +2309,17 @@ mod tests {
         }
         s.roles
             .insert("agent:h/s/root".into(), role(Level::RootCoordinator, None));
-        s.roles.insert(
-            "agent:h/s/a".into(),
-            role(Level::Implementer, Some("agent:h/s/lead")),
-        );
+        for (id, lead) in [
+            ("agent:h/s/lead", Some("agent:h/s/root")),
+            ("agent:h/s/a", Some("agent:h/s/lead")),
+        ] {
+            let level = if id.ends_with("lead") {
+                Level::DomainLead
+            } else {
+                Level::Implementer
+            };
+            s.roles.insert(id.into(), role(level, lead));
+        }
         let r = |s: &State, agent: Option<&str>| {
             crate::watch::notice_recipients(
                 s,
@@ -2326,8 +2333,10 @@ mod tests {
             )
         };
         assert_eq!(r(&s, Some("agent:h/s/a")), vec!["agent:h/s/a"]);
+        // No declared lead and no spawn: the chain does not reach the root, so the pane is
+        // outside the tree and the escalation hears at once.
         s.roles.get_mut("agent:h/s/a").unwrap().lead = None;
-        assert_eq!(r(&s, Some("agent:h/s/a")), vec!["agent:h/s/a"]);
+        assert_eq!(r(&s, Some("agent:h/s/a")), vec!["agent:h/s/root"]);
         assert_eq!(
             r(&s, None),
             vec!["agent:h/s/root"],

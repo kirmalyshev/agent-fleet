@@ -644,9 +644,9 @@ pub fn notice_recipients(
     now: DateTime<Utc>,
     about: Option<&str>,
 ) -> Vec<String> {
-    // An unmanaged pane (up, no spawn record, no role) cannot act for the fleet: the
-    // escalation hears about its processes as if it were down.
-    let live = agent.filter(|a| s.agents.contains_key(*a) && s.managed(a));
+    // A pane outside the fleet tree cannot act for the fleet: the escalation hears about
+    // its processes as if it were down.
+    let live = agent.filter(|a| s.agents.contains_key(*a) && s.in_tree(a));
     let all: Vec<String> = recipients(s, agent)
         .into_iter()
         .filter(|to| Some(to.as_str()) != agent || live.is_some())

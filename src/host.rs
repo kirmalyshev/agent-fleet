@@ -3389,9 +3389,9 @@ impl Host {
                 let Some(to) = view.state.recipient(&msg.to) else {
                     continue;
                 };
-                // An unmanaged pane (`agent.up` with no spawn record and no role) is rung for
-                // its tell once, never again on the fleet's own initiative.
-                if again && view.state.unmanaged_pane(to) {
+                // A pane outside the fleet tree is rung for its tell once, never again
+                // on the fleet's own initiative.
+                if again && view.state.outside_tree(to) {
                     continue;
                 }
                 // A status report that waited out a reconnect went in this pass's digest.
@@ -4883,19 +4883,24 @@ pub(crate) mod tests {
             id: id.into(),
         };
         if managed {
-            log.push(
-                Envelope::new(
-                    actor("agent:h/s/a", ActorKind::Agent),
-                    "p",
-                    Known::AgentRole(AgentRole {
-                        agent: "agent:h/s/a".into(),
-                        level: Some(Level::Implementer),
-                        lead: None,
-                        domain: None,
-                    }),
-                )
-                .into_event(),
-            );
+            for (agent, level, lead) in [
+                ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+                ("agent:h/s/lead", Level::RootCoordinator, None),
+            ] {
+                log.push(
+                    Envelope::new(
+                        actor(agent, ActorKind::Agent),
+                        "p",
+                        Known::AgentRole(AgentRole {
+                            agent: agent.into(),
+                            level: Some(level),
+                            lead: lead.map(Into::into),
+                            domain: None,
+                        }),
+                    )
+                    .into_event(),
+                );
+            }
         }
         for _ in 0..rings {
             let mut d = Envelope::new(
@@ -5735,26 +5740,31 @@ pub(crate) mod tests {
         let lead = json!({ "name": "lead", "agent": "claude", "agent_status": "idle" });
         host.agent_up("w:2", &lead).await;
         // The sender is fleet-managed (a role): the UNREAD letter may ring it.
-        host.replica
-            .lock()
-            .unwrap()
-            .append(
-                &Envelope::new(
-                    Actor {
-                        kind: ActorKind::Agent,
-                        id: "agent:h/s/lead".into(),
-                    },
-                    "p",
-                    Known::AgentRole(AgentRole {
-                        agent: "agent:h/s/lead".into(),
-                        level: Some(Level::DomainLead),
-                        lead: None,
-                        domain: None,
-                    }),
+        for (agent, level, lead) in [
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/root", Level::RootCoordinator, None),
+        ] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(
+                    &Envelope::new(
+                        Actor {
+                            kind: ActorKind::Agent,
+                            id: agent.into(),
+                        },
+                        "p",
+                        Known::AgentRole(AgentRole {
+                            agent: agent.into(),
+                            level: Some(level),
+                            lead: lead.map(Into::into),
+                            domain: None,
+                        }),
+                    )
+                    .into_event(),
                 )
-                .into_event(),
-            )
-            .unwrap();
+                .unwrap();
+        }
         let mut msg = tell("ASK").into_event();
         msg.ts -= chrono::Duration::minutes(11);
         host.replica.lock().unwrap().append(&msg).unwrap();

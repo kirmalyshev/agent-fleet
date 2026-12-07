@@ -106,17 +106,17 @@ fn holders(s: &State, resource: &str, host: Option<&str>) -> BTreeSet<String> {
     out
 }
 
-/// What `resolve` found: `to`, the up managed agents `audience` names (the sender never one),
-/// and `skipped`, how many up panes it named but dropped as unmanaged.
+/// What `resolve` found: `to`, the up in-tree agents `audience` names (the sender never one),
+/// and `skipped`, how many up panes it named but dropped as outside the tree.
 #[derive(Debug, Default)]
 pub struct Out {
     pub to: Vec<String>,
     pub skipped: usize,
 }
 
-/// The up managed agents `audience` names, the sender never among them. An unmanaged pane
-/// (`agent.up` with no spawn record and no role — a session someone runs by hand) is skipped
-/// and counted in `skipped`.
+/// The up in-tree agents `audience` names, the sender never among them. A pane outside the
+/// fleet tree (`agent.up` with no spawn record and no role, or whose lead chain never reaches
+/// the root) is skipped and counted in `skipped`.
 pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkouts) -> Out {
     let hit: BTreeSet<String> = match audience {
         Audience::All => s.agents.keys().cloned().collect(),
@@ -157,7 +157,7 @@ pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkou
         if a == sender || !s.agents.contains_key(&a) {
             continue;
         }
-        if !s.managed(&a) {
+        if !s.in_tree(&a) {
             out.skipped += 1;
             continue;
         }
@@ -346,7 +346,7 @@ pub fn lock_notice(
             None => to.extend(holders(s, n, Some(host))),
         }
     }
-    to.retain(|a| s.managed(a) && repo_of(s, a, checkouts).is_some());
+    to.retain(|a| s.in_tree(a) && repo_of(s, a, checkouts).is_some());
     let at = |h: &Hold| h.cwd.as_deref().and_then(|c| agent_at(s, host, c));
     let me = at(hold);
     let old = s
@@ -502,7 +502,12 @@ mod tests {
         let out = resolve(&s, &aud, "", &c);
         assert_eq!((out.to.is_empty(), out.skipped), (true, 1));
         // A role makes it managed: it joins --all again.
-        role(&mut s, "agent:h2/s/obs", Level::Implementer, None);
+        role(
+            &mut s,
+            "agent:h2/s/obs",
+            Level::Implementer,
+            Some("agent:h1/s/boss"),
+        );
         let out = resolve(&s, &Audience::All, "", &c);
         assert_eq!(
             (ids(out.to), out.skipped),
@@ -522,7 +527,12 @@ mod tests {
     #[test]
     fn leads_is_the_root_coordinator_and_the_domain_and_implementation_leads() {
         let mut s = fleet();
-        role(&mut s, "agent:h1/s/b", Level::DomainLead, None);
+        role(
+            &mut s,
+            "agent:h1/s/b",
+            Level::DomainLead,
+            Some("agent:h1/s/boss"),
+        );
         role(
             &mut s,
             "agent:h2/s/c",
@@ -548,7 +558,12 @@ mod tests {
     fn a_hand_started_agent_takes_its_repo_and_holds_from_its_first_cwd() {
         let mut s = fleet();
         // hand-started (no spawn record) but in the fleet: a role makes it managed.
-        role(&mut s, "agent:h2/s/obs", Level::Implementer, None);
+        role(
+            &mut s,
+            "agent:h2/s/obs",
+            Level::Implementer,
+            Some("agent:h1/s/boss"),
+        );
         s.first_cwd
             .insert("agent:h2/s/obs".into(), "/co/r/sub".into());
         s.first_cwd.insert("agent:h1/s/boss".into(), "/co/r".into());
@@ -788,7 +803,12 @@ mod tests {
     fn an_agent_with_no_repo_is_only_in_all_even_when_it_holds_a_lock() {
         let mut s = fleet();
         // managed (a role) but with no repo anywhere: still only --all reaches it.
-        role(&mut s, "agent:h2/s/obs", Level::Implementer, None);
+        role(
+            &mut s,
+            "agent:h2/s/obs",
+            Level::Implementer,
+            Some("agent:h1/s/boss"),
+        );
         s.first_cwd
             .insert("agent:h2/s/obs".into(), "/home/me".into());
         let hold = |cwd: &str| Hold {

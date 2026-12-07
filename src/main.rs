@@ -3478,11 +3478,7 @@ async fn main() -> Result<()> {
                     "nobody to tell: no agent that is up matches {}{}",
                     audience.via(),
                     if out.skipped > 0 {
-                        format!(
-                            " ({} unmanaged pane{} skipped)",
-                            out.skipped,
-                            if out.skipped == 1 { "" } else { "s" }
-                        )
+                        format!(" (skipped {} outside the tree)", out.skipped)
                     } else {
                         String::new()
                     }
@@ -3530,16 +3526,18 @@ async fn main() -> Result<()> {
                     failed.join(", ")
                 );
             }
+            let names = out
+                .to
+                .iter()
+                .map(|a| short(a))
+                .collect::<Vec<_>>()
+                .join(", ");
             let skipped = if out.skipped == 0 {
                 String::new()
             } else {
-                format!(
-                    ", {} unmanaged pane{} skipped",
-                    out.skipped,
-                    if out.skipped == 1 { "" } else { "s" }
-                )
+                format!("; skipped {} outside the tree", out.skipped)
             };
-            println!("broadcast {group}: {total} agents ({via}){skipped}");
+            println!("broadcast {group}: {total} agents ({via}): {names}{skipped}");
         }
         Cmd::Tell {
             agent,

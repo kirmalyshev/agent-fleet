@@ -1005,9 +1005,9 @@ impl State {
                     && now - m.since >= UNREAD_ESCALATE
                     && !m.expired(now)
                     && self.agents.contains_key(&m.from)
-                    // An unmanaged pane (up, no spawn record, no role) is never rung on the
-                    // fleet's own initiative.
-                    && self.managed(&m.from)
+                    // A pane outside the fleet tree is never rung on the fleet's own
+                    // initiative.
+                    && self.in_tree(&m.from)
             })
             .filter_map(|(id, m)| {
                 let to = self.recipient(&m.to)?;
@@ -1340,18 +1340,54 @@ impl State {
         }
     }
 
-    /// Fleet-managed: the fleet spawned the agent, or it holds a role. `agent.up` alone is only
-    /// a pane someone runs by hand — see `unmanaged_pane`.
-    pub fn managed(&self, id: &str) -> bool {
-        self.spawn_of(id).is_some() || self.roles.contains_key(id)
+    /// The agent holding the root-coordinator role, latest declared, up or not: where every
+    /// lead chain in the fleet tree ends.
+    fn root_holder(&self) -> Option<&str> {
+        self.roles
+            .iter()
+            .filter(|(_, r)| r.level == Level::RootCoordinator)
+            .max_by_key(|(_, r)| r.since)
+            .map(|(id, _)| id.as_str())
     }
 
-    /// A pane that is up but the fleet does not run: no spawn record, no role. No broadcast
-    /// audience may name it and no fleet nudge (a digest, an unread retransmit, an
-    /// IDLE/SLOW/STALLED push or a lock notice) may ring it; only a `tell` that names it
-    /// reaches it.
-    pub fn unmanaged_pane(&self, id: &str) -> bool {
-        self.agents.contains_key(id) && !self.managed(id)
+    /// `id`'s lead in the tree: its declared role's lead, else its spawn record's
+    /// (`spawn::lead_of`, which falls back to `coordinator`).
+    fn tree_lead(&self, id: &str) -> Option<String> {
+        if let Some(l) = self.roles.get(id).and_then(|r| r.lead.as_deref()) {
+            return Some(l.to_string());
+        }
+        self.spawn_of(id).map(crate::spawn::lead_of)
+    }
+
+    /// In the fleet tree: the root coordinator, or an agent whose lead chain — declared
+    /// role's lead, else its spawn record's — reaches it. A pane `agent.up` with no spawn
+    /// record and no role, or one whose chain dead-ends short of the root, is outside it:
+    /// never in a broadcast audience and never rung on the fleet's own initiative — see
+    /// `outside_tree`.
+    pub fn in_tree(&self, id: &str) -> bool {
+        let root = self.root_holder();
+        let mut seen: Vec<String> = vec![id.to_string()];
+        let mut at = id.to_string();
+        loop {
+            if at == COORDINATOR || Some(at.as_str()) == root {
+                return true;
+            }
+            let Some(next) = self.tree_lead(&at) else {
+                return false;
+            };
+            if seen.contains(&next) {
+                return false;
+            }
+            seen.push(next.clone());
+            at = next;
+        }
+    }
+
+    /// An up pane outside the fleet tree (`in_tree`): no broadcast audience may name it and
+    /// no fleet nudge (a digest, an unread retransmit, an IDLE/SLOW/STALLED push or a lock
+    /// notice) may ring it; only a `tell` that names it reaches it.
+    pub fn outside_tree(&self, id: &str) -> bool {
+        self.agents.contains_key(id) && !self.in_tree(id)
     }
 
     /// The latest `spawn.requested` for `agent`, if the fleet spawned it.
@@ -5042,7 +5078,8 @@ mod tests {
             let events = [
                 up(worker, AgentState::Working),
                 up(lead, AgentState::Idle),
-                role(lead, Level::DomainLead),
+                role("agent:h/s/root", Level::RootCoordinator),
+                role_led(lead, Level::DomainLead, Some("agent:h/s/root")),
                 tell(kind),
             ];
             let s = State::fold(&events);
@@ -5052,7 +5089,8 @@ mod tests {
         let events = [
             up(worker, AgentState::Working),
             up(lead, AgentState::Idle),
-            role(lead, Level::DomainLead),
+            role("agent:h/s/root", Level::RootCoordinator),
+            role_led(lead, Level::DomainLead, Some("agent:h/s/root")),
             tell("TASK"),
         ];
         let s = State::fold(&events);
@@ -5125,7 +5163,12 @@ mod tests {
         };
         up(&mut s, "agent:h/s/a", "working");
         up(&mut s, "agent:h/s/lead", "idle");
-        s.apply(&role("agent:h/s/lead", Level::DomainLead));
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(
+            "agent:h/s/lead",
+            Level::DomainLead,
+            Some("agent:h/s/root"),
+        ));
         s.msgs
             .insert("old".into(), msg("agent:h/s/lead", "ASK", 11));
         s.msgs
@@ -6292,12 +6335,16 @@ mod tests {
     }
 
     fn role(agent: &str, level: Level) -> Event {
+        role_led(agent, level, None)
+    }
+
+    fn role_led(agent: &str, level: Level, lead: Option<&str>) -> Event {
         ev(
             ActorKind::Agent,
             Known::AgentRole(AgentRole {
                 agent: agent.into(),
                 level: Some(level),
-                lead: None,
+                lead: lead.map(Into::into),
                 domain: None,
             }),
         )
@@ -6305,7 +6352,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_with_neither_a_spawn_nor_a_role_is_unmanaged() {
+    fn the_fleet_tree_is_the_root_and_every_chain_that_reaches_it() {
         let mut s = State::default();
         s.apply(
             &ev(
@@ -6320,15 +6367,25 @@ mod tests {
             )
             .into_event(),
         );
-        assert!(s.unmanaged_pane("agent:h/s/stray"));
-        assert!(!s.managed("agent:h/s/stray"));
-        // A role makes it managed; a name that is not up at all is no pane.
+        assert!(s.outside_tree("agent:h/s/stray"));
+        assert!(!s.in_tree("agent:h/s/stray"));
+        // A role whose lead chain stops short of the root is still outside.
         s.apply(&role("agent:h/s/stray", Level::Implementer));
-        assert!(s.managed("agent:h/s/stray"));
-        assert!(!s.unmanaged_pane("agent:h/s/stray"));
-        assert!(!s.unmanaged_pane("agent:h/s/ghost"));
-        assert!(!s.managed("agent:h/s/ghost"));
-        // And so does a spawn record.
+        assert!(s.outside_tree("agent:h/s/stray"));
+        assert!(!s.in_tree("agent:h/s/stray"));
+        // Reach the root and the pane is in the tree; a name that is not up is no pane.
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(
+            "agent:h/s/stray",
+            Level::Implementer,
+            Some("agent:h/s/root"),
+        ));
+        assert!(s.in_tree("agent:h/s/stray"));
+        assert!(!s.outside_tree("agent:h/s/stray"));
+        assert!(!s.outside_tree("agent:h/s/ghost"));
+        assert!(!s.in_tree("agent:h/s/ghost"));
+        // A spawn record's lead is the same chain: here its requester is the root.
+        s.apply(&role("agent:h/s/a", Level::RootCoordinator));
         let req: SpawnRequested = serde_json::from_value(serde_json::json!({
             "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
             "branch": "b", "profile": "p", "brief": "x", "why": "t"
@@ -6336,7 +6393,20 @@ mod tests {
         .unwrap();
         let req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req)));
         s.apply(&req.into_event());
-        assert!(s.managed("agent:h/s/dv-1"));
+        assert!(s.in_tree("agent:h/s/dv-1"));
+        // A cycle in the chain never counts as reaching the root.
+        let mut s = State::default();
+        s.apply(&role_led(
+            "agent:h/s/x",
+            Level::Implementer,
+            Some("agent:h/s/y"),
+        ));
+        s.apply(&role_led(
+            "agent:h/s/y",
+            Level::Implementer,
+            Some("agent:h/s/x"),
+        ));
+        assert!(!s.in_tree("agent:h/s/x"));
     }
 
     fn ask_by(agent: &str, q: &str) -> Event {

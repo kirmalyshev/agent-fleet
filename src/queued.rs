@@ -179,10 +179,10 @@ async fn unqueue(host: &Host, id: &str, outcome: Unqueued, detail: String) {
     }
 }
 
-/// Who a queued spawn's outcome tell goes to: its requester — unless that pane is unmanaged
-/// (up, no spawn record, no role): the fleet never rings it on its own, the coordinator hears.
+/// Who a queued spawn's outcome tell goes to: its requester — unless that pane is outside
+/// the fleet tree: the fleet never rings it on its own, the coordinator hears.
 fn tell_to(s: &State, q: &Queued) -> String {
-    if is_agent_id(&q.by) && !s.unmanaged_pane(&q.by) {
+    if is_agent_id(&q.by) && !s.outside_tree(&q.by) {
         q.by.clone()
     } else {
         COORDINATOR.into()
@@ -327,7 +327,7 @@ mod tests {
             },
         );
         assert_eq!(tell_to(&s, &q), COORDINATOR);
-        // A role makes it managed: back to the requester.
+        // A role alone does not save it: the chain must reach the root.
         s.roles.insert(
             "agent:box/s/me".into(),
             crate::state::Role {
@@ -338,6 +338,18 @@ mod tests {
                 since: Utc::now(),
             },
         );
+        assert_eq!(tell_to(&s, &q), COORDINATOR);
+        s.roles.insert(
+            "agent:box/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.roles.get_mut("agent:box/s/me").unwrap().lead = Some("agent:box/s/root".into());
         assert_eq!(tell_to(&s, &q), "agent:box/s/me");
     }
 

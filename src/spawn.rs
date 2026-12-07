@@ -3151,10 +3151,10 @@ async fn still_waiting(host: &Host, state: &State) {
         if !agent.starts_with(&prefix) {
             continue;
         }
-        // An unmanaged pane is never rung on the fleet's own initiative.
+        // A pane outside the fleet tree is never rung on the fleet's own initiative.
         if state
             .recipient(&w.to)
-            .is_some_and(|to| state.unmanaged_pane(to))
+            .is_some_and(|to| state.outside_tree(to))
         {
             continue;
         }
@@ -7383,6 +7383,22 @@ profile = "devin"
                     since: Utc::now(),
                 },
             );
+            // The lead's own chain reaches the root: the agent is in the fleet tree.
+            for (id, level, lead) in [
+                (l, Level::DomainLead, Some("agent:h/s/root")),
+                ("agent:h/s/root", Level::RootCoordinator, None),
+            ] {
+                s.roles.insert(
+                    id.into(),
+                    crate::state::Role {
+                        level,
+                        lead: lead.map(Into::into),
+                        domain: None,
+                        by: "agent:h/s/x".into(),
+                        since: Utc::now(),
+                    },
+                );
+            }
         }
         s
     }
@@ -9605,7 +9621,7 @@ profile = "devin"
         assert!(
             got.iter().any(|m| m.kind == "RATE_LIMIT"
                 && m.to == "agent:h/s/root"
-                && m.text.contains("unmanaged")),
+                && m.text.contains("outside the tree")),
             "the escalation hears instead: {got:?}"
         );
     }
