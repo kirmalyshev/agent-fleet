@@ -33,6 +33,7 @@ mod stuck;
 mod sweep;
 mod tick;
 mod tmpdir;
+mod transcripts;
 mod tui;
 mod ui;
 mod update;

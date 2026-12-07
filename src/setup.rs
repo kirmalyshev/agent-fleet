@@ -453,6 +453,42 @@ struct Machine {
     sweep: SweepConfig,
     #[serde(default)]
     locks: Vec<LockEntry>,
+    /// `retire` as a raw value: the scalar hook path or the `[retire]` table. Kept loose so a
+    /// shape `FleetConfig` would reject does not break the machine-only readers.
+    #[serde(default)]
+    retire: Option<toml::Value>,
+}
+
+impl Machine {
+    /// The machine file's `[retire] transcripts` switch: `true` only for `"delete"`, an error
+    /// for a present but unknown value; the scalar `retire` form and an absent key keep.
+    fn transcripts_delete(&self) -> Result<bool> {
+        let Some(toml::Value::Table(t)) = &self.retire else {
+            return Ok(false);
+        };
+        match t.get("transcripts") {
+            None => Ok(false),
+            Some(toml::Value::String(s)) if s == "keep" => Ok(false),
+            Some(toml::Value::String(s)) if s == "delete" => Ok(true),
+            Some(v) => {
+                bail!("fleet.toml: retire.transcripts must be \"keep\" or \"delete\", got {v}")
+            }
+        }
+    }
+}
+
+/// `[retire] transcripts = "delete"` in the machine's fleet.toml: whether the disk sweep takes
+/// claude transcript leftovers. Default keep; a bad file or value is an error, as for
+/// `sweep_config`.
+pub fn retire_transcripts_delete(dir: &Path) -> Result<bool> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    m.transcripts_delete()
 }
 
 /// A `[[locks]]` entry: `notify` lists who hears when the host grants the lock called `name`.

@@ -222,6 +222,14 @@ is nobody's. The agent's retire then takes them under the same guards; a kept on
 and uncommitted work leave as patches under `retired-patches` first, and the kept line
 names them.
 
+With `[retire] transcripts = "delete"` (default `"keep"`) a retire also takes a claude agent's
+Claude Code leftovers: the folder under `projects` of the profile's `CLAUDE_CONFIG_DIR` (the
+default `~/.claude` when the profile never sets it) named for the worktree path — every
+non-alphanumeric character a dash — and the same-named dir under the scratch root. Exact name only, and only when
+no live path still encodes to it, so a checkout's own folder is never taken. In the machine's
+`fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
+roots; each reports the count and bytes freed.
+
 ## Per-worktree dev environments
 
 A repository with an `.agent-fleet/dev.toml` gets a dev environment per worktree: each worktree

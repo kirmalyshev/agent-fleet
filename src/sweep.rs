@@ -348,11 +348,16 @@ pub struct Report {
     pub kept: Vec<(String, u64, String)>,
     /// Each repo's own `[sweep] clean`: `<repo>: <status>, freed <n> GB` (#430).
     pub ran: Vec<String>,
+    /// Claude Code transcript leftovers the sweep took: folder count and bytes (#443).
+    pub transcripts: crate::transcripts::Swept,
 }
 
 impl Report {
     pub fn empty(&self) -> bool {
-        self.removed.is_empty() && self.kept.is_empty() && self.ran.is_empty()
+        self.removed.is_empty()
+            && self.kept.is_empty()
+            && self.ran.is_empty()
+            && self.transcripts.count == 0
     }
 
     pub fn text(&self, why: &str) -> String {
@@ -368,6 +373,13 @@ impl Report {
         }
         for r in &self.ran {
             t.push_str(&format!("\nclean {r}"));
+        }
+        if self.transcripts.count > 0 {
+            t.push_str(&format!(
+                "\ntranscripts removed: {} ({})",
+                self.transcripts.count,
+                crate::scan::bytes(self.transcripts.bytes)
+            ));
         }
         t
     }

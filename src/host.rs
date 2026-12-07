@@ -1846,6 +1846,49 @@ impl Host {
                 (a.clone(), lead)
             })
             .collect();
+        // Leftover transcripts sit under the roots the fleet's trees grow in (#443): the
+        // fleet roots, the scratch root, herdr's worktree dir and every parent a recorded
+        // spawn created — or was asked to create — its tree in: the backlog dead folders
+        // gather under.
+        let mut transcript_roots: Vec<PathBuf> = spawned_trees
+            .iter()
+            .map(String::as_str)
+            .chain(
+                state
+                    .spawns
+                    .values()
+                    .filter_map(|s| s.request.worktree.as_deref()),
+            )
+            .filter_map(|t| Path::new(t).parent().map(Path::to_path_buf))
+            .collect();
+        transcript_roots.extend(herdr_root.iter().map(PathBuf::from));
+        transcript_roots.sort();
+        transcript_roots.dedup();
+        // And a folder name a live agent's tree still claims is never a leftover: its
+        // recorded and attributed trees, in whatever spelling they were made.
+        let transcript_claimed: HashSet<String> = state
+            .spawns
+            .values()
+            .filter(|s| live.contains(&s.request.agent))
+            .filter_map(|s| {
+                s.result
+                    .as_ref()
+                    .and_then(|r| r.worktree.as_deref())
+                    .or(s.request.worktree.as_deref())
+            })
+            .flat_map(|w| {
+                [
+                    crate::transcripts::encode(w),
+                    crate::transcripts::encode(&scan::real(w)),
+                ]
+            })
+            .chain(
+                sw.attr
+                    .iter()
+                    .filter(|(a, _)| live.contains(*a))
+                    .flat_map(|(_, ts)| ts.iter().map(|t| crate::transcripts::encode(t))),
+            )
+            .collect();
         let job = SweepJob {
             attr: sw.attr.clone(),
             told: sw.told.clone(),
@@ -1857,6 +1900,12 @@ impl Host {
             scratch,
             why,
             target_cfg,
+            transcript_dirs: crate::transcripts::project_dirs_here(
+                checkouts.iter().map(|(_, c)| c),
+                self.cfg.config_dir.as_deref(),
+            ),
+            transcript_roots,
+            transcript_claimed,
         };
         let host = self.clone();
         sw.job = Some(tokio::spawn(async move { host.run_sweep(job).await }));
@@ -1982,6 +2031,43 @@ impl Host {
                         0,
                         format!("skipped, [sweep] dead_tree_after: {e:#}"),
                     )),
+                }
+            }
+            // Claude Code transcript leftovers (#443): only when the machine's fleet.toml
+            // sets `[retire] transcripts = "delete"`; a bad `[retire]` is said by a kept
+            // line, like a broken `[sweep]` above.
+            let tdel = self.cfg.config_dir.as_deref().map_or(Ok(false), |d| {
+                crate::setup::retire_transcripts_delete(d).map_err(|e| format!("{e:#}"))
+            });
+            match tdel {
+                Ok(true) => {
+                    // Under-root is checked on the name's decode too: the fleet roots in
+                    // raw and canonical spellings (macOS links /tmp), the scratch root,
+                    // and the parents the fleet's recorded trees grew in.
+                    let mut roots = agent_tree_roots();
+                    roots.push(crate::transcripts::scratch_root());
+                    for r in roots.clone() {
+                        if let Ok(c) = std::fs::canonicalize(&r)
+                            && c != r
+                        {
+                            roots.push(c);
+                        }
+                    }
+                    roots.extend(job.transcript_roots.iter().cloned());
+                    roots.sort();
+                    roots.dedup();
+                    // The scratch root is a scan dir as well: its per-worktree dirs are
+                    // leftovers under the same naming.
+                    let mut tdirs = job.transcript_dirs.clone();
+                    tdirs.push(job.scratch.clone());
+                    let got = crate::transcripts::sweep(&tdirs, &roots, &job.transcript_claimed);
+                    rep.freed += got.bytes;
+                    rep.transcripts = got;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    rep.kept
+                        .push(("transcripts".into(), 0, format!("skipped, [retire]: {e}")))
                 }
             }
             // Kept in sweep-last.json on every sweep, an empty one clearing the last.
@@ -2318,9 +2404,17 @@ impl Host {
             })
             .is_some_and(crate::review::made);
         let decide_cmd = format!("agent-fleet retire --worktree {t}");
+        // The tree's owner's claude leftovers (#443): the profile its spawn record names.
+        let transcripts = cfg.as_ref().map_or_else(Vec::new, |c| {
+            crate::transcripts::for_agent_here(
+                c,
+                crate::spawn::find_spawn(cx.state, &agent).map(|s| s.request.profile.as_str()),
+                t,
+            )
+        });
         let plan = crate::retire::Plan {
             checkout: Path::new(repo),
-            script: cfg.as_ref().and_then(|c| c.retire.as_deref()),
+            script: cfg.as_ref().and_then(|c| c.retire_script()),
             base: &base,
             patches: &patches,
             decide_cmd: &decide_cmd,
@@ -2328,6 +2422,7 @@ impl Host {
             extra: &extra,
             merged: &merged,
             reviewer,
+            transcripts: &transcripts,
         };
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, Some(crate::retire::Decide::Stash)) {
@@ -4885,6 +4980,14 @@ struct SweepJob {
     scratch: PathBuf,
     why: Option<&'static str>,
     target_cfg: Result<crate::setup::SweepConfig, String>,
+    /// The claude `projects` dirs the transcript sweep scans (#443): the default's plus each
+    /// claude profile's resolved config dir across the served checkouts.
+    transcript_dirs: Vec<PathBuf>,
+    /// Roots beyond the fleet roots where fleet worktrees grew (#443): herdr's
+    /// worktree dir and the parents of every recorded spawn tree.
+    transcript_roots: Vec<PathBuf>,
+    /// Folder names a live agent's tree still claims — never leftovers (#443).
+    transcript_claimed: HashSet<String>,
 }
 
 /// What a sweep task found, applied by the next scan.
