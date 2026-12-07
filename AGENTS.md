@@ -6,6 +6,13 @@
   `State::apply` (`src/state.rs`) + a row in `docs/PROTOCOL.md` + `agent-fleet api schema >
   schema/agent-fleet.schema.json`. The schema test fails until the last step is done.
 - The reducer is pure: no I/O, no clock. Test it by folding events.
+- Explicit state machines. Applies when you add or reshape something with three or more states:
+  one value with named states, one transition table, data of one state on that state. Every
+  writer checks the table and refuses a move it does not list, and a late event of an older
+  attempt. A transition has no side effects. Independent flags stay separate booleans. Falsified
+  by: state spread over flags or `Option`s that allow an impossible combination, a write that
+  skips the table, or an older attempt's event changing the state. Why and how:
+  [docs/STATE-MACHINES.md](docs/STATE-MACHINES.md).
 - Before a commit: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
 - This repo is public. No hostnames, user or home paths, tokens, or private project names in
   code, docs, tests or commit messages.
