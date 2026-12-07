@@ -8,7 +8,7 @@ use std::time::Duration as Wait;
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::event::{COORDINATOR, Known, MsgSent, SpawnUnqueued, Unqueued, is_agent_id};
+use crate::event::{Known, MsgSent, SpawnUnqueued, Unqueued};
 use crate::host::Host;
 use crate::state::{Queued, State};
 
@@ -179,12 +179,8 @@ async fn unqueue(host: &Host, id: &str, outcome: Unqueued, detail: String) {
     }
 }
 
-async fn tell(host: &Host, q: &Queued, text: String) -> bool {
-    let to = if is_agent_id(&q.by) {
-        q.by.clone()
-    } else {
-        COORDINATOR.into()
-    };
+async fn tell(host: &Host, s: &State, q: &Queued, text: String) -> bool {
+    let to = s.outcome_recipient(&q.by);
     host.publish(host.presence(Known::MsgSent(MsgSent {
         to,
         kind: "SPAWN-FAILED".into(),
@@ -217,7 +213,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     q.request.reason
                 );
                 // Never dropped unheard: an unwritten tell keeps it for the next pass.
-                if tell(host, q, text.clone()).await {
+                if tell(host, s, q, text.clone()).await {
                     unqueue(host, &id, Unqueued::Expired, text).await;
                 }
             }
@@ -233,7 +229,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 });
                 if let Err(why) = checked {
                     let text = format!("queued spawn of {} not run: {why}", q.request.target);
-                    tell(host, q, text.clone()).await;
+                    tell(host, s, q, text.clone()).await;
                     unqueue(host, &id, Unqueued::Failed, text).await;
                     continue;
                 }
@@ -269,7 +265,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     Ok(o) => {
                         let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         let text = format!("queued spawn of {} failed: {why}", q.request.target);
-                        tell(host, q, text.clone()).await;
+                        tell(host, s, q, text.clone()).await;
                         unqueue(host, &id, Unqueued::Failed, text).await;
                     }
                 }
@@ -298,6 +294,53 @@ mod tests {
             project: "r".into(),
             since: now - Duration::minutes(mins_ago),
         }
+    }
+
+    #[test]
+    fn a_queued_spawn_outcome_never_rings_an_unmanaged_pane() {
+        let mut s = State::default();
+        let q = queued("box", "agent:box/s/me", 1, Utc::now());
+        // Not up at all: the tell still waits for it, as before.
+        assert_eq!(s.outcome_recipient(&q.by), "agent:box/s/me");
+        // Up but outside the fleet tree (no spawn record, no role): the coordinator hears.
+        s.agents.insert(
+            "agent:box/s/me".into(),
+            crate::state::Agent {
+                host: "box".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        assert_eq!(s.outcome_recipient(&q.by), crate::event::COORDINATOR);
+        // A role alone does not save it: the chain must reach the root.
+        s.roles.insert(
+            "agent:box/s/me".into(),
+            crate::state::Role {
+                level: crate::event::Level::Implementer,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        assert_eq!(s.outcome_recipient(&q.by), crate::event::COORDINATOR);
+        s.roles.insert(
+            "agent:box/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.roles.get_mut("agent:box/s/me").unwrap().lead = Some("agent:box/s/root".into());
+        assert_eq!(s.outcome_recipient(&q.by), "agent:box/s/me");
     }
 
     #[test]

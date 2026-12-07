@@ -3389,6 +3389,11 @@ impl Host {
                 let Some(to) = view.state.recipient(&msg.to) else {
                     continue;
                 };
+                // A pane outside the fleet tree is rung for its tell once, never again
+                // on the fleet's own initiative.
+                if again && view.state.outside_tree(to) {
+                    continue;
+                }
                 // A status report that waited out a reconnect went in this pass's digest.
                 if msg.stale(now).is_some() && !again {
                     continue;
@@ -4853,9 +4858,10 @@ pub(crate) mod tests {
         rings: u32,
         read: bool,
     ) -> (Arc<Host>, Arc<FakeHerdr>) {
-        host_with_delivered_prog(dir, status, ago_min, rings, read, "claude").await
+        host_with_delivered_prog(dir, status, ago_min, rings, read, "claude", true).await
     }
-    /// As `host_with_delivered`, the agent being a `program`.
+    /// As `host_with_delivered`, the agent being a `program`; `managed` gives it a role
+    /// chained to a root (without one the pane is outside the fleet tree).
     async fn host_with_delivered_prog(
         dir: &Path,
         status: &str,
@@ -4863,6 +4869,7 @@ pub(crate) mod tests {
         rings: u32,
         read: bool,
         program: &str,
+        managed: bool,
     ) -> (Arc<Host>, Arc<FakeHerdr>) {
         let (host, fake, _) = fake_host(dir, status, program, ("> ", true)).await;
         let now = chrono::Utc::now();
@@ -4875,6 +4882,26 @@ pub(crate) mod tests {
             kind,
             id: id.into(),
         };
+        if managed {
+            for (agent, level, lead) in [
+                ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+                ("agent:h/s/lead", Level::RootCoordinator, None),
+            ] {
+                log.push(
+                    Envelope::new(
+                        actor(agent, ActorKind::Agent),
+                        "p",
+                        Known::AgentRole(AgentRole {
+                            agent: agent.into(),
+                            level: Some(level),
+                            lead: lead.map(Into::into),
+                            domain: None,
+                        }),
+                    )
+                    .into_event(),
+                );
+            }
+        }
         for _ in 0..rings {
             let mut d = Envelope::new(
                 actor("host:h", ActorKind::Host),
@@ -4958,6 +4985,17 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_host, fake) = host_with_delivered(dir.path(), "idle", 6, 2, false).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unmanaged_pane_is_never_re_rung() {
+        // a is `agent.up` only — no spawn record, no role: its tell's first ring was the
+        // named delivery; the fleet never re-rings it on its own.
+        let dir = tempfile::tempdir().unwrap();
+        let (_host, fake) =
+            host_with_delivered_prog(dir.path(), "idle", 6, 1, false, "claude", false).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(fake.prompts.lock().unwrap().is_empty());
     }
 
@@ -5624,7 +5662,7 @@ pub(crate) mod tests {
     async fn a_retransmit_to_a_working_devin_goes_through_its_mailbox_once_per_step() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake) =
-            host_with_delivered_prog(dir.path(), "working", 6, 1, false, "devin").await;
+            host_with_delivered_prog(dir.path(), "working", 6, 1, false, "devin", true).await;
         assert!(
             until(|| has_mail(dir.path())).await,
             "the retransmit is posted"
@@ -5701,6 +5739,32 @@ pub(crate) mod tests {
         let (host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
         let lead = json!({ "name": "lead", "agent": "claude", "agent_status": "idle" });
         host.agent_up("w:2", &lead).await;
+        // The sender is in the fleet tree (a role chained to the root): the UNREAD letter may ring it.
+        for (agent, level, lead) in [
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/root", Level::RootCoordinator, None),
+        ] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(
+                    &Envelope::new(
+                        Actor {
+                            kind: ActorKind::Agent,
+                            id: agent.into(),
+                        },
+                        "p",
+                        Known::AgentRole(AgentRole {
+                            agent: agent.into(),
+                            level: Some(level),
+                            lead: lead.map(Into::into),
+                            domain: None,
+                        }),
+                    )
+                    .into_event(),
+                )
+                .unwrap();
+        }
         let mut msg = tell("ASK").into_event();
         msg.ts -= chrono::Duration::minutes(11);
         host.replica.lock().unwrap().append(&msg).unwrap();

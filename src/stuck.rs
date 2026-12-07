@@ -891,7 +891,10 @@ pub enum Act {
 }
 
 fn tell(s: &State, id: &str, kind: StuckCause, text: String) -> Option<Act> {
-    let to = crate::doctor::escalate(s, id)?;
+    // A lead outside the fleet tree is never rung on the fleet's own initiative.
+    let to = crate::doctor::escalate(s, id)
+        .filter(|l| s.in_tree(l))
+        .or_else(|| s.coordinator())?;
     Some(Act::Tell {
         to: to.to_string(),
         kind: kind.name().to_uppercase(),
@@ -1546,7 +1549,7 @@ pub async fn check(
         },
         &cause,
         ep,
-    ) && let Some(act) = downgrade(host.cfg.stuck_act, s, id, &cause, act)
+    ) && let Some(act) = downgrade(host.cfg.stuck_act, s.in_tree(id), s, id, &cause, act)
     {
         run(host, s, events, id, a, &cause, act).await;
     }
@@ -1567,11 +1570,19 @@ async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episod
     eps.remove(id);
 }
 
-/// With `--stuck-act` off the host never types into an agent and never hands its work off:
-/// each would-be action becomes one tell to the lead of what it would have done. `None`
-/// when there is nobody to tell.
-fn downgrade(act_ok: bool, s: &State, id: &str, cause: &Cause, act: Act) -> Option<Act> {
-    if act_ok {
+/// With `--stuck-act` off, or for a pane outside the fleet tree (never typed into on the
+/// fleet's own initiative), the host never types into an agent and never hands its work
+/// off: each would-be action becomes one tell to the lead of what it would have done.
+/// `None` when there is nobody to tell.
+fn downgrade(
+    act_ok: bool,
+    in_tree: bool,
+    s: &State,
+    id: &str,
+    cause: &Cause,
+    act: Act,
+) -> Option<Act> {
+    if act_ok && in_tree {
         return Some(act);
     }
     let name = crate::host::short(id);
@@ -1580,12 +1591,12 @@ fn downgrade(act_ok: bool, s: &State, id: &str, cause: &Cause, act: Act) -> Opti
         Act::Handoff { to, extra } => format!("{name} would be handed to {to} ({extra})"),
         Act::Continue => format!("{name} would get a `continue` ({})", cause.detail),
     };
-    tell(
-        s,
-        id,
-        cause.kind,
-        format!("{text} — stuck actions are off (--stuck-act)"),
-    )
+    let why = if in_tree {
+        "stuck actions are off (--stuck-act)"
+    } else {
+        "the pane is outside the tree"
+    };
+    tell(s, id, cause.kind, format!("{text} — {why}"))
 }
 
 async fn run(
@@ -2288,16 +2299,22 @@ mod tests {
 
     fn state_with_lead() -> State {
         let mut s = State::default();
-        s.roles.insert(
-            "agent:h/s/a".into(),
-            crate::state::Role {
-                level: Level::Implementer,
-                lead: Some("agent:h/s/lead".into()),
-                domain: None,
-                by: "agent:h/s/x".into(),
-                since: Utc::now(),
-            },
-        );
+        for (id, level, lead) in [
+            ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/root", Level::RootCoordinator, None),
+        ] {
+            s.roles.insert(
+                id.into(),
+                crate::state::Role {
+                    level,
+                    lead: lead.map(Into::into),
+                    domain: None,
+                    by: "agent:h/s/x".into(),
+                    since: Utc::now(),
+                },
+            );
+        }
         s
     }
 

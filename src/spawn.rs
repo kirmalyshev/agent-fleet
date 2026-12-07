@@ -2775,8 +2775,10 @@ fn tail_bytes(s: &str, n: usize) -> String {
 }
 
 /// Answers request `id` with a failed `spawn.result` and rings `SPAWN-FAILED <name>: <error>` to
-/// whoever asked and to the agent's lead (once each): a `--no-wait` requester is not watching.
-async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str) {
+/// whoever asked and to the agent's lead (once each): a `--no-wait` requester is not watching. A
+/// recipient outside the fleet tree is never rung on the fleet's own initiative — the
+/// coordinator hears (`State::outcome_recipient`).
+async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
     let r = &sp.request;
     host.publish(
         host.presence(Known::SpawnResult(SpawnResult {
@@ -2792,12 +2794,9 @@ async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str) {
     let mut to: Vec<String> = [r.lead.clone(), Some(sp.by.clone())]
         .into_iter()
         .flatten()
-        .filter(|a| is_agent_id(a))
+        .map(|a| s.outcome_recipient(&a))
         .collect();
     to.dedup();
-    if to.is_empty() {
-        to.push(COORDINATOR.into());
-    }
     for to in to {
         host.publish(host.presence(Known::MsgSent(MsgSent {
             to,
@@ -2854,7 +2853,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
         }
         Err(err) => {
             undo(host, r, &made).await;
-            reject(host, id, sp, &tail(&format!("{err:#}"))).await;
+            reject(host, id, sp, &tail(&format!("{err:#}")), state).await;
         }
     }
 }
@@ -3111,11 +3110,14 @@ async fn handoffs(
         let mut tells: Vec<(String, &str)> = Vec::new();
         // The requester may be watching nothing (`--no-wait`): a spawn that never worked is its
         // failure, whether or not the agent has a lead. It gets SPAWN-FAILED instead of the lead's kind.
-        let requester = (cause != StuckCause::Quota && is_agent_id(&sp.by)).then(|| sp.by.clone());
+        // A requester outside the fleet tree is never rung: the coordinator hears instead.
+        let requester = (cause != StuckCause::Quota).then(|| state.outcome_recipient(&sp.by));
         if let Some(r) = &requester {
             tells.push((r.clone(), "SPAWN-FAILED"));
         }
         if let Some(to) = crate::doctor::escalate(state, id)
+            .filter(|l| state.in_tree(l))
+            .or_else(|| state.coordinator())
             && requester.as_deref() != Some(to)
         {
             let kind = match cause {
@@ -3149,6 +3151,13 @@ async fn still_waiting(host: &Host, state: &State) {
     let min = chrono::Duration::minutes(host.cfg.waiting_min as i64);
     for (agent, w) in state.unanswered(&host.cfg.host, Utc::now(), min) {
         if !agent.starts_with(&prefix) {
+            continue;
+        }
+        // A pane outside the fleet tree is never rung on the fleet's own initiative.
+        if state
+            .recipient(&w.to)
+            .is_some_and(|to| state.outside_tree(to))
+        {
             continue;
         }
         host.publish(
@@ -3546,7 +3555,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         );
         for id in expired {
             if let Some(sp) = state.spawns.get(&id) {
-                reject(&host, &id, sp, "expired").await;
+                reject(&host, &id, sp, "expired", state).await;
             }
         }
         for id in todo {
@@ -7376,6 +7385,22 @@ profile = "devin"
                     since: Utc::now(),
                 },
             );
+            // The lead's own chain reaches the root: the agent is in the fleet tree.
+            for (id, level, lead) in [
+                (l, Level::DomainLead, Some("agent:h/s/root")),
+                ("agent:h/s/root", Level::RootCoordinator, None),
+            ] {
+                s.roles.insert(
+                    id.into(),
+                    crate::state::Role {
+                        level,
+                        lead: lead.map(Into::into),
+                        domain: None,
+                        by: "agent:h/s/x".into(),
+                        since: Utc::now(),
+                    },
+                );
+            }
         }
         s
     }
@@ -9565,6 +9590,45 @@ profile = "devin"
     }
 
     #[tokio::test]
+    async fn a_stuck_unmanaged_pane_is_never_typed_into() {
+        // a is `agent.up` only — no spawn record, no role. Even with --stuck-act, a rate
+        // limit's `continue` becomes a tell about it, never a doorbell into the pane.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(None);
+        up_root(&mut s);
+        s.signals.insert(
+            "agent:h/s/a".into(),
+            crate::state::Signal {
+                signal: "rate_limit".into(),
+                detail: None,
+                program: "claude".into(),
+                since: Utc::now() - chrono::Duration::minutes(10),
+            },
+        );
+        stuck(
+            &host,
+            &s,
+            &[],
+            &mut crate::stuck::Seen::default(),
+            &HashSet::new(),
+        )
+        .await;
+        let got = msgs(&host);
+        assert!(
+            !got.iter().any(|m| m.to == "agent:h/s/a"),
+            "no doorbell and no push to the pane: {got:?}"
+        );
+        assert!(
+            got.iter().any(|m| m.kind == "RATE_LIMIT"
+                && m.to == "agent:h/s/root"
+                && m.text.contains("outside the tree")),
+            "the escalation hears instead: {got:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_unanswered_ask_from_an_idle_agent_re_rings_its_lead_once() {
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
@@ -9593,6 +9657,37 @@ profile = "devin"
         assert_eq!(got[0].to, "agent:h/s/lead");
         assert_eq!(got[0].reference, "a");
         assert_eq!(got[0].text, "which way?");
+    }
+
+    #[tokio::test]
+    async fn an_ask_waiting_on_an_unmanaged_pane_is_never_re_rung() {
+        // The asked pane is `agent.up` only — no spawn record, no role: STILL-WAITING never
+        // rings it on the fleet's own initiative.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        let (a, stray) = ("agent:h/s/a", "agent:h/s/stray");
+        s.agents.insert(a.into(), live_agent());
+        s.agents.get_mut(a).unwrap().state = AgentState::Idle;
+        s.agents.insert(stray.into(), live_agent());
+        s.waiting.insert(
+            a.into(),
+            crate::state::Waiting {
+                id: "m1".into(),
+                to: stray.into(),
+                kind: "BLOCKED".into(),
+                text: "which way?".into(),
+                since: Utc::now() - chrono::Duration::minutes(30),
+                rung: false,
+            },
+        );
+        still_waiting(&host, &s).await;
+        assert!(
+            msgs(&host).iter().all(|m| m.kind != "STILL-WAITING"),
+            "no ring: {:?}",
+            msgs(&host)
+        );
     }
 
     #[tokio::test]
@@ -10005,12 +10100,55 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
-        reject(&host, "req1", &spawn_of(req(None)), "expired").await;
+        reject(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            "expired",
+            &State::default(),
+        )
+        .await;
         let got = msgs(&host);
         assert!(
             got.iter()
                 .any(|m| m.kind == "SPAWN-FAILED" && m.text.contains("expired")),
             "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_spawn_never_rings_an_outside_tree_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        // The requester is `agent.up` only — no spawn record, no role, outside the tree.
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/stray".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        let mut sp = spawn_of(req(None));
+        sp.by = "agent:h/s/stray".into();
+        sp.request.lead = None;
+        reject(&host, "req1", &sp, "expired", &s).await;
+        let got = msgs(&host);
+        assert!(
+            got.iter().all(|m| m.to != "agent:h/s/stray"),
+            "the pane is never rung on the fleet's own initiative: {got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "SPAWN-FAILED" && m.to == "coordinator"),
+            "the coordinator hears instead: {got:?}"
         );
     }
 
@@ -10073,6 +10211,67 @@ profile = "devin"
         let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
         handoffs(&host, &s, &events, &mut handed, &mut HashSet::new()).await;
         assert_eq!(msgs(&host).len(), got.len());
+    }
+
+    #[tokio::test]
+    async fn a_never_started_spawn_never_rings_an_outside_tree_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        // The requester pane is `agent.up` only — no spawn record, no role: outside the tree.
+        s.agents.insert(
+            "agent:h/s/stray".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        let stray = || Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/stray".into(),
+        };
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        let req_ev = Envelope::new(stray(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            stray(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+        let events = [req_ev, res_ev];
+        for e in &events {
+            s.apply(e);
+        }
+        let mut handed = HashSet::new();
+        handoffs(&host, &s, &events, &mut handed, &mut HashSet::new()).await;
+        let got = msgs(&host);
+        assert!(
+            got.iter().all(|m| m.to != "agent:h/s/stray"),
+            "the pane is never rung on the fleet's own initiative: {got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "SPAWN-FAILED" && m.to == "coordinator"),
+            "the coordinator hears instead: {got:?}"
+        );
     }
 
     #[tokio::test]
@@ -10196,17 +10395,23 @@ profile = "devin"
         for e in &events {
             s.apply(e);
         }
-        // a role for the tell to reach
-        s.roles.insert(
-            "agent:h/s/a".into(),
-            crate::state::Role {
-                level: Level::Implementer,
-                lead: Some("agent:h/s/lead".into()),
-                domain: None,
-                by: "agent:h/s/x".into(),
-                since: Utc::now(),
-            },
-        );
+        // a role for the tell to reach, its chain ending at the root
+        for (id, level, lead) in [
+            ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/root", Level::RootCoordinator, None),
+        ] {
+            s.roles.insert(
+                id.into(),
+                crate::state::Role {
+                    level,
+                    lead: lead.map(Into::into),
+                    domain: None,
+                    by: "agent:h/s/x".into(),
+                    since: Utc::now(),
+                },
+            );
+        }
         let mut handed = HashSet::new();
         handoffs(&host, &s, &events, &mut handed, &mut HashSet::new()).await;
         let reqs = |host: &Host| {
