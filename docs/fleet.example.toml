@@ -26,6 +26,13 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                       # closed pane leaves its tree
 # retire_patches = "~/retired-patches"  # where `agent-fleet retire --decide=stash` writes (default: data dir)
 
+# [retire]                            # the table form: `script` is the scalar `retire` above;
+# script = "scripts/worktree-retire.sh"
+# transcripts = "delete"              # "keep" (default) or "delete": a retired claude agent's
+#                                     # Claude Code transcript folder goes with it, and — in the
+#                                     # machine's fleet.toml — the daily sweep takes the dead
+#                                     # leftover folders under its agent-tree roots
+
 # [tells]                        # host-wide doorbell delivery; only this machine file sets it
 # digest_sec = 120               # seconds a calm relayed tell to the coordinator may batch
 

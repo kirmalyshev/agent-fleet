@@ -603,6 +603,11 @@ pub struct Plan<'a> {
     /// The tree is a reviewer's (`review::made`): it changes nothing, so a submodule whose HEAD
     /// its remote advertises (a PR head under `refs/pull/`) holds no work.
     pub reviewer: bool,
+    /// `[retire] transcripts = "delete"` leftovers of a claude agent (`transcripts::for_agent`):
+    /// the exact `<root>/<enc>` folders — the projects dir's transcript folder and the
+    /// per-uid scratch dir — each removed after the tree is gone, and only while no path the
+    /// name could encode still exists.
+    pub transcripts: &'a [PathBuf],
 }
 
 /// No PR is known merged: unpushed commits keep an extra tree.
@@ -724,6 +729,7 @@ pub async fn sweep(
         extra: &found,
         merged,
         reviewer: false,
+        transcripts: &[],
     };
     let mut clean = Clean::default();
     for x in &found {
@@ -898,6 +904,8 @@ pub struct Clean {
     pub extra_freed: u64,
     /// Extra worktrees left, each `<path> (<why>)`.
     pub extra_left: Vec<String>,
+    /// Bytes the agent's claude leftovers (`plan.transcripts`) held.
+    pub transcripts_freed: u64,
 }
 
 impl Clean {
@@ -938,6 +946,15 @@ impl Clean {
             }
             out += &format!("worktrees left: {}", self.extra_left.join(", "));
         }
+        if self.transcripts_freed > 0 {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &format!(
+                "transcripts freed {}",
+                crate::scan::bytes(self.transcripts_freed)
+            );
+        }
         out
     }
     /// Nothing stopped, measured, or left a note.
@@ -948,6 +965,7 @@ impl Clean {
             && self.cache_notes.is_empty()
             && self.extra_taken.is_empty()
             && self.extra_left.is_empty()
+            && self.transcripts_freed == 0
     }
 }
 
@@ -1122,6 +1140,13 @@ pub async fn finish(
             Err(e) => clean.cache_notes.push(e),
         }
     }
+    // Last, the claude leftovers named by the plan: the tree is gone, and a folder whose name
+    // also encodes a live path stays (`remove_dead` proves the negative itself).
+    for dir in plan.transcripts {
+        if let Some(b) = crate::transcripts::remove_dead(dir) {
+            clean.transcripts_freed += b;
+        }
+    }
     Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
 }
 
@@ -1286,9 +1311,11 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     );
     let merged = |sha: &str| merged_head(&repo, sha);
     let cmd = format!("agent-fleet retire {agent}");
+    let transcripts =
+        crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
     let plan = Plan {
         checkout: &checkout,
-        script: cfg.retire.as_deref(),
+        script: cfg.retire_script(),
         base: &cfg.base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -1296,6 +1323,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         extra: &extra,
         merged: &merged,
         reviewer: crate::review::made(sp),
+        transcripts: &transcripts,
     };
     // Locked, then read, all BEFORE the pane closes: a refusal leaves the agent up and starts no
     // host retire; the host's retire of the close that does follow waits on these locks and finds
@@ -1607,8 +1635,9 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
     let slug = crate::spawn::slug_of(&repo);
     let merged = |sha: &str| slug.as_deref().is_some_and(|r| merged_head(r, sha));
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
-    // A reviewer's tree: the spawn whose record names it, else the one its marker names.
-    let reviewer = h
+    // The spawn whose record names the tree, else the one its marker names: it is the
+    // reviewer's answer and the profile `[retire] transcripts` is read from.
+    let maker = h
         .state
         .spawns
         .values()
@@ -1623,11 +1652,17 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
             marked
                 .as_deref()
                 .and_then(|a| crate::spawn::find_spawn(h.state, a))
+        });
+    let reviewer = maker.is_some_and(crate::review::made);
+    let transcripts = cfg
+        .as_ref()
+        .map(|c| {
+            crate::transcripts::for_agent_here(c, maker.map(|s| s.request.profile.as_str()), &wt)
         })
-        .is_some_and(crate::review::made);
+        .unwrap_or_default();
     let plan = Plan {
         checkout: &repo,
-        script: cfg.as_ref().and_then(|c| c.retire.as_deref()),
+        script: cfg.as_ref().and_then(|c| c.retire_script()),
         base: &base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -1635,6 +1670,7 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
         extra: &extra,
         merged: &merged,
         reviewer,
+        transcripts: &transcripts,
     };
     let (outcome, clean) = match up {
         None => guarded(&plan, &wt, h.decide, WAIT).await?,
@@ -2230,6 +2266,7 @@ mod tests {
                 extra: &[],
                 merged: &none_merged,
                 reviewer: false,
+                transcripts: &[],
             }
         }
         fn wt(&self) -> &str {
@@ -3936,6 +3973,57 @@ mod tests {
             Outcome::Gone
         );
         assert_eq!(f.read("hook-args"), "");
+    }
+
+    #[tokio::test]
+    async fn a_retire_takes_the_claude_leftovers_the_plan_names() {
+        let f = fx();
+        let root = f.co.parent().unwrap();
+        let name = crate::transcripts::encode(&crate::scan::real(f.wt()));
+        let folders = [
+            root.join("cc/projects").join(&name),
+            root.join("scratch").join(&name),
+        ];
+        for d in &folders {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("s.jsonl"), "x".repeat(64)).unwrap();
+        }
+        let plan = Plan {
+            transcripts: &folders,
+            ..f.plan()
+        };
+        let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        for d in &folders {
+            assert!(!d.exists(), "{} still there", d.display());
+        }
+        assert_eq!(clean.transcripts_freed, 128);
+        let t = clean.text();
+        assert!(t.contains("transcripts freed"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn a_retire_keeps_a_leftover_whose_name_also_encodes_a_live_path() {
+        let f = fx();
+        let root = f.co.parent().unwrap();
+        // `-…-a-b` also encodes `<root>/a-b` — a live checkout, say the main one the name
+        // resolves to while its `a/b` branch worktree is gone.
+        std::fs::create_dir(root.join("a-b")).unwrap();
+        let folder = root
+            .join("cc/projects")
+            .join(crate::transcripts::encode(&crate::scan::real(
+                &root.join("a/b").to_string_lossy(),
+            )));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("s.jsonl"), "x".repeat(64)).unwrap();
+        let plan = Plan {
+            transcripts: std::slice::from_ref(&folder),
+            ..f.plan()
+        };
+        let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        assert!(folder.is_dir(), "a decoding still lives: kept");
+        assert_eq!(clean.transcripts_freed, 0);
     }
 
     #[test]

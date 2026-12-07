@@ -1808,6 +1808,10 @@ impl Host {
             scratch,
             why,
             target_cfg,
+            transcript_dirs: crate::transcripts::project_dirs_here(
+                checkouts.iter().map(|(_, c)| c),
+                self.cfg.config_dir.as_deref(),
+            ),
         };
         let host = self.clone();
         sw.job = Some(tokio::spawn(async move { host.run_sweep(job).await }));
@@ -1933,6 +1937,34 @@ impl Host {
                         0,
                         format!("skipped, [sweep] dead_tree_after: {e:#}"),
                     )),
+                }
+            }
+            // Claude Code transcript leftovers (#443): only when the machine's fleet.toml
+            // sets `[retire] transcripts = "delete"`; a bad `[retire]` is said by a kept
+            // line, like a broken `[sweep]` above.
+            let tdel = self.cfg.config_dir.as_deref().map_or(Ok(false), |d| {
+                crate::setup::retire_transcripts_delete(d).map_err(|e| format!("{e:#}"))
+            });
+            match tdel {
+                Ok(true) => {
+                    let claimed: HashSet<String> = job
+                        .guard
+                        .protected
+                        .iter()
+                        .map(|p| crate::transcripts::encode(p))
+                        .collect();
+                    // Under-root is checked on the naive decode too: raw and canonical roots.
+                    let mut roots = job.guard.roots.clone();
+                    roots.extend(agent_tree_roots());
+                    roots.push(crate::transcripts::scratch_root());
+                    let got = crate::transcripts::sweep(&job.transcript_dirs, &roots, &claimed);
+                    rep.freed += got.bytes;
+                    rep.transcripts = got;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    rep.kept
+                        .push(("transcripts".into(), 0, format!("skipped, [retire]: {e}")))
                 }
             }
             // Kept in sweep-last.json on every sweep, an empty one clearing the last.
@@ -2326,9 +2358,16 @@ impl Host {
                 })
                 .is_some_and(crate::review::made);
             let decide_cmd = format!("agent-fleet retire --worktree {t}");
+            let transcripts = cfg.as_ref().map_or_else(Vec::new, |c| {
+                crate::transcripts::for_agent_here(
+                    c,
+                    crate::spawn::find_spawn(&state, &agent).map(|s| s.request.profile.as_str()),
+                    &t,
+                )
+            });
             let plan = crate::retire::Plan {
                 checkout: Path::new(repo),
-                script: cfg.as_ref().and_then(|c| c.retire.as_deref()),
+                script: cfg.as_ref().and_then(|c| c.retire_script()),
                 base: &base,
                 patches: &patches,
                 decide_cmd: &decide_cmd,
@@ -2336,6 +2375,7 @@ impl Host {
                 extra: &extra,
                 merged: &merged,
                 reviewer,
+                transcripts: &transcripts,
             };
             // Nothing is resolved or closed unless the read itself says the retire goes.
             match crate::retire::assess(&plan, &t, Some(crate::retire::Decide::Stash)) {
@@ -4604,6 +4644,9 @@ struct SweepJob {
     scratch: PathBuf,
     why: Option<&'static str>,
     target_cfg: Result<crate::setup::SweepConfig, String>,
+    /// The claude `projects` dirs the transcript sweep scans (#443): the default's plus each
+    /// claude profile's resolved config dir across the served checkouts.
+    transcript_dirs: Vec<PathBuf>,
 }
 
 /// What a sweep task found, applied by the next scan.

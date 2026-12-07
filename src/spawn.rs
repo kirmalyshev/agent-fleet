@@ -54,8 +54,10 @@ pub struct FleetConfig {
     /// A script run with a closed agent's worktree path as $1, symmetric to `ready`: its pane
     /// closed any way (close, kill, crash, a handoff's final agent, a failed spawn). It refuses
     /// what it must keep (a dirty tree, unpushed commits); the host reports that, never forces.
+    /// The `[retire]` table form also turns `transcripts` on — TOML cannot hold both spellings
+    /// for one key, so the table carries the hook as `script`.
     #[serde(default)]
-    pub retire: Option<String>,
+    pub retire: Option<Retire>,
     /// Where `agent-fleet retire --decide=stash` writes a closed worktree's uncommitted changes
     /// as a patch before retiring it: an absolute path or `~/…`; default `retired-patches` in
     /// the instance's data dir.
@@ -118,6 +120,57 @@ pub struct FleetConfig {
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
+}
+
+/// `retire` in fleet.toml: `retire = "scripts/x.sh"` sets only the hook; a `[retire]` table
+/// sets the hook as `script` and the transcripts switch.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Retire {
+    /// The scalar form: `retire = "scripts/x.sh"`.
+    Script(String),
+    /// The table form: `[retire]`.
+    Table(RetireTable),
+}
+
+/// The `[retire]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetireTable {
+    /// The retire hook, as the scalar form sets it.
+    #[serde(default)]
+    pub script: Option<String>,
+    /// `keep` (default) or `delete`: a claude agent's transcript folder and scratch dir go
+    /// with its worktree on retire, and the daily sweep takes their leftovers.
+    #[serde(default)]
+    pub transcripts: Transcripts,
+}
+
+/// `[retire] transcripts`: whether a retire and the disk sweep remove Claude Code's
+/// per-directory leftovers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transcripts {
+    /// Nothing is touched.
+    #[default]
+    Keep,
+    /// The transcript folder and scratch dir of the retired worktree path go.
+    Delete,
+}
+
+impl Retire {
+    /// The hook path, whichever form set it.
+    pub fn script(&self) -> Option<&str> {
+        match self {
+            Retire::Script(s) => Some(s),
+            Retire::Table(t) => t.script.as_deref(),
+        }
+    }
+
+    /// `[retire] transcripts = "delete"`: the agent's claude leftovers go with the tree.
+    pub fn transcripts_delete(&self) -> bool {
+        matches!(self, Retire::Table(t) if t.transcripts == Transcripts::Delete)
+    }
 }
 
 /// `[checks]` in fleet.toml. Every preset is off unless the project turns it on.
@@ -292,6 +345,16 @@ impl FleetConfig {
         Ok(cfg)
     }
 
+    /// The `retire` hook path, whichever form set it (`retire = "…"` or `[retire] script`).
+    pub fn retire_script(&self) -> Option<&str> {
+        self.retire.as_ref().and_then(Retire::script)
+    }
+
+    /// `[retire] transcripts = "delete"`: a claude agent's leftovers go with the worktree.
+    pub fn transcripts_delete(&self) -> bool {
+        self.retire.as_ref().is_some_and(Retire::transcripts_delete)
+    }
+
     fn validate(&self, src: &str) -> Result<()> {
         if self.profiles.is_empty() {
             bail!("fleet.toml: no [profiles] section");
@@ -300,7 +363,7 @@ impl FleetConfig {
             check_ready(r)
                 .with_context(|| format!("fleet.toml: ready {r:?}{}", line_of(src, "ready")))?;
         }
-        if let Some(r) = &self.retire {
+        if let Some(r) = self.retire_script() {
             check_ready(r)
                 .with_context(|| format!("fleet.toml: retire {r:?}{}", line_of(src, "retire")))?;
         }
@@ -1661,6 +1724,7 @@ pub(crate) async fn run_retire(
     cache: &[PathBuf],
     extra: &[PathBuf],
     reviewer: bool,
+    transcripts: &[PathBuf],
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
     let cmd = format!("agent-fleet retire {}", short(agent));
@@ -1674,6 +1738,7 @@ pub(crate) async fn run_retire(
         extra,
         merged: &crate::retire::none_merged,
         reviewer,
+        transcripts,
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
@@ -1692,12 +1757,13 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
         return Err(no_checkout(repo));
     };
     let (cfg, _) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    match &cfg.retire {
+    match cfg.retire_script() {
         Some(r) => {
-            // No view, no proof: the caches and extra trees stay (doctor names them once the
-            // view is back).
-            let (cache, extra, reviewer) = match host.view() {
-                Ok(v) => (
+            // No view, no proof: the caches, extra trees and claude leftovers stay (doctor
+            // names them once the view is back).
+            let view = host.view().ok();
+            let (cache, extra, reviewer) = match &view {
+                Some(v) => (
                     crate::cache::root()
                         .map(|root| {
                             crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
@@ -1711,10 +1777,25 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                     ),
                     find_spawn(&v.state, agent).is_some_and(crate::review::made),
                 ),
-                Err(_) => (Vec::new(), Vec::new(), false),
+                None => (Vec::new(), Vec::new(), false),
             };
+            let transcripts = view.map_or_else(Vec::new, |v| {
+                crate::transcripts::for_agent_here(
+                    &cfg,
+                    find_spawn(&v.state, agent).map(|s| s.request.profile.as_str()),
+                    worktree,
+                )
+            });
             run_retire(
-                &checkout, worktree, r, &cfg.base, agent, &cache, &extra, reviewer,
+                &checkout,
+                worktree,
+                r,
+                &cfg.base,
+                agent,
+                &cache,
+                &extra,
+                reviewer,
+                &transcripts,
             )
             .await
         }
@@ -5290,8 +5371,8 @@ profile = "devin"
             "brief = \"b.md\"\nretire = \"bin/r.sh\"",
             1,
         );
-        assert_eq!(cfg(&ok).unwrap().retire.as_deref(), Some("bin/r.sh"));
-        assert_eq!(cfg(CFG).unwrap().retire, None);
+        assert_eq!(cfg(&ok).unwrap().retire_script(), Some("bin/r.sh"));
+        assert_eq!(cfg(CFG).unwrap().retire_script(), None);
         for bad in ["../x.sh", "/tmp/x.sh", ""] {
             let src = CFG.replacen(
                 "brief = \"b.md\"",
@@ -5304,6 +5385,55 @@ profile = "devin"
             );
         }
     }
+
+    #[test]
+    fn a_retire_table_carries_the_script_and_the_transcripts_switch() {
+        // TOML cannot hold `retire = "x"` and `[retire]` together: the table's `script` is
+        // the same hook in table form.
+        let src = CFG.replacen(
+            "brief = \"b.md\"",
+            "brief = \"b.md\"\n[retire]\nscript = \"bin/r.sh\"\ntranscripts = \"delete\"",
+            1,
+        );
+        let c = cfg(&src).unwrap();
+        assert_eq!(c.retire_script(), Some("bin/r.sh"));
+        assert!(c.transcripts_delete());
+        let src = CFG.replacen(
+            "brief = \"b.md\"",
+            "brief = \"b.md\"\n[retire]\ntranscripts = \"keep\"",
+            1,
+        );
+        let c = cfg(&src).unwrap();
+        assert_eq!(c.retire_script(), None);
+        assert!(!c.transcripts_delete());
+        assert!(!cfg(CFG).unwrap().transcripts_delete());
+    }
+
+    #[test]
+    fn the_transcripts_switch_rejects_unknown_values_and_keys() {
+        for bad in ["gone", "delet", "1"] {
+            let src = CFG.replacen(
+                "brief = \"b.md\"",
+                &format!("brief = \"b.md\"\n[retire]\ntranscripts = \"{bad}\""),
+                1,
+            );
+            assert!(cfg(&src).is_err(), "{bad}");
+        }
+        let src = CFG.replacen(
+            "brief = \"b.md\"",
+            "brief = \"b.md\"\n[retire]\ntranscript = \"delete\"",
+            1,
+        );
+        assert!(cfg(&src).is_err(), "a typo is no transcripts switch");
+        // `retire = "x"` and `[retire]` in one file is a TOML duplicate key.
+        let src = CFG.replacen(
+            "brief = \"b.md\"",
+            "brief = \"b.md\"\nretire = \"bin/r.sh\"\n[retire]\ntranscripts = \"delete\"",
+            1,
+        );
+        assert!(cfg(&src).is_err());
+    }
+
     #[tokio::test]
     async fn run_retire_passes_the_worktree_and_reports_a_refusal() {
         let d = tempfile::tempdir().unwrap();
@@ -5334,6 +5464,7 @@ profile = "devin"
             &[],
             &[],
             false,
+            &[],
         )
         .await
         .unwrap();
@@ -5357,6 +5488,7 @@ profile = "devin"
             &[],
             &[],
             false,
+            &[],
         )
         .await
         .unwrap_err()
@@ -5371,6 +5503,7 @@ profile = "devin"
             &[],
             &[],
             false,
+            &[],
         )
         .await
         .unwrap_err()

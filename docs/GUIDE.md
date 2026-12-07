@@ -214,6 +214,14 @@ The pane is closed, uncommitted changes are stashed as a patch under the data di
 longer blocks a retire of the path. Every removal and every kept tree — with the reason — is
 a line in the sweep's notice and `sweep-last.json`.
 
+With `[retire] transcripts = "delete"` (default `"keep"`) a retire also takes a claude agent's
+Claude Code leftovers: the folder under `projects` of the profile's `CLAUDE_CONFIG_DIR` (the
+default `~/.claude` when the profile never sets it) named for the worktree path — slashes and
+dots as dashes — and the same-named dir under the scratch root. Exact name only, and only when
+no live path still encodes to it, so a checkout's own folder is never taken. In the machine's
+`fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
+roots; each reports the count and bytes freed.
+
 ## Per-worktree dev environments
 
 A repository with an `.agent-fleet/dev.toml` gets a dev environment per worktree: each worktree

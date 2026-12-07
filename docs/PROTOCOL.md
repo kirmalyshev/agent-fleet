@@ -886,6 +886,13 @@ the host re-reads it each minute.
   the signed GB delta on its volume join the same INFO tell and `clean_report` of
   `sweep-last.json` as `clean owner/repo: …` lines. A failing or hanging command is reported,
   never retried inside a sweep. In the machine's fleet.toml the key parses but is never run.
+- `[retire] transcripts` (the machine's fleet.toml; `script` shares the table): with `"delete"`
+  a due disk sweep also takes dead claude transcript folders — every `projects` dir of the
+  default config dir and each claude profile's, the folders named an encoded path under the
+  host's agent-tree roots or the per-uid scratch root whose decoded paths are all gone and whose
+  name no live agent's tree claims. The count and bytes join the sweep notice. The folder a
+  live agent's retire takes is under the same switch, read from the fleet.toml that routed the
+  agent (a checkout's own file replaces the machine's wholesale, as for every key).
 
 
 ## Signals
@@ -1148,6 +1155,16 @@ uncommitted or unpushed work, stays. Each taken one goes by `git worktree remove
 `git worktree prune`, run in its own clone. The retire line names what was taken, with the bytes
 freed, and each one left with the reason (a tree in use names its pids; nothing is killed).
 
+With `[retire] transcripts = "delete"` in the fleet.toml that routed the agent (default
+`"keep"`), a claude agent's retire also takes its Claude Code transcript leftovers: the folder
+under `projects` of the profile's config dir — `CLAUDE_CONFIG_DIR` as the spawn resolved it, the
+default `~/.claude` when the profile unsets or never sets it — whose name is the retired
+worktree path encoded the way claude writes it (`/` and `.` both to `-`), plus the same-named
+dir under the per-uid scratch root. A folder goes by its exact name only, never a prefix, and
+only when every path its name encodes is gone — one that also names a live checkout stays, as
+does anything while `transcripts` keeps its default. What went adds `transcripts freed <bytes>`
+to the retire line.
+
 A retire that succeeds then writes one `trees.requested` for each other host up (a `host.health` in
 the last 3 minutes): an agent runs gates on another host over ssh. That host takes the agent's
 trees in its clones of the repository by the same rules, deciding no dirt (a dirty tree stays),
@@ -1326,7 +1343,8 @@ The fleet starts agents itself. A `fleet.toml` says how (`docs/fleet.example.tom
 commented reference, and the template `agent-fleet init` writes): a `session` (absent: the herdr session the CLI runs
 in, from `HERDR_SESSION`), a `base` ref (default `origin/main`), a
 `brief` template next to the file with `@@KEY@@` placeholders, an optional `ready` script run
-inside a new worktree before the agent starts, an optional `retire` script (same path rules) run
+inside a new worktree before the agent starts, an optional `retire` script (same path rules; the
+scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
 processes still in the tree and unpushed submodule work, and forces only past changes
