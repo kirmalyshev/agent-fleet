@@ -76,39 +76,6 @@ pub fn is_linked(path: &Path) -> bool {
         .is_ok_and(|t| t.trim_start().starts_with("gitdir:") && t.contains("/worktrees/"))
 }
 
-/// Where a reap may take trees, and the trees no reap may take whoever recorded them.
-#[derive(Default)]
-pub struct Guard {
-    /// A tree must be under one of these (canonical): the scratchpad root and the places a
-    /// gate leaves an agent's extra tree.
-    pub roots: Vec<PathBuf>,
-    /// Canonical trees that are somebody's: herdr's, a spawn's, a connected checkout, any
-    /// tree a process is working in right now.
-    pub protected: BTreeSet<String>,
-    /// Directories whose trees are never taken (herdr's worktree directory).
-    pub never_under: Vec<PathBuf>,
-}
-
-impl Guard {
-    /// Checked at reap time, never trusted from the record: an old file or a record made
-    /// before the spawn result landed carries trees that are no agent's extra.
-    pub fn allows(&self, tree: &Path) -> Result<(), String> {
-        let real = std::fs::canonicalize(tree).map_err(|e| format!("unproven: {e}"))?;
-        if !self.roots.iter().any(|r| real.starts_with(r)) {
-            return Err("outside the scratch roots".into());
-        }
-        if self.protected.contains(&real.display().to_string())
-            || self.never_under.iter().any(|d| real.starts_with(d))
-        {
-            return Err("someone's working tree".into());
-        }
-        if !is_linked(&real) {
-            return Err("not a linked worktree".into());
-        }
-        Ok(())
-    }
-}
-
 /// Note `toplevels` (the git toplevels of one agent's process cwds) against `agent`: every
 /// linked worktree (`.git` is a file) that is not its `own` tree. Returns whether anything new
 /// was recorded.
@@ -120,6 +87,126 @@ pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[
         }
     }
     new
+}
+
+/// When `tree`'s git admin dir says it was made: its birth time, else the mtime of
+/// `commondir` — a file git writes once at creation and never touches again; the dir's own
+/// mtime shifts as files land beside it and proves nothing. `None` when neither reads.
+pub fn made_at(tree: &str) -> Option<SystemTime> {
+    let gd = crate::scan::worktree_gitdir(tree)?;
+    std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
+        std::fs::metadata(gd.join("commondir"))
+            .ok()?
+            .modified()
+            .ok()
+    })
+}
+
+/// The stretch `agent` was last up: `agents.since`..`now` while it is, else its latest answered
+/// spawn's landing..its `gone` (`now` when a host restart lost that record). `None` while
+/// nothing proves it was ever up.
+fn up_since(
+    s: &State,
+    agent: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+    let (up, down) = match s.agents.get(agent) {
+        Some(a) => (a.since, now),
+        None => {
+            let up = s
+                .spawns
+                .values()
+                .filter(|sp| sp.request.agent == agent)
+                .filter_map(|sp| {
+                    sp.answered
+                        .or(sp.result.as_ref().filter(|r| r.ok).map(|_| sp.since))
+                })
+                .max()?;
+            (up, s.gone.get(agent).copied().unwrap_or(now))
+        }
+    };
+    (up <= down).then_some((up, down))
+}
+
+/// Whether `made_at` puts `tree`'s creation inside `agent`'s last up stretch (#442): the
+/// proof every marker and every unmarked record needs — a tree an agent merely `cd`'d into,
+/// or one made before it was up, is nobody's.
+pub fn made_while_up(
+    s: &State,
+    agent: &str,
+    tree: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(made) = made_at(tree).map(chrono::DateTime::<chrono::Utc>::from) else {
+        return false;
+    };
+    let Some((up, down)) = up_since(s, agent, now) else {
+        return false;
+    };
+    up <= made && made <= down
+}
+
+/// `agent` holds a standing-lead role: leads retire only with `--replace-lead`, so nothing
+/// is ever attributed or marked for one.
+fn is_lead(s: &State, agent: &str) -> bool {
+    matches!(
+        s.roles.get(agent).map(|r| r.level),
+        Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
+    )
+}
+
+/// Whether the marker may be written for `agent` on `tree` (#442): `made_while_up` proves
+/// the tree was created while the agent was up, and never for a lead.
+pub fn markable(s: &State, agent: &str, tree: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    !is_lead(s, agent) && made_while_up(s, agent, tree, now)
+}
+
+/// The one agent of `host` a still-unmarked linked worktree of a connected repo belongs to
+/// (#442): its directory or branch `named_for` exactly one of the host's agents — two
+/// claimants make it nobody's, and a lead never claims — and `made_while_up` proves it.
+/// The caller then attributes and `mark`s it.
+pub fn claim(
+    s: &State,
+    host: &str,
+    tree: &str,
+    branch: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let dir = Path::new(tree).file_name()?.to_str()?;
+    let mut ids: BTreeSet<&str> = BTreeSet::new();
+    ids.extend(s.agents.keys().map(String::as_str));
+    ids.extend(s.gone.keys().map(String::as_str));
+    ids.extend(s.spawns.values().map(|sp| sp.request.agent.as_str()));
+    let mut claimant = None;
+    for id in ids
+        .into_iter()
+        .filter(|id| crate::state::agent_host(id) == Some(host))
+        .filter(|id| !is_lead(s, id))
+    {
+        let Some(name) = crate::cache::name_of(id) else {
+            continue;
+        };
+        if crate::scan::named_for(dir, name)
+            || branch.is_some_and(|b| crate::scan::named_for(b, name))
+        {
+            match claimant {
+                None => claimant = Some(id),
+                Some(c) if c == id => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let agent = claimant?;
+    markable(s, agent, tree, now).then(|| agent.to_string())
+}
+
+/// The fleet marker `spawn` writes, here naming the agent `claim` or a cwd sighting attributed
+/// the extra tree to: `retire --worktree`, the dead-tree sweep and every later path then treat
+/// it as the fleet's (#442).
+pub fn mark(tree: &str, agent: &str) {
+    if let Some(gd) = crate::scan::worktree_gitdir(tree) {
+        let _ = std::fs::write(gd.join(crate::scan::SPAWN_MARK), agent);
+    }
 }
 
 /// The git toplevel of `cwd`, canonical; none outside a repository.
@@ -439,33 +526,16 @@ fn target_of(cache: &Path, name: &str) -> PathBuf {
     cache.join(format!("{TARGET_PREFIX}{name}"))
 }
 
-/// What a retired agent leaves: each attributed extra tree the `guard` allows, and its cargo
-/// target unless a live agent of the same short name uses it. The caller drops the agent's
-/// entry when `kept` is empty. Trees another living agent is attributed to are not its to take.
+/// What a retire still reaps without the attribution map: the agent's cargo target, unless a
+/// live agent of the same short name uses it. Its attributed extra trees go with it through
+/// the host's guarded retire (#442) — a far stronger claim than this file alone can prove.
 pub async fn reap_retired(
     agent: &str,
-    attr: &Attribution,
-    live: &BTreeSet<String>,
     live_names: &BTreeSet<String>,
-    guard: &Guard,
     cache: Option<&Path>,
     probe: Prober,
 ) -> Report {
     let mut rep = Report::default();
-    for tree in attr.get(agent).into_iter().flatten() {
-        let tree = Path::new(tree);
-        let shared = attr
-            .iter()
-            .any(|(a, ts)| live.contains(a) && ts.contains(&tree.display().to_string()));
-        if !tree.exists() || shared {
-            continue;
-        }
-        if let Err(why) = guard.allows(tree) {
-            rep.kept.push((tree.display().to_string(), 0, why));
-            continue;
-        }
-        reap_tree(tree, probe, None, &mut rep).await;
-    }
     if let (Some(cache), Some(name)) = (cache, crate::cache::name_of(agent))
         && !live_names.contains(name)
     {
@@ -1069,14 +1139,6 @@ mod tests {
         }
     }
 
-    fn guard_for(root: &Path) -> Guard {
-        Guard {
-            roots: vec![root.to_path_buf()],
-            protected: BTreeSet::new(),
-            never_under: Vec::new(),
-        }
-    }
-
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
     }
@@ -1104,6 +1166,147 @@ mod tests {
             !record(&mut a, "agent:h/s/x-1", None, &tops[..1]),
             "nothing new the second time"
         );
+    }
+
+    #[test]
+    fn a_tree_named_for_the_agent_and_made_while_it_was_up_is_claimed() {
+        let root = tmp("claim");
+        let (repo, dir_named) = repo_with_tree(&root, "x-1-extra", true);
+        let branch_named = root.join("scratch");
+        sh(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &branch_named.to_string_lossy(),
+                "-b",
+                "x-1-feat",
+            ],
+        );
+        let now = chrono::Utc::now();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/x-1".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Working,
+                since: now - chrono::Duration::hours(1),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        let dir = dir_named.display().to_string();
+        assert_eq!(
+            claim(&s, "h", &dir, None, now).as_deref(),
+            Some("agent:h/s/x-1"),
+            "the directory names it"
+        );
+        let bdir = branch_named.display().to_string();
+        assert_eq!(
+            claim(&s, "h", &bdir, Some("x-1-feat"), now).as_deref(),
+            Some("agent:h/s/x-1"),
+            "the branch names it"
+        );
+        assert_eq!(
+            claim(&s, "other", &dir, None, now),
+            None,
+            "another host's tree is nobody's here"
+        );
+        // A down agent's up stretch is its spawn's landing to its `gone`.
+        let mut s = State::default();
+        let mut sp = spawn_of("agent:h/s/x-1", now - chrono::Duration::hours(2));
+        sp.answered = Some(now - chrono::Duration::hours(2));
+        s.spawns.insert("p".into(), sp);
+        s.gone
+            .insert("agent:h/s/x-1".into(), now + chrono::Duration::hours(1));
+        assert_eq!(
+            claim(&s, "h", &dir, None, now).as_deref(),
+            Some("agent:h/s/x-1"),
+            "made inside the up stretch, the agent since down"
+        );
+    }
+
+    #[test]
+    fn a_tree_made_before_the_agent_came_up_is_not_its() {
+        let root = tmp("early");
+        let (_, tree) = repo_with_tree(&root, "x-1-extra", true);
+        let now = chrono::Utc::now();
+        let t = tree.display().to_string();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/x-1".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Working,
+                since: now + chrono::Duration::hours(1),
+                worked: None,
+                finished: None,
+                usage: None,
+            },
+        );
+        assert_eq!(claim(&s, "h", &t, None, now), None, "up only later");
+        let mut s = State::default();
+        let mut sp = spawn_of("agent:h/s/x-1", now + chrono::Duration::hours(2));
+        sp.answered = Some(now + chrono::Duration::hours(2));
+        s.spawns.insert("p".into(), sp);
+        s.gone
+            .insert("agent:h/s/x-1".into(), now + chrono::Duration::hours(3));
+        assert_eq!(claim(&s, "h", &t, None, now), None, "long before the spawn");
+        let s = State::default();
+        assert_eq!(
+            claim(&s, "h", &t, None, now),
+            None,
+            "unknown agent, unproven"
+        );
+    }
+
+    #[test]
+    fn a_tree_named_for_two_agents_is_nobodys() {
+        let root = tmp("two");
+        let (_, tree) = repo_with_tree(&root, "x-1-shots-x", true);
+        let now = chrono::Utc::now();
+        let mut s = State::default();
+        for a in ["agent:h/s/x-1", "agent:h/s/x-1-shots"] {
+            s.agents.insert(
+                a.into(),
+                crate::state::Agent {
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: crate::event::AgentState::Working,
+                    since: now - chrono::Duration::hours(1),
+                    worked: None,
+                    finished: None,
+                    usage: None,
+                },
+            );
+        }
+        assert_eq!(
+            claim(&s, "h", &tree.display().to_string(), None, now),
+            None,
+            "x-1 and x-1-shots both claim it"
+        );
+    }
+
+    #[test]
+    fn a_marked_extra_tree_is_fleet_made() {
+        let root = tmp("mark");
+        let (repo, tree) = repo_with_tree(&root, "extra", true);
+        let t = tree.display().to_string();
+        let r = repo.display().to_string();
+        assert!(!crate::scan::fleet_marked(&t, Some(&r)));
+        mark(&t, "agent:h/s/x-1");
+        assert_eq!(
+            crate::scan::marked_agent(&t).as_deref(),
+            Some("agent:h/s/x-1")
+        );
+        assert!(crate::scan::fleet_marked(&t, Some(&r)));
     }
 
     #[test]
@@ -1146,85 +1349,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_retire_reaps_clean_pushed_trees_and_the_target() {
+    async fn a_retire_reaps_the_cargo_target() {
         let root = tmp("reap");
-        let (repo, tree) = repo_with_tree(&root, "extra", true);
         let cache = root.join("cache");
         let target = cache.join("agent-fleet-target-x-1");
         std::fs::create_dir_all(target.join("debug")).unwrap();
         std::fs::write(target.join("debug/f"), vec![0u8; 1000]).unwrap();
-        let agent = "agent:h/s/x-1";
-        let mut a = Attribution::new();
-        a.entry(agent.into())
-            .or_default()
-            .insert(tree.display().to_string());
-        let rep = reap_retired(
-            agent,
-            &a,
-            &set(&[]),
-            &set(&[]),
-            &guard_for(&root),
-            Some(&cache),
-            idle_probe(),
-        )
-        .await;
-        assert!(!tree.exists() && !target.exists(), "{rep:?}");
+        let rep = reap_retired("agent:h/s/x-1", &set(&[]), Some(&cache), idle_probe()).await;
+        assert!(!target.exists(), "{rep:?}");
         assert!(rep.kept.is_empty(), "{rep:?}");
         assert!(rep.freed >= 1000);
-        assert!(
-            !git(&repo, &["worktree", "list"])
-                .await
-                .unwrap()
-                .contains("extra")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_retire_keeps_dirty_unpushed_and_busy_trees_with_the_reason() {
-        let root = tmp("keep");
-        let (_, dirty) = repo_with_tree(&root, "dirty", true);
-        std::fs::write(dirty.join("new.txt"), "x").unwrap();
-        let (_, unpushed) = repo_with_tree(&root, "unpushed", false);
-        let (_, busy) = repo_with_tree(&root, "busy", true);
-        let agent = "agent:h/s/x-1";
-        let mut a = Attribution::new();
-        for t in [&dirty, &unpushed] {
-            a.entry(agent.into())
-                .or_default()
-                .insert(t.display().to_string());
-        }
-        let rep = reap_retired(
-            agent,
-            &a,
-            &set(&[]),
-            &set(&[]),
-            &guard_for(&root),
-            None,
-            idle_probe(),
-        )
-        .await;
-        let why: BTreeMap<_, _> = rep
-            .kept
-            .iter()
-            .map(|(p, _, w)| (p.clone(), w.clone()))
-            .collect();
-        assert_eq!(why[&dirty.display().to_string()], "dirty");
-        assert_eq!(why[&unpushed.display().to_string()], "unpushed");
-        assert!(dirty.exists() && unpushed.exists());
-        a.get_mut(agent).unwrap().clear();
-        a.get_mut(agent).unwrap().insert(busy.display().to_string());
-        let rep = reap_retired(
-            agent,
-            &a,
-            &set(&[]),
-            &set(&[]),
-            &guard_for(&root),
-            None,
-            busy_probe(),
-        )
-        .await;
-        assert_eq!(rep.kept[0].2, "in use");
-        assert!(busy.exists());
     }
 
     #[tokio::test]
@@ -1410,84 +1544,6 @@ mod tests {
         .await;
         assert!(busy.exists() && dead.exists(), "{rep:?}");
         assert!(rep.kept.iter().all(|(_, _, w)| w == "in use"), "{rep:?}");
-        // A tree a live agent is also attributed to is not the retired agent's to take.
-        let (_, shared) = repo_with_tree(&root, "shared", true);
-        let mut a = Attribution::new();
-        for ag in ["agent:h/s/x-1", "agent:h/s/y-1"] {
-            a.entry(ag.into())
-                .or_default()
-                .insert(shared.display().to_string());
-        }
-        let rep = reap_retired(
-            "agent:h/s/x-1",
-            &a,
-            &set(&["agent:h/s/y-1"]),
-            &set(&[]),
-            &guard_for(&root),
-            None,
-            idle_probe(),
-        )
-        .await;
-        assert!(shared.exists() && rep.empty(), "{rep:?}");
-        // A removal git refuses lands in `kept`, never `removed`.
-        let (_, locked) = repo_with_tree(&root, "locked", true);
-        let (_, other) = (0, root.join("repo"));
-        sh(&other, &["worktree", "lock", &locked.to_string_lossy()]);
-        let mut a = Attribution::new();
-        a.entry("agent:h/s/x-1".into())
-            .or_default()
-            .insert(locked.display().to_string());
-        let rep = reap_retired(
-            "agent:h/s/x-1",
-            &a,
-            &set(&[]),
-            &set(&[]),
-            &guard_for(&root),
-            None,
-            idle_probe(),
-        )
-        .await;
-        assert!(locked.exists() && rep.removed.is_empty(), "{rep:?}");
-        assert!(rep.kept[0].2.starts_with("remove failed"), "{rep:?}");
-    }
-
-    #[tokio::test]
-    async fn a_reap_only_takes_trees_the_guard_allows() {
-        let root = tmp("guard");
-        let scratch = root.join("scratch");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let (_, inside) = repo_with_tree(&scratch, "inside", true);
-        let (_, outside) = repo_with_tree(&root, "outside", true);
-        let (_, mine) = repo_with_tree(&scratch, "mine", true);
-        let g = Guard {
-            roots: vec![scratch.clone()],
-            protected: BTreeSet::from([mine.display().to_string()]),
-            never_under: Vec::new(),
-        };
-        let mut a = Attribution::new();
-        for t in [&inside, &outside, &mine] {
-            a.entry("agent:h/s/x-1".into())
-                .or_default()
-                .insert(t.display().to_string());
-        }
-        let rep = reap_retired(
-            "agent:h/s/x-1",
-            &a,
-            &set(&[]),
-            &set(&[]),
-            &g,
-            None,
-            idle_probe(),
-        )
-        .await;
-        assert!(!inside.exists(), "{rep:?}");
-        assert!(outside.exists(), "outside every root: {rep:?}");
-        assert!(mine.exists(), "protected: {rep:?}");
-        let why: Vec<&str> = rep.kept.iter().map(|k| k.2.as_str()).collect();
-        assert!(
-            why.contains(&"outside the scratch roots") && why.contains(&"someone's working tree"),
-            "{why:?}"
-        );
     }
 
     #[tokio::test]
@@ -1496,16 +1552,7 @@ mod tests {
         let cache = root.join("cache");
         let t = cache.join("agent-fleet-target-x-1");
         std::fs::create_dir_all(&t).unwrap();
-        let rep = reap_retired(
-            "agent:h/s1/x-1",
-            &Attribution::new(),
-            &set(&[]),
-            &set(&["x-1"]),
-            &guard_for(&root),
-            Some(&cache),
-            idle_probe(),
-        )
-        .await;
+        let rep = reap_retired("agent:h/s1/x-1", &set(&["x-1"]), Some(&cache), idle_probe()).await;
         assert!(t.exists() && rep.empty(), "{rep:?}");
     }
 

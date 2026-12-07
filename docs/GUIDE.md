@@ -214,6 +214,14 @@ The pane is closed, uncommitted changes are stashed as a patch under the data di
 longer blocks a retire of the path. Every removal and every kept tree — with the reason — is
 a line in the sweep's notice and `sweep-last.json`.
 
+An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
+a connected repo is attributed to an agent when a pane process ran in it or its directory or
+branch names exactly that one agent. The fleet marker is written only when the tree provably
+dates from while the agent was up — a tree it merely entered or one made before it came up
+is nobody's. The agent's retire then takes them under the same guards; a kept one's commits
+and uncommitted work leave as patches under `retired-patches` first, and the kept line
+names them.
+
 With `[retire] transcripts = "delete"` (default `"keep"`) a retire also takes a claude agent's
 Claude Code leftovers: the folder under `projects` of the profile's `CLAUDE_CONFIG_DIR` (the
 default `~/.claude` when the profile never sets it) named for the worktree path — every
