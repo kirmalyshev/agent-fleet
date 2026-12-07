@@ -983,6 +983,7 @@ digest_sec = 0
         let d = sweep_config(dir.path()).unwrap();
         assert_eq!(d, SweepConfig::default());
         assert_eq!(d.max_age().unwrap().as_secs(), 2 * 86_400);
+        assert_eq!(d.dead_tree_after().unwrap().as_secs(), 6 * 3_600);
         let put = |t: &str| std::fs::write(dir.path().join("fleet.toml"), t).unwrap();
         put(
             "[sweep]\ntarget_cache_free_gb = 30\ntarget_cache_max_age = \"12h\"\ntarget_cache_globs = [\"x-*\"]\n",
@@ -1001,6 +1002,8 @@ digest_sec = 0
             "target_cache_max_age = \"d\"",
             "target_cache_max_age = \"0h\"",
             "target_cache_max_age = \"0d\"",
+            "dead_tree_after = \"soon\"",
+            "dead_tree_after = \"30m\"",
             "target_cache_globs = [\"*\"]",
             "target_cache_globs = [\"../x-*\"]",
         ] {
