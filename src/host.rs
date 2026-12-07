@@ -8699,6 +8699,7 @@ pub(crate) mod tests {
         let (_co, wt) = repo_tree(&root, "unpushed");
         let git = |args: &[&str]| {
             let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
                 .args(["-C", wt.to_str().unwrap()])
                 .args(args)
                 .status()
