@@ -758,7 +758,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `hook` | Hooks for agent harnesses |
 | `resource` | Capacity rules for the resources hosts report |
 | `unblock` | Resolve a blocker by its id |
-| `ask` | Raise a question for an operator |
+| `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `withdraw` drops one that went stale without answering it |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |

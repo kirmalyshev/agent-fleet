@@ -366,6 +366,25 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
     out
 }
 
+/// The open asks, oldest first (`ask ls`): id, age, task, asker and the question's head.
+pub fn asks(s: &State, now: DateTime<Utc>) -> String {
+    let mut out = format!(
+        "{:<28} {:>7}  {:<24} {:<24} QUESTION\n",
+        "ASK", "AGE", "TASK", "ASKER"
+    );
+    for (id, a) in &s.asks {
+        let _ = writeln!(
+            out,
+            "{id:<28} {:>7}  {:<24} {:<24} {}",
+            ago(now, a.since),
+            a.task.as_deref().unwrap_or("-"),
+            a.by,
+            a.question.lines().next().unwrap_or("")
+        );
+    }
+    out
+}
+
 pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     let t = s.tasks.get(id)?;
     let mut out = format!("{id}  {}\n", t.title);
@@ -1056,6 +1075,59 @@ mod tests {
         );
         let out = board(&s, now);
         assert!(out.contains("waiting for the principal (2)"), "{out}");
+    }
+
+    #[test]
+    fn ask_ls_lists_only_the_open_asks() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let mut ask = |id: &str, q: &str, task: Option<&str>| {
+            s.asks.insert(
+                id.into(),
+                crate::state::Ask {
+                    project: "p".into(),
+                    task: task.map(str::to_string),
+                    by: "agent:h/s/a".into(),
+                    question: q.into(),
+                    options: vec![],
+                    recommendation: None,
+                    context: None,
+                    since: now - chrono::Duration::minutes(5),
+                },
+            );
+        };
+        ask("a1", "ship it?", Some("task:p/1"));
+        ask("a2", "which branch?\nmore context", None);
+        s.withdrawn.insert(
+            "a0".into(),
+            crate::state::Withdrawn {
+                ask: crate::state::Ask {
+                    project: "p".into(),
+                    task: None,
+                    by: "agent:h/s/a".into(),
+                    question: "stale one".into(),
+                    options: vec![],
+                    recommendation: None,
+                    context: None,
+                    since: now,
+                },
+                reason: "moot".into(),
+                by: "agent:h/s/a".into(),
+                at: now,
+            },
+        );
+        let out = asks(&s, now);
+        assert!(out.contains("a1") && out.contains("a2"), "{out}");
+        assert!(
+            out.contains("ship it?") && out.contains("task:p/1"),
+            "{out}"
+        );
+        assert!(out.contains("agent:h/s/a"), "{out}");
+        assert!(
+            out.contains("which branch?") && !out.contains("more context"),
+            "{out}"
+        );
+        assert!(!out.contains("a0") && !out.contains("stale one"), "{out}");
     }
 
     #[test]

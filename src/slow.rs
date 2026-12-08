@@ -372,6 +372,26 @@ fn ask_line(s: &State, id: &str, a: &crate::state::Ask, now: DateTime<Utc>) -> S
     )
 }
 
+/// Why an open ask is likely moot, when it is: its task reached a terminal state, or the
+/// `<owner>/<repo>#<n>` its question or context names had its merge lifecycle end
+/// (`merge.done` — the PR merged or was found closed).
+fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
+    if let Some(id) = a.task.as_deref()
+        && let Some(t) = s.tasks.get(id)
+        && t.state.is_terminal()
+    {
+        let state = format!("{:?}", t.state).to_lowercase();
+        return Some(format!("{} is {state}", task_name(id)));
+    }
+    let context = a.context.as_deref().unwrap_or_default();
+    if let Some((slug, n)) = crate::review::pr_of(&a.question, context)
+        && s.done_prs.contains(&State::verdict_key(&slug, n))
+    {
+        return Some(format!("{slug}#{n} is merged or closed"));
+    }
+    None
+}
+
 /// `DECISION` to the root, once per ask open longer than `ask_min`.
 pub fn asks(
     s: &State,
@@ -466,8 +486,16 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     for (_, _, line) in chains {
         let _ = writeln!(o, "  {line}");
     }
-    let mut open_asks: Vec<_> = s.asks.iter().filter(|(_, a)| live_ask(s, a)).collect();
+    let mut open_asks: Vec<(&String, &crate::state::Ask)> = Vec::new();
+    let mut moot_asks: Vec<(&String, &crate::state::Ask, String)> = Vec::new();
+    for (id, a) in s.asks.iter().filter(|(_, a)| live_ask(s, a)) {
+        match moot(s, a) {
+            Some(why) => moot_asks.push((id, a, why)),
+            None => open_asks.push((id, a)),
+        }
+    }
     open_asks.sort_by_key(|(_, a)| a.since);
+    moot_asks.sort_by_key(|(_, a, _)| a.since);
     let _ = writeln!(
         o,
         "Open asks:{}",
@@ -475,6 +503,18 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     );
     for (id, a) in open_asks {
         let _ = writeln!(o, "  {}", ask_line(s, id, a, now));
+    }
+    let _ = writeln!(
+        o,
+        "Likely moot asks:{}",
+        if moot_asks.is_empty() { " none" } else { "" }
+    );
+    for (id, a, why) in moot_asks {
+        let _ = writeln!(
+            o,
+            "  {} — {why}; withdraw: agent-fleet ask withdraw {id} --reason \"<why>\"",
+            ask_line(s, id, a, now)
+        );
     }
     o.trim_end().to_string()
 }
@@ -1208,5 +1248,63 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn the_digest_marks_an_ask_on_a_finished_task_or_a_done_pr_likely_moot() {
+        let mut log = fixture();
+        log.push(ask(WORKER, 5, Some(TASK)));
+        let mut done = event(
+            "done",
+            6,
+            "r",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        );
+        done.task = Some(TASK.into());
+        log.push(done);
+        let mut pr_ask = ask(WORKER, 7, None);
+        pr_ask.id = "ask2".into();
+        if let Body::Known(Known::AskRaised(a)) = &mut pr_ask.body {
+            a.question = "merge o/r#7 now?".into();
+        }
+        log.push(pr_ask);
+        log.push(event(
+            "md",
+            8,
+            "r",
+            Known::MergeDone(MergeDone {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: "abc".into(),
+                commit: None,
+                skip_review: None,
+            }),
+        ));
+        let mut live = ask(WORKER, 9, None);
+        live.id = "ask3".into();
+        if let Body::Known(Known::AskRaised(a)) = &mut live.body {
+            a.question = "still needs a human".into();
+        }
+        log.push(live);
+        let s = fold(&log);
+        let d = digest(&s, at(120), &|_| Config::default());
+        assert!(d.contains("still needs a human"), "{d}");
+        let moot = d.split("Likely moot asks:").nth(1).unwrap_or("");
+        assert!(
+            moot.contains("ship it?") && moot.contains("r/1 is canceled"),
+            "{d}"
+        );
+        assert!(
+            moot.contains("merge o/r#7 now?") && moot.contains("o/r#7 is merged or closed"),
+            "{d}"
+        );
+        assert!(
+            moot.contains("agent-fleet ask withdraw ask1 --reason")
+                && moot.contains("agent-fleet ask withdraw ask2 --reason"),
+            "{d}"
+        );
+        assert!(!moot.contains("still needs a human"), "{d}");
     }
 }

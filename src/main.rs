@@ -283,10 +283,13 @@ enum Cmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Raise a question for an operator.
+    /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
+    /// `ls` lists them, `withdraw` drops one that went stale without answering it.
     Ask {
-        task: String,
-        question: String,
+        #[command(subcommand)]
+        cmd: Option<AskCmd>,
+        task: Option<String>,
+        question: Option<String>,
         #[arg(long = "option")]
         options: Vec<String>,
         #[arg(long = "rec")]
@@ -786,6 +789,22 @@ enum TaskCmd {
 }
 
 #[derive(Subcommand)]
+enum AskCmd {
+    /// The open asks: id, age, task, asker and the head of each question.
+    Ls,
+    /// Withdraw an open ask that went stale, without answering it — it decides nothing, so
+    /// the asker, an agent on its lead chain or the root coordinator may; the hub refuses
+    /// anyone else and an ask already answered or withdrawn. <ask> is the `ask.raised` id,
+    /// or a task with exactly one open ask.
+    Withdraw {
+        ask: String,
+        /// Why the ask no longer needs an answer.
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum HookCmd {
     /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
     /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
@@ -1114,6 +1133,39 @@ impl Ctx {
         let task = self.task_id(task);
         self.write(Envelope::new(self.me().await?, self.project_of(&task), body).task(task))
             .await
+    }
+
+    /// The `ask.raised` id `ask` names: the id itself, or a task with exactly one open ask —
+    /// several get listed with their questions so the caller can pick one.
+    async fn ask_id(&self, ask: &str) -> Result<String> {
+        let s = self.state().await?;
+        if s.asks.contains_key(ask) {
+            return Ok(ask.to_string());
+        }
+        if s.answers.contains_key(ask) {
+            bail!("{ask} is already answered");
+        }
+        if s.withdrawn.contains_key(ask) {
+            bail!("{ask} is already withdrawn");
+        }
+        let task = self.task_id(ask);
+        let open: Vec<(&String, &crate::state::Ask)> = s
+            .asks
+            .iter()
+            .filter(|(_, a)| a.task.as_deref() == Some(task.as_str()))
+            .collect();
+        match open.as_slice() {
+            [(id, _)] => Ok((*id).clone()),
+            [] => bail!("no open ask {ask}"),
+            _ => {
+                let list = open
+                    .iter()
+                    .map(|(id, a)| format!("  {id}  {}", a.question.lines().next().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                bail!("several open asks on {task}; pass the id:\n{list}")
+            }
+        }
     }
 }
 
@@ -2637,20 +2689,38 @@ async fn main() -> Result<()> {
             ctx.write(e.re(blocker)).await?;
         }
         Cmd::Ask {
+            cmd: sub,
             task,
             question,
             options,
             recommendation,
             context,
-        } => {
-            let body = AskRaised {
-                question: question.clone(),
-                options: options.clone(),
-                recommendation: recommendation.clone(),
-                context: context.clone(),
-            };
-            ctx.task_event(task, Known::AskRaised(body)).await?;
-        }
+        } => match sub {
+            Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state().await?, now)),
+            Some(AskCmd::Withdraw { ask, reason }) => {
+                let id = ctx.ask_id(ask).await?;
+                let e = Envelope::new(
+                    ctx.me().await?,
+                    &ctx.cli.project,
+                    Known::AskWithdrawn(AskWithdrawn {
+                        reason: reason.clone(),
+                    }),
+                );
+                ctx.write(e.re(&id)).await?;
+            }
+            None => {
+                let (Some(task), Some(question)) = (task, question) else {
+                    bail!("raise an ask: agent-fleet ask <task> <question>");
+                };
+                let body = AskRaised {
+                    question: question.clone(),
+                    options: options.clone(),
+                    recommendation: recommendation.clone(),
+                    context: context.clone(),
+                };
+                ctx.task_event(task, Known::AskRaised(body)).await?;
+            }
+        },
         Cmd::Role {
             agent,
             level,
@@ -4215,6 +4285,67 @@ mod tests {
         assert!(!exec(&["agent-fleet", "dev", "clean"]));
         assert!(exec(&["agent-fleet", "dev", "clean", "--execute"]));
         assert!(exec(&["agent-fleet", "dev", "clean", "--yes"]));
+    }
+
+    #[test]
+    fn ask_keeps_its_raise_shape_and_gains_ls_and_withdraw() {
+        // `ask <task> <question>` still raises; `ls` and `withdraw` are subcommands.
+        let raised = Cli::try_parse_from([
+            "agent-fleet",
+            "ask",
+            "task:p/1",
+            "which one?",
+            "--option",
+            "a",
+        ])
+        .unwrap();
+        match raised.cmd {
+            Cmd::Ask {
+                cmd: None,
+                task,
+                question,
+                options,
+                ..
+            } => {
+                assert_eq!(task.as_deref(), Some("task:p/1"));
+                assert_eq!(question.as_deref(), Some("which one?"));
+                assert_eq!(options, ["a"]);
+            }
+            _ => panic!("not a raise"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["agent-fleet", "ask", "ls"])
+                .unwrap()
+                .cmd,
+            Cmd::Ask {
+                cmd: Some(AskCmd::Ls),
+                ..
+            }
+        ));
+        match Cli::try_parse_from([
+            "agent-fleet",
+            "ask",
+            "withdraw",
+            "task:p/1",
+            "--reason",
+            "moot",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Cmd::Ask {
+                cmd: Some(AskCmd::Withdraw { ask, reason }),
+                ..
+            } => {
+                assert_eq!(ask, "task:p/1");
+                assert_eq!(reason, "moot");
+            }
+            _ => panic!("not ask withdraw"),
+        }
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "ask", "withdraw", "x"]).is_err(),
+            "--reason is required"
+        );
     }
 
     #[test]

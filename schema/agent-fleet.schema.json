@@ -431,6 +431,20 @@
           ],
           "type": "object"
         },
+        "AskWithdrawn": {
+          "additionalProperties": false,
+          "description": "The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so\nunlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead\nchain, or the root coordinator. The hub refuses anyone else, and an ask already answered\nor withdrawn.",
+          "properties": {
+            "reason": {
+              "description": "Why the ask no longer needs an answer.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
         "BlockerRaised": {
           "additionalProperties": false,
           "properties": {
@@ -2639,6 +2653,22 @@
             },
             "type": {
               "const": "ask.answered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AskWithdrawn"
+            },
+            "type": {
+              "const": "ask.withdrawn",
               "type": "string"
             }
           },
@@ -5336,6 +5366,32 @@
           ],
           "type": "object"
         },
+        "Withdrawn": {
+          "description": "An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the\nrecord alone — who wrote it and why.",
+          "properties": {
+            "ask": {
+              "$ref": "#/$defs/Ask"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "description": "The actor that wrote the `ask.withdrawn`.",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ask",
+            "reason",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "Worktree": {
           "properties": {
             "since": {
@@ -5522,6 +5578,15 @@
           "default": {},
           "description": "Relayed tells folded into a coordinator digest, by their own `msg.sent` id, until the\ndigest is read or handed over as a dead letter.",
           "type": "object"
+        },
+        "done_prs": {
+          "default": [],
+          "description": "Every `verdict_key` a `merge.done` ended — the PR was merged or found no longer open —\nkept indefinitely like `spawned`: the digest marks an open ask naming one likely moot.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "escalated": {
           "default": [],
@@ -5860,6 +5925,14 @@
           },
           "default": {},
           "description": "Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).",
+          "type": "object"
+        },
+        "withdrawn": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Withdrawn"
+          },
+          "default": {},
+          "description": "Asks withdrawn (`ask.withdrawn`), by the id of their `ask.raised`; kept for 24 h.",
           "type": "object"
         },
         "worktree_procs": {

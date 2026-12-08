@@ -37,6 +37,9 @@ pub struct State {
     /// Asks answered on the board, by the id of their `ask.raised`; kept for 24 h after the ack.
     #[serde(default)]
     pub answers: BTreeMap<String, Answered>,
+    /// Asks withdrawn (`ask.withdrawn`), by the id of their `ask.raised`; kept for 24 h.
+    #[serde(default)]
+    pub withdrawn: BTreeMap<String, Withdrawn>,
     /// Undelivered doorbells by the id of their `msg.sent`.
     pub msgs: BTreeMap<String, Msg>,
     /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
@@ -127,6 +130,10 @@ pub struct State {
     /// overwritten by the next tell, `recent_tells` ages out and finished spawns prune.
     #[serde(default)]
     pub pr_implementers: BTreeMap<String, String>,
+    /// Every `verdict_key` a `merge.done` ended — the PR was merged or found no longer open —
+    /// kept indefinitely like `spawned`: the digest marks an open ask naming one likely moot.
+    #[serde(default)]
+    pub done_prs: BTreeSet<String>,
     /// Tree sweeps a retire asked of other hosts, by their `trees.requested` id, kept for 24 h.
     #[serde(default)]
     pub sweeps: BTreeMap<String, Sweep>,
@@ -522,6 +529,17 @@ pub struct Answered {
     pub at: DateTime<Utc>,
     /// When the host saw the asker take the message; `None` while it is only sent.
     pub acked: Option<DateTime<Utc>>,
+}
+
+/// An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the
+/// record alone — who wrote it and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Withdrawn {
+    pub ask: Ask,
+    pub reason: String,
+    /// The actor that wrote the `ask.withdrawn`.
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 /// How long an acked answer stays in the state, measured against later events' `ts`.
@@ -1574,6 +1592,17 @@ impl State {
         ))
     }
 
+    /// Whether `writer` may write the `ask.withdrawn` for `ask`: it is the asker, sits on the
+    /// asker's lead chain, or holds the root-coordinator role. The hub refuses anyone else.
+    pub fn may_withdraw(&self, writer: &str, ask: &Ask) -> bool {
+        writer == ask.by
+            || self.chain(&ask.by).contains(&writer)
+            || self
+                .roles
+                .get(writer)
+                .is_some_and(|r| r.level == Level::RootCoordinator)
+    }
+
     /// Whether `actor`, an agent of another host than the pid's, may keep it for `owner`.
     fn may_keep_from_afar(&self, actor: &str, owner: &str) -> bool {
         use crate::event::Level;
@@ -2094,6 +2123,21 @@ impl State {
                     );
                 }
             }
+            Known::AskWithdrawn(d) => {
+                if let Some(re) = &e.re
+                    && let Some(ask) = self.asks.remove(re)
+                {
+                    self.withdrawn.insert(
+                        re.clone(),
+                        Withdrawn {
+                            ask,
+                            reason: d.reason.clone(),
+                            by: e.actor.id.clone(),
+                            at: ts,
+                        },
+                    );
+                }
+            }
             Known::MsgSent(d) => {
                 match e.actor.kind {
                     ActorKind::Agent => {
@@ -2600,11 +2644,13 @@ impl State {
                     m.result = Some(d.clone());
                 }
             }
-            // A record in the log for the views and `stats`; its PR's verdicts are spent.
+            // A record in the log for the views and `stats`; its PR's verdicts are spent, and
+            // the key is kept so an open ask naming the PR can be shown likely moot.
             Known::MergeDone(d) => {
                 let key = Self::verdict_key(&d.repo, d.pr);
                 self.verdicts.remove(&key);
                 self.pr_implementers.remove(&key);
+                self.done_prs.insert(key);
             }
             // The verdict is hub evidence, so its writer decides it: the reviewer the host
             // spawned for this PR at this sha, or a lead or root counts; the PR's own
@@ -2678,6 +2724,7 @@ impl State {
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
         self.answers
             .retain(|_, a| e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT);
+        self.withdrawn.retain(|_, w| e.ts - w.at <= ANSWER_KEPT);
         self.read.retain(|_, r| e.ts - r.at <= READ_KEPT);
         let (msgs, unread) = (&self.msgs, &self.unread);
         self.escalated
@@ -6474,6 +6521,58 @@ mod tests {
             5,
             "they are still open asks for everyone else"
         );
+    }
+
+    #[test]
+    fn a_withdrawn_ask_leaves_the_open_asks_and_is_kept_with_its_reason() {
+        let mut s = State::default();
+        let ask = ask_by("agent:h/s/dl", "ship it?");
+        let aid = ask.id.clone();
+        s.apply(&ask);
+        let mut w = ev(
+            ActorKind::Agent,
+            Known::AskWithdrawn(AskWithdrawn {
+                reason: "merged already".into(),
+            }),
+        )
+        .re(&aid);
+        w.actor.id = "agent:h/s/dl".into();
+        s.apply(&w.into_event());
+        assert!(s.asks.is_empty(), "gone from the open asks");
+        let w = &s.withdrawn[&aid];
+        assert_eq!(w.reason, "merged already");
+        assert_eq!(w.by, "agent:h/s/dl");
+        assert_eq!(w.ask.question, "ship it?", "the ask itself is kept");
+
+        // A withdrawn ask prunes like an answered one: 24 h after it was written.
+        let mut late = ask_by("agent:h/s/dl", "later");
+        late.ts = w.at + ANSWER_KEPT + chrono::Duration::seconds(1);
+        s.apply(&late);
+        assert!(!s.withdrawn.contains_key(&aid));
+    }
+
+    #[test]
+    fn may_withdraw_is_the_asker_its_lead_chain_or_the_root() {
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(
+            "agent:h/s/lead",
+            Level::DomainLead,
+            Some("agent:h/s/root"),
+        ));
+        s.apply(&role_led(
+            "agent:h/s/worker",
+            Level::Implementer,
+            Some("agent:h/s/lead"),
+        ));
+        let ask = ask_by("agent:h/s/worker", "ship it?");
+        s.apply(&ask);
+        let a = &s.asks[&ask.id];
+        assert!(s.may_withdraw("agent:h/s/worker", a), "the asker");
+        assert!(s.may_withdraw("agent:h/s/lead", a), "its lead");
+        assert!(s.may_withdraw("agent:h/s/root", a), "the root");
+        assert!(!s.may_withdraw("agent:h/s/other", a), "a stranger");
+        assert!(!s.may_withdraw("agent:h/s/lead2", a), "off the chain");
     }
 
     #[test]
