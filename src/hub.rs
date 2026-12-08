@@ -142,6 +142,27 @@ impl Hub {
                 "{task} is already assigned to {owner}"
             )));
         }
+        // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
+        // agent on its lead chain or the root coordinator may write it, and only while the ask
+        // is undecided.
+        if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re) {
+            if self.state.answers.contains_key(ask) {
+                return Err(Reject::Conflict(format!("{ask} is already answered")));
+            }
+            if self.state.withdrawn.contains_key(ask) {
+                return Err(Reject::Conflict(format!("{ask} is already withdrawn")));
+            }
+            match self.state.asks.get(ask) {
+                None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
+                Some(a) if !self.state.may_withdraw(&e.actor.id, a) => {
+                    return Err(Reject::Forbidden(format!(
+                        "{} is not the asker, on its lead chain or the root coordinator",
+                        e.actor.id
+                    )));
+                }
+                _ => {}
+            }
+        }
         self.append(e.into_event())
     }
 
@@ -1540,6 +1561,126 @@ mod tests {
             h.answer(&ask, "b", false),
             Err(Reject::Conflict(_))
         ));
+    }
+
+    /// An `ask.withdrawn` of `ask` written by `actor`.
+    fn withdraw(h: &mut Hub, actor: &str, ask: &str) -> Result<Accepted, Reject> {
+        let e = Envelope::new(
+            agent(actor),
+            "p",
+            Known::AskWithdrawn(AskWithdrawn {
+                reason: "stale".into(),
+            }),
+        )
+        .re(ask);
+        h.submit(&serde_json::to_value(e).unwrap())
+    }
+
+    #[test]
+    fn a_withdrawal_decides_nothing_but_not_anyones_to_write() {
+        let mut h = hub();
+        let worker = "agent:h/s/worker";
+        let role = |who: &str, level: Level, lead: Option<&str>| {
+            Envelope::new(
+                agent(who),
+                "p",
+                Known::AgentRole(AgentRole {
+                    agent: who.into(),
+                    level: Some(level),
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                }),
+            )
+        };
+        h.submit(
+            &serde_json::to_value(role("agent:h/s/root", Level::RootCoordinator, None)).unwrap(),
+        )
+        .unwrap();
+        h.submit(
+            &serde_json::to_value(role(
+                "agent:h/s/lead",
+                Level::DomainLead,
+                Some("agent:h/s/root"),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        h.submit(
+            &serde_json::to_value(role(worker, Level::Implementer, Some("agent:h/s/lead")))
+                .unwrap(),
+        )
+        .unwrap();
+        let ask = Envelope::new(
+            agent(worker),
+            "p",
+            Known::AskRaised(AskRaised {
+                question: "which one?".into(),
+                options: vec![],
+                recommendation: None,
+                context: None,
+            }),
+        )
+        .task("task:p/1");
+        let aid = ask.id.clone();
+        h.submit(&serde_json::to_value(ask).unwrap()).unwrap();
+
+        // A stranger is refused; the ask stays open.
+        assert!(matches!(
+            withdraw(&mut h, "agent:h/s/other", &aid),
+            Err(Reject::Forbidden(_))
+        ));
+        assert!(h.state.asks.contains_key(&aid));
+        assert!(matches!(
+            withdraw(&mut h, "agent:h/s/other", "nope"),
+            Err(Reject::BadRequest(_))
+        ));
+
+        // The asker, its lead chain and the root coordinator may.
+        for actor in [worker, "agent:h/s/lead", "agent:h/s/root"] {
+            let mut h2 = hub();
+            for e in [
+                role("agent:h/s/root", Level::RootCoordinator, None),
+                role("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+                role(worker, Level::Implementer, Some("agent:h/s/lead")),
+                Envelope::new(
+                    agent(worker),
+                    "p",
+                    Known::AskRaised(AskRaised {
+                        question: "which one?".into(),
+                        options: vec![],
+                        recommendation: None,
+                        context: None,
+                    }),
+                )
+                .task("task:p/1"),
+            ] {
+                h2.submit(&serde_json::to_value(e).unwrap()).unwrap();
+            }
+            let aid2 = h2.state.asks.keys().next().unwrap().clone();
+            withdraw(&mut h2, actor, &aid2).unwrap_or_else(|e| panic!("{actor}: {e:?}"));
+            assert!(h2.state.asks.is_empty());
+            assert!(h2.state.withdrawn[&aid2].by == actor);
+        }
+
+        // The lead withdraws the original ask; a second withdrawal is a conflict.
+        withdraw(&mut h, "agent:h/s/lead", &aid).unwrap();
+        assert!(matches!(
+            withdraw(&mut h, worker, &aid),
+            Err(Reject::Conflict(_))
+        ));
+        assert_eq!(h.state.withdrawn[&aid].reason, "stale");
+    }
+
+    #[test]
+    fn an_answered_ask_cannot_be_withdrawn() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        h.answer(&ask, "a", false).unwrap();
+        assert!(matches!(
+            withdraw(&mut h, "agent:h/s/lead", &ask),
+            Err(Reject::Conflict(_))
+        ));
+        assert!(h.state.asks.is_empty() && h.state.withdrawn.is_empty());
     }
 
     #[tokio::test]

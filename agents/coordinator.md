@@ -93,6 +93,10 @@ ask in free text what an ask can carry, and never ask what the repository's rule
 
 - Check the hub's Asks view after you post one, and act on answers as they land.
 - Read back any answer that reverses an earlier decision before you act on it.
+- An ask that went stale — the PR merged, the answer arrived in chat — is closed with
+  `agent-fleet ask withdraw <ask-id> --reason "<why>"` (`ask ls` lists the open ones); the
+  digest's *likely moot* asks each name theirs. A withdrawal decides nothing: never use it to
+  skip a decision that still needs one.
 - One product, one design across every surface: a design change names the answer that approved it.
 
 ## Guards

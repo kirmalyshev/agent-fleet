@@ -254,6 +254,8 @@ pub enum Known {
     AskRaised(AskRaised),
     #[serde(rename = "ask.answered")]
     AskAnswered(AskAnswered),
+    #[serde(rename = "ask.withdrawn")]
+    AskWithdrawn(AskWithdrawn),
     #[serde(rename = "msg.sent")]
     MsgSent(MsgSent),
     #[serde(rename = "msg.delivered")]
@@ -735,6 +737,17 @@ pub struct AskAnswered {
     pub approves: Option<String>,
     /// The `msg.sent` that carries the answer to the asker.
     pub msg: String,
+}
+
+/// The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so
+/// unlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead
+/// chain, or the root coordinator. The hub refuses anyone else, and an ask already answered
+/// or withdrawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AskWithdrawn {
+    /// Why the ask no longer needs an answer.
+    pub reason: String,
 }
 
 /// A doorbell: a short prompt pointing at an event or a task.
@@ -1295,6 +1308,7 @@ impl Known {
             Self::BlockerResolved(_) => "blocker.resolved",
             Self::AskRaised(_) => "ask.raised",
             Self::AskAnswered(_) => "ask.answered",
+            Self::AskWithdrawn(_) => "ask.withdrawn",
             Self::MsgSent(_) => "msg.sent",
             Self::MsgDelivered(_) => "msg.delivered",
             Self::MsgRead(_) => "msg.read",
@@ -1356,6 +1370,7 @@ impl Known {
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_) => &[Host],
             Self::AskRaised(_)
+            | Self::AskWithdrawn(_)
             | Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
@@ -1387,6 +1402,7 @@ impl Known {
             self,
             Self::BlockerResolved(_)
                 | Self::AskAnswered(_)
+                | Self::AskWithdrawn(_)
                 | Self::MsgDelivered(_)
                 | Self::MsgRead(_)
                 | Self::SpawnResult(_)

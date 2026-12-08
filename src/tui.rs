@@ -569,6 +569,7 @@ fn plan(args: Vec<String>) -> Result<Plan, String> {
         _ if has("--help") || has("-h") => Plan::Read(args),
         "doctor" if !has("--apply") => Plan::Read(args),
         "task" if matches!(w(1), "ls" | "show") => Plan::Read(args),
+        "ask" if w(1) == "ls" => Plan::Read(args),
         "repo" if w(1) == "ls" => Plan::Read(args),
         "dev" if matches!(w(1), "ls" | "clean") && !has("--execute") => Plan::Read(args),
         "role" if args.len() == 2 => Plan::Read(args),
@@ -2669,6 +2670,7 @@ mod tests {
             "block -h",
             "dev clean",
             "dev ls",
+            "ask ls",
         ] {
             assert_eq!(plan(w(read)), Ok(Plan::Read(w(read))));
         }

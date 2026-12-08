@@ -96,6 +96,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | question | `ask.raised` | question, options[], recommendation?, context? | task | agent |
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest or `DEADLETTER`), group? (a broadcast) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
+| | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent |
 | | `msg.delivered` | to, observed, rung?, attempts? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
@@ -109,7 +110,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
 | | `merge.result` | ok, text | re = the request | host |
-| | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; a record, the state keeps nothing but it spends the PR's kept `review.verdict` and implementer binding | | agent, host |
+| | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; the fold spends the PR's kept `review.verdict` and implementer binding and keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot | | agent, host |
 | | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads this, never the comment. The fold keeps the verdict for the merge only when the writer is the reviewer the host spawned for the PR at that sha or a lead or root (the implementer's chain included); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), folded until `merge.done` — kept with why only while nothing accepted stands, so `merge` can name its writer; a `changes` verdict is a veto and is never refused on writer grounds. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — no `why` clears the report | | host |
@@ -129,6 +130,15 @@ the host's `msg.delivered` for it is the ack: the Inbox item reads *sent*, then 
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
 question text it applies to. Only asks from a `root-coordinator`, `domain-lead` or
 `implementation-lead` are in the Inbox and answerable; an implementer's lead answers for it.
+
+`ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
+superseded the gate, the human answered in chat — without deciding anything, so it is not
+limited to the board's human channel: `agent-fleet ask withdraw <ask-id|task> --reason <text>`
+(the task names its one open ask; several asks for the id, `agent-fleet ask ls` lists the open
+ones) writes it for the asker, an agent on the asker's lead chain or the root coordinator. The
+sequencer refuses anyone else (403), an ask already answered or withdrawn (409) and an ask
+that does not exist (400). The fold takes the ask off the open asks and keeps it, with the
+reason and the writer, for 24 h.
 
 Task states follow the A2A task lifecycle names, so tools that know A2A read them as-is.
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
@@ -826,7 +836,9 @@ coordinator, so a check is sent once, and it takes the most sensitive `chain_min
   `08:00`, the host's local time), the root gets the text `agent-fleet digest` prints:
   - per lead, the five open tasks with the highest age / expected;
   - the blocked chains;
-  - the open asks.
+  - the open asks — an ask whose task is completed, failed or canceled, or whose question or
+    context names a PR a `merge.done` ended, is not an open ask but listed under *likely
+    moot*, with the `agent-fleet ask withdraw` line that closes it.
 
 `agent-fleet task add <task> --queued` records a task with no owner, as planned work that has not
 started; the orphan sweep leaves it alone. `--after <task>` (repeatable) writes `task.dep.added`,
