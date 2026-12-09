@@ -1101,7 +1101,9 @@ rules:
 - it is a process the watch classifies at all: not an agent's direct child (its tool shell or
   an MCP server) and not an MCP server started through a shell;
 - nothing in its tree used over 1% CPU in the 5 s, is a device tool, started a child, waits in
-  a watched lock's queue (as the log has it), or has a listening TCP socket;
+  a watched lock's queue (as the log has it), or has a listening TCP socket; an `xcodebuild`
+  test whose own simulator device shows test progress in the sample is working by the watch's
+  rule too;
 - nothing in its tree started, and its output file did not change, in the last 4 minutes (the
   watch reports a hang only after 2 idle 2-minute ticks);
 - nothing in its command (the shell its agent runs it in, so all of a pipeline) holds an
@@ -1358,7 +1360,18 @@ established TCP connection anywhere under its shell (a network wait such as `gh 
 
 - `working`: over 1% CPU over the interval, its stdout/stderr file changed, a child started
   since the last tick, a device tool other than `simctl bootstatus` (`xcodebuild`, `maestro`,
-  `simctl`, `idb`, `xctest`, …), or a descendant that is any of these, waits, or listens;
+  `simctl`, `idb`, `xctest`, …), an `xcodebuild` test action whose own simulator shows test
+  progress, or a descendant that is any of these, waits, or listens. The simulator proof is
+  scoped to the destination UDID; a `name=`/`OS=` destination earns that id only when, after
+  any trailing xcodebuild action word is stripped, its exact device name resolves to exactly
+  one booted simulator. A parallel-testing clone instead belongs to a live `xcodebuild` test
+  action that started before its `launchd_sim` under `XCTestDevices/` only when exactly one
+  such driver exists; overlapping drivers, or no such driver, give the clone to nobody. Under
+  the scoped `launchd_sim`, the runner and app under test (app extensions included through their
+  container paths), plus `com.apple.WebKit.*` work started after that app, count when they
+  started no earlier than the `xcodebuild`: one of them started since the last tick, or their
+  CPU in sum is over 1% of the interval. No scoped device proof, or an ambiguous one, earns no
+  credit;
 - `waiting`: in a watched lock's queue (`<lock>.waiting/`), with the lock and since when;
   nothing under it is classified;
 - `hung`: none of the above for 2 ticks in a row. Output on a pipe or terminal is not seen, so
@@ -1376,7 +1389,18 @@ writer is judged instead. If the writer is hung too, the pipeline is one report.
 waits by design (`agent-fleet merge` on pending checks, `spawn`, `self-update`) is timed the same
 way, by its own deadline (merge: its 75 min hub wait plus a 60 min gate; spawn: 10 min;
 self-update: 20 min plus its 35 min lock wait), and so are the filters reading its pipe and the
-shell that only wraps them (#316).
+shell that only wraps them (#316). A file follower (`tail -f`, `less +F`, `journalctl -f`)
+and Xcode's simulator service daemons are idle by design, never `hung`; a wrapper that only
+launches one waits with it. Simulator start order is part of the attribution: work started
+before this `xcodebuild` proves nothing, and booted-device daemons such as SpringBoard never
+count as the test's progress because they predate the app under test. This proof has a known
+bound: a test can legitimately wait while both the runner and the app sit below 1% CPU, and
+that run is flagged after the usual two idle ticks. A clone that outlives a killed driver can
+likewise be inherited by the one older live test driver; that case is accepted because it
+requires CoreSimulator to leave the clone booted with its app still burning CPU, and it has
+not been observed. When the `[checks] ios` preset is off, a
+run whose own simulator work is gone or stays under the CPU bound is judged as any other
+process; with the preset on, `xcodebuild` remains a device tool and is `working` while it runs.
 
 The topmost hung process of a chain is reported as `proc.hung` with every hung pid under it
 (tops of one agent in one process group, the members of a pipeline, are one report: the
