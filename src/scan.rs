@@ -2441,9 +2441,11 @@ pub fn attributed(
 }
 
 /// TERM a `run --detach` group, then KILL after `grace`: by `pgid`, so a member the last
-/// table missed still gets it. The group is signalled only while its leader is still the
-/// recorded process (`started`) — signalling a group id the dead leader's reuse gave a
-/// stranger would hit somebody else's work.
+/// table missed still gets it. The first signal goes only while its leader is still the
+/// recorded process (`started`); the KILL holds while any member the TERM saw stands —
+/// pid + start + pgid pinned — since a live member keeps the group id from reuse, while
+/// signalling a group id a dead leader's reuse could give a stranger would hit somebody
+/// else's work.
 pub async fn stop_group(
     pgid: u32,
     started: DateTime<Utc>,
@@ -2460,22 +2462,37 @@ pub async fn stop_group(
             "group {pgid}: its leader is gone or the pid was reused"
         ));
     }
+    // The members standing at signal time, identity-pinned: while a member of a process
+    // group lives the group exists and no new group can take its id, so a surviving member
+    // — not the leader, which a TERM may take first — is what proves the group below.
+    let members: Vec<(u32, DateTime<Utc>)> = Procs::read()
+        .0
+        .iter()
+        .filter(|(_, p)| p.pgid == Some(pgid) && !p.zombie)
+        .filter_map(|(&pid, p)| p.started.map(|s| (pid, s)))
+        .collect();
     // SAFETY: kill only sends a signal; the negative pid is the group itself.
     unsafe { libc::kill(-(pgid as i32), libc::SIGTERM) };
     let deadline = tokio::time::Instant::now() + grace;
     let mut how = "TERM";
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let any = Procs::read()
-            .0
-            .values()
-            .any(|p| p.pgid == Some(pgid) && !p.zombie);
-        if !any {
+        let now = Procs::read();
+        if !now.0.values().any(|p| p.pgid == Some(pgid) && !p.zombie) {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            if leader_is() {
-                // SAFETY: as above — the leader check keeps the group the recorded one.
+            // KILL while the group is still the recorded one: the leader stands, or a
+            // member the TERM found still stands pinned by pid + start + pgid. A reused
+            // group id never matches the snapshot — its members are other processes.
+            let ours = now.0.get(&pgid).is_some_and(|p| p.started == Some(started))
+                || members.iter().any(|(pid, s)| {
+                    now.0
+                        .get(pid)
+                        .is_some_and(|p| !p.zombie && p.started == Some(*s) && p.pgid == Some(pgid))
+                });
+            if ours {
+                // SAFETY: as above — a pinned survivor keeps the group the recorded one.
                 unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
                 how = "KILL";
             }
@@ -4290,6 +4307,52 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("leader is gone"), "{err}");
+    }
+
+    /// A member that ignores TERM keeps its group — and the group id — alive: the KILL
+    /// still lands, pinned by the members the TERM saw, never by a leader already gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_group_kills_a_term_ignoring_member_after_the_leader_falls() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let member_file = dir.path().join("member");
+        let script = format!(
+            "(trap '' TERM; exec sleep 30) & echo $! > {}; exec sleep 30",
+            member_file.display()
+        );
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", &script])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = c.spawn().unwrap();
+        let pid = child.id();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let member: u32 = std::fs::read_to_string(&member_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let started =
+            tokio::task::spawn_blocking(move || Procs::read().0.get(&pid).and_then(|p| p.started))
+                .await
+                .unwrap()
+                .unwrap();
+        let line = stop_group(pid, started, std::time::Duration::from_millis(800))
+            .await
+            .unwrap();
+        assert_eq!(line, format!("stopped group {pid} KILL"), "{line}");
+        let _ = child.wait();
+        // The member is init's to reap now: dead is what matters, zombie or gone.
+        for _ in 0..20 {
+            if Procs::read().0.get(&member).is_none_or(|p| p.zombie) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("member {member} ignored TERM and survived the group's KILL");
     }
 
     #[test]

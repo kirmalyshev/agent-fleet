@@ -3693,6 +3693,11 @@ impl Host {
                 }
             };
             for (path, agents) in &owners {
+                // A spawn's worktree names the shared main checkout for an in-place agent:
+                // only linked trees attribute by cwd (#449).
+                if !all.iter().any(|(p, l)| *l && crate::scan::inside(path, p)) {
+                    continue;
+                }
                 for a in agents {
                     add(path, a);
                 }
