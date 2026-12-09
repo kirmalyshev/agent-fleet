@@ -405,8 +405,9 @@ retransmit follows the rules of a first ring, except that its old ring on the sc
 nothing: once typed it counts as rung, and it is typed at most once per backoff step, even when
 its `msg.delivered` has to be written again. A tell to a pane outside the fleet tree is rung
 once, never retransmitted.
-A tell (delivered or not) still unread 10 min after it was sent, while its recipient is idle,
-blocked or done, or has been `working` for over 60 min without a turn boundary (likely hung), goes
+A tell still unread 10 min after it was sent and 10 min after it was delivered (one never
+delivered is rung first, not bounced), while its recipient is idle, blocked or done (the letter
+says `idle` for done), or has been `working` for over 60 min without a turn boundary (likely hung), goes
 back to its sender, if the sender is up and in the fleet tree (a pane outside it is never rung,
 even back). A recipient that is working for less than that is mid-turn and cannot read: no bounce,
 the tell is retransmitted as usual. The recipient's host writes, once, a `msg.sent` to the sender

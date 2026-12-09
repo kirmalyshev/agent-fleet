@@ -4162,12 +4162,13 @@ impl Host {
             for (id, letter) in view.state.escalations(&self.cfg.host, now) {
                 let mut ids = vec![id.clone()];
                 ids.extend(letter.closes.iter().cloned());
+                let n = ids.len();
                 ids.push(crate::state::UNREAD.into());
                 let mut e = self.presence(Known::MsgSent(letter)).re(&id);
                 e.id = dead_letter_id(&ids);
                 if self.publish(e).await {
                     eprintln!(
-                        "agent-fleet host: {id} unread by an idle, blocked or hung agent; its sender told"
+                        "agent-fleet host: {n} tell(s) from {id} on unread by an idle, blocked or hung agent; its sender told"
                     );
                 }
             }
@@ -6670,6 +6671,19 @@ pub(crate) mod tests {
         let mut msg = tell("ASK").into_event();
         msg.ts -= chrono::Duration::minutes(11);
         host.replica.lock().unwrap().append(&msg).unwrap();
+        // Delivered 11 min ago and still unread: the recipient had its 10 min.
+        let mut delivered = host
+            .presence(Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Idle,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+            }))
+            .re(&msg.id)
+            .into_event();
+        delivered.ts -= chrono::Duration::minutes(11);
+        host.replica.lock().unwrap().append(&delivered).unwrap();
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         assert!(until(|| host.view().unwrap().state.escalated.contains(&msg.id)).await);
@@ -6692,7 +6706,10 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(back.len(), 1, "once");
         assert_eq!(back[0].to, "agent:h/s/lead");
-        assert!(v.state.msgs.contains_key(&msg.id), "the tell stays queued");
+        assert!(
+            v.state.msgs.contains_key(&msg.id) || v.state.unread.contains_key(&msg.id),
+            "the tell stays queued"
+        );
     }
 
     #[tokio::test]

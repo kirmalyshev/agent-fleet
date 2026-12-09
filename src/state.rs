@@ -1010,7 +1010,7 @@ impl State {
     }
 
     /// Tells on `host` still unread `UNREAD_ESCALATE` after the send, by a recipient that is not
-    /// visibly working (idle, blocked, done) or that has been `working` `WORKING_HUNG` without a
+    /// visibly working (idle, blocked, done: and `UNREAD_ESCALATE` after the delivery) or that has been `working` `WORKING_HUNG` without a
     /// turn boundary (likely hung): one `UNREAD` letter back to each sender that is up per
     /// recipient, naming every such tell, as `(first tell id, letter)`; the letter's `closes` holds
     /// the other tells. Each tell goes back once (`escalated`) and stays queued. A recipient that
@@ -1019,11 +1019,16 @@ impl State {
     pub fn escalations(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
         let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
-        for (id, m) in self
+        for (id, m, delivered) in self
             .msgs
             .iter()
-            .chain(self.unread.iter().map(|(id, u)| (id, &u.msg)))
-            .filter(|(id, m)| {
+            .map(|(id, m)| (id, m, None))
+            .chain(
+                self.unread
+                    .iter()
+                    .map(|(id, u)| (id, &u.msg, Some(u.delivered))),
+            )
+            .filter(|(id, m, _)| {
                 !self.escalated.contains(*id)
                     && ![DEADLETTER, UNREAD].contains(&m.kind.as_str())
                     && !STATUS_KINDS.contains(&m.kind.as_str())
@@ -1045,6 +1050,10 @@ impl State {
             if a.host != host || m.from == to {
                 continue;
             }
+            // An agent that just turned idle or blocked has had no chance to read yet: give it
+            // `UNREAD_ESCALATE` from the delivery (which working<->idle flaps do not reset). A tell
+            // never delivered is still to be rung.
+            let grace = delivered.is_some_and(|d| now - d >= UNREAD_ESCALATE);
             let why = match a.state {
                 AgentState::Working if now - a.since >= WORKING_HUNG => {
                     let t = now - a.since;
@@ -1056,10 +1065,11 @@ impl State {
                 }
                 // Mid-turn: it cannot take mail until the turn ends, and the tell is retransmitted.
                 AgentState::Working => continue,
-                AgentState::Blocked => "blocked".into(),
+                AgentState::Blocked if grace => "blocked".into(),
                 // Its screen is unreadable: it may be mid-turn, so keep retransmitting.
                 AgentState::Unknown => continue,
-                AgentState::Idle | AgentState::Done => "idle".into(),
+                AgentState::Idle | AgentState::Done if grace => "idle".into(),
+                AgentState::Blocked | AgentState::Idle | AgentState::Done => continue,
             };
             groups
                 .entry((m.from.as_str(), to))
@@ -5214,7 +5224,19 @@ mod tests {
             role_led(lead, Level::DomainLead, Some("agent:h/s/root")),
             tell("TASK"),
         ];
-        let s = State::fold(&events);
+        let mut s = State::fold(&events);
+        // Delivered 11 min ago, still unread.
+        for (id, msg) in std::mem::take(&mut s.msgs) {
+            let delivered = now - chrono::Duration::minutes(11);
+            s.unread.insert(
+                id,
+                Unread {
+                    msg,
+                    delivered,
+                    rings: 1,
+                },
+            );
+        }
         assert_eq!(s.escalations("h", now).len(), 1, "TASK");
     }
 
@@ -5289,15 +5311,24 @@ mod tests {
     }
 
     fn esc_tell(s: &mut State, id: &str, now: DateTime<Utc>) {
-        s.msgs.insert(
+        esc_tell_delivered(s, id, now, 11);
+    }
+
+    /// An 11 min old tell, delivered `mins` ago and unread.
+    fn esc_tell_delivered(s: &mut State, id: &str, now: DateTime<Utc>, mins: i64) {
+        s.unread.insert(
             id.into(),
-            Msg {
-                from: "agent:h/s/lead".into(),
-                to: "agent:h/s/a".into(),
-                kind: "ASK".into(),
-                reference: format!("x#{id}"),
-                text: "go".into(),
-                since: now - chrono::Duration::minutes(11),
+            Unread {
+                msg: Msg {
+                    from: "agent:h/s/lead".into(),
+                    to: "agent:h/s/a".into(),
+                    kind: "ASK".into(),
+                    reference: format!("x#{id}"),
+                    text: "go".into(),
+                    since: now - chrono::Duration::minutes(11),
+                },
+                delivered: now - chrono::Duration::minutes(mins),
+                rings: 1,
             },
         );
     }
@@ -5323,9 +5354,9 @@ mod tests {
     fn the_letter_names_why_and_the_hung_boundary_is_60_min() {
         let now = Utc::now();
         for (state, mins, want) in [
-            ("idle", 0, Some("is idle")),
-            ("done", 0, Some("is idle")),
-            ("blocked", 0, Some("is blocked")),
+            ("idle", 10, Some("is idle")),
+            ("done", 10, Some("is idle")),
+            ("blocked", 10, Some("is blocked")),
             ("unknown", 0, None),
             ("working", 59, None),
             ("working", 60, Some("no turn boundary for 1h00m")),
@@ -5341,23 +5372,68 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_that_just_went_idle_gets_ten_minutes_from_the_delivery_and_a_later_tell_goes_alone()
+    {
+        let now = Utc::now();
+        let mut s = esc_state("idle", 0, now);
+        esc_tell_delivered(&mut s, "t", now, 0);
+        assert!(s.escalations("h", now).is_empty(), "just delivered");
+        // A tell never delivered is still to be rung, not bounced.
+        let mut s = esc_state("blocked", 0, now);
+        esc_tell(&mut s, "t", now);
+        s.unread.clear();
+        s.msgs.insert(
+            "u".into(),
+            Msg {
+                from: "agent:h/s/lead".into(),
+                to: "agent:h/s/a".into(),
+                kind: "ASK".into(),
+                reference: "x#u".into(),
+                text: "go".into(),
+                since: now - chrono::Duration::minutes(30),
+            },
+        );
+        assert!(s.escalations("h", now).is_empty(), "never delivered");
+        let mut s = esc_state("idle", 0, now);
+        esc_tell_delivered(&mut s, "t", now, 10);
+        let got = s.escalations("h", now);
+        assert_eq!(got.len(), 1);
+        s.apply(
+            &ev(ActorKind::Host, Known::MsgSent(got[0].1.clone()))
+                .re("t")
+                .into_event(),
+        );
+        // A later tell, delivered 10 min ago, bounces once on its own.
+        esc_tell_delivered(&mut s, "u", now, 10);
+        let got = s.escalations("h", now);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.closes.is_empty() && got[0].1.text.contains("x#u"));
+        s.apply(
+            &ev(ActorKind::Host, Known::MsgSent(got[0].1.clone()))
+                .re("u")
+                .into_event(),
+        );
+        assert!(s.escalations("h", now).is_empty());
+    }
+
+    #[test]
     fn two_senders_get_their_own_letters_and_a_read_tell_does_not_hide_the_rest() {
         let now = Utc::now();
         let mut s = esc_state("idle", 30, now);
         esc_tell(&mut s, "a", now);
         esc_tell(&mut s, "b", now);
-        let mut other = s.msgs["a"].clone();
-        other.from = "agent:h/s/root".into();
+        let mut other = s.unread["a"].clone();
+        other.msg.from = "agent:h/s/root".into();
         s.agents
             .insert("agent:h/s/root".into(), s.agents["agent:h/s/lead"].clone());
-        s.msgs.insert("c".into(), other);
+        s.unread.insert("c".into(), other);
         let got = s.escalations("h", now);
         let mut to: Vec<&str> = got.iter().map(|(_, l)| l.to.as_str()).collect();
         to.sort();
         assert_eq!(to, ["agent:h/s/lead", "agent:h/s/root"]);
         // The lead's letter names a and b; `a` is read before the host's letter folds.
         let (id, l) = got.iter().find(|(_, l)| l.to == "agent:h/s/lead").unwrap();
-        s.msgs.remove(id);
+        s.unread.remove(id);
         s.apply(
             &ev(ActorKind::Host, Known::MsgSent(l.clone()))
                 .re(id)
@@ -5373,13 +5449,13 @@ mod tests {
         );
         assert_eq!(s.escalated.len(), n);
         // A second letter for tells already handed back is dropped.
-        let before = s.msgs.len();
+        let before = s.unread.len();
         s.apply(
             &ev(ActorKind::Host, Known::MsgSent(l.clone()))
                 .re(id)
                 .into_event(),
         );
-        assert_eq!(s.msgs.len(), before);
+        assert_eq!(s.unread.len(), before);
     }
 
     #[test]
@@ -5463,6 +5539,18 @@ mod tests {
             },
         );
         up(&mut s, "agent:h/s/b", "idle");
+        // All delivered 11 min ago and unread: the recipient had its 10 min.
+        for (id, msg) in std::mem::take(&mut s.msgs) {
+            let delivered = now - chrono::Duration::minutes(11);
+            s.unread.insert(
+                id,
+                Unread {
+                    msg,
+                    delivered,
+                    rings: 1,
+                },
+            );
+        }
         let got = s.escalations("h", now);
         let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["old", "rung"], "{got:?}");
@@ -5504,7 +5592,7 @@ mod tests {
         s.apply(&letter(ActorKind::Host, "old"));
         s.apply(&letter(ActorKind::Host, "rung"));
         assert!(s.escalations("h", now).is_empty(), "each goes back once");
-        assert!(s.msgs.contains_key("old") && s.unread.contains_key("rung"));
+        assert!(s.unread.contains_key("old") && s.unread.contains_key("rung"));
         // Read: the mark goes with the tell, and a letter for it (a lagging view) adds nothing.
         s.apply(
             &ev(ActorKind::Agent, Known::MsgRead(MsgRead {}))
