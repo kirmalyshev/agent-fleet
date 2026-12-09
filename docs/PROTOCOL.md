@@ -406,7 +406,7 @@ nothing: once typed it counts as rung, and it is typed at most once per backoff 
 its `msg.delivered` has to be written again. A tell to a pane outside the fleet tree is rung
 once, never retransmitted.
 A tell still unread 10 min after it was sent and 10 min after it was delivered (one never
-delivered is rung first, not bounced), while its recipient is idle, blocked or done (the letter
+delivered is rung first, not bounced, unless the recipient is blocked: then 10 min after the later of the send and the block, `blocked (ring not delivered)`), while its recipient is idle, blocked or done (the letter
 says `idle` for done), or has been `working` for over 60 min without a turn boundary (likely hung), goes
 back to its sender, if the sender is up and in the fleet tree (a pane outside it is never rung,
 even back). A recipient that is working for less than that is mid-turn and cannot read: no bounce,

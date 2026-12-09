@@ -1066,6 +1066,13 @@ impl State {
                 // Mid-turn: it cannot take mail until the turn ends, and the tell is retransmitted.
                 AgentState::Working => continue,
                 AgentState::Blocked if grace => "blocked".into(),
+                // A dialog keeps the ring from ever being typed: measured from the later of the
+                // send and the block.
+                AgentState::Blocked
+                    if delivered.is_none() && now - m.since.max(a.since) >= UNREAD_ESCALATE =>
+                {
+                    "blocked (ring not delivered)".into()
+                }
                 // Its screen is unreadable: it may be mid-turn, so keep retransmitting.
                 AgentState::Unknown => continue,
                 AgentState::Idle | AgentState::Done if grace => "idle".into(),
@@ -5378,7 +5385,25 @@ mod tests {
         let mut s = esc_state("idle", 0, now);
         esc_tell_delivered(&mut s, "t", now, 0);
         assert!(s.escalations("h", now).is_empty(), "just delivered");
-        // A tell never delivered is still to be rung, not bounced.
+        // A tell never delivered to an idle agent is still to be rung, not bounced.
+        let mut s = esc_state("idle", 30, now);
+        esc_tell(&mut s, "t", now);
+        let (_, u) = s.unread.remove_entry("t").unwrap();
+        s.msgs.insert("t".into(), u.msg);
+        assert!(s.escalations("h", now).is_empty(), "never delivered");
+        // Blocked: the dialog keeps the ring out, so it bounces 10 min after the later of the
+        // send and the block.
+        for (mins, n) in [(10, 1), (2, 0)] {
+            let mut s = esc_state("blocked", mins, now);
+            esc_tell(&mut s, "t", now);
+            let (_, u) = s.unread.remove_entry("t").unwrap();
+            s.msgs.insert("t".into(), u.msg);
+            let got = s.escalations("h", now);
+            assert_eq!(got.len(), n, "blocked {mins} min");
+            if n == 1 {
+                assert!(got[0].1.text.contains("is blocked (ring not delivered)"));
+            }
+        }
         let mut s = esc_state("blocked", 0, now);
         esc_tell(&mut s, "t", now);
         s.unread.clear();
