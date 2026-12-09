@@ -94,7 +94,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
 | question | `ask.raised` | question, options[], recommendation?, context? | task | agent |
-| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest or `DEADLETTER`), group? (a broadcast) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
+| comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent |
 | | `msg.delivered` | to, observed, rung?, attempts? | re = the send | host |
@@ -415,7 +415,7 @@ with kind `UNREAD`, `re` = the tell, the tell's ref, and the text `[unread <age>
 Several such tells from one sender to one recipient go back as ONE letter, `re` = the oldest and
 `closes` = the others, with one line per tell in the text. The tell stays queued; that one event
 only marks every tell it names (state `escalated`, dropped with the tell), and its id is derived
-from the tells' ids and `UNREAD`, so a retry is the same event. Status reports, informational tells (`ACK`, `INFO`, `FYI`) and the
+from the tells' ids and `UNREAD`, so a retry of the same set is the same event, and a letter for tells already handed back is dropped. Status reports, informational tells (`ACK`, `INFO`, `FYI`) and the
 fleet's own `DEADLETTER` and `UNREAD` never go back. A `DONE`, `MERGED`, `READY` or `REPORT`
 sent while its sender still has unread tells is refused:
 `tell` prints those tells to stderr and exits 1, nothing is written, so the agent reads and acts

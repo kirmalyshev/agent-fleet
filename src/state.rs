@@ -1057,7 +1057,9 @@ impl State {
                 // Mid-turn: it cannot take mail until the turn ends, and the tell is retransmitted.
                 AgentState::Working => continue,
                 AgentState::Blocked => "blocked".into(),
-                _ => "idle".into(),
+                // Its screen is unreadable: it may be mid-turn, so keep retransmitting.
+                AgentState::Unknown => continue,
+                AgentState::Idle | AgentState::Done => "idle".into(),
             };
             groups
                 .entry((m.from.as_str(), to))
@@ -2342,7 +2344,10 @@ impl State {
                         .re
                         .iter()
                         .chain(&d.closes)
-                        .filter(|id| self.msgs.contains_key(*id) || self.unread.contains_key(*id))
+                        .filter(|id| {
+                            !self.escalated.contains(*id)
+                                && (self.msgs.contains_key(*id) || self.unread.contains_key(*id))
+                        })
                         .cloned()
                         .collect();
                     if queued.is_empty() {
@@ -5312,6 +5317,69 @@ mod tests {
             "{}",
             got[0].1.text
         );
+    }
+
+    #[test]
+    fn the_letter_names_why_and_the_hung_boundary_is_60_min() {
+        let now = Utc::now();
+        for (state, mins, want) in [
+            ("idle", 0, Some("is idle")),
+            ("done", 0, Some("is idle")),
+            ("blocked", 0, Some("is blocked")),
+            ("unknown", 0, None),
+            ("working", 59, None),
+            ("working", 60, Some("no turn boundary for 1h00m")),
+        ] {
+            let mut s = esc_state(state, mins, now);
+            esc_tell(&mut s, "t", now);
+            let got = s.escalations("h", now);
+            match want {
+                None => assert!(got.is_empty(), "{state} {mins}"),
+                Some(w) => assert!(got[0].1.text.contains(w), "{state}: {}", got[0].1.text),
+            }
+        }
+    }
+
+    #[test]
+    fn two_senders_get_their_own_letters_and_a_read_tell_does_not_hide_the_rest() {
+        let now = Utc::now();
+        let mut s = esc_state("idle", 30, now);
+        esc_tell(&mut s, "a", now);
+        esc_tell(&mut s, "b", now);
+        let mut other = s.msgs["a"].clone();
+        other.from = "agent:h/s/root".into();
+        s.agents
+            .insert("agent:h/s/root".into(), s.agents["agent:h/s/lead"].clone());
+        s.msgs.insert("c".into(), other);
+        let got = s.escalations("h", now);
+        let mut to: Vec<&str> = got.iter().map(|(_, l)| l.to.as_str()).collect();
+        to.sort();
+        assert_eq!(to, ["agent:h/s/lead", "agent:h/s/root"]);
+        // The lead's letter names a and b; `a` is read before the host's letter folds.
+        let (id, l) = got.iter().find(|(_, l)| l.to == "agent:h/s/lead").unwrap();
+        s.msgs.remove(id);
+        s.apply(
+            &ev(ActorKind::Host, Known::MsgSent(l.clone()))
+                .re(id)
+                .into_event(),
+        );
+        assert_eq!(s.escalated.len(), 1, "only the still-queued one is marked");
+        // An agent's UNREAD marks nothing.
+        let n = s.escalated.len();
+        s.apply(
+            &ev(ActorKind::Agent, Known::MsgSent(l.clone()))
+                .re("b")
+                .into_event(),
+        );
+        assert_eq!(s.escalated.len(), n);
+        // A second letter for tells already handed back is dropped.
+        let before = s.msgs.len();
+        s.apply(
+            &ev(ActorKind::Host, Known::MsgSent(l.clone()))
+                .re(id)
+                .into_event(),
+        );
+        assert_eq!(s.msgs.len(), before);
     }
 
     #[test]
