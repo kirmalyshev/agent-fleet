@@ -1174,6 +1174,15 @@ pub fn merged_head(repo: &str, sha: &str) -> bool {
 /// (an env marker or a marked ancestor) by identity. For an in-place agent these are its
 /// only stops: marked processes only, never an unmarked main-checkout one.
 async fn stop_detached(state: &crate::state::State, host: &str, agent: &str) -> Vec<String> {
+    stop_detached_in(state, host, agent, &crate::scan::env_mark).await
+}
+
+async fn stop_detached_in(
+    state: &crate::state::State,
+    host: &str,
+    agent: &str,
+    env: &(dyn Fn(u32) -> Option<crate::scan::Marks> + Send + Sync),
+) -> Vec<String> {
     let mut notes = Vec::new();
     let mut stopped: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for d in state
@@ -1192,7 +1201,7 @@ async fn stop_detached(state: &crate::state::State, host: &str, agent: &str) -> 
     let Some(procs) = crate::scan::table_wait().await else {
         return notes;
     };
-    let attrib = crate::scan::Attrib::of(state, host, &procs, Vec::new(), crate::scan::env_mark);
+    let attrib = crate::scan::Attrib::of(state, host, &procs, Vec::new(), env);
     let me = crate::scan::lineage(&procs, std::process::id());
     let rest: Vec<crate::scan::Leftover> = crate::scan::attributed(&procs, &attrib, agent, &me)
         .into_iter()
@@ -4167,5 +4176,73 @@ mod tests {
                 .unwrap_err()
                 .contains("no pane")
         );
+    }
+
+    /// STEER (c) of #449: retire takes the owner's `run --detach` group by pgid and its
+    /// other marked strays by identity — and leaves an unmarked process standing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_detached_takes_the_group_and_marked_strays_leaving_the_unmarked() {
+        use std::os::unix::process::CommandExt;
+        let spawn_sleep = |arg: &str| {
+            std::process::Command::new("sleep")
+                .arg(arg)
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut leader = spawn_sleep("30"); // the recorded `run --detach` leader
+        let mut unmarked = spawn_sleep("30"); // nobody's — stands
+        let leader_pid = leader.id();
+        // The marked stray, double-forked as a real leaked process is: reparented to init.
+        let out = std::process::Command::new("sh")
+            .args(["-c", "nohup sleep 30 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        let stray_pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let procs = tokio::task::spawn_blocking(crate::scan::Procs::read)
+            .await
+            .unwrap();
+        let started = procs
+            .0
+            .get(&leader_pid)
+            .and_then(|p| p.started)
+            .expect("leader in the table");
+        let mut s = crate::state::State::default();
+        s.detached.insert(
+            format!("h:{leader_pid}"),
+            crate::state::Detached {
+                host: "h".into(),
+                pid: leader_pid,
+                agent: "agent:h/s/r-1".into(),
+                cmd: Some("sleep 30".into()),
+                started,
+                since: chrono::Utc::now(),
+            },
+        );
+        let env = move |pid| {
+            (pid == stray_pid).then_some(crate::scan::Marks {
+                agent: Some("agent:h/s/r-1".into()),
+                pane: None,
+            })
+        };
+        let notes = stop_detached_in(&s, "h", "agent:h/s/r-1", &env).await;
+        assert!(
+            notes.iter().any(|n| n.contains("stopped group")),
+            "{notes:?}"
+        );
+        let _ = leader.wait(); // it stays a zombie until reaped
+        assert!(!crate::scan::alive(leader_pid));
+        assert!(!crate::scan::alive(stray_pid), "{notes:?}");
+        assert!(
+            crate::scan::alive(unmarked.id()),
+            "an unmarked process is nobody's to stop"
+        );
+        let _ = unmarked.kill();
+        let _ = unmarked.wait();
     }
 }
