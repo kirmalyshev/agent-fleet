@@ -919,6 +919,8 @@ pub const STILL_WAITING: &str = "STILL-WAITING";
 
 /// A tell to a working agent still unread this long after its send goes back to its sender.
 pub const UNREAD_ESCALATE: chrono::Duration = chrono::Duration::minutes(10);
+/// A `working` agent with no turn boundary this long is likely hung: unread tells to it go back.
+pub const WORKING_HUNG: chrono::Duration = chrono::Duration::minutes(60);
 
 /// Status reports: nothing for the recipient to act on now, nor for their sender if unread.
 const STATUS_KINDS: [&str; 5] = ["MERGED", "DONE", "RETIRE", "OPEN", "FIX"];
@@ -1007,12 +1009,18 @@ impl State {
             .collect()
     }
 
-    /// Tells to a `working` agent on `host` still unread (delivered or not) `UNREAD_ESCALATE` after
-    /// the send, as `(id, letter)`: one `UNREAD` tell back to each sender that is up, once per tell
-    /// (`escalated`). The tell stays queued. Status reports, informational tells and the fleet's
-    /// own letters never go back.
+    /// Tells on `host` still unread `UNREAD_ESCALATE` after the send, by a recipient that is not
+    /// visibly working (idle, blocked, done) or that has been `working` `WORKING_HUNG` without a
+    /// turn boundary (likely hung): one `UNREAD` letter back to each sender that is up per
+    /// recipient, naming every such tell, as `(first tell id, letter)`; the letter's `closes` holds
+    /// the other tells. Each tell goes back once (`escalated`) and stays queued. A recipient that
+    /// is mid-turn is never bounced for it. Status reports, informational tells and the fleet's own
+    /// letters never go back.
     pub fn escalations(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
-        self.msgs
+        type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
+        let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
+        for (id, m) in self
+            .msgs
             .iter()
             .chain(self.unread.iter().map(|(id, u)| (id, &u.msg)))
             .filter(|(id, m)| {
@@ -1027,32 +1035,79 @@ impl State {
                     // initiative.
                     && self.in_tree(&m.from)
             })
-            .filter_map(|(id, m)| {
-                let to = self.recipient(&m.to)?;
-                let a = self.agents.get(to)?;
-                if a.host != host || a.state != AgentState::Working || m.from == to {
-                    return None;
+        {
+            let Some(to) = self.recipient(&m.to) else {
+                continue;
+            };
+            let Some(a) = self.agents.get(to) else {
+                continue;
+            };
+            if a.host != host || m.from == to {
+                continue;
+            }
+            let why = match a.state {
+                AgentState::Working if now - a.since >= WORKING_HUNG => {
+                    let t = now - a.since;
+                    format!(
+                        "working with no turn boundary for {}h{:02}m",
+                        t.num_hours(),
+                        t.num_minutes() % 60
+                    )
                 }
-                let age = now - m.since;
-                let text = format!(
-                    "[unread {}h{:02}m: {to} is working and has not read it] {} {}: {}",
-                    age.num_hours(),
-                    age.num_minutes() % 60,
-                    m.kind,
-                    m.reference,
-                    m.text
-                );
-                Some((
-                    id.clone(),
-                    MsgSent {
-                        to: m.from.clone(),
-                        kind: UNREAD.into(),
-                        reference: m.reference.clone(),
-                        text,
-                        closes: Vec::new(),
-                        group: None,
-                    },
-                ))
+                // Mid-turn: it cannot take mail until the turn ends, and the tell is retransmitted.
+                AgentState::Working => continue,
+                AgentState::Blocked => "blocked".into(),
+                _ => "idle".into(),
+            };
+            groups
+                .entry((m.from.as_str(), to))
+                .or_insert_with(|| (why, Vec::new()))
+                .1
+                .push((id, m));
+        }
+        groups
+            .into_iter()
+            .map(|((from, to), (why, mut tells))| {
+                tells.sort_by_key(|(id, m)| (m.since, *id));
+                let line = |(_, m): &(&String, &Msg)| {
+                    let age = now - m.since;
+                    format!(
+                        "{} {} ({}h{:02}m): {}",
+                        m.kind,
+                        m.reference,
+                        age.num_hours(),
+                        age.num_minutes() % 60,
+                        m.text
+                    )
+                };
+                let text = if let [(_, m)] = tells.as_slice() {
+                    let age = now - m.since;
+                    format!(
+                        "[unread {}h{:02}m: {to} is {why} and has not read it] {} {}: {}",
+                        age.num_hours(),
+                        age.num_minutes() % 60,
+                        m.kind,
+                        m.reference,
+                        m.text
+                    )
+                } else {
+                    let lines: Vec<String> = tells.iter().map(line).collect();
+                    format!(
+                        "[unread: {to} is {why} and has not read {} tells]\n{}",
+                        tells.len(),
+                        lines.join("\n")
+                    )
+                };
+                let first = tells[0];
+                let letter = MsgSent {
+                    to: from.into(),
+                    kind: UNREAD.into(),
+                    reference: first.1.reference.clone(),
+                    text,
+                    closes: tells[1..].iter().map(|(id, _)| (*id).clone()).collect(),
+                    group: None,
+                };
+                (first.0.clone(), letter)
             })
             .collect()
     }
@@ -2283,14 +2338,17 @@ impl State {
                 // A host's `UNREAD` marks the tell it names as handed back, which stays queued. One
                 // for a tell no longer queued (a host's view lagging) is dropped.
                 if d.kind == UNREAD && e.actor.kind == ActorKind::Host {
-                    let Some(re) = e
+                    let queued: Vec<String> = e
                         .re
-                        .as_ref()
-                        .filter(|re| self.msgs.contains_key(*re) || self.unread.contains_key(*re))
-                    else {
+                        .iter()
+                        .chain(&d.closes)
+                        .filter(|id| self.msgs.contains_key(*id) || self.unread.contains_key(*id))
+                        .cloned()
+                        .collect();
+                    if queued.is_empty() {
                         return;
-                    };
-                    self.escalated.insert(re.clone());
+                    }
+                    self.escalated.extend(queued);
                 }
                 self.msgs.insert(
                     e.id.clone(),
@@ -5134,7 +5192,7 @@ mod tests {
         };
         for kind in ["ACK", "INFO", "FYI"] {
             let events = [
-                up(worker, AgentState::Working),
+                up(worker, AgentState::Idle),
                 up(lead, AgentState::Idle),
                 role("agent:h/s/root", Level::RootCoordinator),
                 role_led(lead, Level::DomainLead, Some("agent:h/s/root")),
@@ -5145,7 +5203,7 @@ mod tests {
         }
 
         let events = [
-            up(worker, AgentState::Working),
+            up(worker, AgentState::Idle),
             up(lead, AgentState::Idle),
             role("agent:h/s/root", Level::RootCoordinator),
             role_led(lead, Level::DomainLead, Some("agent:h/s/root")),
@@ -5198,8 +5256,90 @@ mod tests {
         assert!(s.unheeded("agent:h/s/other", now, min).is_none());
     }
 
+    fn esc_state(state: &str, since_mins: i64, now: DateTime<Utc>) -> State {
+        let mut s = State::default();
+        for (id, st, since) in [
+            (
+                "agent:h/s/a",
+                state,
+                now - chrono::Duration::minutes(since_mins),
+            ),
+            ("agent:h/s/lead", "idle", now),
+        ] {
+            s.agents.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "host": "h", "state": st, "since": since
+                }))
+                .unwrap(),
+            );
+        }
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(
+            "agent:h/s/lead",
+            Level::DomainLead,
+            Some("agent:h/s/root"),
+        ));
+        s
+    }
+
+    fn esc_tell(s: &mut State, id: &str, now: DateTime<Utc>) {
+        s.msgs.insert(
+            id.into(),
+            Msg {
+                from: "agent:h/s/lead".into(),
+                to: "agent:h/s/a".into(),
+                kind: "ASK".into(),
+                reference: format!("x#{id}"),
+                text: "go".into(),
+                since: now - chrono::Duration::minutes(11),
+            },
+        );
+    }
+
     #[test]
-    fn a_tell_a_working_agent_leaves_unread_goes_back_to_its_sender_once_and_stays_queued() {
+    fn a_recipient_working_30_min_is_not_bounced_but_one_working_over_an_hour_is() {
+        let now = Utc::now();
+        let mut s = esc_state("working", 30, now);
+        esc_tell(&mut s, "t", now);
+        assert!(s.escalations("h", now).is_empty());
+        let mut s = esc_state("working", 61, now);
+        esc_tell(&mut s, "t", now);
+        let got = s.escalations("h", now);
+        assert_eq!(got.len(), 1);
+        assert!(
+            got[0].1.text.contains("no turn boundary for 1h01m"),
+            "{}",
+            got[0].1.text
+        );
+    }
+
+    #[test]
+    fn three_unread_tells_to_one_recipient_are_one_letter_naming_all_three() {
+        let now = Utc::now();
+        let mut s = esc_state("idle", 30, now);
+        for id in ["a", "b", "c"] {
+            esc_tell(&mut s, id, now);
+        }
+        let got = s.escalations("h", now);
+        assert_eq!(got.len(), 1);
+        let (_, l) = &got[0];
+        assert_eq!(l.closes.len(), 2);
+        assert!(
+            ["x#a", "x#b", "x#c"].iter().all(|r| l.text.contains(r)),
+            "{}",
+            l.text
+        );
+        s.apply(
+            &ev(ActorKind::Host, Known::MsgSent(l.clone()))
+                .re(&got[0].0)
+                .into_event(),
+        );
+        assert!(s.escalations("h", now).is_empty(), "all three marked");
+    }
+
+    #[test]
+    fn a_tell_an_idle_agent_leaves_unread_goes_back_to_its_sender_once_and_stays_queued() {
         let now = Utc::now();
         let mut s = State::default();
         let msg = |from: &str, kind: &str, mins: i64| Msg {
@@ -5219,7 +5359,7 @@ mod tests {
                 .unwrap(),
             );
         };
-        up(&mut s, "agent:h/s/a", "working");
+        up(&mut s, "agent:h/s/a", "idle");
         up(&mut s, "agent:h/s/lead", "idle");
         s.apply(&role("agent:h/s/root", Level::RootCoordinator));
         s.apply(&role_led(
@@ -5246,11 +5386,15 @@ mod tests {
         s.unread.insert(
             "rung".into(),
             Unread {
-                msg: msg("agent:h/s/lead", "TASK", 20),
+                msg: Msg {
+                    to: "agent:h/s/b".into(),
+                    ..msg("agent:h/s/lead", "TASK", 20)
+                },
                 delivered: now - chrono::Duration::minutes(15),
                 rings: 2,
             },
         );
+        up(&mut s, "agent:h/s/b", "idle");
         let got = s.escalations("h", now);
         let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["old", "rung"], "{got:?}");
@@ -5265,7 +5409,7 @@ mod tests {
         );
         assert!(
             back.text
-                .starts_with("[unread 0h11m: agent:h/s/a is working and has not read it")
+                .starts_with("[unread 0h11m: agent:h/s/a is idle and has not read it")
                 && back.text.ends_with("] ASK x#1: stop and rebase"),
             "{}",
             back.text
@@ -5274,10 +5418,12 @@ mod tests {
             s.escalations("k", now).is_empty(),
             "only the recipient's host"
         );
-        // Idle, the agent is rung as usual: no escalation.
-        up(&mut s, "agent:h/s/a", "idle");
-        assert!(s.escalations("h", now).is_empty());
+        // Mid-turn, the agent cannot read: no escalation.
         up(&mut s, "agent:h/s/a", "working");
+        up(&mut s, "agent:h/s/b", "working");
+        assert!(s.escalations("h", now).is_empty());
+        up(&mut s, "agent:h/s/a", "blocked");
+        up(&mut s, "agent:h/s/b", "blocked");
 
         // The host's letter marks the tell, which stays queued; an agent's does not.
         let letter = |actor: ActorKind, re: &str| {

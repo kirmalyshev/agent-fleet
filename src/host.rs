@@ -4157,12 +4157,18 @@ impl Host {
                     );
                 }
             }
-            // Unread 10 min by a working agent: its sender is told, once; the tell stays queued.
+            // Unread 10 min by an idle, blocked or hung agent: its sender is told once, in one
+            // letter per recipient; the tells stay queued.
             for (id, letter) in view.state.escalations(&self.cfg.host, now) {
+                let mut ids = vec![id.clone()];
+                ids.extend(letter.closes.iter().cloned());
+                ids.push(crate::state::UNREAD.into());
                 let mut e = self.presence(Known::MsgSent(letter)).re(&id);
-                e.id = dead_letter_id(&[id.clone(), crate::state::UNREAD.into()]);
+                e.id = dead_letter_id(&ids);
                 if self.publish(e).await {
-                    eprintln!("agent-fleet host: {id} unread by a working agent; its sender told");
+                    eprintln!(
+                        "agent-fleet host: {id} unread by an idle, blocked or hung agent; its sender told"
+                    );
                 }
             }
             let dead: HashSet<&String> = dead.iter().map(|(id, _)| id).collect();
@@ -6632,7 +6638,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_unread_tell_goes_back_to_its_sender_once_and_stays_queued() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "devin", ("> ", true)).await;
         let lead = json!({ "name": "lead", "agent": "claude", "agent_status": "idle" });
         host.agent_up("w:2", &lead).await;
         // The sender is in the fleet tree (a role chained to the root): the UNREAD letter may ring it.
