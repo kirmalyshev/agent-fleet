@@ -3835,7 +3835,7 @@ impl Host {
         // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
         // tree, its own or any attributed ancestor's — is never an orphan, whatever the
         // scans above proved (#449).
-        proved.retain(|pid, _| attrib.owner(&procs, *pid).is_none_or(|a| !up.contains(&a)));
+        scan::spare_live(&mut proved, &procs, &attrib, &up);
         let mut seen_strays = HashSet::new();
         for (&pid, why) in &proved {
             let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());

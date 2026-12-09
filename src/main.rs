@@ -2118,6 +2118,9 @@ async fn main() -> Result<()> {
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
+            // A live agent's marked process must never read ORPHAN: if one slipped a proof,
+            // the finding says "fleet bug" and offers no kill (#449).
+            doctor::self_check(&state, &ctx.host_name(), &mut f);
             // Only from inside a herdr pane: that session's herdr is the one to compare with.
             if let (Some(sock), Ok(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),

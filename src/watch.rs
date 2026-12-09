@@ -1638,6 +1638,34 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_jobs_tree_is_classified_as_its_owners() {
+        // `run --detach` (#449): the job's tree is its agent's however it reparented —
+        // the watch walks it like a pane's, and a hung member names the owner.
+        let mut w = Watch::default();
+        let job = || {
+            table(&[
+                (1, 0, "init", "init", 0, 90),
+                (40, 1, "bash", "bash gate.sh", 0, 60),
+                (41, 40, "bun", "bun run e2e", 0, 20),
+            ])
+        };
+        let seen = Seen {
+            detached: vec![("agent:h/s/d-1".into(), 40)],
+            output_at: Some(HashMap::new()),
+            ..Seen::default()
+        };
+        assert!(
+            w.step(job(), at(0), &seen).is_empty(),
+            "first tick remembers"
+        );
+        w.step(job(), at(2), &seen);
+        let v = w.step(job(), at(4), &seen);
+        let c = v.iter().find(|c| c.pid == 41).expect("classified");
+        assert_eq!(c.agent.as_deref(), Some("agent:h/s/d-1"));
+        assert!(matches!(c.verdict, Verdict::Hung(_)), "{v:#?}");
+    }
+
+    #[test]
     fn a_zombie_is_never_classified_nor_counted_as_a_child() {
         // STAT Z: already exited, only its parent can reap it; nothing to kill or wait on.
         let mut w = Watch::default();
