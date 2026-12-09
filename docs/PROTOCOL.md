@@ -1362,10 +1362,14 @@ established TCP connection anywhere under its shell (a network wait such as `gh 
   since the last tick, a device tool other than `simctl bootstatus` (`xcodebuild`, `maestro`,
   `simctl`, `idb`, `xctest`, …), an `xcodebuild` test action whose own simulator shows test
   progress, or a descendant that is any of these, waits, or listens. The simulator proof is
-  scoped to the destination UDID (or a clone UDID a device tool in the driver's tree names):
-  the runner or app under test, started no earlier than the `xcodebuild` and under the
-  `launchd_sim` whose args carry that UDID, either started since the last tick or used over
-  1% CPU in sum. No device id, or an ambiguous one, earns no credit;
+  scoped to the destination UDID; a `name=`/`OS=` destination earns that id only when it
+  resolves to exactly one booted simulator. A parallel-testing clone is instead proved by a
+  `launchd_sim` under `XCTestDevices/` that started after the driver, backed by a runner whose
+  bundle matches the `-xctestrun` or scheme. Under the scoped `launchd_sim`, the runner, the
+  app under test, and same-device work started after that app (WebKit XPC services and app
+  extensions) count when they started no earlier than the `xcodebuild`: one of them started
+  since the last tick, or their CPU in sum is over 1% of the interval. No scoped device proof,
+  or an ambiguous one, earns no credit;
 - `waiting`: in a watched lock's queue (`<lock>.waiting/`), with the lock and since when;
   nothing under it is classified;
 - `hung`: none of the above for 2 ticks in a row. Output on a pipe or terminal is not seen, so
@@ -1387,9 +1391,11 @@ shell that only wraps them (#316). A file follower (`tail -f`, `less +F`, `journ
 and Xcode's simulator service daemons are idle by design, never `hung`; a wrapper that only
 launches one waits with it. Simulator start order is part of the attribution: work started
 before this `xcodebuild` proves nothing, and booted-device daemons such as SpringBoard never
-count as the test's progress. When the `[checks] ios` preset is off, a run whose own simulator
-work is gone or stays under the CPU bound is judged as any other process; with the preset on,
-`xcodebuild` remains a device tool and is `working` while it runs.
+count as the test's progress because they predate the app under test. This proof has a known
+bound: a test can legitimately wait while both the runner and the app sit below 1% CPU, and
+that run is flagged after the usual two idle ticks. When the `[checks] ios` preset is off, a
+run whose own simulator work is gone or stays under the CPU bound is judged as any other
+process; with the preset on, `xcodebuild` remains a device tool and is `working` while it runs.
 
 The topmost hung process of a chain is reported as `proc.hung` with every hung pid under it
 (tops of one agent in one process group, the members of a pipeline, are one report: the
