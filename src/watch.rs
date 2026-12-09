@@ -3742,6 +3742,21 @@ mod tests {
                 Some(want)
             );
         }
+
+        let s = Sample {
+            before: xctest_tree(0, 18, true),
+            now: xctest_tree(500, 18, true),
+            ms: 5000,
+            at: t0(),
+            seen: Seen {
+                output_at: Some(HashMap::new()),
+                ..Seen::default()
+            },
+        };
+        assert_eq!(
+            s.contradicts(34, since, Some(SHELL)).as_deref(),
+            Some("pid 34 (xcodebuild) simulator process 91 used 500 ms of CPU in 5000 ms")
+        );
     }
 
     #[test]
