@@ -248,8 +248,12 @@ fn destination_ids(args: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut i = 0;
     while i < w.len() {
-        let (value, next) = if w[i] == "-destination" {
-            let mut value = String::new();
+        let destination = if w[i] == "-destination" {
+            Some(String::new())
+        } else {
+            w[i].strip_prefix("-destination=").map(str::to_string)
+        };
+        let (value, next) = if let Some(mut value) = destination {
             let mut j = i + 1;
             while j < w.len() && !w[j].starts_with('-') {
                 if !value.is_empty() {
@@ -259,17 +263,15 @@ fn destination_ids(args: &str) -> HashSet<String> {
                 j += 1;
             }
             (value, j)
-        } else if let Some(value) = w[i].strip_prefix("-destination=") {
-            (value.to_string(), i + 1)
         } else {
             (String::new(), i + 1)
         };
         for piece in value.split(',') {
             let piece = piece.trim().trim_matches(|c| c == '"' || c == '\'');
             if let Some(id) = piece.strip_prefix("id=") {
-                let id = id.trim().trim_matches(|c| c == '"' || c == '\'');
-                if crate::scan::udid_shaped(id) {
-                    out.insert(id.to_ascii_lowercase());
+                let ids = crate::scan::embedded_udids(id);
+                if ids.len() == 1 {
+                    out.extend(ids);
                 }
             }
         }
@@ -2161,6 +2163,18 @@ mod tests {
     }
 
     const SIM_DEVICE: &str = "01234567-89AB-CDEF-0123-456789ABCDEF";
+    #[test]
+    fn destination_ids_survive_ps_unquoting_their_spaces() {
+        let id = SIM_DEVICE.to_ascii_lowercase();
+        for args in [
+            format!("xcodebuild -destination platform=iOS Simulator,id={SIM_DEVICE} test"),
+            format!("xcodebuild -destination=platform=iOS Simulator,id={SIM_DEVICE} test"),
+            format!("xcodebuild -destination id={SIM_DEVICE} test"),
+        ] {
+            assert_eq!(destination_ids(&args), [id.clone()].into(), "{args}");
+        }
+    }
+
     const OTHER_SIM_DEVICE: &str = "fedcba98-7654-3210-fedc-ba9876543210";
     const CLONE_SIM_DEVICE: &str = "abcdef01-2345-6789-abcd-ef0123456789";
 
