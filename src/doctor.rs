@@ -2309,6 +2309,29 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_trees_record_holding_only_a_live_owners_pids_offers_no_kill() {
+        // (#449): a live agent's job can sit with its cwd in a tree no live agent
+        // holds — a forgotten one. The host's publish filter drops it from the
+        // group's pids before the record exists, so `killable` reads nothing for it;
+        // only the genuinely unowned pid stays.
+        let (mut s, now) = leftover_state(false);
+        let p = s
+            .worktree_procs
+            .get_mut(&worktree_key("h", "/w/fresh"))
+            .unwrap();
+        // The record as the publish filter wrote it: pid 90 was a live agent's own
+        // job and never reached the record — only the unowned 77 did.
+        p.procs.pids = vec![77];
+        p.procs.procs = 1;
+        let k = killable(&s, now, "h");
+        assert_eq!(k.keys().copied().collect::<Vec<_>>(), vec![77]);
+        assert!(
+            !k.contains_key(&90),
+            "the live owner's pid was never published"
+        );
+    }
+
+    #[test]
     fn a_clean_agentless_worktree_still_running_processes_is_found() {
         let (s, now) = leftover_state(false);
         let f = findings(&s, now);

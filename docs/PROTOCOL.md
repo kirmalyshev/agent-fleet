@@ -1283,9 +1283,10 @@ nobody; an environment the scan cannot read is unknown, never proof of
 non-ownership), or it or an ancestor rooted in the agent's own worktree (its spawn's record
 or marker, or the scratch tree its directory name proves), or a member of a `proc.detached`
 group that names it — is proved its work, wherever it runs: never an orphan, never a kill
-suggestion — the host drops it from the `worktree.procs` it publishes, so every reader of
-the record (doctor's findings and `killable`, the hub, the tui, `kill`'s own proof)
-agrees — and the watch counts it toward the owner's hogs. A `run --detach` job's whole
+suggestion — the host drops it from the `worktree.procs` it publishes for any tree no
+live agent holds (an orphaned or a forgotten one alike), so every reader of the record
+(doctor's findings and `killable`, the hub, the tui, `kill`'s own proof) agrees — and
+the watch counts it toward the owner's hogs. A `run --detach` job's whole
 group attributes through its `proc.detached` record even with no mark read — the record
 is honored only while the leader's environment still reads `AGENT_FLEET_JOB` of that
 agent. A process in a

@@ -2499,16 +2499,15 @@ async fn main() -> Result<()> {
                     {
                         let sp = scan::Procs::read();
                         let attrib = scan::Attrib::of(s, &host, &sp, Vec::new(), scan::env_mark);
-                        let fleet = scan::nosignal_pids(&sp);
-                        h.marked = sp
-                            .0
-                            .keys()
-                            .copied()
-                            .filter(|&p| {
-                                !sp.under_any(p, &fleet)
-                                    && attrib.signal_owner(&sp, p).as_deref() == Some(a.id.as_str())
-                            })
-                            .collect();
+                        h.marked = scan::attributed(
+                            &sp,
+                            &attrib,
+                            &a.id,
+                            &std::collections::HashSet::new(),
+                        )
+                        .into_iter()
+                        .map(|l| l.pid)
+                        .collect();
                     }
                     // A tree the caller holds here by record, marker or name: its job started
                     // over ssh has sshd for an ancestor, yet it is the caller's (#325).

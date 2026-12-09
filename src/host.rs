@@ -3654,8 +3654,15 @@ impl Host {
         // main checkout is nobody's, so an in-place agent's unattributed leftovers stay
         // "unattributed, kept", never orphans.
         let mut attrib_trees: Vec<(String, String)> = Vec::new();
+        // The trees a live agent holds: their `worktree.procs` records keep their counts,
+        // while a forgotten or orphaned tree's published pids drop anything a live owner
+        // still claims — `doctor::killable` offers a forgotten tree's record too (#449).
+        let mut held: HashSet<String> = HashSet::new();
         {
             let mut add = |path: &str, agent: &str| {
+                if up.contains(agent) {
+                    held.insert(path.to_string());
+                }
                 if !attrib_trees.iter().any(|(p, _)| p == path) {
                     attrib_trees.push((path.to_string(), agent.to_string()));
                 }
@@ -3711,7 +3718,7 @@ impl Host {
         // `still_orphaned` proof) reads it as "the pids the fleet may act on". A pid
         // attribution still gives to a live agent — its own detached job, however it
         // leaked into a deleted worktree — is nobody's to signal (#449).
-        scan::drop_live_owned(&mut groups, &procs, &attrib, &up);
+        scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
         for (path, g) in &groups {
             let (rss_kb, _) = procs.sum(&g.pids);
             let names: BTreeSet<&str> = g

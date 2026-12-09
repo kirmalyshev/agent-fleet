@@ -2527,21 +2527,27 @@ impl<'a> Attrib<'a> {
     }
 }
 
-/// The `worktree.procs` publish filter (#449): in an `orphaned` group — a deleted
-/// worktree's leftover pids — anything `attrib`'s broad `owner` still gives to a live
-/// agent (`up`) drops out: the record is what `doctor::killable`, the hub, the tui and
-/// `kill`'s `still_orphaned` proof all read as "the pids the fleet may act on", and a
-/// live owner's process is nobody's to signal. A group left empty is not orphaned.
+/// The `worktree.procs` publish filter (#449): in any group whose path no live agent
+/// holds — an `orphaned` deleted worktree's leftovers, or a forgotten tree's — anything
+/// `attrib`'s broad `owner` still gives to a live agent (`up`) drops out: the record is
+/// what `doctor::killable`, the hub, the tui and `kill`'s `still_orphaned` proof all
+/// read as "the pids the fleet may act on", and a live owner's process is nobody's to
+/// signal. A live agent's own tree (`held`) keeps its counts — the record is
+/// informational there. An orphaned group left empty is not orphaned.
 pub fn drop_live_owned(
     groups: &mut BTreeMap<String, Group>,
     procs: &Procs,
     attrib: &Attrib<'_>,
     up: &HashSet<String>,
+    held: &HashSet<String>,
 ) {
-    for g in groups.values_mut().filter(|g| g.orphaned) {
+    for (path, g) in groups.iter_mut() {
+        if !g.orphaned && held.contains(path) {
+            continue;
+        }
         g.pids
             .retain(|&pid| attrib.owner(procs, pid).is_none_or(|a| !up.contains(&a)));
-        g.orphaned = !g.pids.is_empty();
+        g.orphaned = g.orphaned && !g.pids.is_empty();
     }
 }
 
@@ -4280,13 +4286,26 @@ mod tests {
                     orphaned: false,
                 },
             ),
+            (
+                "/w/forgotten".to_string(),
+                Group {
+                    pids: vec![30, 31],
+                    orphaned: false,
+                },
+            ),
         ]);
-        drop_live_owned(&mut groups, &t, &attrib, &up);
+        let held: HashSet<String> = ["/w/live".to_string()].into_iter().collect();
+        drop_live_owned(&mut groups, &t, &attrib, &up, &held);
         assert_eq!(groups["/w/mixed"].pids, vec![31]);
         assert!(groups["/w/mixed"].orphaned, "somebody's stray still there");
         assert!(
             groups["/w/all-owned"].pids.is_empty() && !groups["/w/all-owned"].orphaned,
             "nothing left to act on — not orphaned"
+        );
+        assert_eq!(
+            groups["/w/forgotten"].pids,
+            vec![31],
+            "no live agent holds the forgotten tree — the owner's pid drops like an orphan's"
         );
         assert_eq!(
             groups["/w/live"].pids,
@@ -4621,6 +4640,50 @@ mod tests {
             .map(|l| l.pid)
             .collect();
         assert_eq!(got, vec![60, 61, 81]);
+    }
+
+    #[test]
+    fn a_child_of_a_marked_root_outside_the_ran_trees_is_not_attributed() {
+        // The kill-side gap (#449): gpg-agent escapes the job's tree and scdaemon
+        // spawns under it still parented, inheriting AGENT_FLEET_JOB. kill's `marked`
+        // set is `attributed`, so the child is no more the agent's own than its
+        // correctly-spared parent — the mark alone, out of the agent's `ran` trees,
+        // signals nobody.
+        let now = Utc::now();
+        let mut root = reparented(50, now);
+        root.cwd = Some("/var/lib/daemon".into());
+        let mut kid = proc(50, 0, "/var/lib/daemon", false);
+        kid.pgid = Some(50);
+        kid.started = Some(now - chrono::Duration::minutes(5));
+        let t = Procs(HashMap::from([(50, root), (51, kid)]));
+        let marks = HashMap::from([
+            (
+                50,
+                Some(Marks {
+                    agent: Some("agent:h/s/a".into()),
+                    pane: None,
+                }),
+            ),
+            (
+                51,
+                Some(Marks {
+                    agent: Some("agent:h/s/a".into()),
+                    pane: None,
+                }),
+            ),
+        ]);
+        // The agent ran /repo/wt-1 — the escaped helper's cwd is nowhere near it.
+        let attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![("/repo/wt-1", "agent:h/s/a")],
+            marks,
+        );
+        assert!(
+            attributed(&t, &attrib, "agent:h/s/a", &HashSet::new()).is_empty(),
+            "inheriting the mark under an unproved root signals nobody"
+        );
     }
 
     #[test]
