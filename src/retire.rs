@@ -1169,6 +1169,50 @@ pub fn merged_head(repo: &str, sha: &str) -> bool {
         .is_ok_and(|prs| prs.iter().any(|p| p.state == "MERGED" && p.tip == sha))
 }
 
+/// The retiring agent's attributed leftovers beyond the tree — its detached jobs (#449):
+/// every `run --detach` group it owns, TERM then KILL by pgid, and its other marked strays
+/// (an env marker or a marked ancestor) by identity. For an in-place agent these are its
+/// only stops: marked processes only, never an unmarked main-checkout one.
+async fn stop_detached(state: &crate::state::State, host: &str, agent: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mut stopped: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for d in state
+        .detached
+        .values()
+        .filter(|d| d.host == host && d.agent == agent)
+    {
+        match crate::scan::stop_group(d.pid, d.started, crate::scan::GRACE).await {
+            Ok(how) => {
+                stopped.insert(d.pid);
+                notes.push(how);
+            }
+            Err(e) => notes.push(e),
+        }
+    }
+    let Some(procs) = crate::scan::table_wait().await else {
+        return notes;
+    };
+    let attrib = crate::scan::Attrib::of(state, host, &procs, Vec::new(), crate::scan::env_mark);
+    let me = crate::scan::lineage(&procs, std::process::id());
+    let rest: Vec<crate::scan::Leftover> = crate::scan::attributed(&procs, &attrib, agent, &me)
+        .into_iter()
+        .filter(|l| {
+            procs
+                .0
+                .get(&l.pid)
+                .and_then(|p| p.pgid)
+                .is_none_or(|g| !stopped.contains(&g))
+        })
+        .collect();
+    if !rest.is_empty() {
+        match crate::scan::stop_identified(&rest, crate::scan::GRACE).await {
+            Ok(line) => notes.push(line),
+            Err(e) => notes.push(e),
+        }
+    }
+    notes
+}
+
 /// How long a retire waits for a closed pane's processes to leave the tree.
 const LINGER: Duration = Duration::from_secs(5);
 
@@ -1247,22 +1291,29 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     if standing && h.replace_lead.is_none() {
         return Ok(done(false, "standing lead; leads are not retired"));
     }
-    // In place: no tree was made; retire is the pane close and nothing else.
+    // In place: no tree was made; retire is the pane close and nothing else — plus the
+    // agent's own marked processes wherever they detached (#449: never an unmarked one).
     if sp.request.in_place && sp.request.host == h.host {
         let up = h.state.agents.contains_key(&sp.request.agent);
         let pane = sp.result.as_ref().and_then(|r| r.pane.clone());
         let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
-        if h.decide != Some(Decide::Keep)
-            && let Some((p, s)) = step
-        {
-            crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
-                .await
-                .with_context(|| format!("{agent}: pane {p} did not close"))?;
+        let mut stopped = Vec::new();
+        if h.decide != Some(Decide::Keep) {
+            if let Some((p, s)) = step {
+                crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+                    .await
+                    .with_context(|| format!("{agent}: pane {p} did not close"))?;
+            }
+            stopped = stop_detached(h.state, h.host, &sp.request.agent).await;
         }
+        let tail = match stopped.join("; ") {
+            t if t.is_empty() => String::new(),
+            t => format!("; {t}"),
+        };
         return Ok(done(
             true,
-            format!("{agent} runs in place: pane closed, the checkout left alone"),
+            format!("{agent} runs in place: pane closed, the checkout left alone{tail}"),
         ));
     }
     // The host's own rule: only a tree the fleet made, on THIS host, that no newer spawn handed
@@ -1359,7 +1410,16 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                     "refusing to retire {wt}: {agent} is up and its pane {p} did not close ({e:#}); nothing removed"
                 );
             }
-            finish(&plan, &wt, h.decide, &b).await?
+            // The retiring agent's detached jobs go before the tree (#449).
+            let notes = stop_detached(h.state, h.host, &sp.request.agent).await;
+            let (o, mut clean) = finish(&plan, &wt, h.decide, &b).await?;
+            if !notes.is_empty() {
+                clean.stopped = match (notes.join("; "), clean.stopped) {
+                    (n, s) if s.is_empty() => n,
+                    (n, s) => format!("{n}; {s}"),
+                };
+            }
+            (o, clean)
         }
     };
     let tail = match clean.text() {
@@ -1713,13 +1773,24 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
                                 u.agent
                             )
                         })?;
+                    // The retiring agent's detached jobs go before the tree (#449).
+                    let notes = stop_detached(h.state, h.host, &u.agent).await;
                     // No record is left for the host's close-retire to try again.
-                    finish(&plan, &wt, h.decide, &b).await.with_context(|| {
-                        format!(
-                            "{}'s pane is closed but {wt} was not removed; retry with `agent-fleet retire --worktree {wt}`",
-                            u.agent
-                        )
-                    })?
+                    let (o, mut clean) = finish(&plan, &wt, h.decide, &b)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "{}'s pane is closed but {wt} was not removed; retry with `agent-fleet retire --worktree {wt}`",
+                                u.agent
+                            )
+                        })?;
+                    if !notes.is_empty() {
+                        clean.stopped = match (notes.join("; "), clean.stopped) {
+                            (n, s) if s.is_empty() => n,
+                            (n, s) => format!("{n}; {s}"),
+                        };
+                    }
+                    (o, clean)
                 }
             }
         }

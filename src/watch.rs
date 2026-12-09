@@ -100,6 +100,9 @@ pub struct Seen {
     pub waiting: HashMap<u32, (String, DateTime<Utc>)>,
     /// Proved orphans: pid → (why, the agent whose worktree it runs in).
     pub orphans: HashMap<u32, (String, Option<String>)>,
+    /// `run --detach` jobs whose leader is still the recorded process: (agent, leader pid).
+    /// The leader's whole tree is the agent's for the watch (#449).
+    pub detached: Vec<(String, u32)>,
     /// Processes with a listening TCP socket: servers, kept on purpose.
     pub listening: HashSet<u32>,
     /// Processes with an established TCP connection: a command holding one waits on the network.
@@ -184,6 +187,17 @@ impl Watch {
                     }
                 }
             }
+        }
+        // A `run --detach` job's tree is its owner's however it reparents: the watch walks
+        // it like a pane's, so a hung or runaway member names the agent to ask (#449).
+        for (agent, pid) in &seen.detached {
+            let Some(p) = now.0.get(pid) else {
+                continue;
+            };
+            if p.zombie || t.visited.contains(&(*pid, p.started)) {
+                continue;
+            }
+            t.visit(*pid, agent);
         }
         for (&pid, (why, agent)) in &seen.orphans {
             if now.0.get(&pid).is_some_and(|p| !p.zombie) && !t.out.iter().any(|c| c.pid == pid) {
@@ -1206,10 +1220,20 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         let agent = orphan_owner(s, &me, &procs, o.pid, cwd);
         seen.orphans.insert(o.pid, (o.why.clone(), agent));
     }
+    for d in s.detached.values().filter(|d| d.host == me) {
+        if procs
+            .0
+            .get(&d.pid)
+            .is_some_and(|p| p.started == Some(d.started))
+        {
+            seen.detached.push((d.agent.clone(), d.pid));
+        }
+    }
     let pids: Vec<u32> = seen
         .agents
         .iter()
         .flat_map(|(_, a)| procs.tree(*a))
+        .chain(seen.detached.iter().flat_map(|(_, d)| procs.tree(*d)))
         .collect();
     match machine(&pids).await {
         Some(((listening, connected), output_at)) => {
@@ -1351,7 +1375,16 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             continue;
         };
         let (cmd, age) = up(top);
-        let kill = orphan_kill(procs, top, &pids);
+        // A stray in a live agent's tree is that agent's business: never a kill hint —
+        // the notice asks its owner (#449). True orphans get the kill line.
+        let kill = if *why == crate::scan::LIVE_WHY {
+            c.agent.as_deref().map_or_else(
+                || "a live agent's tree holds it".to_string(),
+                |a| format!("ask {}", crate::spawn::short(a)),
+            )
+        } else {
+            orphan_kill(procs, top, &pids)
+        };
         let mut text = format!("{cmd} (pid {top}{age}) is an orphan: {why} — {kill}");
         if why.contains("lock owner dead") && !devices.is_empty() {
             let d = devices.join(" ");

@@ -118,6 +118,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `proc.kept` | host, pid, agent, why, until?, started, cwd? — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional; `cwd` is where it ran, so a descendant inside that tree started after it is covered too. For a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Folded from an agent actor of that host, or from one of another host (a job it started there over ssh, #328) only while the owner is up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing | | agent |
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
+| | `proc.detached` | host, pid, agent, cmd?, started? — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
 | | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record | | host |
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal | | agent, host |
 | update | `update.requested` | host? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
@@ -1072,7 +1073,10 @@ spawn marker, names the caller; or, with neither, a tree under herdr's worktree 
 for the caller's short name (`<name>`, `<name>-…`, `<name>.…`) and for no other live agent on
 any host; or, with neither, a tree whose directory name `retire` attributes to the caller, or to
 an agent it leads (full or compact name, below), so a gate an agent ran here over ssh from another
-host is its and its lead's to stop. A worktree recorded for another agent at the same depth or deeper still wins (paths
+host is its and its lead's to stop. It also kills a process marked for the caller —
+`AGENT_FLEET_AGENT` in its environment or an ancestor's, or a `proc.detached` group the
+caller recorded — wherever it runs: a detached job or a reparented leftover may run in no
+recorded worktree at all (#224, #143). A worktree recorded for another agent at the same depth or deeper still wins (paths
 compared resolved), and a person's session is never held ground: a process that is, or runs
 under, a login shell (argv[0] `-bash`, `-zsh`: what sshd or a terminal starts for someone
 logging in) or a `tmux`/`screen` server stays refused. Without the login-shell list, no tree is
@@ -1269,6 +1273,18 @@ process's start, so a reused pid is not covered; `proc`/`ps`/`doctor` show it ke
 list is only read when a reparented tool exists to check. Doctor shows them as `orphan` findings and `agent-fleet kill` accepts them. The same proof inside
 a live agent's assigned worktree is reported too (`stray in a live worktree`) but the fleet
 never proves it killable — the tree's own agent can still `kill` the stray itself.
+And a process attributed to a live agent — it or an ancestor carrying the agent's mark
+(`AGENT_FLEET_AGENT` in its environment, or the `HERDR_SESSION` and `HERDR_PANE_ID` of the
+agent's pane record; an environment the scan cannot read is unknown, never proof of
+non-ownership), or it or an ancestor rooted in the agent's own worktree (its spawn's record
+or marker, or the scratch tree its directory name proves), or a member of a `proc.detached`
+group that names it — is proved its work, wherever it runs: never an orphan, never a kill
+suggestion, and the watch counts it toward the owner's hogs. A `run --detach` job's whole
+group attributes through its `proc.detached` record even with no mark read. A process in a
+repository's main checkout attributes to nobody: it is kept as unattributed, never an orphan.
+The marks make `kill` work the same way: a process marked for the caller — its own detached
+job, or a leftover of a tree it runs from — is killable by it wherever the mark places no
+recorded worktree (#224, #143).
 A process a `proc.kept` still covers — the pid's start time still the one it declared, and
 the keep holding — carries no proof at all: the scan reports nothing for it, a stale
 record clears, and no hot group can stop through it. A descendant of the kept process,
@@ -1291,6 +1307,15 @@ agent has been down for `KEEP_DOWN_GRACE` — a little over two scans, so a rest
 reboot gap is no proof — holding again if the agent comes back — and `ps`, `doctor` (a `kept` finding) and `agent-fleet
 proc` show it while it holds.
 
+`agent-fleet run --detach <cmd>…` is how an agent starts a job that must outlive its shell
+(a build that runs for hours). The job is spawned in its own process group with
+`AGENT_FLEET_AGENT` set to the caller's id, its stdin closed and its output appended to
+`<data dir>/run/<pid>.log`, and a `proc.detached` record names the caller its owner: `ps`
+lists it, the watch classifies it as the owner's, `kill` accepts it from the owner (the
+whole group, by pgid), and the owner's retire stops the group — TERM then KILL by pgid —
+before the tree goes. For an in-place agent a retire stops only the marked processes,
+never an unmarked one in the shared checkout.
+
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
 group between the scan's two samples; a group at or over 50% of one core in three scans whose
 first sample is at least 15 minutes old is reported as `proc.hog`, with its member count, the
@@ -1305,7 +1330,8 @@ with one unproved member is report-only. The report clears once the group is no 
 
 Every 2 minutes the host classifies every process an agent started: everything under the
 shells its agent program runs (an agent's own process, its pane shell and its other direct
-children — MCP servers — are never classified), plus the proved orphans, each claimed by the
+children — MCP servers — are never classified), plus the members of every `proc.detached`
+group, claimed by the record's owner, plus the proved orphans, each claimed by the
 agent whose worktree it runs in. A process under 2 minutes old or with no start time is not
 classified, nor is one with a listening TCP socket (a server it keeps) or `mcp` in a non-flag word of its argv (an
 MCP server started through a shell), or anything under them. Nor is a command with an

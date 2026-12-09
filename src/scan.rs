@@ -2053,6 +2053,412 @@ pub fn live_strays(
     strays_in(procs, before, trees, exclude, now, min, LIVE_WHY)
 }
 
+// ---------- attribution: who a reparented process still belongs to (#449) ----------
+
+/// The fleet's mark in a process's environment, inherited by every child however it
+/// detaches: the agent id `AGENT_FLEET_AGENT` (`run --detach` sets it on the job it leads),
+/// and the herdr pane pair `HERDR_SESSION` + `HERDR_PANE_ID` every pane's child carries.
+/// A `None` field means the variable is absent; an environment that cannot be read at all
+/// (`env_mark` gives `None`) is unknown — never "not owned".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// `AGENT_FLEET_AGENT`: a full `agent:<host>/<session>/<name>` id.
+    pub agent: Option<String>,
+    /// `(HERDR_SESSION, HERDR_PANE_ID)` — both, or no pane marker.
+    pub pane: Option<(String, String)>,
+}
+
+/// The markers in a NUL-separated `KEY=VALUE` environment blob (`/proc/*/environ` on
+/// Linux, the `kern.procargs2` tail on macOS).
+pub fn marks_of_env(blob: &[u8]) -> Marks {
+    let (mut agent, mut pane, mut session) = (None, None, None);
+    for e in blob.split(|&b| b == 0) {
+        let Ok(e) = std::str::from_utf8(e) else {
+            continue;
+        };
+        let Some((k, v)) = e.split_once('=') else {
+            continue;
+        };
+        match k {
+            "AGENT_FLEET_AGENT" => agent = Some(v.to_string()),
+            "HERDR_PANE_ID" => pane = Some(v.to_string()),
+            "HERDR_SESSION" => session = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    let mut m = Marks {
+        agent: agent.filter(|a| a.starts_with("agent:")),
+        pane: None,
+    };
+    if let (Some(s), Some(p)) = (session, pane)
+        && !s.is_empty()
+        && !p.is_empty()
+    {
+        m.pane = Some((s, p));
+    }
+    m
+}
+
+/// `pid`'s markers, or `None` when its environment cannot be read (another uid, a hardened
+/// or non-dumpable process, or it is gone): unknown, never "no marker".
+pub fn env_mark(pid: u32) -> Option<Marks> {
+    env_blob(pid).map(|b| marks_of_env(&b))
+}
+
+#[cfg(target_os = "linux")]
+fn env_blob(pid: u32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
+/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
+/// `argc` argv strings, then the environment to the blob's end.
+#[cfg(target_os = "macos")]
+fn env_blob(pid: u32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+    let mut size = 0usize;
+    // SAFETY: sysctl with a null oldp only sizes the buffer; the second call fills it.
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?).max(0) as usize;
+    let mut rest = &buf[4..];
+    let e = rest.iter().position(|&b| b == 0)? + 1;
+    rest = &rest[e..];
+    while rest.first() == Some(&0) {
+        rest = &rest[1..];
+    }
+    for _ in 0..argc {
+        let e = rest.iter().position(|&b| b == 0)? + 1;
+        rest = &rest[e..];
+    }
+    Some(rest.to_vec())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn env_blob(_pid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+/// Who a marker names: the `AGENT_FLEET_AGENT` id itself, else the pane — a live agent
+/// holding it (`panes`), or the agent whose spawn last recorded the pane at or before the
+/// marked process's `started` (`spawned`: under pane reuse a process belongs to the tenant
+/// its start lands under). `None` — no marker, or a pane no spawn recorded.
+pub fn mark_owner(
+    m: &Marks,
+    panes: &HashMap<(String, String), String>,
+    spawned: &[(String, String, String, DateTime<Utc>)],
+    started: Option<DateTime<Utc>>,
+) -> Option<String> {
+    if let Some(a) = &m.agent {
+        return Some(a.clone());
+    }
+    let (sess, pane) = m.pane.as_ref()?;
+    if let Some(a) = panes.get(&(sess.clone(), pane.clone())) {
+        return Some(a.clone());
+    }
+    spawned
+        .iter()
+        .filter(|(s, p, _, since)| s == sess && p == pane && Some(*since) <= started)
+        .max_by_key(|(_, _, _, since)| *since)
+        .map(|(_, _, a, _)| a.clone())
+}
+
+/// One host's attribution context (#449). `env` reads a pid's `Marks` — `env_mark` in
+/// production, a fixture in tests.
+pub struct Attrib<'a> {
+    /// `(session, pane)` → the live agent holding that pane.
+    pub panes: HashMap<(String, String), String>,
+    /// `(session, pane, agent, since)` per spawn on the host that recorded a pane: a down
+    /// agent's pane marker still names it through these.
+    pub spawned: Vec<(String, String, String, DateTime<Utc>)>,
+    /// `run --detach` group id (the leader's pid) → its owner: only records whose leader
+    /// is still the recorded process; a reused group of a dead leader attributes nobody.
+    pub detached: HashMap<u32, String>,
+    /// Linked worktree path → the agent it is assigned, spawned or marked to. A main
+    /// checkout is never here: its cwd attributes nobody — a shared checkout's processes
+    /// may be the human's.
+    pub trees: Vec<(String, String)>,
+    /// A pid's `Marks`; injected.
+    pub env: Box<dyn Fn(u32) -> Option<Marks> + Send + Sync + 'a>,
+    /// `owner` answers memoized: a scan asks of every pid, and each answer walks the
+    /// ancestors — reading every `/proc/*/environ` on the way more than once is waste.
+    cache: std::cell::RefCell<HashMap<u32, Option<String>>>,
+}
+
+impl<'a> Attrib<'a> {
+    /// The context `s` gives for `host` over `procs`: live panes, every pane a spawn
+    /// recorded, the `run --detach` groups whose leader still is the recorded process,
+    /// and `trees` (the caller knows which linked trees count).
+    pub fn of(
+        s: &crate::state::State,
+        host: &str,
+        procs: &Procs,
+        trees: Vec<(String, String)>,
+        env: impl Fn(u32) -> Option<Marks> + Send + Sync + 'a,
+    ) -> Self {
+        let session = |id: &str| {
+            id.strip_prefix("agent:")
+                .and_then(|r| r.split('/').nth(1))
+                .map(str::to_string)
+        };
+        let panes = s
+            .agents
+            .iter()
+            .filter(|(_, a)| a.host == host)
+            .filter_map(|(id, a)| Some(((session(id)?, a.pane.clone()?), id.clone())))
+            .collect();
+        let spawned = s
+            .spawns
+            .values()
+            .filter(|s| s.request.host == host)
+            .filter_map(|s| {
+                Some((
+                    session(&s.request.agent)?,
+                    s.result.as_ref()?.pane.clone()?,
+                    s.request.agent.clone(),
+                    s.since,
+                ))
+            })
+            .collect();
+        let detached = s
+            .detached
+            .values()
+            .filter(|d| d.host == host)
+            .filter(|d| {
+                procs
+                    .0
+                    .get(&d.pid)
+                    .is_some_and(|p| p.started == Some(d.started))
+            })
+            .map(|d| (d.pid, d.agent.clone()))
+            .collect();
+        Attrib {
+            panes,
+            spawned,
+            detached,
+            trees,
+            env: Box::new(env),
+            cache: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The owner `pid`'s own evidence gives: marker, then `run --detach` group, then a cwd
+    /// inside an agent's tree — strongest first.
+    fn own(&self, pid: u32, p: &Proc) -> Option<String> {
+        if let Some(a) = (self.env)(pid)
+            .as_ref()
+            .and_then(|m| mark_owner(m, &self.panes, &self.spawned, p.started))
+        {
+            return Some(a);
+        }
+        if let Some(a) = p.pgid.and_then(|g| self.detached.get(&g)) {
+            return Some(a.clone());
+        }
+        p.cwd.as_deref().and_then(|c| {
+            self.trees
+                .iter()
+                .filter(|(t, _)| inside(c, t))
+                .max_by_key(|(t, _)| t.len())
+                .map(|(_, a)| a.clone())
+        })
+    }
+
+    /// The owner of `pid` or of its nearest attributed ancestor: attribution covers the
+    /// whole subtree — a process is its owner's when it or any ancestor is attributed, so
+    /// a detached root's descendants stay the owner's however deep they run.
+    pub fn owner(&self, procs: &Procs, pid: u32) -> Option<String> {
+        if let Some(hit) = self.cache.borrow().get(&pid) {
+            return hit.clone();
+        }
+        let mut at = pid;
+        let mut found = None;
+        for _ in 0..512 {
+            let Some(p) = procs.0.get(&at) else {
+                break;
+            };
+            if let Some(a) = self.own(at, p) {
+                found = Some(a);
+                break;
+            }
+            if p.ppid == at || p.ppid <= 1 {
+                break;
+            }
+            at = p.ppid;
+        }
+        self.cache.borrow_mut().insert(pid, found.clone());
+        found
+    }
+}
+
+/// The `proc.orphaned` proof a dead owner's attribution adds: `reparented` (or
+/// leader-dead), idle or `min` old, nobody else's — the bar `worktree_orphans` applies —
+/// and `attrib` names an agent no longer up (`up` is the live ids). `why` names it:
+/// `"its agent <name> gone"`.
+pub fn attributed_strays(
+    procs: &Procs,
+    before: &Procs,
+    attrib: &Attrib<'_>,
+    up: &HashSet<String>,
+    exclude: &HashSet<u32>,
+    now: DateTime<Utc>,
+    min: chrono::Duration,
+) -> HashMap<u32, String> {
+    let guarded = fleet_pids(procs);
+    let mut out = HashMap::new();
+    for (&pid, p) in &procs.0 {
+        if p.zombie
+            || exclude.contains(&pid)
+            || guarded.contains(&pid)
+            || procs.under_any(pid, &guarded)
+            || !reparented(procs, pid)
+        {
+            continue;
+        }
+        let Some(owner) = attrib.owner(procs, pid) else {
+            continue;
+        };
+        if up.contains(&owner) {
+            continue;
+        }
+        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let old = p.started.is_some_and(|s| now - s >= min);
+        if idle || old {
+            out.insert(
+                pid,
+                format!("its agent {} gone", crate::spawn::short(&owner)),
+            );
+        }
+    }
+    out
+}
+
+/// The leftovers `attrib` proves `agent`'s anywhere — its marked or group-recorded
+/// processes and the subtrees under them — that a retire stops like the tree's own
+/// (`occupants` covers the in-tree ones). Same bar as `occupants`: reparented, or under a
+/// reparented root `attrib` gives to `agent`; the fleet's, a service manager's, `me`'s own
+/// chain and zombies stay out — a process with a live unattributed parent chain is
+/// somebody's shell, never stopped.
+pub fn attributed(
+    procs: &Procs,
+    attrib: &Attrib<'_>,
+    agent: &str,
+    me: &HashSet<u32>,
+) -> Vec<Leftover> {
+    let mut guarded = fleet_pids(procs);
+    // A service manager's own is foreign too: a retire must not signal it.
+    guarded.extend(
+        procs
+            .0
+            .iter()
+            .filter(|(_, p)| p.service.is_some())
+            .map(|(&pid, _)| pid),
+    );
+    let mut out = Vec::new();
+    for (&pid, p) in &procs.0 {
+        if p.zombie
+            || me.contains(&pid)
+            || guarded.contains(&pid)
+            || procs.under_any(pid, &guarded)
+            || attrib.owner(procs, pid).as_deref() != Some(agent)
+        {
+            continue;
+        }
+        // Under a reparented attributed root, or reparented itself: a live unattributed
+        // parent chain makes it somebody else's.
+        let mut at = pid;
+        let proved = loop {
+            let Some(x) = procs.0.get(&at) else {
+                break false;
+            };
+            if reparented(procs, at) {
+                break attrib.owner(procs, at).as_deref() == Some(agent);
+            }
+            if x.ppid == at || x.ppid <= 1 {
+                break false;
+            }
+            at = x.ppid;
+        };
+        if proved {
+            out.push(Leftover {
+                pid,
+                started: p.started,
+                command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+            });
+        }
+    }
+    out.sort_by_key(|l| l.pid);
+    out
+}
+
+/// TERM a `run --detach` group, then KILL after `grace`: by `pgid`, so a member the last
+/// table missed still gets it. The group is signalled only while its leader is still the
+/// recorded process (`started`) — signalling a group id the dead leader's reuse gave a
+/// stranger would hit somebody else's work.
+pub async fn stop_group(
+    pgid: u32,
+    started: DateTime<Utc>,
+    grace: std::time::Duration,
+) -> Result<String, String> {
+    let leader_is = || {
+        Procs::read()
+            .0
+            .get(&pgid)
+            .is_some_and(|p| p.started == Some(started))
+    };
+    if !leader_is() {
+        return Err(format!(
+            "group {pgid}: its leader is gone or the pid was reused"
+        ));
+    }
+    // SAFETY: kill only sends a signal; the negative pid is the group itself.
+    unsafe { libc::kill(-(pgid as i32), libc::SIGTERM) };
+    let deadline = tokio::time::Instant::now() + grace;
+    let mut how = "TERM";
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let any = Procs::read()
+            .0
+            .values()
+            .any(|p| p.pgid == Some(pgid) && !p.zombie);
+        if !any {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if leader_is() {
+                // SAFETY: as above — the leader check keeps the group the recorded one.
+                unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
+                how = "KILL";
+            }
+            break;
+        }
+    }
+    Ok(format!("stopped group {pgid} {how}"))
+}
+
 /// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
 /// `du` on a big tree blocks and can take a while: `dir_bytes_wait` runs it off the runtime
 /// under `BLOCK_MAX` — a retire reports the bytes only when `du` answered in time.
@@ -3260,6 +3666,322 @@ mod tests {
         let exclude: HashSet<u32> = [35].into_iter().collect();
         let found = live_strays(&t, &before, &trees, &exclude, now, ORPHAN_MIN);
         assert_eq!(found, HashMap::from([(30, LIVE_WHY)]));
+    }
+
+    // ---------- attribution (#449) ----------
+
+    /// An `Attrib` with no trees and a fixed per-pid marker fixture.
+    fn attrib_of(
+        panes: Vec<(&str, &str, &str)>,
+        spawned: Vec<(&str, &str, &str, DateTime<Utc>)>,
+        detached: Vec<(u32, &str)>,
+        marks: HashMap<u32, Option<Marks>>,
+    ) -> Attrib<'static> {
+        Attrib {
+            panes: panes
+                .into_iter()
+                .map(|(s, p, a)| ((s.to_string(), p.to_string()), a.to_string()))
+                .collect(),
+            spawned: spawned
+                .into_iter()
+                .map(|(s, p, a, t)| (s.to_string(), p.to_string(), a.to_string(), t))
+                .collect(),
+            detached: detached
+                .into_iter()
+                .map(|(g, a)| (g, a.to_string()))
+                .collect(),
+            trees: Vec::new(),
+            env: Box::new(move |pid| marks.get(&pid).cloned().flatten()),
+            cache: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn reparented(pid: u32, now: DateTime<Utc>) -> Proc {
+        let mut p = proc(1, 0, "/tmp/x", false);
+        p.name = "node".into();
+        p.pgid = Some(pid);
+        p.started = Some(now - chrono::Duration::hours(1));
+        p
+    }
+
+    #[test]
+    fn marks_of_env_reads_the_agent_and_pane_markers() {
+        let blob = b"PATH=/bin\0AGENT_FLEET_AGENT=agent:h/s/a-1\0HERDR_SESSION=s\0HERDR_PANE_ID=w:1\0OTHER=1\0";
+        let m = marks_of_env(blob);
+        assert_eq!(m.agent.as_deref(), Some("agent:h/s/a-1"));
+        assert_eq!(m.pane, Some(("s".to_string(), "w:1".to_string())));
+        // The pane marker needs both halves.
+        assert_eq!(marks_of_env(b"HERDR_PANE_ID=w:1\0").pane, None);
+        // A non-agent value is no marker.
+        assert_eq!(marks_of_env(b"AGENT_FLEET_AGENT=x\0").agent, None);
+    }
+
+    #[test]
+    fn a_live_agents_marked_detached_child_is_its_owners_never_an_orphan() {
+        // The #449 incident: a live in-place agent's detached job, reparented in the main
+        // checkout, marked by the pane env it inherited. Attributed to its agent — never
+        // ORPHAN while the agent is up.
+        let now = Utc::now();
+        let t = Procs(HashMap::from([(30, {
+            let mut p = reparented(30, now);
+            p.cwd = Some("/repo/main".into());
+            p
+        })]));
+        let before = t.0.iter().map(|(&k, v)| (k, v.clone())).collect();
+        let before = Procs(before);
+        let marks = HashMap::from([(
+            30,
+            Some(Marks {
+                agent: None,
+                pane: Some(("s".into(), "w:1".into())),
+            }),
+        )]);
+        let attrib = attrib_of(
+            vec![("s", "w:1", "agent:h/s/r-1")],
+            Vec::new(),
+            Vec::new(),
+            marks,
+        );
+        assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/r-1"));
+        let up: HashSet<String> = ["agent:h/s/r-1".to_string()].into_iter().collect();
+        let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
+        assert!(found.is_empty(), "a live agent's own is never an orphan");
+    }
+
+    #[test]
+    fn after_its_agent_retires_the_marked_leftover_is_an_orphan() {
+        // The same process, its agent gone: the pane marker resolves through the spawn
+        // record (the pane is no longer held by anyone live), and the orphan proof lands.
+        let now = Utc::now();
+        let t = Procs(HashMap::from([(30, {
+            let mut p = reparented(30, now);
+            p.cwd = Some("/repo/main".into());
+            p
+        })]));
+        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
+        let marks = HashMap::from([(
+            30,
+            Some(Marks {
+                agent: None,
+                pane: Some(("s".into(), "w:1".into())),
+            }),
+        )]);
+        let attrib = attrib_of(
+            Vec::new(),
+            vec![(
+                "s",
+                "w:1",
+                "agent:h/s/r-1",
+                now - chrono::Duration::hours(3),
+            )],
+            Vec::new(),
+            marks,
+        );
+        let up: HashSet<String> = HashSet::new();
+        let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
+        assert_eq!(
+            found,
+            HashMap::from([(30, "its agent r-1 gone".to_string())])
+        );
+    }
+
+    #[test]
+    fn a_pane_marker_names_the_tenant_the_process_started_under() {
+        // Pane reuse: `w:1` held r-old, then r-new. A process started while r-old held it
+        // attributes to r-old, though r-new's spawn is the pane's latest record.
+        let now = Utc::now();
+        let t0 = now - chrono::Duration::hours(5);
+        let t1 = now - chrono::Duration::hours(3);
+        let m = Marks {
+            agent: None,
+            pane: Some(("s".into(), "w:1".into())),
+        };
+        let spawned = vec![
+            ("s", "w:1", "agent:h/s/r-old", t0),
+            ("s", "w:1", "agent:h/s/r-new", t1),
+        ];
+        let spawned: Vec<_> = spawned
+            .into_iter()
+            .map(|(s, p, a, t)| (s.to_string(), p.to_string(), a.to_string(), t))
+            .collect();
+        let panes = HashMap::new();
+        assert_eq!(
+            mark_owner(&m, &panes, &spawned, Some(now - chrono::Duration::hours(4))),
+            Some("agent:h/s/r-old".to_string())
+        );
+        assert_eq!(
+            mark_owner(&m, &panes, &spawned, Some(now - chrono::Duration::hours(2))),
+            Some("agent:h/s/r-new".to_string())
+        );
+        // No start time: a pane marker resolves only to a live holder.
+        assert_eq!(mark_owner(&m, &panes, &spawned, None), None);
+    }
+
+    #[test]
+    fn a_detach_group_record_attributes_its_members() {
+        // `run --detach` recorded pgid 40 for the agent: a member of that group is its
+        // owner's without any env read; the group outlives the CLI that spawned it.
+        let now = Utc::now();
+        let t = Procs(HashMap::from([
+            (40, {
+                let mut p = reparented(40, now);
+                p.cwd = None;
+                p
+            }),
+            (41, {
+                let mut p = reparented(41, now);
+                p.pgid = Some(40);
+                p.cwd = None;
+                p
+            }),
+        ]));
+        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
+        let attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            vec![(40, "agent:h/s/d-1")],
+            HashMap::new(),
+        );
+        assert_eq!(attrib.owner(&t, 41).as_deref(), Some("agent:h/s/d-1"));
+        let up = HashSet::new();
+        let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
+        assert_eq!(
+            found,
+            HashMap::from([
+                (40, "its agent d-1 gone".to_string()),
+                (41, "its agent d-1 gone".to_string())
+            ])
+        );
+    }
+
+    #[test]
+    fn a_subtree_under_an_attributed_root_is_the_owners() {
+        // Live case 2: a heartbeat four levels under a detached release gate. The leaf's
+        // own env and cwd show nothing — the attributed root above it owns it.
+        let now = Utc::now();
+        let mut root = reparented(50, now);
+        root.cwd = Some("/repo/main".into());
+        let mut mid = proc(50, 0, "/repo/main", false);
+        mid.pgid = Some(50);
+        mid.started = Some(now - chrono::Duration::hours(1));
+        let mut leaf = proc(51, 0, "/tmp", false);
+        leaf.pgid = Some(50);
+        leaf.started = Some(now - chrono::Duration::hours(1));
+        let t = Procs(HashMap::from([(50, root), (51, mid), (52, leaf)]));
+        let marks = HashMap::from([(
+            50,
+            Some(Marks {
+                agent: Some("agent:h/s/r-9".into()),
+                pane: None,
+            }),
+        )]);
+        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), marks);
+        assert_eq!(attrib.owner(&t, 52).as_deref(), Some("agent:h/s/r-9"));
+        assert_eq!(attrib.owner(&t, 51).as_deref(), Some("agent:h/s/r-9"));
+    }
+
+    #[test]
+    fn a_main_checkout_cwd_attributes_to_nobody() {
+        // The shared main checkout holds nobody's processes by cwd alone: the in-place
+        // agent may leave them to the human — "unattributed, kept", never a proof.
+        let now = Utc::now();
+        let t = Procs(HashMap::from([(30, {
+            let mut p = reparented(30, now);
+            p.cwd = Some("/repo/main".into());
+            p
+        })]));
+        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
+        let mut attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), HashMap::new());
+        // Only LINKED trees attribute; the main checkout is not among them.
+        attrib.trees = vec![("/repo/wt-1".to_string(), "agent:h/s/a-1".to_string())];
+        assert_eq!(attrib.owner(&t, 30), None);
+        let up = HashSet::new();
+        let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_environment_is_unknown_never_an_orphan() {
+        // env_mark's None is unknown, not "not owned": no marker attribution fires, and
+        // the process proves nothing on that strength.
+        let now = Utc::now();
+        let t = Procs(HashMap::from([(30, {
+            let mut p = reparented(30, now);
+            p.cwd = Some("/anywhere".into());
+            p
+        })]));
+        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
+        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), HashMap::new());
+        assert_eq!(attrib.owner(&t, 30), None);
+        let up = HashSet::new();
+        assert!(
+            attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn attributed_collects_only_the_retiring_agents_leftovers() {
+        // Retire's share: the retiring agent's marked procs and what runs under them —
+        // reparented roots and their descendants — never another agent's, never a service's.
+        let now = Utc::now();
+        let mut root = reparented(60, now);
+        root.cwd = Some("/repo/main".into());
+        let mut kid = proc(60, 0, "/repo/main", false);
+        kid.pgid = Some(60);
+        kid.started = Some(now - chrono::Duration::hours(1));
+        let mut other = reparented(70, now);
+        other.cwd = Some("/repo/main".into());
+        // pid 81: itself marked, also under the attributed reparented root.
+        let mut marked_kid = proc(60, 0, "/repo/main", false);
+        marked_kid.pgid = Some(90);
+        marked_kid.started = Some(now - chrono::Duration::hours(1));
+        let mut svc = reparented(80, now);
+        svc.service = Some("x.service".into());
+        svc.cwd = Some("/repo/main".into());
+        let t = Procs(HashMap::from([
+            (60, root),
+            (61, kid),
+            (70, other),
+            (80, svc),
+            (81, marked_kid),
+        ]));
+        let marks = HashMap::from([
+            (
+                60,
+                Some(Marks {
+                    agent: Some("agent:h/s/a-1".into()),
+                    pane: None,
+                }),
+            ),
+            (
+                70,
+                Some(Marks {
+                    agent: Some("agent:h/s/b-2".into()),
+                    pane: None,
+                }),
+            ),
+            (
+                80,
+                Some(Marks {
+                    agent: Some("agent:h/s/a-1".into()),
+                    pane: None,
+                }),
+            ),
+            (
+                81,
+                Some(Marks {
+                    agent: Some("agent:h/s/a-1".into()),
+                    pane: None,
+                }),
+            ),
+        ]);
+        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), marks);
+        let got: Vec<u32> = attributed(&t, &attrib, "agent:h/s/a-1", &HashSet::new())
+            .iter()
+            .map(|l| l.pid)
+            .collect();
+        assert_eq!(got, vec![60, 61, 81]);
     }
 
     #[test]

@@ -1099,6 +1099,46 @@
           ],
           "type": "object"
         },
+        "ProcessDetached": {
+          "additionalProperties": false,
+          "description": "A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,\nwhich `run` made its own process group, so `pid` is also the group id. While the\nleader lives the group is `agent`'s however it reparents — never an orphan, the watch\ncovers it like the agent's own, and `agent`'s retire stops it by process group.\n`started` pins the leader against pid reuse; `started` absent clears the record — the\nhost's scan found the leader gone — and only that host may clear it.",
+          "properties": {
+            "agent": {
+              "description": "The agent the job belongs to; its retire stops the group.",
+              "type": "string"
+            },
+            "cmd": {
+              "description": "The command line it started, for `ps` to show.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "description": "The leader's pid — also its process-group id.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "description": "The leader's start time; absent clears the record.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "agent"
+          ],
+          "type": "object"
+        },
         "ProcessHog": {
           "additionalProperties": false,
           "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both\nabsent clears the report; `stopped` records what the host's kill path did to a group every\nmember of which was a proved orphan.",
@@ -3001,6 +3041,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/ProcessDetached"
+            },
+            "type": {
+              "const": "proc.detached",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ProcessHog"
             },
             "type": {
@@ -3356,6 +3412,46 @@
           "required": [
             "what",
             "by",
+            "since"
+          ],
+          "type": "object"
+        },
+        "Detached": {
+          "description": "A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —\nand the agent whose retire stops it. `started` pins the leader against pid reuse.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "cmd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "description": "The leader's pid — also its process-group id.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "since": {
+              "description": "First recorded.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "started": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "agent",
+            "started",
             "since"
           ],
           "type": "object"
@@ -5569,6 +5665,14 @@
             "$ref": "#/$defs/Blocker"
           },
           "description": "Open blockers by the id of their `blocker.raised`.",
+          "type": "object"
+        },
+        "detached": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Detached"
+          },
+          "default": {},
+          "description": "Detached groups `run --detach` started, keyed `<host>:<leader pid>` — the group id.",
           "type": "object"
         },
         "digested": {

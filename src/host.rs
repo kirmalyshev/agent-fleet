@@ -3388,7 +3388,7 @@ impl Host {
             .filter_map(|(_, dir)| scan::read_lock(dir).holder)
             .map(|h| h.pid)
             .collect();
-        let hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
+        let mut hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
         let view = self.view()?;
         let state = &view.state;
         let known = &state.worktrees;
@@ -3679,6 +3679,84 @@ impl Host {
             .collect();
         let mut exclude = agent_pids.clone();
         exclude.extend(&own);
+        // Attribution (#449): the env markers a detached process inherited, a `run --detach`
+        // group record, or a cwd inside the agent's own linked tree still name its owner.
+        // While the owner is up that vetoes every orphan proof below; once it is gone the
+        // attribution is itself the proof. Only linked trees attribute by cwd — a shared
+        // main checkout is nobody's, so an in-place agent's unattributed leftovers stay
+        // "unattributed, kept", never orphans.
+        let mut attrib_trees: Vec<(String, String)> = Vec::new();
+        {
+            let mut add = |path: &str, agent: &str| {
+                if !attrib_trees.iter().any(|(p, _)| p == path) {
+                    attrib_trees.push((path.to_string(), agent.to_string()));
+                }
+            };
+            for (path, agents) in &owners {
+                for a in agents {
+                    add(path, a);
+                }
+            }
+            for (agent, t) in state.assigned_worktrees(&self.cfg.host) {
+                if let Some(t) = t {
+                    let t = crate::scan::real(&t);
+                    if all.iter().any(|(p, l)| *l && crate::scan::inside(&t, p)) {
+                        add(&t, &agent);
+                    }
+                }
+            }
+            // A scratch tree a live agent here named for itself is its own too (#317).
+            let names: Vec<(&str, &str)> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| a.host == self.cfg.host)
+                .map(|(id, _)| (short(id), id.as_str()))
+                .collect();
+            for (path, linked) in &all {
+                if !linked {
+                    continue;
+                }
+                if let Some(a) = scan::marked_agent(path) {
+                    add(path, &a);
+                }
+                if let Some(root) = &herdr_root
+                    && crate::scan::inside(path, root)
+                    && path != root
+                    && let Some(n) = Path::new(path)
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .and_then(|d| scan::owner_name(d, names.iter().map(|(s, _)| *s)))
+                    && let Some((_, id)) = names.iter().find(|(s, _)| *s == n)
+                {
+                    add(path, id);
+                }
+            }
+        }
+        let attrib = scan::Attrib::of(state, &self.cfg.host, &procs, attrib_trees, scan::env_mark);
+        // The dead-owner half of attribution: a reparented process a marker, a `run
+        // --detach` group or an own-tree cwd still names a retired agent's is proved
+        // like a dead worktree's — "its agent <name> gone". Runs before `descendants`
+        // so the proof carries the whole subtree under the attributed root.
+        for (pid, why) in scan::attributed_strays(
+            &procs,
+            &before,
+            &attrib,
+            &up,
+            &exclude,
+            chrono::Utc::now(),
+            scan::ORPHAN_MIN,
+        ) {
+            proved.entry(pid).or_insert(why);
+        }
+        // A live agent's attributed processes — its detached jobs' — are its own work:
+        // the hog scan never blames them, just as it never blames a pane's.
+        hog_owned.extend(
+            procs
+                .0
+                .keys()
+                .copied()
+                .filter(|&pid| attrib.owner(&procs, pid).is_some_and(|a| up.contains(&a))),
+        );
         for (pid, why) in scan::worktree_orphans(
             &procs,
             &before,
@@ -3705,10 +3783,19 @@ impl Host {
         }
         // The same leak inside a tree an agent still runs: reported (`LIVE_WHY`) so it is
         // visible, but `doctor::killable` skips it — a live agent's tree is its own business.
+        // Only linked trees report: the shared main checkout is nobody's ground (#449).
+        let linked_assigned: Vec<String> = assigned
+            .iter()
+            .filter(|a| {
+                all.iter()
+                    .any(|(p, l)| *l && (crate::scan::inside(a, p) || crate::scan::inside(p, a)))
+            })
+            .cloned()
+            .collect();
         for (pid, why) in scan::live_strays(
             &procs,
             &before,
-            &assigned,
+            &linked_assigned,
             &exclude,
             chrono::Utc::now(),
             scan::ORPHAN_MIN,
@@ -3745,6 +3832,10 @@ impl Host {
                 )
                 .is_none()
         });
+        // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
+        // tree, its own or any attributed ancestor's — is never an orphan, whatever the
+        // scans above proved (#449).
+        proved.retain(|pid, _| attrib.owner(&procs, *pid).is_none_or(|a| !up.contains(&a)));
         let mut seen_strays = HashSet::new();
         for (&pid, why) in &proved {
             let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());
@@ -3802,6 +3893,28 @@ impl Host {
                     host: self.cfg.host.clone(),
                     pid: s.pid,
                     unit: None,
+                    started: None,
+                })))
+                .await;
+            }
+        }
+        // A `run --detach` record outlives the job it names: the leader gone — or its pid
+        // reused by another process — clears it. Only this host may write the clear; the
+        // group's surviving members stay attributed by the env marker they inherited.
+        for d in state.detached.values() {
+            if d.host != self.cfg.host {
+                continue;
+            }
+            let alive = procs
+                .0
+                .get(&d.pid)
+                .is_some_and(|p| p.started == Some(d.started));
+            if !alive {
+                self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
+                    host: self.cfg.host.clone(),
+                    pid: d.pid,
+                    agent: d.agent.clone(),
+                    cmd: None,
                     started: None,
                 })))
                 .await;

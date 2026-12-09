@@ -264,6 +264,30 @@ HOSTS
     if !kept.is_empty() {
         let _ = write!(out, "\n{:<12} WHY — OWNER\n{}\n", "KEPT", kept.join("\n"));
     }
+    // A `run --detach` group, its owner named: `ps` is where a stray's "who asked for this"
+    // is answered without a scan (#449).
+    let detached: Vec<String> = s
+        .detached
+        .values()
+        .map(|d| {
+            format!(
+                "{}:{}  {} — {}  ({} ago)",
+                d.host,
+                d.pid,
+                d.cmd.as_deref().unwrap_or("?"),
+                short(&d.agent),
+                ago(now, d.since)
+            )
+        })
+        .collect();
+    if !detached.is_empty() {
+        let _ = write!(
+            out,
+            "\n{:<12} CMD — OWNER\n{}\n",
+            "DETACHED",
+            detached.join("\n")
+        );
+    }
     if !s.queued.is_empty() {
         let _ = writeln!(
             out,
@@ -1013,6 +1037,30 @@ mod tests {
         assert!(!out.lines().any(|l| l.contains("h:57")), "lapsed: {out}");
         // the `until` keep still lists to its deadline even with the owner down
         assert!(out.lines().any(|l| l.contains("h:55")), "{out}");
+    }
+
+    #[test]
+    fn ps_lists_detached_jobs_with_their_command_and_owner() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.detached.insert(
+            "h:91".into(),
+            crate::state::Detached {
+                host: "h".into(),
+                pid: 91,
+                agent: "agent:h/s/worker".into(),
+                cmd: Some("cargo bench --release".into()),
+                started: now - chrono::Duration::hours(3),
+                since: now - chrono::Duration::hours(3),
+            },
+        );
+        let out = ps(&s, now, &Default::default());
+        assert!(out.contains("DETACHED"), "{out}");
+        let row = out.lines().find(|l| l.contains("h:91")).unwrap_or("?");
+        assert!(
+            row.contains("cargo bench --release") && row.contains("worker"),
+            "{row}"
+        );
     }
 
     #[test]

@@ -267,6 +267,20 @@ enum Cmd {
         #[arg(long = "for")]
         for_agent: Option<String>,
     },
+    /// Run a command detached, in its own process group, recorded as this agent's job: the
+    /// `AGENT_FLEET_AGENT` env marker plus a `proc.detached` record (the leader's pid is the
+    /// group id; its start time pins the record against pid reuse) attribute it and its whole
+    /// subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers
+    /// it, and your retire stops the group. For long jobs — dev stacks, release gates — that
+    /// must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log.
+    Run {
+        /// Detach the job from this shell (required; it is the only mode).
+        #[arg(long, required = true)]
+        detach: bool,
+        /// The command to run, after `--`.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
     /// Hooks for agent harnesses.
     Hook {
         #[command(subcommand)]
@@ -2439,6 +2453,19 @@ async fn main() -> Result<()> {
                     // never meet the cwd that spells the same place as the OS reports it.
                     let mut h = kill::homes_real(&a.id, &assigned, &trees);
                     h.level = s.roles.get(&a.id).map(|r| r.level);
+                    // The caller's env-marked and `run --detach`-recorded processes (#224)
+                    // and everything under them — leftovers of a tree it killed too (#143):
+                    // attribution walks the ancestors, so a marked root owns its whole
+                    // subtree. kill's `t` has no pgid or start times; the scan's table does.
+                    {
+                        let sp = scan::Procs::read();
+                        let attrib = scan::Attrib::of(s, &host, &sp, Vec::new(), scan::env_mark);
+                        h.marked =
+                            sp.0.keys()
+                                .copied()
+                                .filter(|&p| attrib.owner(&sp, p).as_deref() == Some(a.id.as_str()))
+                                .collect();
+                    }
                     // A tree the caller holds here by record, marker or name: its job started
                     // over ssh has sshd for an ancestor, yet it is the caller's (#325).
                     let linked: Vec<String> = here
@@ -2658,6 +2685,62 @@ async fn main() -> Result<()> {
                 }),
             ))
             .await?;
+        }
+        Cmd::Run { detach: _, cmd } => {
+            use std::os::unix::process::CommandExt;
+            let actor = ctx.me().await?;
+            if actor.kind != ActorKind::Agent {
+                bail!("agent-fleet run --detach: only an agent may record a detached job");
+            }
+            let (prog, args) = cmd
+                .split_first()
+                .context("agent-fleet run --detach -- <command> [args…]")?;
+            // The log file's name wants the child's pid: open a temporary one, rename after
+            // the spawn.
+            let dir = ctx.paths.dir.join("run");
+            std::fs::create_dir_all(&dir)?;
+            let tmp = dir.join(format!(".tmp-{}", ulid::Ulid::new()));
+            let out = std::fs::File::create(&tmp)?;
+            let err = out.try_clone()?;
+            let mut c = std::process::Command::new(prog);
+            c.args(args)
+                // Its own process group (pid == pgid), no stdin, output to the log.
+                .process_group(0)
+                .env("AGENT_FLEET_AGENT", &actor.id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(out))
+                .stderr(std::process::Stdio::from(err));
+            let child = c.spawn().with_context(|| format!("run {prog}"))?;
+            let pid = child.id();
+            let log = dir.join(format!("{pid}.log"));
+            let log = std::fs::rename(&tmp, &log).map_or(tmp.clone(), |_| log);
+            drop(child); // never waited on: it outlives this command
+            // The record pins the leader by its start time; a job that died at once — or
+            // whose start cannot be read — cannot be attributed and is stopped, not left
+            // running as a stray.
+            let started = scan::Procs::read().0.get(&pid).and_then(|p| p.started);
+            let Some(started) = started else {
+                unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+                bail!("the detached job's start time could not be read; it was stopped");
+            };
+            let body = Known::ProcessDetached(ProcessDetached {
+                host: ctx.host_name(),
+                pid,
+                agent: actor.id.clone(),
+                cmd: Some(cmd.join(" ")),
+                started: Some(started),
+            });
+            if let Err(e) = ctx
+                .write(Envelope::new(actor, &ctx.cli.project, body))
+                .await
+            {
+                // Unrecorded it still carries the env marker, but the group must not run on
+                // without its handle: stop it.
+                unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+                return Err(e.context("proc.detached not written; the job was stopped"));
+            }
+            println!("detached {pid} (group {pid}): {}", cmd.join(" "));
+            println!("log: {}", log.display());
         }
         Cmd::Resource { cmd } => {
             let (name, host, resources, max, until) = match cmd {
