@@ -1362,14 +1362,16 @@ established TCP connection anywhere under its shell (a network wait such as `gh 
   since the last tick, a device tool other than `simctl bootstatus` (`xcodebuild`, `maestro`,
   `simctl`, `idb`, `xctest`, …), an `xcodebuild` test action whose own simulator shows test
   progress, or a descendant that is any of these, waits, or listens. The simulator proof is
-  scoped to the destination UDID; a `name=`/`OS=` destination earns that id only when it
-  resolves to exactly one booted simulator. A parallel-testing clone is instead proved by a
-  `launchd_sim` under `XCTestDevices/` that started after the driver, backed by a runner whose
-  bundle matches the `-xctestrun` or scheme. Under the scoped `launchd_sim`, the runner, the
-  app under test, and same-device work started after that app (WebKit XPC services and app
-  extensions) count when they started no earlier than the `xcodebuild`: one of them started
-  since the last tick, or their CPU in sum is over 1% of the interval. No scoped device proof,
-  or an ambiguous one, earns no credit;
+  scoped to the destination UDID; a `name=`/`OS=` destination earns that id only when, after
+  any trailing xcodebuild action word is stripped, its exact device name resolves to exactly
+  one booted simulator. A parallel-testing clone instead belongs to the single latest live
+  `xcodebuild` test action that started before its `launchd_sim` under `XCTestDevices/`; a tie
+  for that latest start, or no such driver, gives the clone to nobody. Under the scoped
+  `launchd_sim`, the runner and app under test (app extensions included through their
+  container paths), plus `com.apple.WebKit.*` work started after that app, count when they
+  started no earlier than the `xcodebuild`: one of them started since the last tick, or their
+  CPU in sum is over 1% of the interval. No scoped device proof, or an ambiguous one, earns no
+  credit;
 - `waiting`: in a watched lock's queue (`<lock>.waiting/`), with the lock and since when;
   nothing under it is classified;
 - `hung`: none of the above for 2 ticks in a row. Output on a pipe or terminal is not seen, so

@@ -251,13 +251,40 @@ struct Tick<'a> {
 }
 
 /// One `-destination` value's device selectors. `ps` loses argv quoting, so values are
-/// reassembled as words; matching a booted device by prefix below is what keeps a trailing
-/// positional action (`… name=iPhone 16 test`) from becoming part of the name.
+/// reassembled as words; a trailing positional action (`… name=iPhone 16 test`) is stripped
+/// before the exact device-name match below.
 #[derive(Default)]
 struct Destination {
     ids: HashSet<String>,
     name: Option<String>,
     os: Option<String>,
+}
+
+/// Positional xcodebuild actions `ps` can leave after an unquoted destination value.
+const XCODEBUILD_ACTIONS: &[&str] = &[
+    "analyze",
+    "archive",
+    "build",
+    "build-for-testing",
+    "clean",
+    "install",
+    "installsrc",
+    "test",
+    "test-without-building",
+];
+
+/// The device name in a destination, without a trailing xcodebuild action that `ps` unquoting
+/// folded into it. Nothing else is stripped: the device name itself must match exactly.
+fn destination_name(value: &str) -> String {
+    let mut words: Vec<&str> = value.split_whitespace().collect();
+    while words.last().is_some_and(|word| {
+        XCODEBUILD_ACTIONS
+            .iter()
+            .any(|action| word.eq_ignore_ascii_case(action))
+    }) {
+        words.pop();
+    }
+    words.join(" ")
 }
 
 /// Every `-destination` in an argv.
@@ -300,7 +327,12 @@ fn destinations(args: &str) -> Vec<Destination> {
                             d.ids.extend(ids);
                         }
                     }
-                    "name" => d.name = Some(value.to_string()),
+                    "name" => {
+                        let name = destination_name(value);
+                        if !name.is_empty() {
+                            d.name = Some(name);
+                        }
+                    }
                     "os" => d.os = value.split_whitespace().next().map(str::to_string),
                     _ => {}
                 }
@@ -347,23 +379,15 @@ fn version_pad(v: &[u64], n: usize) -> Vec<u64> {
     v
 }
 
-/// The single booted device a named destination resolves to. A trailing xcodebuild action can
-/// follow the reassembled name, so a booted device's name only has to be a word-boundary
-/// prefix; the longest such name wins. More than one surviving device is ambiguous.
+/// The single booted device a named destination resolves to. After known xcodebuild actions
+/// are stripped from the reassembled value, the device name must match exactly; more than one
+/// surviving device is ambiguous.
 fn resolve_destination(d: &Destination, booted: &[SimDevice]) -> Option<String> {
     let name = words_key(d.name.as_deref()?);
     let mut candidates: Vec<&SimDevice> = booted
         .iter()
-        .filter(|device| {
-            let have = words_key(&device.name);
-            name == have || name.starts_with(&format!("{have} "))
-        })
+        .filter(|device| words_key(&device.name) == name)
         .collect();
-    let longest = candidates
-        .iter()
-        .map(|device| words_key(&device.name).len())
-        .max()?;
-    candidates.retain(|device| words_key(&device.name).len() == longest);
     if let Some(wanted) = d.os.as_deref() {
         if wanted.eq_ignore_ascii_case("latest") {
             let versions: Vec<Vec<u64>> = candidates
@@ -454,58 +478,50 @@ fn simulator_test_workload(p: &Proc, device: &str) -> bool {
 }
 
 /// The app under test itself, rather than its runner: the first containerized process is the
-/// baseline after which WebKit XPC services and extensions count as the same test's work.
+/// baseline after which WebKit XPC services count as the same test's work.
 fn simulator_app(p: &Proc, device: &str) -> bool {
     simulator_container(p, device) && !simulator_runner(p)
 }
 
-fn alnum_key(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-/// The test target identity an xctestrun filename or scheme proves. Generated xctestrun names
-/// end in a platform triple (`…_iphonesimulator18.2-arm64.xctestrun`); the target is before it.
-fn test_identity(args: &str) -> Option<String> {
-    let w: Vec<&str> = args.split_whitespace().collect();
-    let value_after = |flag: &str| {
-        w.iter()
-            .position(|t| *t == flag)
-            .and_then(|i| w.get(i + 1).copied())
-    };
-    let xctestrun = value_after("-xctestrun").and_then(|path| {
-        let file = path.rsplit('/').next()?;
-        let stem = file.strip_suffix(".xctestrun").unwrap_or(file);
-        let lower = stem.to_ascii_lowercase();
-        let target = ["_iphonesimulator", "-iphonesimulator", "_iossimulator"]
-            .iter()
-            .find_map(|marker| lower.find(marker).map(|at| &stem[..at]))
-            .unwrap_or(stem);
-        Some(target.to_string())
-    });
-    let identity = xctestrun.or_else(|| value_after("-scheme").map(str::to_string))?;
-    let identity = alnum_key(&identity);
-    (!identity.is_empty()).then_some(identity)
-}
-
-fn runner_matches(p: &Proc, identity: &str) -> bool {
-    // The runner executable is `<target>-Runner`; a unit-test `xctest` instead carries the
-    // target in its `<target>.xctest` bundle path. A scheme can be the app's shorter name, so
-    // the target only has to start with the identity, but an arbitrary later substring does
-    // not match.
-    let executable = p.name.to_ascii_lowercase();
-    let target = executable.strip_suffix("-runner").unwrap_or(&executable);
-    if alnum_key(target).starts_with(identity) {
-        return true;
-    }
-    p.args.as_deref().is_some_and(|args| {
-        args.split('/').any(|part| {
-            part.strip_suffix(".xctest")
-                .is_some_and(|bundle| alnum_key(bundle).starts_with(identity))
+fn xcodebuild_test(p: &Proc) -> bool {
+    p.name == "xcodebuild"
+        && p.args.as_deref().is_some_and(|a| {
+            a.split_whitespace()
+                .any(|w| matches!(w, "test" | "test-without-building"))
         })
-    })
+}
+
+/// The one driver a parallel-testing clone belongs to: the latest live xcodebuild test that
+/// started before the clone's launchd. Equal latest start times are ambiguous, so nobody owns
+/// the clone; a driver that started after it can never own it.
+fn clone_driver(now: &Procs, launchd_started: DateTime<Utc>) -> Option<u32> {
+    let mut latest: Option<(u32, DateTime<Utc>)> = None;
+    let mut tied = false;
+    for (&pid, p) in &now.0 {
+        if p.zombie || !xcodebuild_test(p) {
+            continue;
+        }
+        let Some(started) = p.started else {
+            continue;
+        };
+        if started >= launchd_started {
+            continue;
+        }
+        match latest {
+            None => latest = Some((pid, started)),
+            Some((_, at)) if started > at => {
+                latest = Some((pid, started));
+                tied = false;
+            }
+            Some((_, at)) if started == at => tied = true,
+            _ => {}
+        }
+    }
+    if tied {
+        None
+    } else {
+        latest.map(|(pid, _)| pid)
+    }
 }
 
 impl<'a> Tick<'a> {
@@ -568,22 +584,17 @@ impl<'a> Tick<'a> {
     }
 
     /// An `xcodebuild` test run whose own simulator-hosted test work is making progress.
-    /// Credit is tied to the destination UDID's `launchd_sim` (or a parallel-testing clone
-    /// proved by its XCTestDevices launchd and matching runner), never to another simulator on
-    /// the host. The runner, app, and post-app XPC work count, summed over the interval at
-    /// the usual 1% line; a newly started one proves launch for that tick even before CPU.
+    /// Credit is tied to the destination UDID's `launchd_sim`, or to a parallel-testing clone
+    /// assigned to this one driver by launch order, never to another simulator on the host.
+    /// The runner, app, and post-app WebKit work count, summed over the interval at the usual
+    /// 1% line; a newly started one proves launch for that tick even before CPU.
     fn simulator_progress(&self, pid: u32) -> Option<String> {
         let p = &self.now.0[&pid];
-        let testing = p.args.as_deref().is_some_and(|a| {
-            a.split_whitespace()
-                .any(|w| matches!(w, "test" | "test-without-building"))
-        });
-        if p.name != "xcodebuild" || !testing {
+        if !xcodebuild_test(p) {
             return None;
         }
         let (started, args) = (p.started?, p.args.as_deref()?);
         let devices = driver_devices(args, &self.seen.simulators);
-        let identity = test_identity(args);
         let mut roots: Vec<(u32, String)> = Vec::new();
         for (&root, proc) in &self.now.0 {
             if proc.name != "launchd_sim" || proc.zombie {
@@ -599,26 +610,16 @@ impl<'a> Tick<'a> {
             let device = ids.into_iter().next().unwrap();
             let explicit = devices.contains(&device);
             // Parallel-testing clones are made inside xcodebuild, not by a persistent simctl
-            // child. CoreSimulator lays them out under XCTestDevices; the clone is this run's
-            // only when its launchd started after the driver and a runner under it matches the
-            // xctestrun/scheme identity.
+            // child. CoreSimulator lays them out under XCTestDevices; launch order alone
+            // assigns each clone to one live driver, so a same-repo run cannot credit another.
             let clone_layout = root_args
                 .to_ascii_lowercase()
                 .contains(&format!("/xctestdevices/{device}/"));
             let clone = !explicit
                 && clone_layout
-                && proc.started.is_some_and(|s| s >= started)
-                && identity.as_deref().is_some_and(|identity| {
-                    self.now.tree(root).into_iter().any(|q| {
-                        q != root && {
-                            let runner = &self.now.0[&q];
-                            !runner.zombie
-                                && runner.started.is_some_and(|s| s >= started)
-                                && simulator_runner(runner)
-                                && runner_matches(runner, identity)
-                        }
-                    })
-                });
+                && proc
+                    .started
+                    .is_some_and(|s| clone_driver(self.now, s) == Some(pid));
             if explicit || clone {
                 roots.push((root, device));
             }
@@ -627,9 +628,8 @@ impl<'a> Tick<'a> {
             return None;
         }
 
-        // The app under test is the time boundary for same-device XPC work: booted daemons
-        // predate it even when xcodebuild booted the device, while WebContent and extensions
-        // start after it.
+        // The app under test is the time boundary for WebKit XPC work: booted daemons predate
+        // it even when xcodebuild booted the device, while WebContent and its peers start after.
         let mut apps: HashMap<String, DateTime<Utc>> = HashMap::new();
         for (root, device) in &roots {
             for q in self.now.tree(*root) {
@@ -659,10 +659,11 @@ impl<'a> Tick<'a> {
                 let Some(process_started) = proc.started else {
                     continue;
                 };
-                let after_app = apps.get(&device).is_some_and(|app| process_started >= *app);
+                let webkit_after_app = proc.name.starts_with("com.apple.WebKit.")
+                    && apps.get(&device).is_some_and(|app| process_started >= *app);
                 if proc.zombie
                     || process_started < started
-                    || !(simulator_test_workload(proc, &device) || after_app)
+                    || !(simulator_test_workload(proc, &device) || webkit_after_app)
                 {
                     continue;
                 }
@@ -2442,6 +2443,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_destination_id_value_with_two_udids_is_ambiguous() {
+        let args = format!(
+            "xcodebuild -destination platform=iOS Simulator,id={SIM_DEVICE}x{OTHER_SIM_DEVICE} test"
+        );
+        assert_eq!(destination_ids(&args), HashSet::new(), "{args}");
+    }
+
+    #[test]
+    fn only_known_xcodebuild_actions_are_stripped_from_a_destination_name() {
+        assert_eq!(destination_name("iPhone 16 test"), "iPhone 16");
+        assert_eq!(
+            destination_name("iPhone 16 test-without-building"),
+            "iPhone 16"
+        );
+        assert_eq!(destination_name("iPhone 16 Pro Max"), "iPhone 16 Pro Max");
+    }
+
     const OTHER_SIM_DEVICE: &str = "fedcba98-7654-3210-fedc-ba9876543210";
     const CLONE_SIM_DEVICE: &str = "abcdef01-2345-6789-abcd-ef0123456789";
 
@@ -2738,6 +2757,34 @@ mod tests {
         assert!(matches!(verdict(&v, 34), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
+    #[test]
+    fn a_named_destination_does_not_resolve_to_a_different_device_name() {
+        // Only an exact device-name match resolves. `iPhone 16 Pro` is not the booted
+        // `iPhone 16`, however close the names look.
+        let t = |cpu| {
+            let mut t = xctest_tree(cpu, 18, true);
+            let x = t.0.get_mut(&34).unwrap();
+            x.args = Some(
+                "xcodebuild -xctestrun ExampleUITests_iphonesimulator18.2-arm64.xctestrun -destination platform=iOS Simulator,OS=latest,name=iPhone 16 Pro test-without-building"
+                    .into(),
+            );
+            t
+        };
+        let seen_wrong_name = || Seen {
+            simulators: vec![SimDevice {
+                id: SIM_DEVICE.to_ascii_lowercase(),
+                name: "iPhone 16".into(),
+                os: Some("18.2".into()),
+            }],
+            ..seen()
+        };
+        let mut w = Watch::default();
+        w.step(t(0), at(0), &seen_wrong_name());
+        w.step(t(60_000), at(2), &seen_wrong_name());
+        let v = w.step(t(120_000), at(4), &seen_wrong_name());
+        assert!(matches!(verdict(&v, 34), Some(Verdict::Hung(_))), "{v:#?}");
+    }
+
     /// Add a parallel-test clone rooted under CoreSimulator's XCTestDevices directory.
     fn add_xctest_clone(t: &mut Procs, root: u32, runner: u32, runner_name: &str, cpu: u64) {
         add_sim_process(
@@ -2765,32 +2812,29 @@ mod tests {
     }
 
     #[test]
-    fn a_parallel_clone_is_proved_by_xctestdevices_and_a_matching_runner() {
+    fn a_parallel_clone_is_assigned_to_the_single_latest_driver() {
         // Real parallel testing clones the destination inside xcodebuild: there is no simctl
-        // child to name the clone. Its launchd path and start order, plus a runner matching the
-        // xctestrun target, are the proof.
-        let t = |cpu, runner_name: &str| {
+        // child to name the clone. Its XCTestDevices launchd belongs to the one latest live
+        // test driver started before it. Runner and xctestrun names are not heuristics, so a
+        // test-plan xctestrun and a renamed runner make no difference.
+        let t = |cpu| {
             let mut t = xctest_tree(0, 18, false);
-            add_xctest_clone(&mut t, 93, 94, runner_name, cpu);
+            let x = t.0.get_mut(&34).unwrap();
+            x.args = Some(x.args.as_deref().unwrap().replace(
+                "ExampleUITests_iphonesimulator18.2-arm64.xctestrun",
+                "ExampleScheme_ExamplePlan_iphonesimulator18.2-arm64.xctestrun",
+            ));
+            add_xctest_clone(&mut t, 93, 94, "RenamedTarget-Runner", cpu);
             t
         };
         let mut w = Watch::default();
-        w.step(t(0, "ExampleUITests-Runner"), at(0), &seen());
-        w.step(t(1_500, "ExampleUITests-Runner"), at(2), &seen());
-        let v = w.step(t(3_000, "ExampleUITests-Runner"), at(4), &seen());
+        w.step(t(0), at(0), &seen());
+        w.step(t(1_500), at(2), &seen());
+        let v = w.step(t(3_000), at(4), &seen());
         assert_eq!(verdict(&v, 34), Some(&Verdict::Working), "{v:#?}");
 
-        let mut w = Watch::default();
-        w.step(t(0, "OtherUITests-Runner"), at(0), &seen());
-        w.step(t(60_000, "OtherUITests-Runner"), at(2), &seen());
-        let v = w.step(t(120_000, "OtherUITests-Runner"), at(4), &seen());
-        assert!(
-            matches!(verdict(&v, 34), Some(Verdict::Hung(_))),
-            "a runner of another test target must not prove this clone: {v:#?}"
-        );
-
         let old_clone = |cpu| {
-            let mut t = t(cpu, "ExampleUITests-Runner");
+            let mut t = t(cpu);
             t.0.get_mut(&93).unwrap().started = Some(t0() - Duration::minutes(21));
             t
         };
@@ -2804,7 +2848,7 @@ mod tests {
         );
 
         let regular_layout = |cpu| {
-            let mut t = t(cpu, "ExampleUITests-Runner");
+            let mut t = t(cpu);
             let root = t.0.get_mut(&93).unwrap();
             root.args = Some(
                 root.args
@@ -2822,6 +2866,121 @@ mod tests {
             matches!(verdict(&v, 34), Some(Verdict::Hung(_))),
             "a regular Devices launchd is not clone proof: {v:#?}"
         );
+
+        let runner_predates_driver = |cpu| {
+            let mut t = t(cpu);
+            t.0.get_mut(&94).unwrap().started = Some(t0() - Duration::minutes(21));
+            t
+        };
+        let mut w = Watch::default();
+        w.step(runner_predates_driver(0), at(0), &seen());
+        w.step(runner_predates_driver(60_000), at(2), &seen());
+        let v = w.step(runner_predates_driver(120_000), at(4), &seen());
+        assert!(
+            matches!(verdict(&v, 34), Some(Verdict::Hung(_))),
+            "work that predates this driver must not count for it: {v:#?}"
+        );
+
+        let same_instant = |cpu| {
+            let mut t = t(cpu);
+            t.0.get_mut(&34).unwrap().started = Some(t0() - Duration::minutes(19));
+            t
+        };
+        let mut w = Watch::default();
+        w.step(same_instant(0), at(0), &seen());
+        w.step(same_instant(60_000), at(2), &seen());
+        let v = w.step(same_instant(120_000), at(4), &seen());
+        assert!(
+            matches!(verdict(&v, 34), Some(Verdict::Hung(_))),
+            "a driver that did not start before the clone launchd is not its owner: {v:#?}"
+        );
+    }
+
+    /// Add another live `xcodebuild test` process outside the classified agent's tree.
+    fn add_live_xcodebuild(t: &mut Procs, pid: u32, age: i64) {
+        let mut p = t.0[&34].clone();
+        p.ppid = 1;
+        p.cpu_ms = 0;
+        p.started = Some(t0() - Duration::minutes(age));
+        p.pgid = Some(pid);
+        t.0.insert(pid, p);
+    }
+
+    /// Add a second agent whose tool shell runs one `xcodebuild test` at pid 134.
+    fn add_second_agent_xcodebuild(t: &mut Procs, age: i64) {
+        let mut agent = t.0[&AGENT].clone();
+        agent.ppid = 1;
+        t.0.insert(110, agent);
+        let mut shell = t.0[&SHELL].clone();
+        shell.ppid = 110;
+        t.0.insert(120, shell);
+        add_live_xcodebuild(t, 134, age);
+        t.0.get_mut(&134).unwrap().ppid = 120;
+    }
+
+    fn two_agent_seen() -> Seen {
+        Seen {
+            agents: vec![
+                ("agent:h/s/o-1".into(), AGENT),
+                ("agent:h/s/o-2".into(), 110),
+            ],
+            ..seen()
+        }
+    }
+
+    #[test]
+    fn a_clone_does_not_credit_an_older_same_repo_driver() {
+        // Two agents in two worktrees of one repo run the same tests. The wedged older driver
+        // is not the owner of clones the newer live test driver made after it; that driver is.
+        let t = |cpu| {
+            let mut t = xctest_tree(0, 18, false);
+            add_second_agent_xcodebuild(&mut t, 10);
+            add_live_xcodebuild(&mut t, 144, 8);
+            t.0.get_mut(&144).unwrap().zombie = true;
+            add_live_xcodebuild(&mut t, 154, 8);
+            let build = t.0.get_mut(&154).unwrap();
+            build.args = Some(
+                build
+                    .args
+                    .as_deref()
+                    .unwrap()
+                    .replace("test-without-building", "build"),
+            );
+            add_xctest_clone(&mut t, 93, 94, "ExampleUITests-Runner", cpu);
+            t.0.get_mut(&93).unwrap().started = Some(t0() - Duration::minutes(5));
+            t.0.get_mut(&94).unwrap().started = Some(t0() - Duration::minutes(4));
+            t
+        };
+        let sample = t(0);
+        let launchd_started = sample.0[&93].started.unwrap();
+        assert_eq!(clone_driver(&sample, launchd_started), Some(134));
+        let seen_two = || two_agent_seen();
+        let mut w = Watch::default();
+        w.step(t(0), at(0), &seen_two());
+        w.step(t(60_000), at(2), &seen_two());
+        let v = w.step(t(120_000), at(4), &seen_two());
+        assert!(matches!(verdict(&v, 34), Some(Verdict::Hung(_))), "{v:#?}");
+        assert_eq!(verdict(&v, 134), Some(&Verdict::Working), "{v:#?}");
+    }
+
+    #[test]
+    fn equally_recent_drivers_make_clone_attribution_ambiguous() {
+        // Same start time, same test action: there is no single latest driver, so the clone
+        // belongs to nobody rather than crediting one at random. Both drivers are classified,
+        // making the tie deterministic rather than dependent on process-table iteration order.
+        let t = |cpu| {
+            let mut t = xctest_tree(0, 18, false);
+            add_second_agent_xcodebuild(&mut t, 20);
+            add_xctest_clone(&mut t, 93, 94, "ExampleUITests-Runner", cpu);
+            t
+        };
+        let seen_two = || two_agent_seen();
+        let mut w = Watch::default();
+        w.step(t(0), at(0), &seen_two());
+        w.step(t(60_000), at(2), &seen_two());
+        let v = w.step(t(120_000), at(4), &seen_two());
+        assert!(matches!(verdict(&v, 34), Some(Verdict::Hung(_))), "{v:#?}");
+        assert!(matches!(verdict(&v, 134), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
     #[test]
@@ -2899,6 +3058,68 @@ mod tests {
             matches!(verdict(&v, 34), Some(Verdict::Hung(_))),
             "a daemon started before the app is not post-app test work: {v:#?}"
         );
+
+        let webkit_before_app = |cpu| {
+            let mut t = t(0);
+            add_sim_process(
+                &mut t,
+                98,
+                90,
+                "com.apple.WebKit.WebContent",
+                "/usr/libexec/com.apple.WebKit.WebContent".into(),
+                cpu,
+                19,
+            );
+            t
+        };
+        let mut w = Watch::default();
+        w.step(webkit_before_app(0), at(0), &seen());
+        w.step(webkit_before_app(60_000), at(2), &seen());
+        let v = w.step(webkit_before_app(120_000), at(4), &seen());
+        assert!(
+            matches!(verdict(&v, 34), Some(Verdict::Hung(_))),
+            "WebKit work that predates the app is not this test's work: {v:#?}"
+        );
+    }
+
+    #[test]
+    fn a_non_webkit_daemon_started_after_the_app_is_not_test_work() {
+        // On-demand daemons can start after the app without being part of the test. Only
+        // WebKit's XPC processes receive post-app credit.
+        for daemon in ["nsurlsessiond", "com.apple.mobileassetd"] {
+            let t = |cpu| {
+                let mut t = xctest_tree(0, 18, true);
+                add_sim_process(
+                    &mut t,
+                    92,
+                    90,
+                    "Example",
+                    format!(
+                        "/Devices/{SIM_DEVICE}/data/Containers/Bundle/Application/2/Example.app/Example"
+                    ),
+                    0,
+                    18,
+                );
+                add_sim_process(
+                    &mut t,
+                    97,
+                    90,
+                    daemon,
+                    format!("/usr/libexec/{daemon}"),
+                    cpu,
+                    17,
+                );
+                t
+            };
+            let mut w = Watch::default();
+            w.step(t(0), at(0), &seen());
+            w.step(t(60_000), at(2), &seen());
+            let v = w.step(t(120_000), at(4), &seen());
+            assert!(
+                matches!(verdict(&v, 34), Some(Verdict::Hung(_))),
+                "{daemon} must not count as test work: {v:#?}"
+            );
+        }
     }
 
     #[test]
