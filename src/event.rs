@@ -764,7 +764,8 @@ pub struct MsgSent {
     pub reference: String,
     pub text: String,
     /// A host's `DEADLETTER` digest: the tells it hands over, each taken off its recipient's
-    /// queue by this one event.
+    /// queue by this one event. A host's `UNREAD` letter: the further tells it hands back (marked,
+    /// still queued).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closes: Vec<String>,
     /// A broadcast: every recipient's `msg.sent` shares this id (`agent-fleet broadcast`).

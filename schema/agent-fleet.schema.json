@@ -1037,7 +1037,7 @@
           "description": "A doorbell: a short prompt pointing at an event or a task.",
           "properties": {
             "closes": {
-              "description": "A host's `DEADLETTER` digest: the tells it hands over, each taken off its recipient's\nqueue by this one event.",
+              "description": "A host's `DEADLETTER` digest: the tells it hands over, each taken off its recipient's\nqueue by this one event. A host's `UNREAD` letter: the further tells it hands back (marked,\nstill queued).",
               "items": {
                 "type": "string"
               },

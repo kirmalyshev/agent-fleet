@@ -4157,12 +4157,19 @@ impl Host {
                     );
                 }
             }
-            // Unread 10 min by a working agent: its sender is told, once; the tell stays queued.
+            // Unread 10 min by an idle, blocked or hung agent: its sender is told once, in one
+            // letter per recipient; the tells stay queued.
             for (id, letter) in view.state.escalations(&self.cfg.host, now) {
+                let mut ids = vec![id.clone()];
+                ids.extend(letter.closes.iter().cloned());
+                let n = ids.len();
+                ids.push(crate::state::UNREAD.into());
                 let mut e = self.presence(Known::MsgSent(letter)).re(&id);
-                e.id = dead_letter_id(&[id.clone(), crate::state::UNREAD.into()]);
+                e.id = dead_letter_id(&ids);
                 if self.publish(e).await {
-                    eprintln!("agent-fleet host: {id} unread by a working agent; its sender told");
+                    eprintln!(
+                        "agent-fleet host: {n} tell(s) from {id} on unread by an idle, blocked or hung agent; its sender told"
+                    );
                 }
             }
             let dead: HashSet<&String> = dead.iter().map(|(id, _)| id).collect();
@@ -6632,7 +6639,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_unread_tell_goes_back_to_its_sender_once_and_stays_queued() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "devin", ("> ", true)).await;
         let lead = json!({ "name": "lead", "agent": "claude", "agent_status": "idle" });
         host.agent_up("w:2", &lead).await;
         // The sender is in the fleet tree (a role chained to the root): the UNREAD letter may ring it.
@@ -6664,6 +6671,19 @@ pub(crate) mod tests {
         let mut msg = tell("ASK").into_event();
         msg.ts -= chrono::Duration::minutes(11);
         host.replica.lock().unwrap().append(&msg).unwrap();
+        // Delivered 11 min ago and still unread: the recipient had its 10 min.
+        let mut delivered = host
+            .presence(Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Idle,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+            }))
+            .re(&msg.id)
+            .into_event();
+        delivered.ts -= chrono::Duration::minutes(11);
+        host.replica.lock().unwrap().append(&delivered).unwrap();
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         assert!(until(|| host.view().unwrap().state.escalated.contains(&msg.id)).await);
@@ -6686,7 +6706,10 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(back.len(), 1, "once");
         assert_eq!(back[0].to, "agent:h/s/lead");
-        assert!(v.state.msgs.contains_key(&msg.id), "the tell stays queued");
+        assert!(
+            v.state.msgs.contains_key(&msg.id) || v.state.unread.contains_key(&msg.id),
+            "the tell stays queued"
+        );
     }
 
     #[tokio::test]
