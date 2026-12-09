@@ -419,6 +419,10 @@ pub struct Homes {
     pub held: Vec<String>,
     /// Login shells on this host (`login_shells`): a person's session, never held ground.
     pub sessions: Vec<u32>,
+    /// Pids attribution gives the caller (#224/#449): its env-marked processes, its
+    /// `run --detach` groups' members, and everything under either — its detached jobs
+    /// wherever they reparented, and the leftovers of a tree it killed (#143).
+    pub marked: std::collections::HashSet<u32>,
     /// The caller's declared role: a domain-lead or the root-coordinator may kill a proven
     /// orphan whose cwd is in no worktree recorded for another agent, as `keep` already allows.
     pub level: Option<crate::event::Level>,
@@ -552,6 +556,7 @@ pub fn homes(
     Homes {
         held: Vec::new(),
         sessions: Vec::new(),
+        marked: std::collections::HashSet::new(),
         level: None,
         mine: agents
             .iter()
@@ -790,7 +795,7 @@ pub fn judge_in(
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
         None if proved(false) => Ok(()),
         None if !interactive(t, pid, &homes.sessions)
-            && held_in(homes, cwd(pid).as_deref()).is_some() =>
+            && (held_in(homes, cwd(pid).as_deref()).is_some() || homes.marked.contains(&pid)) =>
         {
             Ok(())
         }
@@ -1640,6 +1645,7 @@ mod tests {
             others: vec!["/w/other".into()],
             held: vec![],
             sessions: vec![],
+            marked: Default::default(),
             level: None,
         }
     }
@@ -1698,6 +1704,7 @@ mod tests {
                 others: vec!["/w/other".into()],
                 held: vec![],
                 sessions: vec![],
+                marked: Default::default(),
                 level: None,
             },
             "the longest recorded worktree holds the cwd"
@@ -1980,6 +1987,7 @@ mod tests {
             others: vec![],
             held: vec!["/wt/repo/dv-1-check".into()],
             sessions: vec![51],
+            marked: Default::default(),
             level: None,
         };
         assert_eq!(judge_in(&t, 22, 32, |_| false, &homes, &cwd), Ok(()));

@@ -188,7 +188,27 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
     out
 }
 
+/// A detached job `ps` lists beyond the `proc.detached` records: a reparented root the
+/// host's attribution still gives to a live agent — a nohup'd gate shows under its owner
+/// (#449). `since` is the process's start.
+pub struct DetachedRoot {
+    pub host: String,
+    pub pid: u32,
+    pub cmd: String,
+    pub agent: String,
+    pub since: Option<DateTime<Utc>>,
+}
+
 pub fn ps(s: &State, now: DateTime<Utc>, checkouts: &crate::broadcast::Checkouts) -> String {
+    ps_in(s, now, checkouts, &[])
+}
+
+pub fn ps_in(
+    s: &State,
+    now: DateTime<Utc>,
+    checkouts: &crate::broadcast::Checkouts,
+    roots: &[DetachedRoot],
+) -> String {
     let mut out = format!(
         "{:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
         "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
@@ -263,6 +283,41 @@ HOSTS
         .collect();
     if !kept.is_empty() {
         let _ = write!(out, "\n{:<12} WHY — OWNER\n{}\n", "KEPT", kept.join("\n"));
+    }
+    // A `run --detach` group, its owner named: `ps` is where a stray's "who asked for this"
+    // is answered without a scan (#449). `roots` are the attributed reparented roots the
+    // caller computed on the host — marked jobs that never wrote a record.
+    let mut detached: Vec<String> = s
+        .detached
+        .values()
+        .map(|d| {
+            format!(
+                "{}:{}  {} — {}  ({} ago)",
+                d.host,
+                d.pid,
+                d.cmd.as_deref().unwrap_or("?"),
+                short(&d.agent),
+                ago(now, d.since)
+            )
+        })
+        .collect();
+    detached.extend(roots.iter().map(|r| {
+        format!(
+            "{}:{}  {} — {}  ({} ago)",
+            r.host,
+            r.pid,
+            r.cmd,
+            short(&r.agent),
+            r.since.map(|t| ago(now, t)).unwrap_or_default()
+        )
+    }));
+    if !detached.is_empty() {
+        let _ = write!(
+            out,
+            "\n{:<12} CMD — OWNER\n{}\n",
+            "DETACHED",
+            detached.join("\n")
+        );
     }
     if !s.queued.is_empty() {
         let _ = writeln!(
@@ -1013,6 +1068,30 @@ mod tests {
         assert!(!out.lines().any(|l| l.contains("h:57")), "lapsed: {out}");
         // the `until` keep still lists to its deadline even with the owner down
         assert!(out.lines().any(|l| l.contains("h:55")), "{out}");
+    }
+
+    #[test]
+    fn ps_lists_detached_jobs_with_their_command_and_owner() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.detached.insert(
+            "h:91".into(),
+            crate::state::Detached {
+                host: "h".into(),
+                pid: 91,
+                agent: "agent:h/s/worker".into(),
+                cmd: Some("cargo bench --release".into()),
+                started: now - chrono::Duration::hours(3),
+                since: now - chrono::Duration::hours(3),
+            },
+        );
+        let out = ps(&s, now, &Default::default());
+        assert!(out.contains("DETACHED"), "{out}");
+        let row = out.lines().find(|l| l.contains("h:91")).unwrap_or("?");
+        assert!(
+            row.contains("cargo bench --release") && row.contains("worker"),
+            "{row}"
+        );
     }
 
     #[test]

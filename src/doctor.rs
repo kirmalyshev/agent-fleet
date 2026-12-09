@@ -73,8 +73,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`, `target`.
-    /// `orphan-pr`, `tmp`, `unknown-pane` and `path` are added by `main`.
+    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`, `target`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -124,6 +124,73 @@ pub fn unknown_panes(
             )
         })
         .collect()
+}
+
+/// The attribution invariant's self-check (#449): a process a live agent's marker owns must
+/// never reach an ORPHAN finding — its own env's, or any ancestor's, up to init. When the
+/// proof got through anyway, the line says "fleet bug" instead of offering the kill — an
+/// attributed process is nobody's to stop but its owner's. Reads this host's environments
+/// only; a pid on another host, or an environment that cannot be read, keeps its finding.
+pub fn self_check(s: &State, host: &str, f: &mut [Finding]) {
+    let procs = crate::scan::Procs::read();
+    self_check_in(s, host, f, &procs, &crate::scan::env_mark)
+}
+
+fn self_check_in(
+    s: &State,
+    host: &str,
+    f: &mut [Finding],
+    procs: &crate::scan::Procs,
+    env: &dyn Fn(u32) -> Option<crate::scan::Marks>,
+) {
+    let (panes, spawned) = crate::scan::marks_context(s, host);
+    for x in f.iter_mut() {
+        if x.kind != "orphan" {
+            continue;
+        }
+        let Some((h, pid)) = x.subject.rsplit_once(':') else {
+            continue;
+        };
+        if h != host {
+            continue;
+        }
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        let o = s.orphans.get(&x.subject);
+        // A stray in a live agent's tree carrying that agent's mark is expected, not a bug.
+        if o.is_some_and(|o| o.why == crate::scan::LIVE_WHY) {
+            continue;
+        }
+        // The marker may sit on the process or on any ancestor — attribution covers the
+        // whole subtree the same way `Attrib::owner` walks it.
+        let mut at = Some(pid);
+        let mut owner = None;
+        for _ in 0..512 {
+            let Some(cur) = at else { break };
+            let started = if cur == pid {
+                o.and_then(|o| o.started)
+            } else {
+                procs.0.get(&cur).and_then(|p| p.started)
+            };
+            if let Some(marks) = env(cur)
+                && let Some(a) = crate::scan::mark_owner(&marks, &panes, &spawned, started)
+                    .filter(|a| s.agents.contains_key(a))
+            {
+                owner = Some(a);
+                break;
+            }
+            at = procs.0.get(&cur).map(|p| p.ppid).filter(|pp| *pp > 1);
+        }
+        let Some(owner) = owner else {
+            continue;
+        };
+        x.kind = "bug";
+        x.detail = format!(
+            "fleet bug: marked to live agent {owner} yet proved an orphan — {}",
+            x.detail.split(" — kill:").next().unwrap_or(&x.detail)
+        );
+    }
 }
 
 /// The worktree an agent works in: the deepest one on its host containing its cwd.
@@ -881,7 +948,8 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         let names = p.names.join(", ");
         // Defence in depth: a directory that is a known worktree is never "deleted".
         if p.orphaned && !s.worktrees.contains_key(key) {
-            // a pid a live keep covers is never offered a kill line
+            // A pid a live keep covers is never offered a kill line; a live agent's
+            // own is already out — the record itself dropped it at publish (#449).
             let pids: Vec<String> = p
                 .pids
                 .iter()
@@ -2165,6 +2233,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_deleted_trees_record_holding_only_a_live_owners_pids_offers_no_kill() {
+        // (#449): the host's publish filter dropped the live agent's detached job from
+        // the orphaned group's pids and cleared `orphaned` — nothing in the record may
+        // reach a kill line, `killable`, or `kill`'s `still_orphaned` proof.
+        use crate::event::WorktreeProcs;
+        use crate::state::Procs;
+        let now = Utc::now();
+        let mut s = State::default();
+        let record = |path: &str, pids: Vec<u32>, orphaned: bool| Procs {
+            procs: WorktreeProcs {
+                host: "h".into(),
+                path: path.into(),
+                procs: pids.len() as u32,
+                rss_kb: 1024,
+                cpu_pct: 0,
+                names: vec!["bun".into()],
+                pids,
+                orphaned,
+            },
+            ts: now,
+        };
+        s.worktree_procs.insert(
+            worktree_key("h", "/w/all-owned"),
+            record("/w/all-owned", Vec::new(), false),
+        );
+        s.worktree_procs.insert(
+            worktree_key("h", "/w/gone"),
+            record("/w/gone", vec![41], true),
+        );
+        let f = findings(&s, now);
+        assert!(
+            f.iter().all(|x| x.subject != "h:/w/all-owned"),
+            "no finding at all for the filtered-out group: {f:#?}"
+        );
+        assert_eq!(
+            killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
+            vec![41]
+        );
+    }
+
     fn leftover_state(agent_in_it: bool) -> (State, DateTime<Utc>) {
         use crate::event::WorktreeProcs;
         use crate::state::Procs;
@@ -2197,6 +2306,29 @@ mod tests {
             );
         }
         (s, now)
+    }
+
+    #[test]
+    fn a_forgotten_trees_record_holding_only_a_live_owners_pids_offers_no_kill() {
+        // (#449): a live agent's job can sit with its cwd in a tree no live agent
+        // holds — a forgotten one. The host's publish filter drops it from the
+        // group's pids before the record exists, so `killable` reads nothing for it;
+        // only the genuinely unowned pid stays.
+        let (mut s, now) = leftover_state(false);
+        let p = s
+            .worktree_procs
+            .get_mut(&worktree_key("h", "/w/fresh"))
+            .unwrap();
+        // The record as the publish filter wrote it: pid 90 was a live agent's own
+        // job and never reached the record — only the unowned 77 did.
+        p.procs.pids = vec![77];
+        p.procs.procs = 1;
+        let k = killable(&s, now, "h");
+        assert_eq!(k.keys().copied().collect::<Vec<_>>(), vec![77]);
+        assert!(
+            !k.contains_key(&90),
+            "the live owner's pid was never published"
+        );
     }
 
     #[test]
@@ -2662,6 +2794,121 @@ mod tests {
             vec![60, 61, 70, 71]
         );
         assert!(!crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
+    }
+
+    #[test]
+    fn a_live_agents_marked_orphan_reads_as_a_fleet_bug_not_a_kill() {
+        // #449's tripwire: a killable orphan finding for a pid whose environment names a
+        // live agent means attribution broke — the line says "fleet bug", never a kill.
+        let mut s = State::default();
+        let now = Utc::now();
+        s.agents.insert(
+            "agent:h/s/r-1".into(),
+            agent(AgentState::Working, now - Duration::minutes(30), "/w", 0, 0),
+        );
+        s.orphans.insert(
+            "h:42".into(),
+            crate::state::Orphan {
+                host: "h".into(),
+                pid: 42,
+                cwd: Some("/tmp".into()),
+                why: "worktree gone".into(),
+                since: now,
+                started: Some(now - Duration::minutes(5)),
+            },
+        );
+        let env = |pid: u32| {
+            (pid == 42).then_some(crate::scan::Marks {
+                agent: Some("agent:h/s/r-1".into()),
+                pane: None,
+            })
+        };
+        let mut f = findings(&s, now);
+        assert!(f.iter().any(|x| x.kind == "orphan" && x.subject == "h:42"));
+        self_check_in(&s, "h", &mut f, &crate::scan::Procs::default(), &env);
+        let bug = f.iter().find(|x| x.subject == "h:42").unwrap();
+        assert_eq!(bug.kind, "bug");
+        assert!(
+            bug.detail.contains("fleet bug") && !bug.detail.contains("agent-fleet kill"),
+            "{bug:?}"
+        );
+        // The marker may sit on an ancestor: a child whose own env is unreadable still
+        // attributes through its marked parent.
+        let mut procs = crate::scan::Procs::default();
+        procs.0.insert(
+            50,
+            crate::scan::Proc {
+                ppid: 1,
+                cpu_ms: 0,
+                rss_kb: 0,
+                name: "p".into(),
+                cwd: None,
+                deleted: false,
+                args: None,
+                started: None,
+                pgid: Some(50),
+                zombie: false,
+                service: None,
+            },
+        );
+        procs.0.insert(
+            44,
+            crate::scan::Proc {
+                ppid: 50,
+                ..procs.0[&50].clone()
+            },
+        );
+        let env2 = |pid: u32| {
+            (pid == 50).then_some(crate::scan::Marks {
+                agent: Some("agent:h/s/r-1".into()),
+                pane: None,
+            })
+        };
+        let mut f = vec![finding(
+            "orphan",
+            "h:44",
+            "reparented 44, worktree gone — kill: agent-fleet kill 44".into(),
+        )];
+        self_check_in(&s, "h", &mut f, &procs, &env2);
+        assert_eq!(f[0].kind, "bug", "{f:?}");
+        // A stray in the live agent's own tree is expected, not a bug; another host's
+        // orphan keeps its finding — its environment is not here to read.
+        let mut f = vec![
+            finding(
+                "orphan",
+                "h:43",
+                "reparented 43, stray in a live worktree".into(),
+            ),
+            finding(
+                "orphan",
+                "other:42",
+                "reparented 42, worktree gone — kill: agent-fleet kill 42".into(),
+            ),
+        ];
+        s.orphans.insert(
+            "h:43".into(),
+            crate::state::Orphan {
+                host: "h".into(),
+                pid: 43,
+                cwd: Some("/w".into()),
+                why: crate::scan::LIVE_WHY.into(),
+                since: now,
+                started: Some(now - Duration::minutes(5)),
+            },
+        );
+        s.orphans.insert(
+            "other:42".into(),
+            crate::state::Orphan {
+                host: "other".into(),
+                pid: 42,
+                cwd: None,
+                why: "worktree gone".into(),
+                since: now,
+                started: None,
+            },
+        );
+        self_check_in(&s, "h", &mut f, &crate::scan::Procs::default(), &env);
+        assert!(f.iter().all(|x| x.kind == "orphan"), "{f:?}");
     }
 
     #[test]

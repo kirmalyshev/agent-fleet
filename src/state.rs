@@ -152,6 +152,9 @@ pub struct State {
     /// Processes a service manager owns on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub services: BTreeMap<String, Service>,
+    /// Detached groups `run --detach` started, keyed `<host>:<leader pid>` — the group id.
+    #[serde(default)]
+    pub detached: BTreeMap<String, Detached>,
     /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
     #[serde(default)]
     pub hogs: BTreeMap<String, Hog>,
@@ -634,6 +637,21 @@ pub struct Kept {
     pub since: DateTime<Utc>,
 }
 
+/// A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —
+/// and the agent whose retire stops it. `started` pins the leader against pid reuse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Detached {
+    pub host: String,
+    /// The leader's pid — also its process-group id.
+    pub pid: u32,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    pub started: DateTime<Utc>,
+    /// First recorded.
+    pub since: DateTime<Utc>,
+}
+
 /// A hot process-group report and when it was last refreshed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Hog {
@@ -643,6 +661,10 @@ pub struct Hog {
 
 /// How long a hog report stays in the state, measured against later events' `ts`.
 pub const HOG_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
+/// How long a `run --detach` record stays: a long job runs days; a record whose host is
+/// down cannot be cleared, so it ages out instead of pinning a pgid forever.
+pub const DETACHED_KEPT: chrono::Duration = chrono::Duration::days(7);
 
 /// An agent program the host's scan saw outside every herdr pane tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2589,6 +2611,39 @@ impl State {
                     },
                 );
             }
+            // A detached group: the agent it names records it, from its own host only —
+            // an agent must not write another host's pids — and a key another agent
+            // holds is never stolen. Only its host clears it (the leader is gone or its
+            // pid was reused).
+            Known::ProcessDetached(d) => {
+                let key = format!("{}:{}", d.host, d.pid);
+                match d.started {
+                    Some(started)
+                        if e.actor.kind == crate::event::ActorKind::Agent
+                            && e.actor.id == d.agent
+                            && agent_host(&d.agent) == Some(d.host.as_str())
+                            && self.detached.get(&key).is_none_or(|x| x.agent == d.agent) =>
+                    {
+                        self.detached.insert(
+                            key,
+                            Detached {
+                                host: d.host.clone(),
+                                pid: d.pid,
+                                agent: d.agent.clone(),
+                                cmd: d.cmd.clone(),
+                                started,
+                                since: ts,
+                            },
+                        );
+                    }
+                    None if e.actor.kind == crate::event::ActorKind::Host
+                        && e.actor.id == format!("host:{}", d.host) =>
+                    {
+                        self.detached.remove(&key);
+                    }
+                    _ => {}
+                }
+            }
             // A hot group's kill proof comes from the orphan reports; only its own host may
             // report or clear it.
             Known::ProcessHog(d)
@@ -2811,6 +2866,7 @@ impl State {
             .retain(|id| msgs.contains_key(id) || unread.contains_key(id));
         self.gone.retain(|_, at| e.ts - *at <= MSG_EXPIRE);
         self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
+        self.detached.retain(|_, d| e.ts - d.since <= DETACHED_KEPT);
         self.kept.retain(|_, k| k.until.is_none_or(|u| u > e.ts));
         // The reducer has no clock: a spawn is pruned once a later event's `ts` is more than
         // SPAWN_KEPT past its answer (or its request, when it was never answered) — but never

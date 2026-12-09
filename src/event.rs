@@ -296,6 +296,8 @@ pub enum Known {
     ProcessService(ProcessService),
     #[serde(rename = "proc.kept")]
     ProcessKept(ProcessKept),
+    #[serde(rename = "proc.detached")]
+    ProcessDetached(ProcessDetached),
     #[serde(rename = "proc.hog")]
     ProcessHog(ProcessHog),
     #[serde(rename = "proc.hung")]
@@ -919,6 +921,28 @@ pub struct ProcessKept {
     pub cwd: Option<String>,
 }
 
+/// A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,
+/// which `run` made its own process group, so `pid` is also the group id. While the
+/// leader lives the group is `agent`'s however it reparents — never an orphan, the watch
+/// covers it like the agent's own, and `agent`'s retire stops it by process group.
+/// `started` pins the leader against pid reuse; `started` absent clears the record — the
+/// host's scan found the leader gone — and only that host may clear it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessDetached {
+    pub host: String,
+    /// The leader's pid — also its process-group id.
+    pub pid: u32,
+    /// The agent the job belongs to; its retire stops the group.
+    pub agent: String,
+    /// The command line it started, for `ps` to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    /// The leader's start time; absent clears the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
+}
+
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
 /// least 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both
 /// absent clears the report; `stopped` records what the host's kill path did to a group every
@@ -1330,6 +1354,7 @@ impl Known {
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
             Self::ProcessKept(_) => "proc.kept",
+            Self::ProcessDetached(_) => "proc.detached",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
             Self::AgentStuck(_) => "agent.stuck",
@@ -1558,6 +1583,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::AgentStuck(s) => vec![&s.agent],
         Known::ProcessHung(h) => h.agent.iter().collect(),
         Known::ProcessKept(k) => vec![&k.agent],
+        Known::ProcessDetached(d) => vec![&d.agent],
         Known::AgentSignal(s) => vec![&s.agent],
         _ => vec![],
     };

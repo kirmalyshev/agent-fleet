@@ -267,6 +267,20 @@ enum Cmd {
         #[arg(long = "for")]
         for_agent: Option<String>,
     },
+    /// Run a command detached, in its own process group, recorded as this agent's job: the
+    /// `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the
+    /// group id; its start time pins the record against pid reuse) attribute it and its whole
+    /// subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers
+    /// it, and your retire stops the group. For long jobs — dev stacks, release gates — that
+    /// must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log.
+    Run {
+        /// Detach the job from this shell (required; it is the only mode).
+        #[arg(long, required = true)]
+        detach: bool,
+        /// The command to run, after `--`.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
     /// Hooks for agent harnesses.
     Hook {
         #[command(subcommand)]
@@ -1959,7 +1973,38 @@ async fn main() -> Result<()> {
             let checkouts = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::registered(&d).ok())
                 .unwrap_or_default();
-            print!("{}", ui::ps(&ctx.state().await?, now, &checkouts))
+            let s = ctx.state().await?;
+            // Detached jobs beyond the records: the reparented roots this host's
+            // attribution gives to a live agent show under their owner too (#449).
+            let host = ctx.host_name();
+            let mut roots: Vec<ui::DetachedRoot> = Vec::new();
+            {
+                let procs = scan::Procs::read();
+                let up: std::collections::HashSet<String> = s.agents.keys().cloned().collect();
+                let trees: Vec<(String, String)> = s
+                    .assigned_worktree_details(&host)
+                    .into_iter()
+                    .filter(|a| !a.in_place)
+                    .filter_map(|a| a.worktree.map(|w| (scan::real(&w), a.agent)))
+                    .collect();
+                let attrib = scan::Attrib::of(&s, &host, &procs, trees, scan::env_mark);
+                let recorded: std::collections::HashSet<u32> =
+                    s.detached.values().map(|d| d.pid).collect();
+                for (pid, agent) in scan::live_owned_roots(&procs, &attrib, &up) {
+                    if recorded.contains(&pid) {
+                        continue;
+                    }
+                    let p = &procs.0[&pid];
+                    roots.push(ui::DetachedRoot {
+                        host: host.clone(),
+                        pid,
+                        cmd: p.args.clone().unwrap_or_else(|| p.name.clone()),
+                        agent,
+                        since: p.started,
+                    });
+                }
+            }
+            print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
         }
         Cmd::SelfUpdate => {
             let s = ctx.client()?.state().await?;
@@ -2077,6 +2122,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Doctor { json, apply } => {
             let state = ctx.state().await?;
+            // The `worktree.procs` records are already vetted at publish: a pid a live
+            // agent still owns was never recorded as killable (#449).
             let mut f = doctor::findings(&state, now);
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
@@ -2104,6 +2151,9 @@ async fn main() -> Result<()> {
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
+            // A live agent's marked process must never read ORPHAN: if one slipped a proof,
+            // the finding says "fleet bug" and offers no kill (#449).
+            doctor::self_check(&state, &ctx.host_name(), &mut f);
             // Only from inside a herdr pane: that session's herdr is the one to compare with.
             if let (Some(sock), Ok(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
@@ -2439,6 +2489,26 @@ async fn main() -> Result<()> {
                     // never meet the cwd that spells the same place as the OS reports it.
                     let mut h = kill::homes_real(&a.id, &assigned, &trees);
                     h.level = s.roles.get(&a.id).map(|r| r.level);
+                    // The caller's env-marked and `run --detach`-recorded processes (#224)
+                    // and everything under them — leftovers of a tree it killed too (#143):
+                    // attribution walks the ancestors, so a marked root owns its whole
+                    // subtree. Signalling stays narrow (#449): only a fleet-issued mark
+                    // makes a kill of the agent's own — a pane mark alone never signals a
+                    // daemon or a login shell's. kill's `t` has no pgid or start times;
+                    // the scan's table does.
+                    {
+                        let sp = scan::Procs::read();
+                        let attrib = scan::Attrib::of(s, &host, &sp, Vec::new(), scan::env_mark);
+                        h.marked = scan::attributed(
+                            &sp,
+                            &attrib,
+                            &a.id,
+                            &std::collections::HashSet::new(),
+                        )
+                        .into_iter()
+                        .map(|l| l.pid)
+                        .collect();
+                    }
                     // A tree the caller holds here by record, marker or name: its job started
                     // over ssh has sshd for an ancestor, yet it is the caller's (#325).
                     let linked: Vec<String> = here
@@ -2658,6 +2728,64 @@ async fn main() -> Result<()> {
                 }),
             ))
             .await?;
+        }
+        Cmd::Run { detach: _, cmd } => {
+            use std::os::unix::process::CommandExt;
+            let actor = ctx.me().await?;
+            if actor.kind != ActorKind::Agent {
+                bail!("agent-fleet run --detach: only an agent may record a detached job");
+            }
+            let (prog, args) = cmd
+                .split_first()
+                .context("agent-fleet run --detach -- <command> [args…]")?;
+            // The log file's name wants the child's pid: open a temporary one, rename after
+            // the spawn.
+            let dir = ctx.paths.dir.join("run");
+            std::fs::create_dir_all(&dir)?;
+            let tmp = dir.join(format!(".tmp-{}", ulid::Ulid::new()));
+            let out = std::fs::File::create(&tmp)?;
+            let err = out.try_clone()?;
+            let mut c = std::process::Command::new(prog);
+            c.args(args)
+                // Its own process group (pid == pgid), no stdin, output to the log. The
+                // job mark is `AGENT_FLEET_JOB` — `AGENT_FLEET_AGENT` is the human's CLI
+                // identity and attributes nobody.
+                .process_group(0)
+                .env("AGENT_FLEET_JOB", &actor.id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(out))
+                .stderr(std::process::Stdio::from(err));
+            let child = c.spawn().with_context(|| format!("run {prog}"))?;
+            let pid = child.id();
+            let log = dir.join(format!("{pid}.log"));
+            let log = std::fs::rename(&tmp, &log).map_or(tmp.clone(), |_| log);
+            drop(child); // never waited on: it outlives this command
+            // The record pins the leader by its start time; a job that died at once — or
+            // whose start cannot be read — cannot be attributed and is stopped, not left
+            // running as a stray.
+            let started = scan::Procs::read().0.get(&pid).and_then(|p| p.started);
+            let Some(started) = started else {
+                unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+                bail!("the detached job's start time could not be read; it was stopped");
+            };
+            let body = Known::ProcessDetached(ProcessDetached {
+                host: ctx.host_name(),
+                pid,
+                agent: actor.id.clone(),
+                cmd: Some(cmd.join(" ")),
+                started: Some(started),
+            });
+            if let Err(e) = ctx
+                .write(Envelope::new(actor, &ctx.cli.project, body))
+                .await
+            {
+                // Unrecorded it still carries the env marker, but the group must not run on
+                // without its handle: stop it.
+                unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+                return Err(e.context("proc.detached not written; the job was stopped"));
+            }
+            println!("detached {pid} (group {pid}): {}", cmd.join(" "));
+            println!("log: {}", log.display());
         }
         Cmd::Resource { cmd } => {
             let (name, host, resources, max, until) = match cmd {
