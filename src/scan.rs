@@ -750,7 +750,7 @@ pub fn may_be_stray(p: &Proc) -> bool {
 }
 
 /// `abcdef01-2345-6789-abcd-ef0123456789` — the shape a UDID argument takes.
-fn udid_shaped(w: &str) -> bool {
+pub(crate) fn udid_shaped(w: &str) -> bool {
     w.len() == 36
         && w.chars().filter(|&c| c == '-').count() == 4
         && w.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
@@ -761,6 +761,14 @@ pub fn udids(s: &str) -> HashSet<String> {
     s.split_whitespace()
         .filter(|w| udid_shaped(w))
         .map(str::to_string)
+        .collect()
+}
+
+/// Every UDID-shaped run in `s`, including one inside a path or a `key=value` argument.
+pub fn embedded_udids(s: &str) -> HashSet<String> {
+    s.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+        .filter(|w| udid_shaped(w))
+        .map(|w| w.to_ascii_lowercase())
         .collect()
 }
 
@@ -2842,6 +2850,16 @@ pub fn bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_udids_reads_ids_inside_paths_and_values() {
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        let upper = id.to_ascii_uppercase();
+        let found = embedded_udids(&format!(
+            "launchd_sim /Devices/{upper}/data/x id={id} no-{upper}0"
+        ));
+        assert_eq!(found, [id.to_string()].into());
+    }
 
     #[test]
     fn a_scratch_worktree_is_named_for_one_live_agent_or_nobody() {

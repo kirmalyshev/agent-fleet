@@ -1102,7 +1102,8 @@ rules:
   an MCP server) and not an MCP server started through a shell;
 - nothing in its tree used over 1% CPU in the 5 s, is a device tool, started a child, waits in
   a watched lock's queue (as the log has it), or has a listening TCP socket; an `xcodebuild`
-  test with simulator-hosted progress in the sample is working by the watch's rule too;
+  test whose own simulator device shows test progress in the sample is working by the watch's
+  rule too;
 - nothing in its tree started, and its output file did not change, in the last 4 minutes (the
   watch reports a hang only after 2 idle 2-minute ticks);
 - nothing in its command (the shell its agent runs it in, so all of a pipeline) holds an
@@ -1359,10 +1360,12 @@ established TCP connection anywhere under its shell (a network wait such as `gh 
 
 - `working`: over 1% CPU over the interval, its stdout/stderr file changed, a child started
   since the last tick, a device tool other than `simctl bootstatus` (`xcodebuild`, `maestro`,
-  `simctl`, `idb`, `xctest`, …), an `xcodebuild` test action whose simulator-hosted worker
-  (a process under the simulator's `launchd_sim` or `SimulatorTrampoline`, started no earlier
-  than the `xcodebuild`) used CPU or started since the last tick, or a descendant that is any
-  of these, waits, or listens;
+  `simctl`, `idb`, `xctest`, …), an `xcodebuild` test action whose own simulator shows test
+  progress, or a descendant that is any of these, waits, or listens. The simulator proof is
+  scoped to the destination UDID (or a clone UDID a device tool in the driver's tree names):
+  the runner or app under test, started no earlier than the `xcodebuild` and under the
+  `launchd_sim` whose args carry that UDID, either started since the last tick or used over
+  1% CPU in sum. No device id, or an ambiguous one, earns no credit;
 - `waiting`: in a watched lock's queue (`<lock>.waiting/`), with the lock and since when;
   nothing under it is classified;
 - `hung`: none of the above for 2 ticks in a row. Output on a pipe or terminal is not seen, so
@@ -1382,9 +1385,11 @@ way, by its own deadline (merge: its 75 min hub wait plus a 60 min gate; spawn: 
 self-update: 20 min plus its 35 min lock wait), and so are the filters reading its pipe and the
 shell that only wraps them (#316). A file follower (`tail -f`, `less +F`, `journalctl -f`)
 and Xcode's simulator service daemons are idle by design, never `hung`; a wrapper that only
-launches one waits with it. The simulator worker's start order is the attribution: progress
-started before this `xcodebuild` proves nothing, and a run whose simulator worker is gone or
-makes no progress is judged as any other process.
+launches one waits with it. Simulator start order is part of the attribution: work started
+before this `xcodebuild` proves nothing, and booted-device daemons such as SpringBoard never
+count as the test's progress. When the `[checks] ios` preset is off, a run whose own simulator
+work is gone or stays under the CPU bound is judged as any other process; with the preset on,
+`xcodebuild` remains a device tool and is `working` while it runs.
 
 The topmost hung process of a chain is reported as `proc.hung` with every hung pid under it
 (tops of one agent in one process group, the members of a pipeline, are one report: the
