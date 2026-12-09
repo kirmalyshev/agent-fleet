@@ -299,8 +299,49 @@ impl<'a> Tick<'a> {
         self.seen.output_at.as_ref()?.get(&pid).copied()
     }
 
+    /// An `xcodebuild` test run whose simulator-hosted worker is making progress. The worker
+    /// is outside the agent's tree (the simulator's own launchd parents it), so only the
+    /// whole process table proves the wait: a process under `launchd_sim` or
+    /// `SimulatorTrampoline`, started no earlier than this driver, used CPU or started since
+    /// the last tick. Any CPU movement counts here: a simulator thread can be progressing
+    /// while `ps` rounds its percent to zero.
+    fn simulator_progress(&self, pid: u32) -> Option<String> {
+        let p = &self.now.0[&pid];
+        let testing = p.args.as_deref().is_some_and(|a| {
+            a.split_whitespace()
+                .any(|w| matches!(w, "test" | "test-without-building"))
+        });
+        if p.name != "xcodebuild" || !testing {
+            return None;
+        }
+        let started = p.started?;
+        let hosted = |q: u32, proc: &Proc| {
+            !proc.zombie
+                && proc.started.is_some_and(|s| s >= started)
+                && ((proc.name != "launchd_sim" && self.now.under(q, "launchd_sim"))
+                    || (proc.name != "SimulatorTrampoline"
+                        && self.now.under(q, "SimulatorTrampoline")))
+        };
+        self.now.0.iter().find_map(|(&q, proc)| {
+            if !hosted(q, proc) {
+                return None;
+            }
+            let used = self.used(q);
+            if used > 0 {
+                Some(format!(
+                    "simulator process {q} used {used} ms of CPU in {} ms",
+                    self.ms
+                ))
+            } else if self.fresh(q) {
+                Some(format!("simulator process {q} started"))
+            } else {
+                None
+            }
+        })
+    }
+
     /// Why `pid` is working on its own, if it is: an `ios` preset device tool other than
-    /// `simctl bootstatus`,
+    /// `simctl bootstatus`, an `xcodebuild` test whose simulator-hosted worker progresses,
     /// over 1% CPU, its output file changed, or a child started since the last tick.
     fn works(&self, pid: u32) -> Option<String> {
         let p = &self.now.0[&pid];
@@ -308,6 +349,8 @@ impl<'a> Tick<'a> {
         let used = self.used(pid);
         if self.seen.ios && crate::scan::device_tool(p) && !bootstatus {
             Some("is a device tool".into())
+        } else if let Some(why) = self.simulator_progress(pid) {
+            Some(why)
         } else if used.saturating_mul(100) > self.ms {
             Some(format!("used {used} ms of CPU in {} ms", self.ms))
         } else if let Some(t) = self.wrote(pid).filter(|t| *t > self.then) {
@@ -453,6 +496,14 @@ impl<'a> Tick<'a> {
             .filter(|c| hung(c))
             .map(|c| c.pid)
             .collect();
+        // A process idle by design is classified `Idle` outright, yet a wrapper over it is
+        // still waiting on it: count it in the shape of the tree without asking whether it hung.
+        let designed: HashSet<u32> = self.out[start..]
+            .iter()
+            .filter(|c| Self::idle_by_design(&self.now.0[&c.pid]))
+            .map(|c| c.pid)
+            .collect();
+        let counted: HashSet<u32> = members.union(&designed).copied().collect();
         let spared = |pid: u32| {
             let by_design =
                 |q: u32| Self::idle_by_design(&self.now.0[&q]) || self.timed_wait(&self.now.0[&q]);
@@ -466,7 +517,7 @@ impl<'a> Tick<'a> {
                 self.now
                     .tree(q)
                     .into_iter()
-                    .filter(|d| *d != q && members.contains(d))
+                    .filter(|d| *d != q && counted.contains(d))
                     .collect()
             };
             // The reader of a pipe whose producer is a follower (`tail -f X | grep …`) or a
@@ -479,7 +530,7 @@ impl<'a> Tick<'a> {
                 under(r).is_empty()
                     && FILTERS.contains(&self.now.0[&r].name.as_str())
                     && pgid.is_some()
-                    && members
+                    && counted
                         .iter()
                         .any(|&q| q != r && self.now.0[&q].pgid == pgid && by_design(q))
             };
@@ -561,6 +612,10 @@ impl<'a> Tick<'a> {
         if busy {
             push(self, Verdict::Working);
             return true;
+        }
+        if Self::idle_by_design(p) {
+            push(self, Verdict::Idle);
+            return false;
         }
         // A tick that cannot see output proves nothing: the streak holds, it does not grow.
         let was = self.streaks.get(&key).copied().unwrap_or(0);
@@ -1928,6 +1983,87 @@ mod tests {
         w.step(pipe(), at(2), &seen());
         let v = w.step(pipe(), at(4), &seen());
         assert!(matches!(verdict(&v, 33), Some(Verdict::Hung(_))), "{v:#?}");
+    }
+
+    /// The posted XCTest shape: a pipeline whose real worker is hosted by the simulator,
+    /// outside the agent's tree. `sim_cpu` is the hosted runner's absolute CPU time.
+    fn xctest_tree(sim_cpu: u64, sim_age: i64, runner: bool) -> Procs {
+        let mut t = tree(&[
+            (30, SHELL, "bun", "bun run a11y", 0, 20),
+            (31, 30, "sh", "sh scripts/a11y.sh", 0, 20),
+            (32, 31, "sh", "sh scripts/a11y.sh", 0, 20),
+            (33, 31, "tee", "tee last-run.log", 0, 20),
+            (
+                34,
+                32,
+                "xcodebuild",
+                "xcodebuild test-without-building -xctestrun run.xctestrun",
+                0,
+                20,
+            ),
+            (35, 34, "DTServiceHub", "DTServiceHub", 0, 19),
+            (90, 1, "launchd_sim", "launchd_sim device.plist", 0, 30),
+        ]);
+        for pid in [30, 31, 32, 33, 34] {
+            t.0.get_mut(&pid).unwrap().pgid = Some(32);
+        }
+        for (pid, group) in [(35, 35), (90, 90)] {
+            t.0.get_mut(&pid).unwrap().pgid = Some(group);
+        }
+        if runner {
+            let mut p = t.0[&35].clone();
+            p.ppid = 90;
+            p.name = "xctest".into();
+            p.args = Some("xctest suite.xctest".into());
+            p.cpu_ms = sim_cpu;
+            p.started = Some(t0() - Duration::minutes(sim_age));
+            p.pgid = Some(91);
+            t.0.insert(91, p);
+        }
+        t
+    }
+
+    #[test]
+    fn an_xctest_pipeline_waits_on_simulator_progress_outside_its_tree() {
+        // Every in-tree process is quiet: the test's runner is a child of the simulator's
+        // own launchd, and even its small CPU movement proves the run is progressing.
+        let mut w = Watch::default();
+        w.step(xctest_tree(0, 18, true), at(0), &seen());
+        w.step(xctest_tree(500, 18, true), at(2), &seen());
+        let v = w.step(xctest_tree(1_000, 18, true), at(4), &seen());
+        assert!(
+            v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
+            "{v:#?}"
+        );
+    }
+
+    #[test]
+    fn a_wedged_xctest_run_is_hung_when_its_simulator_work_is_idle_or_gone() {
+        for runner in [true, false] {
+            let mut w = Watch::default();
+            w.step(xctest_tree(0, 18, runner), at(0), &seen());
+            w.step(xctest_tree(0, 18, runner), at(2), &seen());
+            let v = w.step(xctest_tree(0, 18, runner), at(4), &seen());
+            assert!(
+                matches!(verdict(&v, 34), Some(Verdict::Hung(_))),
+                "xcodebuild, runner {runner}: {v:#?}"
+            );
+            assert!(
+                matches!(verdict(&v, 33), Some(Verdict::Hung(_))),
+                "tee, runner {runner}: {v:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn simulator_progress_started_before_xcodebuild_proves_nothing() {
+        // The start order is the attribution: an already-running simulator job beside this
+        // run is not work this `xcodebuild` waits on, however busy it is.
+        let mut w = Watch::default();
+        w.step(xctest_tree(0, 25, true), at(0), &seen());
+        w.step(xctest_tree(60_000, 25, true), at(2), &seen());
+        let v = w.step(xctest_tree(120_000, 25, true), at(4), &seen());
+        assert!(matches!(verdict(&v, 34), Some(Verdict::Hung(_))), "{v:#?}");
     }
 
     #[test]
