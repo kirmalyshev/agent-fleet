@@ -1893,6 +1893,37 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_reader_beside_a_slot_waiters_poll_loop_is_not_hung() {
+        // `sh test-slot.sh … | tail -6`, one process group: the writer waits for a slot by
+        // polling through short `sleep` children, so each tick proves it live by a fresh child.
+        let pipe = |sleep_started: DateTime<Utc>| {
+            let mut t = tree(&[
+                (
+                    30,
+                    SHELL,
+                    "sh",
+                    "sh scripts/test-slot.sh bun run test:pg:run",
+                    0,
+                    20,
+                ),
+                (31, 30, "sleep", "sleep 1", 0, 20),
+                (32, SHELL, "tail", "tail -6", 0, 20),
+            ]);
+            for pid in [30, 31, 32] {
+                t.0.get_mut(&pid).unwrap().pgid = Some(30);
+            }
+            t.0.get_mut(&31).unwrap().started = Some(sleep_started);
+            t
+        };
+        let mut w = Watch::default();
+        w.step(pipe(at(0)), at(0), &seen());
+        w.step(pipe(at(2)), at(2), &seen());
+        let v = w.step(pipe(at(4)), at(4), &seen());
+        assert_eq!(verdict(&v, 30), Some(&Verdict::Working), "{v:#?}");
+        assert!(!matches!(verdict(&v, 32), Some(Verdict::Hung(_))), "{v:#?}");
+    }
+
+    #[test]
     fn a_reader_beside_a_live_writer_is_not_hung_whatever_the_writer_is_doing() {
         // `bun run check | tail -6`: same parent, one group. The writer is alive but not
         // classified hung (too young to judge, or waiting in a queue): judge the writer.
@@ -2031,6 +2062,8 @@ mod tests {
         w.step(xctest_tree(0, 18, true), at(0), &seen());
         w.step(xctest_tree(500, 18, true), at(2), &seen());
         let v = w.step(xctest_tree(1_000, 18, true), at(4), &seen());
+        assert_eq!(verdict(&v, 34), Some(&Verdict::Working), "{v:#?}");
+        assert_eq!(verdict(&v, 35), Some(&Verdict::Idle), "{v:#?}");
         assert!(
             v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))),
             "{v:#?}"
@@ -2051,6 +2084,11 @@ mod tests {
             assert!(
                 matches!(verdict(&v, 33), Some(Verdict::Hung(_))),
                 "tee, runner {runner}: {v:#?}"
+            );
+            assert_eq!(
+                verdict(&v, 35),
+                Some(&Verdict::Idle),
+                "DTServiceHub, runner {runner}: {v:#?}"
             );
         }
     }
