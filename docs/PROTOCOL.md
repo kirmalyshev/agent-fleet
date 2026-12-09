@@ -1364,10 +1364,10 @@ established TCP connection anywhere under its shell (a network wait such as `gh 
   progress, or a descendant that is any of these, waits, or listens. The simulator proof is
   scoped to the destination UDID; a `name=`/`OS=` destination earns that id only when, after
   any trailing xcodebuild action word is stripped, its exact device name resolves to exactly
-  one booted simulator. A parallel-testing clone instead belongs to the single latest live
-  `xcodebuild` test action that started before its `launchd_sim` under `XCTestDevices/`; a tie
-  for that latest start, or no such driver, gives the clone to nobody. Under the scoped
-  `launchd_sim`, the runner and app under test (app extensions included through their
+  one booted simulator. A parallel-testing clone instead belongs to a live `xcodebuild` test
+  action that started before its `launchd_sim` under `XCTestDevices/` only when exactly one
+  such driver exists; overlapping drivers, or no such driver, give the clone to nobody. Under
+  the scoped `launchd_sim`, the runner and app under test (app extensions included through their
   container paths), plus `com.apple.WebKit.*` work started after that app, count when they
   started no earlier than the `xcodebuild`: one of them started since the last tick, or their
   CPU in sum is over 1% of the interval. No scoped device proof, or an ambiguous one, earns no
@@ -1395,7 +1395,10 @@ launches one waits with it. Simulator start order is part of the attribution: wo
 before this `xcodebuild` proves nothing, and booted-device daemons such as SpringBoard never
 count as the test's progress because they predate the app under test. This proof has a known
 bound: a test can legitimately wait while both the runner and the app sit below 1% CPU, and
-that run is flagged after the usual two idle ticks. When the `[checks] ios` preset is off, a
+that run is flagged after the usual two idle ticks. A clone that outlives a killed driver can
+likewise be inherited by the one older live test driver; that case is accepted because it
+requires CoreSimulator to leave the clone booted with its app still burning CPU, and it has
+not been observed. When the `[checks] ios` preset is off, a
 run whose own simulator work is gone or stays under the CPU bound is judged as any other
 process; with the preset on, `xcodebuild` remains a device tool and is `working` while it runs.
 

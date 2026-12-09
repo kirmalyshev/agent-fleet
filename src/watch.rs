@@ -491,37 +491,22 @@ fn xcodebuild_test(p: &Proc) -> bool {
         })
 }
 
-/// The one driver a parallel-testing clone belongs to: the latest live xcodebuild test that
-/// started before the clone's launchd. Equal latest start times are ambiguous, so nobody owns
-/// the clone; a driver that started after it can never own it.
+/// The one driver a parallel-testing clone belongs to: exactly one live xcodebuild test must
+/// have started before the clone's launchd. Two or more overlapping candidates own nothing;
+/// a driver that started after it can never own it.
 fn clone_driver(now: &Procs, launchd_started: DateTime<Utc>) -> Option<u32> {
-    let mut latest: Option<(u32, DateTime<Utc>)> = None;
-    let mut tied = false;
+    let mut owner = None;
+    let mut candidates = 0usize;
     for (&pid, p) in &now.0 {
         if p.zombie || !xcodebuild_test(p) {
             continue;
         }
-        let Some(started) = p.started else {
-            continue;
-        };
-        if started >= launchd_started {
-            continue;
-        }
-        match latest {
-            None => latest = Some((pid, started)),
-            Some((_, at)) if started > at => {
-                latest = Some((pid, started));
-                tied = false;
-            }
-            Some((_, at)) if started == at => tied = true,
-            _ => {}
+        if p.started.is_some_and(|started| started < launchd_started) {
+            owner = Some(pid);
+            candidates += 1;
         }
     }
-    if tied {
-        None
-    } else {
-        latest.map(|(pid, _)| pid)
-    }
+    if candidates == 1 { owner } else { None }
 }
 
 impl<'a> Tick<'a> {
@@ -585,7 +570,7 @@ impl<'a> Tick<'a> {
 
     /// An `xcodebuild` test run whose own simulator-hosted test work is making progress.
     /// Credit is tied to the destination UDID's `launchd_sim`, or to a parallel-testing clone
-    /// assigned to this one driver by launch order, never to another simulator on the host.
+    /// uniquely assigned to this driver by launch order, never to another simulator on the host.
     /// The runner, app, and post-app WebKit work count, summed over the interval at the usual
     /// 1% line; a newly started one proves launch for that tick even before CPU.
     fn simulator_progress(&self, pid: u32) -> Option<String> {
@@ -610,8 +595,8 @@ impl<'a> Tick<'a> {
             let device = ids.into_iter().next().unwrap();
             let explicit = devices.contains(&device);
             // Parallel-testing clones are made inside xcodebuild, not by a persistent simctl
-            // child. CoreSimulator lays them out under XCTestDevices; launch order alone
-            // assigns each clone to one live driver, so a same-repo run cannot credit another.
+            // child. CoreSimulator lays them out under XCTestDevices; launch order assigns a
+            // clone only when exactly one live test driver started before it.
             let clone_layout = root_args
                 .to_ascii_lowercase()
                 .contains(&format!("/xctestdevices/{device}/"));
@@ -2812,11 +2797,11 @@ mod tests {
     }
 
     #[test]
-    fn a_parallel_clone_is_assigned_to_the_single_latest_driver() {
+    fn a_parallel_clone_is_assigned_to_the_one_driver() {
         // Real parallel testing clones the destination inside xcodebuild: there is no simctl
-        // child to name the clone. Its XCTestDevices launchd belongs to the one latest live
-        // test driver started before it. Runner and xctestrun names are not heuristics, so a
-        // test-plan xctestrun and a renamed runner make no difference.
+        // child to name the clone. Its XCTestDevices launchd belongs to the one live test
+        // driver started before it; overlap means nobody. Runner and xctestrun names are not
+        // heuristics, so a test-plan xctestrun and a renamed runner make no difference.
         let t = |cpu| {
             let mut t = xctest_tree(0, 18, false);
             let x = t.0.get_mut(&34).unwrap();
@@ -2929,45 +2914,64 @@ mod tests {
     }
 
     #[test]
-    fn a_clone_does_not_credit_an_older_same_repo_driver() {
-        // Two agents in two worktrees of one repo run the same tests. The wedged older driver
-        // is not the owner of clones the newer live test driver made after it; that driver is.
+    fn overlapping_test_runs_give_a_clone_to_nobody() {
+        // The overlap repro: A tests with parallel clones at age 20, B tests another device
+        // at age 15, and A's clone boots at age 10. Two live test drivers started before the
+        // clone, so it belongs to nobody and neither run receives clone credit.
         let t = |cpu| {
             let mut t = xctest_tree(0, 18, false);
-            add_second_agent_xcodebuild(&mut t, 10);
-            add_live_xcodebuild(&mut t, 144, 8);
-            t.0.get_mut(&144).unwrap().zombie = true;
-            add_live_xcodebuild(&mut t, 154, 8);
-            let build = t.0.get_mut(&154).unwrap();
-            build.args = Some(
-                build
-                    .args
+            add_second_agent_xcodebuild(&mut t, 15);
+            let b = t.0.get_mut(&134).unwrap();
+            b.args = Some(
+                b.args
                     .as_deref()
                     .unwrap()
-                    .replace("test-without-building", "build"),
+                    .replace(SIM_DEVICE, OTHER_SIM_DEVICE),
             );
             add_xctest_clone(&mut t, 93, 94, "ExampleUITests-Runner", cpu);
-            t.0.get_mut(&93).unwrap().started = Some(t0() - Duration::minutes(5));
-            t.0.get_mut(&94).unwrap().started = Some(t0() - Duration::minutes(4));
+            t.0.get_mut(&93).unwrap().started = Some(t0() - Duration::minutes(10));
+            t.0.get_mut(&94).unwrap().started = Some(t0() - Duration::minutes(9));
             t
         };
         let sample = t(0);
         let launchd_started = sample.0[&93].started.unwrap();
-        assert_eq!(clone_driver(&sample, launchd_started), Some(134));
+        assert_eq!(clone_driver(&sample, launchd_started), None);
         let seen_two = || two_agent_seen();
         let mut w = Watch::default();
         w.step(t(0), at(0), &seen_two());
         w.step(t(60_000), at(2), &seen_two());
         let v = w.step(t(120_000), at(4), &seen_two());
         assert!(matches!(verdict(&v, 34), Some(Verdict::Hung(_))), "{v:#?}");
-        assert_eq!(verdict(&v, 134), Some(&Verdict::Working), "{v:#?}");
+        assert!(matches!(verdict(&v, 134), Some(Verdict::Hung(_))), "{v:#?}");
+    }
+
+    #[test]
+    fn dead_or_non_test_drivers_are_not_clone_owner_candidates() {
+        // Only a live test action competes for a clone. A zombie or a plain build that
+        // started before the clone does not block the one live test driver.
+        let mut t = xctest_tree(0, 18, false);
+        add_live_xcodebuild(&mut t, 144, 15);
+        t.0.get_mut(&144).unwrap().zombie = true;
+        add_live_xcodebuild(&mut t, 154, 15);
+        let build = t.0.get_mut(&154).unwrap();
+        build.args = Some(
+            build
+                .args
+                .as_deref()
+                .unwrap()
+                .replace("test-without-building", "build"),
+        );
+        add_xctest_clone(&mut t, 93, 94, "ExampleUITests-Runner", 0);
+        t.0.get_mut(&93).unwrap().started = Some(t0() - Duration::minutes(10));
+        let launchd_started = t.0[&93].started.unwrap();
+        assert_eq!(clone_driver(&t, launchd_started), Some(34));
     }
 
     #[test]
     fn equally_recent_drivers_make_clone_attribution_ambiguous() {
-        // Same start time, same test action: there is no single latest driver, so the clone
-        // belongs to nobody rather than crediting one at random. Both drivers are classified,
-        // making the tie deterministic rather than dependent on process-table iteration order.
+        // Same start time, same test action: there is not exactly one driver, so the clone
+        // belongs to nobody. Both drivers are classified, making the tie deterministic rather
+        // than dependent on process-table iteration order.
         let t = |cpu| {
             let mut t = xctest_tree(0, 18, false);
             add_second_agent_xcodebuild(&mut t, 20);
