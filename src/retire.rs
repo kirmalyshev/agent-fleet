@@ -1190,6 +1190,15 @@ async fn stop_detached_in(
         .values()
         .filter(|d| d.host == host && d.agent == agent)
     {
+        // The record is honored only while the leader still reads `AGENT_FLEET_JOB` of
+        // this agent — an unreadable environment honors nothing.
+        if env(d.pid).as_ref().and_then(|m| m.agent.as_deref()) != Some(agent) {
+            notes.push(format!(
+                "group {}: its leader no longer reads the job mark",
+                d.pid
+            ));
+            continue;
+        }
         match crate::scan::stop_group(d.pid, d.started, crate::scan::GRACE).await {
             Ok(how) => {
                 stopped.insert(d.pid);
@@ -4224,8 +4233,10 @@ mod tests {
                 since: chrono::Utc::now(),
             },
         );
+        // The leader and the marked stray read `AGENT_FLEET_JOB` of the agent: the record
+        // is honored only while the leader's env carries it.
         let env = move |pid| {
-            (pid == stray_pid).then_some(crate::scan::Marks {
+            (pid == stray_pid || pid == leader_pid).then_some(crate::scan::Marks {
                 agent: Some("agent:h/s/r-1".into()),
                 pane: None,
             })

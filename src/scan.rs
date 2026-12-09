@@ -1773,11 +1773,22 @@ fn mux_named(p: &Proc) -> bool {
         .any(|n| MUXES.iter().any(|m| base(n).eq_ignore_ascii_case(m)))
 }
 
+/// A login shell: argv0 carries the `-` mark (`-zsh`) sshd and terminals start a person's
+/// session with — `comm` drops the dash, so argv is what `kill`'s `login_shells` reads too.
+/// What one holds is a person's session: never signalled, and nothing under it is the
+/// fleet's.
+fn login_shell(p: &Proc) -> bool {
+    p.args
+        .as_deref()
+        .and_then(|a| a.split_whitespace().next())
+        .is_some_and(|argv0| argv0.starts_with('-'))
+}
+
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`) and what detaches to init
-/// by design (`detached_by_design`: an ssh ControlMaster, a live Chrome's crashpad handler). Anything under
-/// one of them is somebody else's too.
+/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`), and what detaches to
+/// init by design (`detached_by_design`: an ssh ControlMaster, a live Chrome's crashpad
+/// handler). Anything under one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
     let mut out: HashSet<u32> = procs
         .0
@@ -1791,6 +1802,22 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
         .map(|(&pid, _)| pid)
         .collect();
     out.extend(detached_by_design(procs));
+    out
+}
+
+/// What attribution never signals (#449): `fleet_pids`, plus a person's login shell —
+/// a mark it carries makes nobody's proof and nothing under it is stopped on one. The
+/// tree sweeps keep the `fleet_pids` floor: a dead pane's own reparented shell is the
+/// sweep's business, not a mark's.
+pub(crate) fn nosignal_pids(procs: &Procs) -> HashSet<u32> {
+    let mut out = fleet_pids(procs);
+    out.extend(
+        procs
+            .0
+            .iter()
+            .filter(|(_, p)| login_shell(p))
+            .map(|(&pid, _)| pid),
+    );
     out
 }
 
@@ -2056,13 +2083,14 @@ pub fn live_strays(
 // ---------- attribution: who a reparented process still belongs to (#449) ----------
 
 /// The fleet's mark in a process's environment, inherited by every child however it
-/// detaches: the agent id `AGENT_FLEET_AGENT` (`run --detach` sets it on the job it leads),
+/// detaches: the job id `AGENT_FLEET_JOB` (`run --detach` sets it on the job it leads),
 /// and the herdr pane pair `HERDR_SESSION` + `HERDR_PANE_ID` every pane's child carries.
-/// A `None` field means the variable is absent; an environment that cannot be read at all
-/// (`env_mark` gives `None`) is unknown — never "not owned".
+/// `AGENT_FLEET_AGENT` is the human's CLI identity — anyone may export it, so it
+/// attributes nobody. A `None` field means the variable is absent; an environment that
+/// cannot be read at all (`env_mark` gives `None`) is unknown — never "not owned".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Marks {
-    /// `AGENT_FLEET_AGENT`: a full `agent:<host>/<session>/<name>` id.
+    /// `AGENT_FLEET_JOB`: a full `agent:<host>/<session>/<name>` id.
     pub agent: Option<String>,
     /// `(HERDR_SESSION, HERDR_PANE_ID)` — both, or no pane marker.
     pub pane: Option<(String, String)>,
@@ -2080,7 +2108,7 @@ pub fn marks_of_env(blob: &[u8]) -> Marks {
             continue;
         };
         match k {
-            "AGENT_FLEET_AGENT" => agent = Some(v.to_string()),
+            "AGENT_FLEET_JOB" => agent = Some(v.to_string()),
             "HERDR_PANE_ID" => pane = Some(v.to_string()),
             "HERDR_SESSION" => session = Some(v.to_string()),
             _ => {}
@@ -2163,10 +2191,12 @@ fn env_blob(_pid: u32) -> Option<Vec<u8>> {
     None
 }
 
-/// Who a marker names: the `AGENT_FLEET_AGENT` id itself, else the pane — a live agent
-/// holding it (`panes`), or the agent whose spawn last recorded the pane at or before the
-/// marked process's `started` (`spawned`: under pane reuse a process belongs to the tenant
-/// its start lands under). `None` — no marker, or a pane no spawn recorded.
+/// Who a marker names: the `AGENT_FLEET_JOB` id itself, else the pane — resolved by time
+/// first: the spawn whose `[since, until)` holds the marked process's `started` (a pane is
+/// reused; a process belongs to the tenant its start lands under). `panes` — the live
+/// holder — is the fallback: for a pane no spawn recorded, or a start at or after the live
+/// holder's own spawn. `None` — no marker, a pane no spawn recorded and nobody live, or a
+/// start before every tenant.
 pub fn mark_owner(
     m: &Marks,
     panes: &PaneOwners,
@@ -2177,25 +2207,78 @@ pub fn mark_owner(
         return Some(a.clone());
     }
     let (sess, pane) = m.pane.as_ref()?;
-    if let Some(a) = panes.get(&(sess.clone(), pane.clone())) {
-        return Some(a.clone());
-    }
-    spawned
+    let recorded: Vec<_> = spawned
         .iter()
-        .filter(|(s, p, _, since)| s == sess && p == pane && Some(*since) <= started)
-        .max_by_key(|(_, _, _, since)| *since)
-        .map(|(_, _, a, _)| a.clone())
+        .filter(|(s, p, ..)| s == sess && p == pane)
+        .collect();
+    if recorded.is_empty() {
+        return panes.get(&(sess.clone(), pane.clone())).cloned();
+    }
+    if let Some(a) = recorded
+        .iter()
+        .filter(|(.., since, until)| {
+            Some(*since) <= started && until.is_none_or(|u| started < Some(u))
+        })
+        .max_by_key(|(.., since, _)| *since)
+        .map(|(.., a, _, _)| a.clone())
+    {
+        return Some(a);
+    }
+    // No recorded tenancy holds the start: only the pane's live holder can still be right,
+    // and only for a start at or after its own spawn — a start in an earlier tenant's
+    // window that record kept belongs to nobody live.
+    let holder = panes.get(&(sess.clone(), pane.clone()))?;
+    let holder_since = recorded
+        .iter()
+        .filter(|(.., a, _, _)| a == holder)
+        .map(|(.., since, _)| *since)
+        .max();
+    match (started, holder_since) {
+        (Some(t), Some(s)) if t >= s => Some(holder.clone()),
+        (Some(_), Some(_)) => None,
+        (None, _) | (Some(_), None) => Some(holder.clone()),
+    }
 }
 
 /// `(session, pane)` → the agent holding it.
 pub type PaneOwners = HashMap<(String, String), String>;
 
-/// `(session, pane, agent, since)` per spawn that recorded a pane.
-pub type PaneSpawns = Vec<(String, String, String, DateTime<Utc>)>;
+/// `(session, pane, agent, since, until)` per spawn that recorded a pane: `until` is when
+/// the tenancy ended — the next spawn on the same pane, or the agent's down time —
+/// `None` while it holds.
+pub type PaneSpawns = Vec<(String, String, String, DateTime<Utc>, Option<DateTime<Utc>>)>;
+
+/// Every agent id the state ever named — live or not — on `host`: the `agents` map, the
+/// `gone` graveyard, spawn requests and `proc.detached` owners, and role holders. A mark
+/// naming an id outside it is no attribution an orphan proof may use (#449: a value any
+/// human could have set is nobody's proof).
+pub fn known_agents(s: &crate::state::State, host: &str) -> HashSet<String> {
+    let mut out: HashSet<String> = s
+        .agents
+        .iter()
+        .filter(|(_, a)| a.host == host)
+        .map(|(id, _)| id.clone())
+        .collect();
+    out.extend(s.gone.keys().cloned());
+    out.extend(
+        s.spawns
+            .values()
+            .filter(|s| s.request.host == host)
+            .map(|s| s.request.agent.clone()),
+    );
+    out.extend(
+        s.detached
+            .values()
+            .filter(|d| d.host == host)
+            .map(|d| d.agent.clone()),
+    );
+    out.extend(s.roles.keys().cloned());
+    out
+}
 
 /// The pane-mark resolution tables a state's host gives: `(session, pane)` → the live agent
-/// holding it, and `(session, pane, agent, since)` for every pane a spawn on the host
-/// recorded. Shared by `Attrib::of` and `doctor`'s invariant self-check (#449).
+/// holding it, and `(session, pane, agent, since, until)` for every pane a spawn on the
+/// host recorded. Shared by `Attrib::of` and `doctor`'s invariant self-check (#449).
 pub fn marks_context(s: &crate::state::State, host: &str) -> (PaneOwners, PaneSpawns) {
     let session = |id: &str| {
         id.strip_prefix("agent:")
@@ -2208,42 +2291,69 @@ pub fn marks_context(s: &crate::state::State, host: &str) -> (PaneOwners, PaneSp
         .filter(|(_, a)| a.host == host)
         .filter_map(|(id, a)| Some(((session(id)?, a.pane.clone()?), id.clone())))
         .collect();
-    let spawned = s
+    let mut spawned: PaneSpawns = s
         .spawns
         .values()
-        .filter(|s| s.request.host == host)
-        .filter_map(|s| {
+        .filter(|sp| sp.request.host == host)
+        .filter_map(|sp| {
             Some((
-                session(&s.request.agent)?,
-                s.result.as_ref()?.pane.clone()?,
-                s.request.agent.clone(),
-                s.since,
+                session(&sp.request.agent)?,
+                sp.result.as_ref()?.pane.clone()?,
+                sp.request.agent.clone(),
+                sp.since,
+                s.gone.get(&sp.request.agent).copied(),
             ))
         })
         .collect();
+    // A tenancy also ends when the pane's next tenant lands: sort by start, then each
+    // spawn's `until` is the next one's on the same pane, or its own down — whichever first.
+    spawned.sort_by_key(|(.., since, _)| *since);
+    for i in 0..spawned.len() {
+        let next = spawned[i + 1..]
+            .iter()
+            .filter(|(s2, p2, ..)| s2 == &spawned[i].0 && p2 == &spawned[i].1)
+            .map(|(.., since, _)| *since)
+            .min();
+        let down = spawned[i].4;
+        spawned[i].4 = [next, down].into_iter().flatten().min();
+    }
     (panes, spawned)
 }
 
 /// One host's attribution context (#449). `env` reads a pid's `Marks` — `env_mark` in
-/// production, a fixture in tests.
+/// production, a fixture in tests. `owner` answers broadly — a live owner's mark, group
+/// record or tree cwd spares the process everywhere. `signal_owner` answers narrowly —
+/// what a retire may stop and an orphan proof may name: a fleet-issued mark only
+/// (`AGENT_FLEET_JOB`, an env-verified `proc.detached` record, or a pane marker whose
+/// reparented root's cwd is inside a tree the agent ran).
 pub struct Attrib<'a> {
     /// `(session, pane)` → the live agent holding that pane.
     pub panes: PaneOwners,
-    /// `(session, pane, agent, since)` per spawn on the host that recorded a pane: a down
-    /// agent's pane marker still names it through these.
+    /// `(session, pane, agent, since, until)` per spawn on the host that recorded a pane:
+    /// a down agent's pane marker still names it through these.
     pub spawned: PaneSpawns,
     /// `run --detach` group id (the leader's pid) → its owner: only records whose leader
-    /// is still the recorded process; a reused group of a dead leader attributes nobody.
+    /// is still the recorded process AND whose environment reads `AGENT_FLEET_JOB` of
+    /// that agent; an unreadable environment honors nothing.
     pub detached: HashMap<u32, String>,
     /// Linked worktree path → the agent it is assigned, spawned or marked to. A main
     /// checkout is never here: its cwd attributes nobody — a shared checkout's processes
     /// may be the human's.
     pub trees: Vec<(String, String)>,
+    /// Every tree a spawn's result names on this host → the agent that ran there: the
+    /// pane marker's signal rule checks the leaked root's cwd against it (a linked
+    /// worktree, or the shared main checkout of an in-place agent — `spawn` writes the
+    /// checkout as `result.worktree` for those).
+    pub ran: Vec<(String, String)>,
+    /// Every agent id the state named on this host: a mark outside it proves nothing.
+    pub known: HashSet<String>,
     /// A pid's `Marks`; injected.
     pub env: Box<dyn Fn(u32) -> Option<Marks> + Send + Sync + 'a>,
-    /// `owner` answers memoized: a scan asks of every pid, and each answer walks the
-    /// ancestors — reading every `/proc/*/environ` on the way more than once is waste.
+    /// `owner`/`signal_owner` answers memoized: a scan asks of every pid, and each answer
+    /// walks the ancestors — reading every `/proc/*/environ` on the way more than once is
+    /// waste.
     cache: std::cell::RefCell<HashMap<u32, Option<String>>>,
+    signal_cache: std::cell::RefCell<HashMap<u32, Option<String>>>,
 }
 
 impl<'a> Attrib<'a> {
@@ -2258,15 +2368,33 @@ impl<'a> Attrib<'a> {
         env: impl Fn(u32) -> Option<Marks> + Send + Sync + 'a,
     ) -> Self {
         let (panes, spawned) = marks_context(s, host);
+        let mut ran: Vec<(String, String)> = Vec::new();
+        for sp in s.spawns.values() {
+            if sp.request.host != host {
+                continue;
+            }
+            let Some(w) = sp.result.as_ref().and_then(|r| r.worktree.as_deref()) else {
+                continue;
+            };
+            let w = real(w);
+            if !ran.iter().any(|(p, _)| p == &w) {
+                ran.push((w, sp.request.agent.clone()));
+            }
+        }
         let detached = s
             .detached
             .values()
             .filter(|d| d.host == host)
             .filter(|d| {
+                // The record is honored only while the leader is still the recorded
+                // process and its environment reads `AGENT_FLEET_JOB` of that agent —
+                // an unreadable environment honors nothing.
                 procs
                     .0
                     .get(&d.pid)
                     .is_some_and(|p| p.started == Some(d.started))
+                    && env(d.pid).as_ref().and_then(|m| m.agent.as_deref())
+                        == Some(d.agent.as_str())
             })
             .map(|d| (d.pid, d.agent.clone()))
             .collect();
@@ -2275,13 +2403,16 @@ impl<'a> Attrib<'a> {
             spawned,
             detached,
             trees,
+            ran,
+            known: known_agents(s, host),
             env: Box::new(env),
             cache: std::cell::RefCell::new(HashMap::new()),
+            signal_cache: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
     /// The owner `pid`'s own evidence gives: marker, then `run --detach` group, then a cwd
-    /// inside an agent's tree — strongest first.
+    /// inside an agent's tree — strongest first. Broad: any of them spares the process.
     fn own(&self, pid: u32, p: &Proc) -> Option<String> {
         if let Some(a) = (self.env)(pid)
             .as_ref()
@@ -2299,6 +2430,34 @@ impl<'a> Attrib<'a> {
                 .max_by_key(|(t, _)| t.len())
                 .map(|(_, a)| a.clone())
         })
+    }
+
+    /// The owner `pid`'s own evidence may SIGNAL for: a `AGENT_FLEET_JOB` mark, a
+    /// `proc.detached` group record, or a pane marker whose reparented root's cwd is
+    /// inside a tree the agent ran in. A pane mark alone never signals a daemon or a
+    /// human's app started from the pane — it spares, no more.
+    fn signal_own(&self, procs: &Procs, pid: u32, p: &Proc) -> Option<String> {
+        if let Some(m) = (self.env)(pid) {
+            if let Some(a) = m.agent {
+                return Some(a);
+            }
+            if let Some(a) = mark_owner(
+                &Marks {
+                    agent: None,
+                    pane: m.pane,
+                },
+                &self.panes,
+                &self.spawned,
+                p.started,
+            ) && reparented_root(procs, pid)
+                .and_then(|r| procs.0.get(&r))
+                .and_then(|r| r.cwd.as_deref())
+                .is_some_and(|c| self.ran.iter().any(|(t, o)| o == &a && inside(c, t)))
+            {
+                return Some(a);
+            }
+        }
+        p.pgid.and_then(|g| self.detached.get(&g)).cloned()
     }
 
     /// The owner of `pid` or of its nearest attributed ancestor: attribution covers the
@@ -2326,6 +2485,74 @@ impl<'a> Attrib<'a> {
         self.cache.borrow_mut().insert(pid, found.clone());
         found
     }
+
+    /// `owner` narrowed to what a retire may stop and an orphan proof may name: `pid` or
+    /// the nearest ancestor carrying a fleet-issued attribution. Everything `owner` gives
+    /// that this does not is spared — never stopped, never proved.
+    pub fn signal_owner(&self, procs: &Procs, pid: u32) -> Option<String> {
+        if let Some(hit) = self.signal_cache.borrow().get(&pid) {
+            return hit.clone();
+        }
+        let mut at = pid;
+        let mut found = None;
+        for _ in 0..512 {
+            let Some(p) = procs.0.get(&at) else {
+                break;
+            };
+            if let Some(a) = self.signal_own(procs, at, p) {
+                found = Some(a);
+                break;
+            }
+            if p.ppid == at || p.ppid <= 1 {
+                break;
+            }
+            at = p.ppid;
+        }
+        self.signal_cache.borrow_mut().insert(pid, found.clone());
+        found
+    }
+}
+
+/// The reparented roots attribution still gives to live agents (`up`): each is its
+/// owner's detached job wherever it leaked — `ps` lists them under the owner, watch
+/// covers their trees, the hog scan never blames them (#449). Zombies list nothing.
+pub fn live_owned_roots(
+    procs: &Procs,
+    attrib: &Attrib<'_>,
+    up: &HashSet<String>,
+) -> Vec<(u32, String)> {
+    let mut out: Vec<(u32, String)> = procs
+        .0
+        .iter()
+        .filter(|(_, p)| !p.zombie)
+        .filter(|(pid, _)| reparented(procs, **pid))
+        .filter_map(|(pid, _)| {
+            attrib
+                .owner(procs, *pid)
+                .filter(|a| up.contains(a))
+                .map(|a| (*pid, a))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The nearest ancestor-or-self of `pid` whose process is reparented (its launcher gone):
+/// the root of the leaked subtree every orphan judgment runs against. `None` when the
+/// parent chain leaves the table unproven.
+pub fn reparented_root(procs: &Procs, pid: u32) -> Option<u32> {
+    let mut at = pid;
+    for _ in 0..512 {
+        let x = procs.0.get(&at)?;
+        if reparented(procs, at) {
+            return Some(at);
+        }
+        if x.ppid == at || x.ppid <= 1 {
+            return Some(at);
+        }
+        at = x.ppid;
+    }
+    None
 }
 
 /// The `proc.orphaned` proof a dead owner's attribution adds: `reparented` (or
@@ -2341,7 +2568,7 @@ pub fn attributed_strays(
     now: DateTime<Utc>,
     min: chrono::Duration,
 ) -> HashMap<u32, String> {
-    let guarded = fleet_pids(procs);
+    let guarded = nosignal_pids(procs);
     let mut out = HashMap::new();
     for (&pid, p) in &procs.0 {
         if p.zombie
@@ -2352,10 +2579,12 @@ pub fn attributed_strays(
         {
             continue;
         }
-        let Some(owner) = attrib.owner(procs, pid) else {
+        let Some(owner) = attrib.signal_owner(procs, pid) else {
             continue;
         };
-        if up.contains(&owner) {
+        // Signals stay narrow: a mark naming an id the state never minted is nobody's
+        // proof, and a live owner's never proves.
+        if !attrib.known.contains(&owner) || up.contains(&owner) {
             continue;
         }
         let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
@@ -2382,19 +2611,20 @@ pub fn spare_live(
     proved.retain(|pid, _| attrib.owner(procs, *pid).is_none_or(|a| !up.contains(&a)));
 }
 
-/// The leftovers `attrib` proves `agent`'s anywhere — its marked or group-recorded
+/// The leftovers `attrib` proves `agent`'s anywhere — its fleet-marked or group-recorded
 /// processes and the subtrees under them — that a retire stops like the tree's own
-/// (`occupants` covers the in-tree ones). Same bar as `occupants`: reparented, or under a
-/// reparented root `attrib` gives to `agent`; the fleet's, a service manager's, `me`'s own
-/// chain and zombies stay out — a process with a live unattributed parent chain is
-/// somebody's shell, never stopped.
+/// (`occupants` covers the in-tree ones). Only `signal_owner` names them: a pane marker's
+/// leaked daemon the mark alone names stays the human's. Same bar as `occupants`:
+/// reparented, or under a reparented root `attrib` gives to `agent`; the fleet's, a
+/// service manager's, `me`'s own chain and zombies stay out — a process with a live
+/// unattributed parent chain is somebody's shell, never stopped.
 pub fn attributed(
     procs: &Procs,
     attrib: &Attrib<'_>,
     agent: &str,
     me: &HashSet<u32>,
 ) -> Vec<Leftover> {
-    let mut guarded = fleet_pids(procs);
+    let mut guarded = nosignal_pids(procs);
     // A service manager's own is foreign too: a retire must not signal it.
     guarded.extend(
         procs
@@ -2409,7 +2639,7 @@ pub fn attributed(
             || me.contains(&pid)
             || guarded.contains(&pid)
             || procs.under_any(pid, &guarded)
-            || attrib.owner(procs, pid).as_deref() != Some(agent)
+            || attrib.signal_owner(procs, pid).as_deref() != Some(agent)
         {
             continue;
         }
@@ -2421,7 +2651,7 @@ pub fn attributed(
                 break false;
             };
             if reparented(procs, at) {
-                break attrib.owner(procs, at).as_deref() == Some(agent);
+                break attrib.signal_owner(procs, at).as_deref() == Some(agent);
             }
             if x.ppid == at || x.ppid <= 1 {
                 break false;
@@ -3713,13 +3943,43 @@ mod tests {
 
     // ---------- attribution (#449) ----------
 
-    /// An `Attrib` with no trees and a fixed per-pid marker fixture.
+    /// `(session, pane, agent, since, until)` — a `PaneSpawns` row with borrowed strings.
+    type SpawnFixture<'a> = Vec<(
+        &'a str,
+        &'a str,
+        &'a str,
+        DateTime<Utc>,
+        Option<DateTime<Utc>>,
+    )>;
+
+    /// An `Attrib` with a fixed per-pid marker fixture; `ran` is every tree a spawn
+    /// recorded for an agent (linked worktree or an in-place main checkout). Every agent
+    /// id the fixture names counts as known to the state.
     fn attrib_of(
         panes: Vec<(&str, &str, &str)>,
-        spawned: Vec<(&str, &str, &str, DateTime<Utc>)>,
+        spawned: SpawnFixture<'_>,
         detached: Vec<(u32, &str)>,
+        ran: Vec<(&str, &str)>,
         marks: HashMap<u32, Option<Marks>>,
     ) -> Attrib<'static> {
+        let mut known: HashSet<String> = HashSet::new();
+        for (_, _, a) in &panes {
+            known.insert(a.to_string());
+        }
+        for (_, _, a, ..) in &spawned {
+            known.insert(a.to_string());
+        }
+        for (_, a) in &detached {
+            known.insert(a.to_string());
+        }
+        for (_, a) in &ran {
+            known.insert(a.to_string());
+        }
+        for m in marks.values().flatten() {
+            if let Some(a) = &m.agent {
+                known.insert(a.clone());
+            }
+        }
         Attrib {
             panes: panes
                 .into_iter()
@@ -3727,15 +3987,21 @@ mod tests {
                 .collect(),
             spawned: spawned
                 .into_iter()
-                .map(|(s, p, a, t)| (s.to_string(), p.to_string(), a.to_string(), t))
+                .map(|(s, p, a, t, u)| (s.to_string(), p.to_string(), a.to_string(), t, u))
                 .collect(),
             detached: detached
                 .into_iter()
                 .map(|(g, a)| (g, a.to_string()))
                 .collect(),
             trees: Vec::new(),
+            ran: ran
+                .into_iter()
+                .map(|(t, a)| (t.to_string(), a.to_string()))
+                .collect(),
+            known,
             env: Box::new(move |pid| marks.get(&pid).cloned().flatten()),
             cache: std::cell::RefCell::new(HashMap::new()),
+            signal_cache: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -3748,15 +4014,21 @@ mod tests {
     }
 
     #[test]
-    fn marks_of_env_reads_the_agent_and_pane_markers() {
-        let blob = b"PATH=/bin\0AGENT_FLEET_AGENT=agent:h/s/a-1\0HERDR_SESSION=s\0HERDR_PANE_ID=w:1\0OTHER=1\0";
+    fn marks_of_env_reads_the_job_and_pane_markers() {
+        let blob = b"PATH=/bin\0AGENT_FLEET_JOB=agent:h/s/a-1\0HERDR_SESSION=s\0HERDR_PANE_ID=w:1\0OTHER=1\0";
         let m = marks_of_env(blob);
         assert_eq!(m.agent.as_deref(), Some("agent:h/s/a-1"));
         assert_eq!(m.pane, Some(("s".to_string(), "w:1".to_string())));
         // The pane marker needs both halves.
         assert_eq!(marks_of_env(b"HERDR_PANE_ID=w:1\0").pane, None);
         // A non-agent value is no marker.
-        assert_eq!(marks_of_env(b"AGENT_FLEET_AGENT=x\0").agent, None);
+        assert_eq!(marks_of_env(b"AGENT_FLEET_JOB=x\0").agent, None);
+        // `AGENT_FLEET_AGENT` is the human's CLI identity: it attributes nobody, whoever
+        // sets it.
+        assert_eq!(
+            marks_of_env(b"AGENT_FLEET_AGENT=agent:h/s/a-1\0").agent,
+            None
+        );
     }
 
     #[test]
@@ -3783,9 +4055,17 @@ mod tests {
             vec![("s", "w:1", "agent:h/s/r-1")],
             Vec::new(),
             Vec::new(),
+            vec![("/repo/main", "agent:h/s/r-1")],
             marks,
         );
         assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/r-1"));
+        // The pane mark spares broadly and signals narrowly: the root's cwd is inside a
+        // tree the agent ran, so a retire may signal it — but while the agent is up no
+        // orphan proof ever lands.
+        assert_eq!(
+            attrib.signal_owner(&t, 30).as_deref(),
+            Some("agent:h/s/r-1")
+        );
         let up: HashSet<String> = ["agent:h/s/r-1".to_string()].into_iter().collect();
         let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
         assert!(found.is_empty(), "a live agent's own is never an orphan");
@@ -3816,8 +4096,10 @@ mod tests {
                 "w:1",
                 "agent:h/s/r-1",
                 now - chrono::Duration::hours(3),
+                None,
             )],
             Vec::new(),
+            vec![("/repo/main", "agent:h/s/r-1")],
             marks,
         );
         let up: HashSet<String> = HashSet::new();
@@ -3829,9 +4111,90 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_marked_daemon_out_of_the_agents_trees_is_spared_never_signalled() {
+        // A shared daemon the pane's tenant started somewhere else (a build daemon, an
+        // editor service): the mark spares it from every orphan proof, but its leaked
+        // root's cwd is in no tree the agent ran — a retire must not signal it, and a
+        // dead owner never proves it.
+        let now = Utc::now();
+        let t = Procs(HashMap::from([(30, {
+            let mut p = reparented(30, now);
+            p.cwd = Some("/var/lib/daemon".into());
+            p
+        })]));
+        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
+        let marks = HashMap::from([(
+            30,
+            Some(Marks {
+                agent: None,
+                pane: Some(("s".into(), "w:1".into())),
+            }),
+        )]);
+        let attrib = attrib_of(
+            vec![("s", "w:1", "agent:h/s/r-1")],
+            Vec::new(),
+            Vec::new(),
+            vec![("/repo/wt-1", "agent:h/s/r-1")],
+            marks,
+        );
+        // Broadly the pane tenant's: spared while it lives, covered like its own.
+        assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/r-1"));
+        // Narrowly nobody's: no fleet-issued mark reaches it.
+        assert_eq!(attrib.signal_owner(&t, 30), None);
+        assert!(
+            attributed(&t, &attrib, "agent:h/s/r-1", &HashSet::new()).is_empty(),
+            "a retire signals it never"
+        );
+        // And with the tenant down it still proves nothing — the mark alone is no proof.
+        let found = attributed_strays(
+            &t,
+            &before,
+            &attrib,
+            &HashSet::new(),
+            &HashSet::new(),
+            now,
+            ORPHAN_MIN,
+        );
+        assert!(
+            found.is_empty(),
+            "a pane-marked out-of-tree daemon is never proved"
+        );
+    }
+
+    #[test]
+    fn a_mark_with_an_unknown_agent_id_proves_nothing() {
+        // An env any process may carry names nobody the state knows: the reparented
+        // process is not proved on it.
+        let now = Utc::now();
+        let t = Procs(HashMap::from([(30, reparented(30, now))]));
+        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
+        let marks = HashMap::from([(
+            30,
+            Some(Marks {
+                agent: Some("agent:h/s/ghost".into()),
+                pane: None,
+            }),
+        )]);
+        let mut attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
+        attrib.known.clear();
+        assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/ghost"));
+        let found = attributed_strays(
+            &t,
+            &before,
+            &attrib,
+            &HashSet::new(),
+            &HashSet::new(),
+            now,
+            ORPHAN_MIN,
+        );
+        assert!(found.is_empty(), "an unknown id is nobody's proof");
+    }
+
+    #[test]
     fn a_pane_marker_names_the_tenant_the_process_started_under() {
-        // Pane reuse: `w:1` held r-old, then r-new. A process started while r-old held it
-        // attributes to r-old, though r-new's spawn is the pane's latest record.
+        // Pane reuse: `w:1` held r-old in `[t0, t1)`, then r-new from `t1`. A process
+        // started inside a tenancy names its holder — the live pane map is only a
+        // fallback.
         let now = Utc::now();
         let t0 = now - chrono::Duration::hours(5);
         let t1 = now - chrono::Duration::hours(3);
@@ -3839,15 +4202,18 @@ mod tests {
             agent: None,
             pane: Some(("s".into(), "w:1".into())),
         };
-        let spawned = vec![
-            ("s", "w:1", "agent:h/s/r-old", t0),
-            ("s", "w:1", "agent:h/s/r-new", t1),
+        let spawned: PaneSpawns = vec![
+            (
+                "s".into(),
+                "w:1".into(),
+                "agent:h/s/r-old".into(),
+                t0,
+                Some(t1),
+            ),
+            ("s".into(), "w:1".into(), "agent:h/s/r-new".into(), t1, None),
         ];
-        let spawned: Vec<_> = spawned
-            .into_iter()
-            .map(|(s, p, a, t)| (s.to_string(), p.to_string(), a.to_string(), t))
-            .collect();
-        let panes = HashMap::new();
+        let panes: PaneOwners =
+            HashMap::from([(("s".into(), "w:1".into()), "agent:h/s/r-new".into())]);
         assert_eq!(
             mark_owner(&m, &panes, &spawned, Some(now - chrono::Duration::hours(4))),
             Some("agent:h/s/r-old".to_string())
@@ -3856,8 +4222,29 @@ mod tests {
             mark_owner(&m, &panes, &spawned, Some(now - chrono::Duration::hours(2))),
             Some("agent:h/s/r-new".to_string())
         );
-        // No start time: a pane marker resolves only to a live holder.
-        assert_eq!(mark_owner(&m, &panes, &spawned, None), None);
+        // A start before every recorded tenancy names nobody — not the live holder.
+        assert_eq!(
+            mark_owner(&m, &panes, &spawned, Some(now - chrono::Duration::hours(9))),
+            None
+        );
+        // No start time: the live holder is the only defensible tenant.
+        assert_eq!(
+            mark_owner(&m, &panes, &spawned, None),
+            Some("agent:h/s/r-new".to_string())
+        );
+        // A pane no spawn recorded resolves to its live holder, or nobody.
+        assert_eq!(
+            mark_owner(
+                &Marks {
+                    agent: None,
+                    pane: Some(("s".into(), "w:9".into())),
+                },
+                &panes,
+                &spawned,
+                Some(now),
+            ),
+            None
+        );
     }
 
     #[test]
@@ -3883,6 +4270,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             vec![(40, "agent:h/s/d-1")],
+            Vec::new(),
             HashMap::new(),
         );
         assert_eq!(attrib.owner(&t, 41).as_deref(), Some("agent:h/s/d-1"));
@@ -3918,7 +4306,7 @@ mod tests {
                 pane: None,
             }),
         )]);
-        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), marks);
+        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
         assert_eq!(attrib.owner(&t, 52).as_deref(), Some("agent:h/s/r-9"));
         assert_eq!(attrib.owner(&t, 51).as_deref(), Some("agent:h/s/r-9"));
     }
@@ -3934,7 +4322,13 @@ mod tests {
             p
         })]));
         let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let mut attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), HashMap::new());
+        let mut attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+        );
         // Only LINKED trees attribute; the main checkout is not among them.
         attrib.trees = vec![("/repo/wt-1".to_string(), "agent:h/s/a-1".to_string())];
         assert_eq!(attrib.owner(&t, 30), None);
@@ -3954,7 +4348,13 @@ mod tests {
             p
         })]));
         let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), HashMap::new());
+        let attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+        );
         assert_eq!(attrib.owner(&t, 30), None);
         let up = HashSet::new();
         assert!(
@@ -4019,7 +4419,7 @@ mod tests {
                 }),
             ),
         ]);
-        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), marks);
+        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
         let got: Vec<u32> = attributed(&t, &attrib, "agent:h/s/a-1", &HashSet::new())
             .iter()
             .map(|l| l.pid)
@@ -4063,7 +4463,7 @@ mod tests {
                 pane: None,
             }),
         )]);
-        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), marks);
+        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
         // Owner up: every member attributes to it and nothing is ORPHAN.
         for pid in [70, 71, 72, 73] {
             assert_eq!(
@@ -4110,10 +4510,13 @@ mod tests {
 
     #[test]
     fn the_invariant_holds_over_generated_forests() {
-        // Kirill's ONE rule (#449): ownership is inherited down the process tree — any
-        // ancestor's marker, own-tree cwd or `run --detach` group — and ORPHAN only names
-        // a subtree root whose owner is provably gone. Generated forests: reparents and
-        // marks at any depth, owners live or retired, own tree or main checkout.
+        // The one rule, generated: ownership inherits down the process tree — broad to
+        // SPARE (any mark, record or linked-tree cwd names an owner through any ancestor),
+        // narrow to SIGNAL (a fleet-issued mark only: the job env, a group record, or a
+        // pane mark whose leaked root sits in a tree the agent ran). ORPHAN names a
+        // reparented root whose signal-owner is a known agent not up. Both owners are
+        // mirrored below straight from the generated structure, and the flagged set is
+        // asserted exactly — in both directions.
         struct Rng(u64);
         impl Rng {
             fn next(&mut self) -> u64 {
@@ -4128,12 +4531,26 @@ mod tests {
                 (self.next() % n as u64) as usize
             }
         }
-        for seed in 1..300u64 {
+        for seed in 1..400u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) + 1);
             let now = Utc::now();
             let agents = ["agent:h/s/a", "agent:h/s/b", "agent:h/s/c"];
-            let agent_trees = ["/wt/a", "/wt/b", "/wt/c"];
-            let cwds = ["/wt/a", "/wt/b", "/wt/c", "/repo/main", "/tmp"];
+            // What each agent ran in: its linked tree, and the shared main checkout for
+            // the in-place one — the pane mark signals only through these.
+            let ran: Vec<(&str, &str)> = vec![
+                ("/wt/a", "agent:h/s/a"),
+                ("/repo/main", "agent:h/s/a"),
+                ("/wt/b", "agent:h/s/b"),
+                ("/wt/c", "agent:h/s/c"),
+            ];
+            let cwds = [
+                "/wt/a",
+                "/wt/b",
+                "/wt/c",
+                "/repo/main",
+                "/var/lib/daemon",
+                "/tmp",
+            ];
             let n = 1 + rng.below(30);
             // Forest: pids 10..10+n; each roots at init or hangs under an earlier pid.
             let mut t = Procs::default();
@@ -4155,6 +4572,16 @@ mod tests {
                 if rng.below(8) == 0 {
                     p.cwd = None;
                 }
+                if rng.below(10) == 0 {
+                    p.zombie = true;
+                }
+                // Fleet's own and the people's sessions show up in the table too.
+                match rng.below(12) {
+                    0 => p.name = "agent-fleet".into(),
+                    1 => p.name = "tmux".into(),
+                    2 => p.args = Some("-zsh".into()),
+                    _ => {}
+                }
                 p.started = Some(now - chrono::Duration::minutes(1 + rng.below(400) as i64));
                 // One leader per ~7 processes; members share its group id.
                 p.pgid = match rng.below(8) {
@@ -4165,12 +4592,19 @@ mod tests {
                     1 if !detached.is_empty() => Some(detached[rng.below(detached.len())].0),
                     _ => Some(pid),
                 };
-                match rng.below(4) {
+                match rng.below(5) {
                     0 => {
+                        // A fleet job mark — one draw in five names an id the state never
+                        // minted: spared from nothing, a proof of nobody.
+                        let id = if rng.below(5) == 0 {
+                            "agent:h/s/ghost"
+                        } else {
+                            agents[rng.below(agents.len())]
+                        };
                         marks.insert(
                             pid,
                             Some(Marks {
-                                agent: Some(agents[rng.below(agents.len())].to_string()),
+                                agent: Some(id.to_string()),
                                 pane: None,
                             }),
                         );
@@ -4191,45 +4625,163 @@ mod tests {
                 }
                 t.0.insert(pid, p);
             }
-            let trees: Vec<(String, String)> = agent_trees
+            let trees: Vec<(String, String)> = ["/wt/a", "/wt/b", "/wt/c"]
                 .iter()
                 .zip(agents.iter())
                 .map(|(t, a)| (t.to_string(), a.to_string()))
                 .collect();
+            let pane_holder = agents[rng.below(agents.len())];
             let mut attrib = attrib_of(
-                vec![("s", "w:1", agents[rng.below(agents.len())])],
+                vec![("s", "w:1", pane_holder)],
                 Vec::new(),
                 detached.clone(),
-                marks,
+                ran.clone(),
+                marks.clone(),
             );
-            attrib.trees = trees;
+            attrib.trees = trees.clone();
+            // The state knows the three agents — never a drawn ghost.
+            attrib.known = agents.iter().map(|a| a.to_string()).collect();
             let up: HashSet<String> = agents
                 .iter()
                 .filter(|_| rng.below(3) > 0)
                 .map(|a| a.to_string())
                 .collect();
+
+            // --- the mirrors: the owners recomputed from the generated inputs ---
+
+            let detached_map: HashMap<u32, String> =
+                detached.iter().map(|(g, a)| (*g, a.to_string())).collect();
+            // The mark `pid` carries, broad: its job id, else the pane's live holder.
+            let mark_at = |at: u32| -> Option<String> {
+                let m = marks.get(&at).cloned().flatten()?;
+                m.agent.or(m
+                    .pane
+                    .filter(|p| p == &("s".to_string(), "w:1".to_string()))
+                    .map(|_| pane_holder.to_string()))
+            };
+            let tree_owner = |cwd: Option<&str>| -> Option<String> {
+                let c = cwd?;
+                trees
+                    .iter()
+                    .filter(|(t, _)| inside(c, t))
+                    .max_by_key(|(t, _)| t.len())
+                    .map(|(_, a)| a.clone())
+            };
+            // Broad: nearest ancestor-or-self with a mark, record or linked-tree cwd;
+            // the walk stops at ppid 1.
+            let owner_mirror = |pid: u32| -> Option<String> {
+                let mut at = pid;
+                for _ in 0..512 {
+                    let x = t.0.get(&at)?;
+                    if let Some(a) = mark_at(at)
+                        .or_else(|| x.pgid.and_then(|g| detached_map.get(&g)).cloned())
+                        .or_else(|| tree_owner(x.cwd.as_deref()))
+                    {
+                        return Some(a);
+                    }
+                    if x.ppid == at || x.ppid <= 1 {
+                        return None;
+                    }
+                    at = x.ppid;
+                }
+                None
+            };
+            // The reparented root `at` belongs to, for the pane-mark signal rule.
+            let root_of = |mut at: u32| -> Option<u32> {
+                for _ in 0..512 {
+                    let x = t.0.get(&at)?;
+                    if super::reparented(&t, at) || x.ppid == at || x.ppid <= 1 {
+                        return Some(at);
+                    }
+                    at = x.ppid;
+                }
+                None
+            };
+            // Narrow: the same walk, but only fleet-issued evidence counts — the job
+            // mark, the pane mark when the leaked root's cwd sits in a tree its tenant
+            // ran, or a group record.
+            let signal_mirror = |pid: u32| -> Option<String> {
+                let mut at = pid;
+                for _ in 0..512 {
+                    let x = t.0.get(&at)?;
+                    let m = marks.get(&at).cloned().flatten();
+                    if let Some(id) = m.as_ref().and_then(|m| m.agent.clone()) {
+                        return Some(id);
+                    }
+                    if m.as_ref().and_then(|m| m.pane.clone())
+                        == Some(("s".to_string(), "w:1".to_string()))
+                    {
+                        let root = root_of(at).and_then(|r| t.0.get(&r));
+                        let inside_ran = root.and_then(|r| r.cwd.as_deref()).is_some_and(|c| {
+                            ran.iter().any(|(t, o)| *o == pane_holder && inside(c, t))
+                        });
+                        if inside_ran {
+                            return Some(pane_holder.to_string());
+                        }
+                    }
+                    if let Some(a) = x.pgid.and_then(|g| detached_map.get(&g)) {
+                        return Some(a.clone());
+                    }
+                    if x.ppid == at || x.ppid <= 1 {
+                        return None;
+                    }
+                    at = x.ppid;
+                }
+                None
+            };
+
+            // 1. Both owners equal their mirror — the attribution itself, at every pid.
+            for &pid in t.0.keys() {
+                assert_eq!(
+                    attrib.owner(&t, pid),
+                    owner_mirror(pid),
+                    "seed {seed}: owner({pid})"
+                );
+                let (want, got) = (signal_mirror(pid), attrib.signal_owner(&t, pid));
+                if want != got {
+                    eprintln!("--- seed {seed} pid {pid}: want {want:?} got {got:?}");
+                    for (&k, p) in &t.0 {
+                        eprintln!(
+                            "  {k}: ppid={} pgid={:?} cwd={:?} name={} args={:?} marks={:?}",
+                            p.ppid,
+                            p.pgid,
+                            p.cwd,
+                            p.name,
+                            p.args,
+                            marks.get(&k)
+                        );
+                    }
+                    panic!("seed {seed}: signal_owner({pid})");
+                }
+            }
+
+            // 2. The flagged set, exactly: reparented ∧ known signal-owner not up ∧
+            //    not in or under what the fleet never signals — no zombie. (Every fixture
+            //    is idle and old.)
+            let fleet = nosignal_pids(&t);
             let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
             let found =
                 attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
-            // ORPHAN = a subtree root whose owner is provably gone — nothing else.
-            for &pid in found.keys() {
-                assert!(
-                    super::reparented(&t, pid),
-                    "seed {seed}: {pid} flagged but not a subtree root"
-                );
-                let owner = attrib
-                    .owner(&t, pid)
-                    .unwrap_or_else(|| panic!("seed {seed}: {pid} flagged unattributed"));
-                assert!(
-                    !up.contains(&owner),
-                    "seed {seed}: {pid} flagged though {owner} is live"
-                );
-            }
-            // No process with a live owner anywhere above it is ORPHAN, whatever else was
-            // proved of it — the veto is the host's own production path.
+            let expected: HashMap<u32, String> =
+                t.0.iter()
+                    .filter(|(pid, p)| {
+                        !p.zombie
+                            && !t.under_any(**pid, &fleet)
+                            && super::reparented(&t, **pid)
+                            && signal_mirror(**pid)
+                                .is_some_and(|o| attrib.known.contains(&o) && !up.contains(&o))
+                    })
+                    .map(|(pid, _)| {
+                        let o = signal_mirror(*pid).unwrap();
+                        (*pid, format!("its agent {} gone", crate::spawn::short(&o)))
+                    })
+                    .collect();
+            assert_eq!(found, expected, "seed {seed}: flagged set");
+
+            // 3. The veto is the host's own production path: nothing broadly owned by a
+            //    live agent keeps any proof.
             let mut proved: HashMap<u32, String> =
                 t.0.keys().map(|&p| (p, "any proof".into())).collect();
-            proved.extend(found);
             spare_live(&mut proved, &t, &attrib, &up);
             for &pid in proved.keys() {
                 let owned = attrib.owner(&t, pid);
@@ -4238,41 +4790,38 @@ mod tests {
                     "seed {seed}: veto kept {pid} though {owned:?} is live"
                 );
             }
-            // A retired owner's reparented subtree is taken whole; nobody else's is.
+
+            // 4. A retired owner's signal-attributed reparented subtrees are taken
+            //    whole; nobody else's is.
             for a in agents.iter().copied() {
                 let got: HashSet<u32> = attributed(&t, &attrib, a, &HashSet::new())
                     .into_iter()
                     .map(|l| l.pid)
                     .collect();
-                for &pid in got.iter() {
-                    assert_eq!(
-                        attrib.owner(&t, pid).as_deref(),
-                        Some(a),
-                        "seed {seed}: {pid} collected for {a} but owned by another"
-                    );
-                }
-                for &pid in t.0.keys() {
-                    // The pid's own attribution AND its nearest reparented root's must
-                    // both name `a` — the mirror of `attributed`'s own filter.
-                    let mut at = pid;
-                    let under_a = loop {
-                        let Some(x) = t.0.get(&at) else { break false };
-                        if super::reparented(&t, at) {
-                            break attrib.owner(&t, at).as_deref() == Some(a);
-                        }
-                        if x.ppid == at || x.ppid <= 1 {
-                            break false;
-                        }
-                        at = x.ppid;
-                    };
-                    let expected = under_a && attrib.owner(&t, pid).as_deref() == Some(a);
-                    assert_eq!(
-                        expected,
-                        got.contains(&pid),
-                        "seed {seed}: {pid} expected {expected} but taken {}",
-                        got.contains(&pid)
-                    );
-                }
+                let expected: HashSet<u32> =
+                    t.0.iter()
+                        .filter(|(pid, p)| {
+                            if p.zombie || t.under_any(**pid, &fleet) || p.service.is_some() {
+                                return false;
+                            }
+                            if signal_mirror(**pid).as_deref() != Some(a) {
+                                return false;
+                            }
+                            let mut at = **pid;
+                            loop {
+                                let Some(x) = t.0.get(&at) else { break false };
+                                if super::reparented(&t, at) {
+                                    break signal_mirror(at).as_deref() == Some(a);
+                                }
+                                if x.ppid == at || x.ppid <= 1 {
+                                    break false;
+                                }
+                                at = x.ppid;
+                            }
+                        })
+                        .map(|(pid, _)| *pid)
+                        .collect();
+                assert_eq!(got, expected, "seed {seed}: retire set for {a}");
             }
         }
     }

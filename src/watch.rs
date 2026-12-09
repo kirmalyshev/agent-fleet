@@ -1229,6 +1229,25 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             seen.detached.push((d.agent.clone(), d.pid));
         }
     }
+    // Beyond the recorded groups: every reparented root attribution gives to a live
+    // agent is its owner's job too — a nohup'd gate shows under its agent (#449). Only
+    // linked trees attribute by cwd; a shared main checkout is nobody's.
+    {
+        let up: HashSet<String> = s.agents.keys().cloned().collect();
+        let trees: Vec<(String, String)> = s
+            .assigned_worktree_details(&me)
+            .into_iter()
+            .filter(|a| !a.in_place)
+            .filter_map(|a| a.worktree.map(|w| (crate::scan::real(&w), a.agent)))
+            .collect();
+        let attrib = crate::scan::Attrib::of(s, &me, &procs, trees, crate::scan::env_mark);
+        let recorded: HashSet<u32> = seen.detached.iter().map(|(_, p)| *p).collect();
+        for (pid, agent) in crate::scan::live_owned_roots(&procs, &attrib, &up) {
+            if !recorded.contains(&pid) {
+                seen.detached.push((agent, pid));
+            }
+        }
+    }
     let pids: Vec<u32> = seen
         .agents
         .iter()

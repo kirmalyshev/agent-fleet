@@ -2531,14 +2531,18 @@ impl State {
                     },
                 );
             }
-            // A detached group: the agent it names records it; only its host clears it
-            // (the leader is gone or its pid was reused).
+            // A detached group: the agent it names records it, from its own host only —
+            // an agent must not write another host's pids — and a key another agent
+            // holds is never stolen. Only its host clears it (the leader is gone or its
+            // pid was reused).
             Known::ProcessDetached(d) => {
                 let key = format!("{}:{}", d.host, d.pid);
                 match d.started {
                     Some(started)
                         if e.actor.kind == crate::event::ActorKind::Agent
-                            && e.actor.id == d.agent =>
+                            && e.actor.id == d.agent
+                            && agent_host(&d.agent) == Some(d.host.as_str())
+                            && self.detached.get(&key).is_none_or(|x| x.agent == d.agent) =>
                     {
                         self.detached.insert(
                             key,

@@ -127,18 +127,20 @@ pub fn unknown_panes(
 }
 
 /// The attribution invariant's self-check (#449): a process a live agent's marker owns must
-/// never reach an ORPHAN finding. When the proof got through anyway, the line says "fleet
-/// bug" instead of offering the kill — an attributed process is nobody's to stop but its
-/// owner's. Reads this host's environments only; a pid on another host, or an environment
-/// that cannot be read, keeps its finding.
+/// never reach an ORPHAN finding — its own env's, or any ancestor's, up to init. When the
+/// proof got through anyway, the line says "fleet bug" instead of offering the kill — an
+/// attributed process is nobody's to stop but its owner's. Reads this host's environments
+/// only; a pid on another host, or an environment that cannot be read, keeps its finding.
 pub fn self_check(s: &State, host: &str, f: &mut [Finding]) {
-    self_check_in(s, host, f, &crate::scan::env_mark)
+    let procs = crate::scan::Procs::read();
+    self_check_in(s, host, f, &procs, &crate::scan::env_mark)
 }
 
 fn self_check_in(
     s: &State,
     host: &str,
     f: &mut [Finding],
+    procs: &crate::scan::Procs,
     env: &dyn Fn(u32) -> Option<crate::scan::Marks>,
 ) {
     let (panes, spawned) = crate::scan::marks_context(s, host);
@@ -160,13 +162,27 @@ fn self_check_in(
         if o.is_some_and(|o| o.why == crate::scan::LIVE_WHY) {
             continue;
         }
-        let Some(marks) = env(pid) else {
-            continue;
-        };
-        let Some(owner) =
-            crate::scan::mark_owner(&marks, &panes, &spawned, o.and_then(|o| o.started))
-                .filter(|a| s.agents.contains_key(a))
-        else {
+        // The marker may sit on the process or on any ancestor — attribution covers the
+        // whole subtree the same way `Attrib::owner` walks it.
+        let mut at = Some(pid);
+        let mut owner = None;
+        for _ in 0..512 {
+            let Some(cur) = at else { break };
+            let started = if cur == pid {
+                o.and_then(|o| o.started)
+            } else {
+                procs.0.get(&cur).and_then(|p| p.started)
+            };
+            if let Some(marks) = env(cur)
+                && let Some(a) = crate::scan::mark_owner(&marks, &panes, &spawned, started)
+                    .filter(|a| s.agents.contains_key(a))
+            {
+                owner = Some(a);
+                break;
+            }
+            at = procs.0.get(&cur).map(|p| p.ppid).filter(|pp| *pp > 1);
+        }
+        let Some(owner) = owner else {
             continue;
         };
         x.kind = "bug";
@@ -748,6 +764,17 @@ fn hung_pids_of(s: &State, id: &str, now: DateTime<Utc>) -> bool {
 }
 
 pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
+    findings_in(s, now, &|_, _| false)
+}
+
+/// `findings` with the attribution veto (#449): `live(host, pid)` says the pid's owner
+/// is a live agent — such pids drop out of a deleted worktree's kill line before it is
+/// published. The plain `findings` never vets: tests and state-only views see every pid.
+pub fn findings_in(
+    s: &State,
+    now: DateTime<Utc>,
+    live: &dyn Fn(&str, u32) -> bool,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, h) in &s.hosts {
         if now - h.ts > HOST_LIVE {
@@ -932,11 +959,12 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         let names = p.names.join(", ");
         // Defence in depth: a directory that is a known worktree is never "deleted".
         if p.orphaned && !s.worktrees.contains_key(key) {
-            // a pid a live keep covers is never offered a kill line
+            // A pid a live keep covers — or a live agent's attribution still owns — is
+            // never offered a kill line: the snapshot has no `spare_live` in it.
             let pids: Vec<String> = p
                 .pids
                 .iter()
-                .filter(|pid| !kept_pid(s, &p.host, **pid, now))
+                .filter(|pid| !kept_pid(s, &p.host, **pid, now) && !live(&p.host, **pid))
                 .map(u32::to_string)
                 .collect();
             let kill = if pids.is_empty() {
@@ -2744,13 +2772,52 @@ mod tests {
         };
         let mut f = findings(&s, now);
         assert!(f.iter().any(|x| x.kind == "orphan" && x.subject == "h:42"));
-        self_check_in(&s, "h", &mut f, &env);
+        self_check_in(&s, "h", &mut f, &crate::scan::Procs::default(), &env);
         let bug = f.iter().find(|x| x.subject == "h:42").unwrap();
         assert_eq!(bug.kind, "bug");
         assert!(
             bug.detail.contains("fleet bug") && !bug.detail.contains("agent-fleet kill"),
             "{bug:?}"
         );
+        // The marker may sit on an ancestor: a child whose own env is unreadable still
+        // attributes through its marked parent.
+        let mut procs = crate::scan::Procs::default();
+        procs.0.insert(
+            50,
+            crate::scan::Proc {
+                ppid: 1,
+                cpu_ms: 0,
+                rss_kb: 0,
+                name: "p".into(),
+                cwd: None,
+                deleted: false,
+                args: None,
+                started: None,
+                pgid: Some(50),
+                zombie: false,
+                service: None,
+            },
+        );
+        procs.0.insert(
+            44,
+            crate::scan::Proc {
+                ppid: 50,
+                ..procs.0[&50].clone()
+            },
+        );
+        let env2 = |pid: u32| {
+            (pid == 50).then_some(crate::scan::Marks {
+                agent: Some("agent:h/s/r-1".into()),
+                pane: None,
+            })
+        };
+        let mut f = vec![finding(
+            "orphan",
+            "h:44",
+            "reparented 44, worktree gone — kill: agent-fleet kill 44".into(),
+        )];
+        self_check_in(&s, "h", &mut f, &procs, &env2);
+        assert_eq!(f[0].kind, "bug", "{f:?}");
         // A stray in the live agent's own tree is expected, not a bug; another host's
         // orphan keeps its finding — its environment is not here to read.
         let mut f = vec![
@@ -2787,7 +2854,7 @@ mod tests {
                 started: None,
             },
         );
-        self_check_in(&s, "h", &mut f, &env);
+        self_check_in(&s, "h", &mut f, &crate::scan::Procs::default(), &env);
         assert!(f.iter().all(|x| x.kind == "orphan"), "{f:?}");
     }
 
