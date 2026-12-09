@@ -1163,6 +1163,49 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The detached-job roots the watch walks this tick (`agent`, `leader pid`). Signalled
+/// narrowly like every other signal (#449): a `proc.detached` record only while its
+/// leader still is the recorded process AND its environment reads `AGENT_FLEET_JOB` of
+/// that agent; beyond the recorded groups, only reparented roots `signal_owner` gives
+/// to a live agent — a pane mark alone never makes a helper daemon part of its pane
+/// tenant's walk. Only linked trees attribute by cwd; a shared main checkout is
+/// nobody's.
+fn detached_seen(
+    s: &crate::state::State,
+    me: &str,
+    procs: &Procs,
+    env: &(impl Fn(u32) -> Option<crate::scan::Marks> + Send + Sync),
+) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = s
+        .detached
+        .values()
+        .filter(|d| d.host == me)
+        .filter(|d| {
+            procs
+                .0
+                .get(&d.pid)
+                .is_some_and(|p| p.started == Some(d.started))
+                && env(d.pid).as_ref().and_then(|m| m.agent.as_deref()) == Some(d.agent.as_str())
+        })
+        .map(|d| (d.agent.clone(), d.pid))
+        .collect();
+    let up: HashSet<String> = s.agents.keys().cloned().collect();
+    let trees: Vec<(String, String)> = s
+        .assigned_worktree_details(me)
+        .into_iter()
+        .filter(|a| !a.in_place)
+        .filter_map(|a| a.worktree.map(|w| (crate::scan::real(&w), a.agent)))
+        .collect();
+    let attrib = crate::scan::Attrib::of(s, me, procs, trees, env);
+    let recorded: HashSet<u32> = out.iter().map(|(_, p)| *p).collect();
+    for (pid, agent) in crate::scan::live_signaled_roots(procs, &attrib, &up) {
+        if !recorded.contains(&pid) {
+            out.push((agent, pid));
+        }
+    }
+    out
+}
+
 async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     let shells = host.pane_shells().await?;
     let procs = Procs::read();
@@ -1220,34 +1263,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         let agent = orphan_owner(s, &me, &procs, o.pid, cwd);
         seen.orphans.insert(o.pid, (o.why.clone(), agent));
     }
-    for d in s.detached.values().filter(|d| d.host == me) {
-        if procs
-            .0
-            .get(&d.pid)
-            .is_some_and(|p| p.started == Some(d.started))
-        {
-            seen.detached.push((d.agent.clone(), d.pid));
-        }
-    }
-    // Beyond the recorded groups: every reparented root attribution gives to a live
-    // agent is its owner's job too — a nohup'd gate shows under its agent (#449). Only
-    // linked trees attribute by cwd; a shared main checkout is nobody's.
-    {
-        let up: HashSet<String> = s.agents.keys().cloned().collect();
-        let trees: Vec<(String, String)> = s
-            .assigned_worktree_details(&me)
-            .into_iter()
-            .filter(|a| !a.in_place)
-            .filter_map(|a| a.worktree.map(|w| (crate::scan::real(&w), a.agent)))
-            .collect();
-        let attrib = crate::scan::Attrib::of(s, &me, &procs, trees, crate::scan::env_mark);
-        let recorded: HashSet<u32> = seen.detached.iter().map(|(_, p)| *p).collect();
-        for (pid, agent) in crate::scan::live_owned_roots(&procs, &attrib, &up) {
-            if !recorded.contains(&pid) {
-                seen.detached.push((agent, pid));
-            }
-        }
-    }
+    seen.detached = detached_seen(s, &me, &procs, &crate::scan::env_mark);
     let pids: Vec<u32> = seen
         .agents
         .iter()
@@ -1682,6 +1698,119 @@ mod tests {
         let c = v.iter().find(|c| c.pid == 41).expect("classified");
         assert_eq!(c.agent.as_deref(), Some("agent:h/s/d-1"));
         assert!(matches!(c.verdict, Verdict::Hung(_)), "{v:#?}");
+    }
+
+    #[test]
+    fn the_detached_walk_takes_only_verified_records_and_fleet_marks() {
+        // (#449): `seen.detached` feeds every root to the hung walk — a pane-marked
+        // helper daemon must never reach it, a `proc.detached` record only while its
+        // leader still reads `AGENT_FLEET_JOB` of that agent.
+        let mut s = crate::state::State::default();
+        for (id, pane) in [("agent:h/s/d-1", None), ("agent:h/s/r-1", Some("w:1"))] {
+            s.agents.insert(
+                id.into(),
+                crate::state::Agent {
+                    host: "h".into(),
+                    kind: None,
+                    pane: pane.map(str::to_string),
+                    state: crate::event::AgentState::Working,
+                    since: at(0),
+                    worked: None,
+                    finished: None,
+                    usage: None,
+                },
+            );
+        }
+        // The tree r-1 ran in: the pane/job mark's signal rule checks the leaked root's
+        // cwd against it.
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn {
+                request: serde_json::from_value(serde_json::json!({
+                    "name": "r-1", "agent": "agent:h/s/r-1", "host": "h", "session": "s",
+                    "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "t"
+                }))
+                .unwrap(),
+                by: "agent:h/s/lead".into(),
+                project: "p".into(),
+                result: Some(crate::event::SpawnResult {
+                    agent: "agent:h/s/r-1".into(),
+                    ok: true,
+                    pane: None,
+                    worktree: Some("/repo/wt-1".into()),
+                    error: None,
+                }),
+                since: at(0),
+                answered: Some(at(0)),
+            },
+        );
+        // 40: recorded, still reads its job mark → walked. 41: recorded, but its leader's
+        // env no longer reads the agent's mark → not walked.
+        let mut procs = table(&[
+            (1, 0, "init", "init", 0, 90),
+            (40, 1, "bash", "bash gate.sh", 0, 60),
+            (41, 1, "bash", "bash other.sh", 0, 60),
+            (50, 1, "gpg-agent", "gpg-agent --daemon", 0, 60),
+            (60, 1, "sccache", "sccache", 0, 60),
+        ]);
+        for (pid, cwd) in [(50u32, "/var/lib/daemon"), (60u32, "/repo/wt-1")] {
+            let p = procs.0.get_mut(&pid).unwrap();
+            p.cwd = Some(cwd.into());
+        }
+        for (pid, agent) in [(40u32, "agent:h/s/d-1"), (41u32, "agent:h/s/d-1")] {
+            s.detached.insert(
+                format!("h:{pid}"),
+                crate::state::Detached {
+                    host: "h".into(),
+                    pid,
+                    agent: agent.into(),
+                    cmd: None,
+                    started: procs.0[&pid].started.unwrap(),
+                    since: at(0),
+                },
+            );
+        }
+        let marks: HashMap<u32, crate::scan::Marks> = HashMap::from([
+            (
+                40,
+                crate::scan::Marks {
+                    agent: Some("agent:h/s/d-1".into()),
+                    pane: None,
+                },
+            ),
+            (
+                41,
+                crate::scan::Marks {
+                    agent: Some("agent:h/s/other".into()),
+                    pane: None,
+                },
+            ),
+            (
+                50,
+                crate::scan::Marks {
+                    agent: None,
+                    pane: Some(("s".into(), "w:1".into())),
+                },
+            ),
+            (
+                60,
+                crate::scan::Marks {
+                    agent: Some("agent:h/s/r-1".into()),
+                    pane: None,
+                },
+            ),
+        ]);
+        let env = |pid: u32| marks.get(&pid).cloned();
+        let got = detached_seen(&s, "h", &procs, &env);
+        assert_eq!(
+            got,
+            vec![
+                ("agent:h/s/d-1".to_string(), 40),
+                ("agent:h/s/r-1".to_string(), 60)
+            ],
+            "verified record + job-marked root in the agent's tree; never the env-stale \
+             record or the pane-marked daemon out of the agent's trees"
+        );
     }
 
     #[test]

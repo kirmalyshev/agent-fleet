@@ -4206,9 +4206,13 @@ mod tests {
         let mut leader = spawn_sleep("30"); // the recorded `run --detach` leader
         let mut unmarked = spawn_sleep("30"); // nobody's — stands
         let leader_pid = leader.id();
-        // The marked stray, double-forked as a real leaked process is: reparented to init.
+        // The marked stray, double-forked as a real leaked process is: reparented to
+        // init, its cwd a tree the agent's spawn recorded — an inherited job mark outside
+        // the recorded group signals only where the agent ran.
+        let wt = tempfile::tempdir().unwrap();
         let out = std::process::Command::new("sh")
             .args(["-c", "nohup sleep 30 >/dev/null 2>&1 & echo $!"])
+            .current_dir(wt.path())
             .output()
             .unwrap();
         let stray_pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
@@ -4231,6 +4235,28 @@ mod tests {
                 cmd: Some("sleep 30".into()),
                 started,
                 since: chrono::Utc::now(),
+            },
+        );
+        // The stray's cwd is a tree the agent ran in: its spawn's result records it.
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn {
+                request: serde_json::from_value(serde_json::json!({
+                    "name": "r-1", "agent": "agent:h/s/r-1", "host": "h", "session": "s",
+                    "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "t"
+                }))
+                .unwrap(),
+                by: "agent:h/s/lead".into(),
+                project: "p".into(),
+                result: Some(crate::event::SpawnResult {
+                    agent: "agent:h/s/r-1".into(),
+                    ok: true,
+                    pane: None,
+                    worktree: Some(wt.path().to_string_lossy().into_owned()),
+                    error: None,
+                }),
+                since: chrono::Utc::now(),
+                answered: Some(chrono::Utc::now()),
             },
         );
         // The leader and the marked stray read `AGENT_FLEET_JOB` of the agent: the record

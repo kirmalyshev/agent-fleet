@@ -2122,24 +2122,9 @@ async fn main() -> Result<()> {
         }
         Cmd::Doctor { json, apply } => {
             let state = ctx.state().await?;
-            // The deleted-worktree snapshot has no `spare_live` in it: a pid attribution
-            // still gives to a live agent here is dropped from every kill line (#449).
-            let host = ctx.host_name();
-            let procs = scan::Procs::read();
-            let attrib_trees: Vec<(String, String)> = state
-                .assigned_worktree_details(&host)
-                .into_iter()
-                .filter(|a| !a.in_place)
-                .filter_map(|a| a.worktree.map(|w| (scan::real(&w), a.agent)))
-                .collect();
-            let attrib = scan::Attrib::of(&state, &host, &procs, attrib_trees, scan::env_mark);
-            let veto = |h: &str, pid: u32| {
-                h == host
-                    && attrib
-                        .owner(&procs, pid)
-                        .is_some_and(|a| state.agents.contains_key(&a))
-            };
-            let mut f = doctor::findings_in(&state, now, &veto);
+            // The `worktree.procs` records are already vetted at publish: a pid a live
+            // agent still owns was never recorded as killable (#449).
+            let mut f = doctor::findings(&state, now);
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }

@@ -3434,39 +3434,7 @@ impl Host {
                 }
             }
         }
-        let groups = scan::by_worktree(&procs, &agent_pids, &all, |d| Path::new(d).exists());
-        for (path, g) in &groups {
-            let (rss_kb, _) = procs.sum(&g.pids);
-            let names: BTreeSet<&str> = g
-                .pids
-                .iter()
-                .filter_map(|p| Some(procs.0.get(p)?.name.as_str()))
-                .collect();
-            self.publish(self.presence(Known::WorktreeProcs(WorktreeProcs {
-                host: self.cfg.host.clone(),
-                path: path.clone(),
-                procs: g.pids.len() as u32,
-                rss_kb,
-                cpu_pct: procs.cpu_pct(&before, &g.pids, gap),
-                names: names.into_iter().take(8).map(str::to_string).collect(),
-                pids: g.pids.iter().take(20).copied().collect(),
-                orphaned: g.orphaned,
-            })))
-            .await;
-        }
-        for p in state.worktree_procs.values() {
-            if p.procs.host == self.cfg.host && !groups.contains_key(&p.procs.path) {
-                self.publish(self.presence(Known::WorktreeProcs(WorktreeProcs {
-                    procs: 0,
-                    rss_kb: 0,
-                    cpu_pct: 0,
-                    names: Vec::new(),
-                    pids: Vec::new(),
-                    ..p.procs.clone()
-                })))
-                .await;
-            }
-        }
+        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| Path::new(d).exists());
         // Agent programs outside every herdr pane tree: every agent runs in herdr. Managed =
         // any ancestor is `herdr`; the host's own tree (its `devin auth status` refresh) is
         // out, and so is a program's own infrastructure — an `app-server`/`daemon`
@@ -3738,6 +3706,44 @@ impl Host {
             }
         }
         let attrib = scan::Attrib::of(state, &self.cfg.host, &procs, attrib_trees, scan::env_mark);
+        // The published `worktree.procs` record is also the kill line's source — every
+        // consumer (doctor's findings and `killable`, the hub's json, the tui, `kill`'s
+        // `still_orphaned` proof) reads it as "the pids the fleet may act on". A pid
+        // attribution still gives to a live agent — its own detached job, however it
+        // leaked into a deleted worktree — is nobody's to signal (#449).
+        scan::drop_live_owned(&mut groups, &procs, &attrib, &up);
+        for (path, g) in &groups {
+            let (rss_kb, _) = procs.sum(&g.pids);
+            let names: BTreeSet<&str> = g
+                .pids
+                .iter()
+                .filter_map(|p| Some(procs.0.get(p)?.name.as_str()))
+                .collect();
+            self.publish(self.presence(Known::WorktreeProcs(WorktreeProcs {
+                host: self.cfg.host.clone(),
+                path: path.clone(),
+                procs: g.pids.len() as u32,
+                rss_kb,
+                cpu_pct: procs.cpu_pct(&before, &g.pids, gap),
+                names: names.into_iter().take(8).map(str::to_string).collect(),
+                pids: g.pids.iter().take(20).copied().collect(),
+                orphaned: g.orphaned,
+            })))
+            .await;
+        }
+        for p in state.worktree_procs.values() {
+            if p.procs.host == self.cfg.host && !groups.contains_key(&p.procs.path) {
+                self.publish(self.presence(Known::WorktreeProcs(WorktreeProcs {
+                    procs: 0,
+                    rss_kb: 0,
+                    cpu_pct: 0,
+                    names: Vec::new(),
+                    pids: Vec::new(),
+                    ..p.procs.clone()
+                })))
+                .await;
+            }
+        }
         // The dead-owner half of attribution: a reparented process a marker, a `run
         // --detach` group or an own-tree cwd still names a retired agent's is proved
         // like a dead worktree's — "its agent <name> gone". Runs before `descendants`

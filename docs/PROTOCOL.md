@@ -1283,16 +1283,19 @@ nobody; an environment the scan cannot read is unknown, never proof of
 non-ownership), or it or an ancestor rooted in the agent's own worktree (its spawn's record
 or marker, or the scratch tree its directory name proves), or a member of a `proc.detached`
 group that names it — is proved its work, wherever it runs: never an orphan, never a kill
-suggestion, and the watch counts it toward the owner's hogs. A `run --detach` job's whole
+suggestion — the host drops it from the `worktree.procs` it publishes, so every reader of
+the record (doctor's findings and `killable`, the hub, the tui, `kill`'s own proof)
+agrees — and the watch counts it toward the owner's hogs. A `run --detach` job's whole
 group attributes through its `proc.detached` record even with no mark read — the record
 is honored only while the leader's environment still reads `AGENT_FLEET_JOB` of that
 agent. A process in a
 repository's main checkout attributes to nobody: it is kept as unattributed, never an orphan.
 Sparing is broad but signalling is narrow (#449): a retire, a kill, or an "agent gone"
-proof fires only on fleet-issued evidence — the job mark, an env-verified `proc.detached`
-record, or a pane marker whose reparented root's cwd lies in a tree the agent ran — and
-never on a process under a login shell or a `tmux`/`screen` server. Everything else
-attribution names is spared only. The marks make `kill` work the same way: a process
+proof fires only on fleet-issued evidence — the job mark on a recorded group member or
+a still-parented process, an env-verified `proc.detached` record, or a job or pane marker
+whose reparented root's cwd lies in a tree the agent ran — and never on a process under a
+login shell or a `tmux`/`screen` server. Everything else attribution names is spared
+only. The marks make `kill` work the same way: a process
 marked for the caller — its own detached job, or a leftover of a tree it runs from — is
 killable by it wherever the mark places no recorded worktree (#224, #143).
 A process a `proc.kept` still covers — the pid's start time still the one it declared, and

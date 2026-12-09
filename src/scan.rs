@@ -2437,8 +2437,25 @@ impl<'a> Attrib<'a> {
     /// inside a tree the agent ran in. A pane mark alone never signals a daemon or a
     /// human's app started from the pane — it spares, no more.
     fn signal_own(&self, procs: &Procs, pid: u32, p: &Proc) -> Option<String> {
+        // A leaked root's cwd inside a tree the agent ran backs an inherited mark's
+        // claim: a helper that escaped the recorded group — gpg-agent from `git
+        // commit -S`, an sccache/gradle daemon a job started — signals only when it
+        // also ran where the agent ran.
+        let root_in_ran = |a: &str| {
+            reparented_root(procs, pid)
+                .and_then(|r| procs.0.get(&r))
+                .and_then(|r| r.cwd.as_deref())
+                .is_some_and(|c| self.ran.iter().any(|(t, o)| o == a && inside(c, t)))
+        };
         if let Some(m) = (self.env)(pid) {
-            if let Some(a) = m.agent {
+            // The job mark signals a member of the recorded `run --detach` group, or a
+            // still-parented process — the mark names its own job. A reparented root
+            // outside the group needs the root-cwd check like a pane mark does.
+            if let Some(a) = m.agent
+                && (p.pgid.is_some_and(|g| self.detached.get(&g) == Some(&a))
+                    || !reparented(procs, pid)
+                    || root_in_ran(&a))
+            {
                 return Some(a);
             }
             if let Some(a) = mark_owner(
@@ -2449,10 +2466,7 @@ impl<'a> Attrib<'a> {
                 &self.panes,
                 &self.spawned,
                 p.started,
-            ) && reparented_root(procs, pid)
-                .and_then(|r| procs.0.get(&r))
-                .and_then(|r| r.cwd.as_deref())
-                .is_some_and(|c| self.ran.iter().any(|(t, o)| o == &a && inside(c, t)))
+            ) && root_in_ran(&a)
             {
                 return Some(a);
             }
@@ -2513,13 +2527,31 @@ impl<'a> Attrib<'a> {
     }
 }
 
-/// The reparented roots attribution still gives to live agents (`up`): each is its
-/// owner's detached job wherever it leaked — `ps` lists them under the owner, watch
-/// covers their trees, the hog scan never blames them (#449). Zombies list nothing.
-pub fn live_owned_roots(
+/// The `worktree.procs` publish filter (#449): in an `orphaned` group — a deleted
+/// worktree's leftover pids — anything `attrib`'s broad `owner` still gives to a live
+/// agent (`up`) drops out: the record is what `doctor::killable`, the hub, the tui and
+/// `kill`'s `still_orphaned` proof all read as "the pids the fleet may act on", and a
+/// live owner's process is nobody's to signal. A group left empty is not orphaned.
+pub fn drop_live_owned(
+    groups: &mut BTreeMap<String, Group>,
     procs: &Procs,
     attrib: &Attrib<'_>,
     up: &HashSet<String>,
+) {
+    for g in groups.values_mut().filter(|g| g.orphaned) {
+        g.pids
+            .retain(|&pid| attrib.owner(procs, pid).is_none_or(|a| !up.contains(&a)));
+        g.orphaned = !g.pids.is_empty();
+    }
+}
+
+/// The reparented roots `by` attributes to live agents (`up`), sorted — the shape `ps`
+/// and the watch's detached walk both publish. Zombies list nothing.
+fn live_roots(
+    procs: &Procs,
+    attrib: &Attrib<'_>,
+    up: &HashSet<String>,
+    by: impl Fn(&Attrib<'_>, &Procs, u32) -> Option<String>,
 ) -> Vec<(u32, String)> {
     let mut out: Vec<(u32, String)> = procs
         .0
@@ -2527,14 +2559,36 @@ pub fn live_owned_roots(
         .filter(|(_, p)| !p.zombie)
         .filter(|(pid, _)| reparented(procs, **pid))
         .filter_map(|(pid, _)| {
-            attrib
-                .owner(procs, *pid)
+            by(attrib, procs, *pid)
                 .filter(|a| up.contains(a))
                 .map(|a| (*pid, a))
         })
         .collect();
     out.sort();
     out
+}
+
+/// The reparented roots attribution still gives to live agents (`up`): each is its
+/// owner's detached job wherever it leaked — `ps` lists them under the owner and the
+/// hog scan never blames them (#449). Broad like every other spare.
+pub fn live_owned_roots(
+    procs: &Procs,
+    attrib: &Attrib<'_>,
+    up: &HashSet<String>,
+) -> Vec<(u32, String)> {
+    live_roots(procs, attrib, up, |a, p, pid| a.owner(p, pid))
+}
+
+/// The reparented roots a live agent may be SIGNALLED about (#449): only a
+/// fleet-issued mark or verified `proc.detached` record names them — a pane mark
+/// alone never makes a helper daemon part of the owner's walk (the watch uses this;
+/// `ps`'s coverage stays broad).
+pub fn live_signaled_roots(
+    procs: &Procs,
+    attrib: &Attrib<'_>,
+    up: &HashSet<String>,
+) -> Vec<(u32, String)> {
+    live_roots(procs, attrib, up, |a, p, pid| a.signal_owner(p, pid))
 }
 
 /// The nearest ancestor-or-self of `pid` whose process is reparented (its launcher gone):
@@ -4111,6 +4165,137 @@ mod tests {
     }
 
     #[test]
+    fn a_job_marked_root_outside_the_recorded_group_signals_only_where_the_agent_ran() {
+        // A daemon that inherited `AGENT_FLEET_JOB` but escaped the recorded group —
+        // gpg-agent from `git commit -S`, an sccache/gradle daemon the job started: the
+        // mark spares it broadly, and signals it only when its leaked root also ran in
+        // a tree the agent ran.
+        let now = Utc::now();
+        let root_at = |cwd: &str| {
+            Procs(HashMap::from([(30, {
+                let mut p = reparented(30, now);
+                p.cwd = Some(cwd.into());
+                p
+            })]))
+        };
+        let marks = HashMap::from([(
+            30,
+            Some(Marks {
+                agent: Some("agent:h/s/r-1".into()),
+                pane: None,
+            }),
+        )]);
+        let attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![("/repo/wt-1", "agent:h/s/r-1")],
+            marks.clone(),
+        );
+        let t = root_at("/var/lib/daemon");
+        // Broadly the job's — spared while it lives.
+        assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/r-1"));
+        // Narrowly nobody's: the mark alone, out of the group and out of its trees.
+        assert_eq!(attrib.signal_owner(&t, 30), None);
+        // A member of the recorded group signals — it IS the job.
+        let grouped = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            vec![(30, "agent:h/s/r-1")],
+            vec![("/repo/wt-1", "agent:h/s/r-1")],
+            marks.clone(),
+        );
+        assert_eq!(
+            grouped.signal_owner(&t, 30).as_deref(),
+            Some("agent:h/s/r-1")
+        );
+        // So does a leaked root cwd'd inside a tree the agent ran.
+        let t = root_at("/repo/wt-1/target");
+        let attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![("/repo/wt-1", "agent:h/s/r-1")],
+            marks,
+        );
+        assert_eq!(
+            attrib.signal_owner(&t, 30).as_deref(),
+            Some("agent:h/s/r-1")
+        );
+    }
+
+    #[test]
+    fn the_orphan_record_drops_a_live_owners_pids() {
+        // (#449): the `worktree.procs` record is what `doctor::killable` and `kill`'s
+        // `still_orphaned` read as actionable — a pid a live agent still owns must not
+        // be in a deleted worktree's published group.
+        let now = Utc::now();
+        let in_gone = |pid| {
+            let mut p = reparented(pid, now);
+            p.cwd = Some("/w/gone".into());
+            p
+        };
+        let t = Procs(HashMap::from([
+            (30, in_gone(30)),
+            (31, in_gone(31)),
+            (32, in_gone(32)),
+        ]));
+        let marks = HashMap::from([
+            (
+                30,
+                Some(Marks {
+                    agent: Some("agent:h/s/r-1".into()),
+                    pane: None,
+                }),
+            ),
+            (
+                32,
+                Some(Marks {
+                    agent: Some("agent:h/s/r-1".into()),
+                    pane: None,
+                }),
+            ),
+        ]);
+        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
+        let up: HashSet<String> = ["agent:h/s/r-1".to_string()].into_iter().collect();
+        let mut groups = BTreeMap::from([
+            (
+                "/w/mixed".to_string(),
+                Group {
+                    pids: vec![30, 31],
+                    orphaned: true,
+                },
+            ),
+            (
+                "/w/all-owned".to_string(),
+                Group {
+                    pids: vec![32],
+                    orphaned: true,
+                },
+            ),
+            (
+                "/w/live".to_string(),
+                Group {
+                    pids: vec![30],
+                    orphaned: false,
+                },
+            ),
+        ]);
+        drop_live_owned(&mut groups, &t, &attrib, &up);
+        assert_eq!(groups["/w/mixed"].pids, vec![31]);
+        assert!(groups["/w/mixed"].orphaned, "somebody's stray still there");
+        assert!(
+            groups["/w/all-owned"].pids.is_empty() && !groups["/w/all-owned"].orphaned,
+            "nothing left to act on — not orphaned"
+        );
+        assert_eq!(
+            groups["/w/live"].pids,
+            vec![30],
+            "a live tree's record keeps its agent's own processes"
+        );
+    }
+
+    #[test]
     fn a_pane_marked_daemon_out_of_the_agents_trees_is_spared_never_signalled() {
         // A shared daemon the pane's tenant started somewhere else (a build daemon, an
         // editor service): the mark spares it from every orphan proof, but its leaked
@@ -4419,7 +4604,18 @@ mod tests {
                 }),
             ),
         ]);
-        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
+        // The marked reparented roots' cwd sits in the checkout each agent ran in —
+        // the mark alone, out of it, would never signal.
+        let attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                ("/repo/main", "agent:h/s/a-1"),
+                ("/repo/main", "agent:h/s/b-2"),
+            ],
+            marks,
+        );
         let got: Vec<u32> = attributed(&t, &attrib, "agent:h/s/a-1", &HashSet::new())
             .iter()
             .map(|l| l.pid)
@@ -4463,7 +4659,15 @@ mod tests {
                 pane: None,
             }),
         )]);
-        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
+        // The reparented gate's cwd is the checkout r-9 ran in — the mark then signals
+        // its whole leaked subtree.
+        let attrib = attrib_of(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![("/repo/main", "agent:h/s/r-9")],
+            marks,
+        );
         // Owner up: every member attributes to it and nothing is ORPHAN.
         for pid in [70, 71, 72, 73] {
             assert_eq!(
@@ -4698,26 +4902,32 @@ mod tests {
                 None
             };
             // Narrow: the same walk, but only fleet-issued evidence counts — the job
-            // mark, the pane mark when the leaked root's cwd sits in a tree its tenant
-            // ran, or a group record.
+            // mark (group member, still parented, or the leaked root cwd'd in a tree
+            // its agent ran), the pane mark under the same root-cwd rule, or a group
+            // record.
             let signal_mirror = |pid: u32| -> Option<String> {
+                let root_in_ran = |at: u32, a: &str| {
+                    root_of(at)
+                        .and_then(|r| t.0.get(&r))
+                        .and_then(|r| r.cwd.as_deref())
+                        .is_some_and(|c| ran.iter().any(|(t, o)| *o == a && inside(c, t)))
+                };
                 let mut at = pid;
                 for _ in 0..512 {
                     let x = t.0.get(&at)?;
                     let m = marks.get(&at).cloned().flatten();
-                    if let Some(id) = m.as_ref().and_then(|m| m.agent.clone()) {
+                    if let Some(id) = m.as_ref().and_then(|m| m.agent.clone())
+                        && (x.pgid.is_some_and(|g| detached_map.get(&g) == Some(&id))
+                            || !super::reparented(&t, at)
+                            || root_in_ran(at, &id))
+                    {
                         return Some(id);
                     }
                     if m.as_ref().and_then(|m| m.pane.clone())
                         == Some(("s".to_string(), "w:1".to_string()))
+                        && root_in_ran(at, pane_holder)
                     {
-                        let root = root_of(at).and_then(|r| t.0.get(&r));
-                        let inside_ran = root.and_then(|r| r.cwd.as_deref()).is_some_and(|c| {
-                            ran.iter().any(|(t, o)| *o == pane_holder && inside(c, t))
-                        });
-                        if inside_ran {
-                            return Some(pane_holder.to_string());
-                        }
+                        return Some(pane_holder.to_string());
                     }
                     if let Some(a) = x.pgid.and_then(|g| detached_map.get(&g)) {
                         return Some(a.clone());

@@ -764,17 +764,6 @@ fn hung_pids_of(s: &State, id: &str, now: DateTime<Utc>) -> bool {
 }
 
 pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
-    findings_in(s, now, &|_, _| false)
-}
-
-/// `findings` with the attribution veto (#449): `live(host, pid)` says the pid's owner
-/// is a live agent — such pids drop out of a deleted worktree's kill line before it is
-/// published. The plain `findings` never vets: tests and state-only views see every pid.
-pub fn findings_in(
-    s: &State,
-    now: DateTime<Utc>,
-    live: &dyn Fn(&str, u32) -> bool,
-) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, h) in &s.hosts {
         if now - h.ts > HOST_LIVE {
@@ -959,12 +948,12 @@ pub fn findings_in(
         let names = p.names.join(", ");
         // Defence in depth: a directory that is a known worktree is never "deleted".
         if p.orphaned && !s.worktrees.contains_key(key) {
-            // A pid a live keep covers — or a live agent's attribution still owns — is
-            // never offered a kill line: the snapshot has no `spare_live` in it.
+            // A pid a live keep covers is never offered a kill line; a live agent's
+            // own is already out — the record itself dropped it at publish (#449).
             let pids: Vec<String> = p
                 .pids
                 .iter()
-                .filter(|pid| !kept_pid(s, &p.host, **pid, now) && !live(&p.host, **pid))
+                .filter(|pid| !kept_pid(s, &p.host, **pid, now))
                 .map(u32::to_string)
                 .collect();
             let kill = if pids.is_empty() {
@@ -2241,6 +2230,47 @@ mod tests {
             !f[1].detail.contains("remove it"),
             "stop what runs first: {}",
             f[1].detail
+        );
+    }
+
+    #[test]
+    fn a_deleted_trees_record_holding_only_a_live_owners_pids_offers_no_kill() {
+        // (#449): the host's publish filter dropped the live agent's detached job from
+        // the orphaned group's pids and cleared `orphaned` — nothing in the record may
+        // reach a kill line, `killable`, or `kill`'s `still_orphaned` proof.
+        use crate::event::WorktreeProcs;
+        use crate::state::Procs;
+        let now = Utc::now();
+        let mut s = State::default();
+        let record = |path: &str, pids: Vec<u32>, orphaned: bool| Procs {
+            procs: WorktreeProcs {
+                host: "h".into(),
+                path: path.into(),
+                procs: pids.len() as u32,
+                rss_kb: 1024,
+                cpu_pct: 0,
+                names: vec!["bun".into()],
+                pids,
+                orphaned,
+            },
+            ts: now,
+        };
+        s.worktree_procs.insert(
+            worktree_key("h", "/w/all-owned"),
+            record("/w/all-owned", Vec::new(), false),
+        );
+        s.worktree_procs.insert(
+            worktree_key("h", "/w/gone"),
+            record("/w/gone", vec![41], true),
+        );
+        let f = findings(&s, now);
+        assert!(
+            f.iter().all(|x| x.subject != "h:/w/all-owned"),
+            "no finding at all for the filtered-out group: {f:#?}"
+        );
+        assert_eq!(
+            killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
+            vec![41]
         );
     }
 
