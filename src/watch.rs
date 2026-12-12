@@ -1922,10 +1922,14 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
             st.unpushed,
             crate::ui::ago(now, w.since)
         );
+        let q = crate::rotate::sh_quote;
         let text = format!(
-            "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {task} '{question}' --option push --option 'remove the worktree' --option keep --context {key}",
+            "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --option push --option 'remove the worktree' --option keep --context {}",
             st.unpushed,
-            crate::ui::ago(now, w.since)
+            crate::ui::ago(now, w.since),
+            q(task),
+            q(&question),
+            q(key)
         );
         for to in untold(
             events,
@@ -2074,7 +2078,20 @@ mod tests {
         let m = &told[0];
         assert_eq!((m.to.as_str(), m.kind.as_str()), ("coordinator", "ORPHAN"));
         assert_eq!(m.reference, "h:/w/gone");
-        assert!(m.text.contains("agent-fleet ask gone '"), "{}", m.text);
+        assert!(
+            m.text.contains("agent-fleet ask gone 'Worktree"),
+            "{}",
+            m.text
+        );
+        // A quote in the branch and a space in the path stay inside their shell words.
+        let mut odd = s.clone();
+        let mut w = odd.worktrees.remove("h:/w/gone").unwrap();
+        w.state.branch = Some("fix-don't".into());
+        w.state.path = "/w/a b".into();
+        odd.worktrees.insert("h:/w/a b".into(), w);
+        let text = &orphan_tells(&odd, &[], "h", now)[0].text;
+        assert!(text.contains(r"(branch fix-don'\''t)"), "{text}");
+        assert!(text.contains("--context 'h:/w/a b'"), "{text}");
         assert!(m.text.contains("nothing is pushed"), "{}", m.text);
         let sent = Envelope::new(
             Actor {
