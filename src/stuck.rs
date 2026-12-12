@@ -823,15 +823,23 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
             until: None,
         };
     }
+    // A failed login outranks a prompt on screen and a resource wait: its ACCOUNT tell is the
+    // one notice such an agent gets (#460).
+    if let Some(
+        c @ Cause {
+            kind: StuckCause::Account,
+            ..
+        },
+    ) = detected
+    {
+        return c;
+    }
     // A limit blocks too: Devin's rate-limit notice and Codex's usage-limit notice make their
-    // host record `blocked` (#310, #335). A failed login is no permission prompt either (#460).
+    // host record `blocked` (#310, #335).
     if a.state == AgentState::Blocked
-        && detected.as_ref().is_none_or(|c| {
-            !matches!(
-                c.kind,
-                StuckCause::RateLimit | StuckCause::Quota | StuckCause::Account
-            )
-        })
+        && detected
+            .as_ref()
+            .is_none_or(|c| !matches!(c.kind, StuckCause::RateLimit | StuckCause::Quota))
     {
         return Cause::simple(StuckCause::Permission, "a permission or trust prompt waits");
     }

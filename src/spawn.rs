@@ -7636,7 +7636,7 @@ profile = "devin"
     /// also when herdr shows it `blocked` or every task it owns is closed.
     #[tokio::test]
     async fn an_agent_stopped_on_its_account_gets_only_its_account_tell() {
-        for case in ["idle", "blocked", "closed"] {
+        for case in ["idle", "blocked", "closed", "resource"] {
             let dir = tempfile::tempdir().unwrap();
             let (host, _stub) = run(dir.path(), &[]).await;
             let mut s = stalled_state(Some("agent:h/s/lead"));
@@ -7672,6 +7672,52 @@ profile = "devin"
                         handoffs: vec![],
                     },
                 );
+            }
+            if case == "resource" {
+                // Its worktree holds a resource: a resource wait, were the login not broken.
+                let now = Utc::now();
+                s.agents.get_mut("agent:h/s/a").unwrap().usage = Some(crate::state::Usage {
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some("/w/a".into()),
+                    ts: now,
+                });
+                s.worktrees.insert(
+                    crate::state::worktree_key("h", "/w/a"),
+                    crate::state::Worktree {
+                        state: crate::event::WorktreeState {
+                            host: "h".into(),
+                            path: "/w/a".into(),
+                            repo: "/r/main".into(),
+                            branch: Some("b".into()),
+                            head: "abc".into(),
+                            unpushed: 0,
+                            dirty: 0,
+                            files: vec![],
+                            last_commit: now,
+                            in_main: false,
+                            herdr: false,
+                            dirty_submodules: 0,
+                        },
+                        since: now - chrono::Duration::minutes(40),
+                    },
+                );
+                s.resources.insert(
+                    "h:sim".into(),
+                    crate::state::Resource {
+                        host: "h".into(),
+                        resource: "sim".into(),
+                        holder: Some(crate::state::Hold {
+                            pid: 9,
+                            cwd: Some("/w/a".into()),
+                            scope: None,
+                            since: now,
+                        }),
+                        waiting: vec![],
+                    },
+                );
+                assert!(crate::doctor::resource_wait(&s, &s.agents["agent:h/s/a"]).is_some());
             }
             stuck(
                 &host,

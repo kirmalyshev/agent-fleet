@@ -2048,7 +2048,14 @@ impl State {
             Known::AgentSignal(d) => {
                 // `prompt`/`turn_end` open a new episode: the stored signal is cleared, and
                 // a stale event that arrives out of order never rewinds a newer one.
-                let stale = self.signals.get(&d.agent).is_some_and(|s| s.since > ts);
+                let stale = self.signals.get(&d.agent).is_some_and(|s| s.since > ts)
+                    // Claude's `idle_prompt` follows a failed turn by a minute: the agent idles
+                    // because of its account stop, which still stands (#460).
+                    || (d.signal == "idle"
+                        && self
+                            .signals
+                            .get(&d.agent)
+                            .is_some_and(|s| s.signal == "account"));
                 if matches!(d.signal.as_str(), "prompt" | "turn_end") {
                     if !stale {
                         self.signals.remove(&d.agent);
@@ -4073,6 +4080,11 @@ mod tests {
         old.ts = s.signals["agent:h/s/a"].since - chrono::Duration::minutes(1);
         s.apply(&old);
         assert_eq!(s.signals["agent:h/s/a"].signal, "question");
+        // Claude's idle_prompt a minute after a failed login keeps the account stop (#460)
+        s.apply(&sig("account", Some("authentication_failed")));
+        s.apply(&sig("idle", None));
+        assert_eq!(s.signals["agent:h/s/a"].signal, "account");
+        assert!(s.stopped_on_account("agent:h/s/a"));
         // prompt and turn_end open a new episode: the stored signal clears
         s.apply(&sig("turn_end", None));
         assert!(s.signals.is_empty());

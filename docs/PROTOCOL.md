@@ -757,7 +757,9 @@ pass:
 - An agent stopped on its account (its `account` signal stands and it has not worked since)
   waits on a human login, not on work (#460): after that one `ACCOUNT` tell it gets no
   `STALLED`/`HUNG` push or escalation, no `IDLE` "retire?" ring, and a tell it leaves unread does
-  not go back `UNREAD`.
+  not go back `UNREAD`. Its cause stays `account` even when herdr shows it `blocked` or its
+  worktree holds a resource, and with every task it owns closed. Claude's `idle` signal a
+  minute after the failed turn does not replace the `account` one.
 
 When a stalled agent's tell got no reaction — the lead stayed idle/done for `--stall-min`
 after the `HUNG`/`STALLED` push, an escalation, or the agent's own message was delivered —
