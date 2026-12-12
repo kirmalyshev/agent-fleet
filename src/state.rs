@@ -2866,15 +2866,16 @@ impl State {
                                     agent: d.agent.clone(),
                                     started,
                                 });
-                            if d.pid == sid && started > j.started {
-                                // A later job that leads the session itself: the old session
-                                // ended and its number was reused, by any agent (#477).
-                                *j = JobSession {
-                                    agent: d.agent.clone(),
-                                    started,
+                            // Another agent's session is never this one's: its `started` is its own
+                            // claim. A reuse by another agent goes through the host's end (#477).
+                            if j.agent == d.agent {
+                                j.started = if d.pid == sid && started > j.started {
+                                    // Its own later leader: the old session ended, the number
+                                    // was reused.
+                                    started
+                                } else {
+                                    j.started.min(started)
                                 };
-                            } else if j.agent == d.agent {
-                                j.started = j.started.min(started);
                             }
                             // Otherwise another agent's session is never this one's.
                         }
@@ -2896,7 +2897,24 @@ impl State {
                         // With `sid`: the session ended (#470), which names no group (#477).
                         match d.sid {
                             Some(sid) => {
-                                self.job_sessions.remove(&format!("{}:{sid}", d.host));
+                                let skey = format!("{}:{sid}", d.host);
+                                let ended = self.job_sessions.remove(&skey);
+                                // The host saw the session end or its number reused: a group
+                                // record that leads it and started after it is the new session
+                                // (#477), whoever's.
+                                if let Some(new) = self
+                                    .detached
+                                    .get(&skey)
+                                    .filter(|g| ended.is_none_or(|j| g.started > j.started))
+                                {
+                                    self.job_sessions.insert(
+                                        skey,
+                                        JobSession {
+                                            agent: new.agent.clone(),
+                                            started: new.started,
+                                        },
+                                    );
+                                }
                             }
                             None => {
                                 self.detached.remove(&key);
@@ -5029,47 +5047,48 @@ mod tests {
         );
         assert!(!s.job_sessions.contains_key("h:500"), "gone with its agent");
         assert!(s.job_sessions.contains_key("h:600"));
-        // #477: a later job that leads session 600 itself proves the old session ended (its
-        // number was reused): the session is the new job's.
-        let mut later = job(a, 600, Some(t0 + chrono::Duration::minutes(1)), Some(600));
+        // #477: another agent's later leader record moves nothing: its start is its own claim.
+        let t1 = t0 + chrono::Duration::minutes(1);
+        let mut later = job(a, 600, Some(t1), Some(600));
         later.actor.id = a.into();
         s.apply(&later);
-        assert_eq!(s.job_sessions["h:600"].agent, a);
-        assert_eq!(
-            s.job_sessions["h:600"].started,
-            t0 + chrono::Duration::minutes(1)
-        );
-        // The same agent's later leader too: the old session ended, its start is the new one's.
+        assert_eq!(s.job_sessions["h:600"].agent, b);
+        // The same agent's later leader takes its own session over: its start is the new one's.
         let mut t = s.clone();
-        let mut again = job(a, 600, Some(t0 + chrono::Duration::minutes(2)), Some(600));
-        again.actor.id = a.into();
         let mut gone = job("host:h", 600, None, None);
         gone.actor.id = "host:h".into();
         t.apply(&gone);
+        let mut again = job(b, 600, Some(t0 + chrono::Duration::minutes(2)), Some(600));
+        again.actor.id = b.into();
         t.apply(&again);
         assert_eq!(
-            t.job_sessions["h:600"].started,
-            t0 + chrono::Duration::minutes(2)
+            (
+                t.job_sessions["h:600"].agent.as_str(),
+                t.job_sessions["h:600"].started
+            ),
+            (b, t0 + chrono::Duration::minutes(2))
         );
-        // An older leader record proves nothing, even once the group's record is gone.
-        let mut t = s.clone();
-        let mut gone = job("host:h", 600, None, None);
-        gone.actor.id = "host:h".into();
-        t.apply(&gone);
-        let mut older = job(b, 600, Some(t0), Some(600));
-        older.actor.id = b.into();
-        t.apply(&older);
-        assert_eq!(t.job_sessions["h:600"].agent, a);
-        // Its host ends a session no live process holds any more; the clear leaves the group
-        // records alone (#477): a session clear names no group.
-        assert!(s.detached.contains_key("h:600"));
+        // The host's end (it saw pid 600 alive and newer) hands the session to the newer
+        // group record that leads it; the clear leaves the group records alone.
         let mut end = job("host:h", 600, None, Some(600));
         end.actor.id = "host:h".into();
         s.apply(&end);
-        assert!(s.job_sessions.is_empty());
+        assert_eq!(
+            (
+                s.job_sessions["h:600"].agent.as_str(),
+                s.job_sessions["h:600"].started
+            ),
+            (a, t1)
+        );
         assert!(
             s.detached.contains_key("h:600"),
             "the group record is not the session's"
+        );
+        // No newer group record: the session just ends.
+        s.apply(&end);
+        assert!(
+            s.job_sessions.is_empty(),
+            "a's record is no newer than itself"
         );
     }
 

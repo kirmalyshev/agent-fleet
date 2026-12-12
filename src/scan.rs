@@ -4807,6 +4807,59 @@ mod tests {
         assert_eq!(parse_stat(stat).map(|t| t.5), Some(1031511));
     }
 
+    /// #481 review: once a job's leader exits and its group record clears, another agent's
+    /// record claiming the session (a later `started` of its own say) takes nothing: the job
+    /// that still holds it stays its owner's to kill, never the claimant's.
+    #[test]
+    fn another_agent_cannot_take_over_a_live_job_session() {
+        use crate::event::{Actor, ActorKind, Envelope, Known, ProcessDetached};
+        let now = Utc::now();
+        let t0 = now - chrono::Duration::hours(1);
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let rec = |by: &str, agent: &str, started: Option<DateTime<Utc>>, sid| {
+            Envelope::new(
+                Actor {
+                    kind: if by.starts_with("host:") {
+                        ActorKind::Host
+                    } else {
+                        ActorKind::Agent
+                    },
+                    id: by.into(),
+                },
+                "p",
+                Known::ProcessDetached(ProcessDetached {
+                    host: "h".into(),
+                    pid: 600,
+                    agent: agent.into(),
+                    cmd: None,
+                    started,
+                    sid,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = crate::state::State::default();
+        s.apply(&rec(a, a, Some(t0), Some(600)));
+        // The leader exits: the host clears the group record; the session stays a's.
+        s.apply(&rec("host:h", a, None, None));
+        s.apply(&rec(
+            b,
+            b,
+            Some(t0 + chrono::Duration::minutes(1)),
+            Some(600),
+        ));
+        assert_eq!(s.job_sessions["h:600"].agent, a);
+        // a's child still holds the session, its leader pid is gone.
+        let mut child = reparented(41, now);
+        child.started = Some(t0 + chrono::Duration::minutes(10));
+        child.sid = Some(600);
+        let procs = Procs(HashMap::from([(41, child)]));
+        assert!(ended_sessions(&s, "h", &procs, now).is_empty());
+        let own = |agent| own_session_job(&procs, 41, agent, "h", &s.job_sessions, &[]);
+        assert!(own(a), "still a's job");
+        assert!(!own(b), "never b's");
+    }
+
     #[test]
     fn a_subtree_under_an_attributed_root_is_the_owners() {
         // Live case 2: a heartbeat four levels under a detached release gate. The leaf's
