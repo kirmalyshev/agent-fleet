@@ -144,6 +144,24 @@ impl Hub {
                 "{task} is already assigned to {owner}"
             )));
         }
+        // A takeover moves open work only: it never reopens a task finished after the host's
+        // view (#477).
+        if let (Known::TaskAssigned(d), Some(task)) = (&e.body, &e.task)
+            && self
+                .state
+                .tasks
+                .get(task)
+                .is_some_and(|t| t.state.is_terminal())
+            && self
+                .state
+                .replaced_by(&d.agent, &e.actor.id)
+                .next()
+                .is_some()
+        {
+            return Err(Reject::Conflict(format!(
+                "{task} is finished: a handoff does not reopen it"
+            )));
+        }
         if let (Known::TaskAssigned(d), Some(task)) = (&e.body, &e.task)
             && let Some(why) = self.state.refuses_assignment(&d.agent, task, &e.actor.id)
         {
@@ -1594,6 +1612,30 @@ mod tests {
         );
         h.submit(&serde_json::to_value(down).unwrap()).unwrap();
         assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a-2"));
+        // #477: a takeover never reopens a finished task, however late its view was.
+        let done = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a-2".into(),
+            },
+            "p",
+            Known::TaskState(crate::event::TaskStateChanged {
+                state: crate::event::TaskState::Completed,
+            }),
+        )
+        .task("task:p/1");
+        h.submit(&serde_json::to_value(done).unwrap()).unwrap();
+        assert!(matches!(
+            h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2")),
+            Err(Reject::Conflict(_))
+        ));
+        h.submit(&by("agent:h/s/lead", ActorKind::Agent, "agent:h/s/a-2"))
+            .unwrap();
+        assert_eq!(
+            h.state.owner_of("task:p/1"),
+            Some("agent:h/s/a-2"),
+            "the lead may still reopen it"
+        );
     }
 
     #[test]

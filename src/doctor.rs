@@ -1786,6 +1786,54 @@ mod tests {
         ));
         assert!(!due(&s, 103));
         assert!(due(&s, 105), "a day after its worker went down");
+        // #477: a worker seen in the tree again restarts the clock there; leaving it without a
+        // down leaves it counting from that last sight, not from the tree's old `since`.
+        let b = "agent:h/s/b";
+        s.agents
+            .insert(b.into(), agent(AgentState::Working, t0, "/elsewhere", 0, 0));
+        let usage = |cwd: &str| {
+            Known::AgentUsage(crate::event::AgentUsage {
+                agent: b.into(),
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some(cwd.into()),
+            })
+        };
+        // First seen elsewhere: the tree is not its home.
+        s.apply(&at(103, usage("/elsewhere")));
+        s.apply(&at(
+            104,
+            Known::AgentUsage(crate::event::AgentUsage {
+                agent: b.into(),
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some("/w/gone/src".into()),
+            }),
+        ));
+        assert_eq!(
+            s.worktrees["h:/w/gone"].orphaned,
+            Some(t0 + Duration::hours(104))
+        );
+        assert!(!due(&s, 129), "a worker holds it");
+        // It leaves without a down: the clock counts from its last sight in the tree.
+        s.apply(&at(
+            105,
+            Known::AgentUsage(crate::event::AgentUsage {
+                agent: b.into(),
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some("/w/other".into()),
+            }),
+        ));
+        assert_eq!(
+            s.worktrees["h:/w/gone"].orphaned,
+            Some(t0 + Duration::hours(104))
+        );
+        assert!(!due(&s, 127), "a day from the last sight, not from since");
+        assert!(due(&s, 129));
     }
 
     #[test]

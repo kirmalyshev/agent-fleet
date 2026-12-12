@@ -2726,8 +2726,10 @@ pub fn after_read(started: DateTime<Utc>, read_at: DateTime<Utc>) -> bool {
 }
 
 /// #470: the job sessions on `host` (`State::job_sessions`) no live process holds any more, with
-/// their agents: their numbers may be reused, so the host ends them. One whose job started after
-/// the table was read (`read_at`) is not judged: its processes are not in `procs` yet.
+/// their agents: their numbers may be reused, so the host ends them. Also one whose number
+/// already was (#477): its pid leads a process newer than the job, so a missed empty window
+/// heals. One whose job started after the table was read (`read_at`) is not judged: its
+/// processes are not in `procs` yet.
 pub fn ended_sessions(
     s: &crate::state::State,
     host: &str,
@@ -2738,8 +2740,12 @@ pub fn ended_sessions(
         .iter()
         .filter_map(|(key, j)| {
             let sid: u32 = key.strip_prefix(&format!("{host}:"))?.parse().ok()?;
-            (!after_read(j.started, read_at) && !procs.0.values().any(|p| p.sid == Some(sid)))
-                .then(|| (sid, j.agent.clone()))
+            let reused = procs
+                .0
+                .get(&sid)
+                .is_some_and(|l| l.started.is_some_and(|t| t > j.started));
+            let held = procs.0.values().any(|p| p.sid == Some(sid));
+            (!after_read(j.started, read_at) && (reused || !held)).then(|| (sid, j.agent.clone()))
         })
         .collect()
 }
@@ -4774,9 +4780,84 @@ mod tests {
         );
         // A job started after the table was read is not in it yet: not ended.
         assert!(ended_sessions(&st, "h", &t, job).is_empty());
+        // #477: a session whose pid now leads a newer process was reused: the old one ended,
+        // even though a process holds the number. Its own leader holds it as itself.
+        let mut newer = reparented(500, now);
+        newer.started = Some(now);
+        newer.sid = Some(500);
+        let mut own_leader = newer.clone();
+        own_leader.started = Some(job);
+        let reused = Procs(HashMap::from([(41, p.clone()), (500, newer)]));
+        let mut ended = ended_sessions(&st, "h", &reused, now);
+        ended.sort();
+        assert_eq!(
+            ended,
+            [
+                (500, "agent:h/s/b-1".to_string()),
+                (600, "agent:h/s/c-1".to_string())
+            ]
+        );
+        let led = Procs(HashMap::from([(41, p.clone()), (500, own_leader)]));
+        assert_eq!(
+            ended_sessions(&st, "h", &led, now),
+            [(600, "agent:h/s/c-1".to_string())]
+        );
         let stat =
             "1031523 (brain) S 1 1031523 1031511 0 -1 4194560 1 0 0 0 1 2 3 4 20 0 1 0 99 5 6";
         assert_eq!(parse_stat(stat).map(|t| t.5), Some(1031511));
+    }
+
+    /// #481 review: once a job's leader exits and its group record clears, another agent's
+    /// record claiming the session (a later `started` of its own say) takes nothing: the job
+    /// that still holds it stays its owner's to kill, never the claimant's.
+    #[test]
+    fn another_agent_cannot_take_over_a_live_job_session() {
+        use crate::event::{Actor, ActorKind, Envelope, Known, ProcessDetached};
+        let now = Utc::now();
+        let t0 = now - chrono::Duration::hours(1);
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let rec = |by: &str, agent: &str, started: Option<DateTime<Utc>>, sid| {
+            Envelope::new(
+                Actor {
+                    kind: if by.starts_with("host:") {
+                        ActorKind::Host
+                    } else {
+                        ActorKind::Agent
+                    },
+                    id: by.into(),
+                },
+                "p",
+                Known::ProcessDetached(ProcessDetached {
+                    host: "h".into(),
+                    pid: 600,
+                    agent: agent.into(),
+                    cmd: None,
+                    started,
+                    sid,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = crate::state::State::default();
+        s.apply(&rec(a, a, Some(t0), Some(600)));
+        // The leader exits: the host clears the group record; the session stays a's.
+        s.apply(&rec("host:h", a, None, None));
+        s.apply(&rec(
+            b,
+            b,
+            Some(t0 + chrono::Duration::minutes(1)),
+            Some(600),
+        ));
+        assert_eq!(s.job_sessions["h:600"].agent, a);
+        // a's child still holds the session, its leader pid is gone.
+        let mut child = reparented(41, now);
+        child.started = Some(t0 + chrono::Duration::minutes(10));
+        child.sid = Some(600);
+        let procs = Procs(HashMap::from([(41, child)]));
+        assert!(ended_sessions(&s, "h", &procs, now).is_empty());
+        let own = |agent| own_session_job(&procs, 41, agent, "h", &s.job_sessions, &[]);
+        assert!(own(a), "still a's job");
+        assert!(!own(b), "never b's");
     }
 
     #[test]

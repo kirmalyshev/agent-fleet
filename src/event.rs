@@ -1016,6 +1016,9 @@ pub struct AgentStuck {
     /// When the condition lifts: a quota window's reset, a rate-limit's retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
+    /// The session (`agent.up` id) the record is about; the fold refuses another one's (#477).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// A structured signal from the agent's own program — a harness hook (`agent-fleet hook

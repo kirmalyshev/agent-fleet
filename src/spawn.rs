@@ -1323,13 +1323,18 @@ pub fn handoff_moves(s: &State, r: &SpawnRequested) -> Vec<String> {
 pub fn handoff_tell(r: &SpawnRequested, lead: &str) -> Option<MsgSent> {
     let old = r.replaces.as_deref()?;
     let old = old.rsplit('/').next().unwrap_or(old);
+    // A handoff's why is `handoff: <old> → <profile> (<extra>)`: say the old name once.
+    let how = match r.why.strip_prefix(&format!("handoff: {old} → ")) {
+        Some(rest) => format!(", profile {rest}"),
+        None => format!(": {}", r.why),
+    };
     Some(MsgSent {
         to: lead.to_string(),
         kind: "HANDOFF".into(),
         reference: r.name.clone(),
         text: format!(
-            "{old} → {}: {}. It took over {old}'s work and tasks; send it what was {old}'s.",
-            r.name, r.why
+            "{old} → {}{how}. It took over {old}'s work and tasks; send it what was {old}'s.",
+            r.name
         ),
         closes: Vec::new(),
         group: None,
@@ -5596,6 +5601,15 @@ profile = "devin"
         );
         assert!(m.text.contains("dv-7 → dv-7-2"), "{}", m.text);
         assert!(m.text.contains("3 compactions"), "{}", m.text);
+        // #477: a real handoff's why starts with the old name again: said once.
+        r.why = "handoff: dv-7 → claude (3 compactions)".into();
+        let m = handoff_tell(&r, "agent:h/s/me").unwrap();
+        assert!(
+            m.text
+                .starts_with("dv-7 → dv-7-2, profile claude (3 compactions). "),
+            "{}",
+            m.text
+        );
         assert!(handoff_tell(&req(None), "agent:h/s/me").is_none());
     }
 

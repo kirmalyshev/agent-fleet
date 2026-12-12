@@ -119,8 +119,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `proc.kept` | host, pid, agent, why, until?, started, cwd? — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional; `cwd` is where it ran, so a descendant inside that tree started after it is covered too. For a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Folded from an agent actor of that host, or from one of another host (a job it started there over ssh, #328) only while the owner is up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing | | agent |
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
-| | `proc.detached` | host, pid, agent, cmd?, started?, sid? (the job's own session, Linux: `run --detach` starts it with `setsid`, so sid == pid; kept in `State.job_sessions` past the record's clear, until the agent's `agent.down` or the host's clear with `sid`, sent once no live process holds that session and its number may be reused; neither clear judges a job started after the host's process-table read) — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
-| | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record; one for an agent that is not up is dropped, and an `agent.up` in another pane or of another program clears the record and the agent's hook signal (a host restart's re-up of the same program keeps both) | | host |
+| | `proc.detached` | host, pid, agent, cmd?, started?, sid? (the job's own session, Linux: `run --detach` starts it with `setsid`, so sid == pid; kept in `State.job_sessions` past the record's clear, until the agent's `agent.down` or the host's clear with `sid`, sent once no live process holds that session and its number may be reused, or its pid already leads a process newer than the job; neither clear judges a job started after the host's process-table read; a clear with `sid` ends the session and leaves the group records alone; the same agent's later leader record, `sid == pid` and started after the session's job, takes its reused session over; another agent's record never moves a session, as its `started` is its own claim: only the host's end clear does, handing the session to the group record at that pid when it started after the ended session, #477) — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
+| | `agent.stuck` | agent, cause?, detail, until?, session? — no `cause` clears the record; one for an agent that is not up, or naming another session than the agent's current one (#477), is dropped, and an `agent.up` in another pane or of another program clears the record and the agent's hook signal (a host restart's re-up of the same program keeps both) | | host |
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal; a signal of an agent that is not up is dropped | | agent, host |
 | update | `update.requested` | host? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
@@ -210,15 +210,17 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   task reopens it (`working`), so it is exclusive again. Reopening it through `task.state`
   clears the old owner. A handoff is the one move (#474): the host of a `spawn.requested` with
   `replaces` may assign the replaced agent's task to that spawn's agent; nobody else may, and
-  not to another agent.
+  not to another agent, and never a finished task (#477): only the lead or a plain claim reopens one.
 - **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host assigns
-  the replaced agent's open tasks (and the spawn's own task when open and unowned), as they
-  stand once the spawn is done (a task finished or released meanwhile stays so), to the new agent, so they
-  stay owned after the old one's `agent.down`, and tells the lead `HANDOFF` (`ref` the new
-  name): `<old> → <new>: <why>`, so review tells and FIX requests go to the new agent.
+  the replaced agent's open tasks as they stand once the spawn is done (one it finished or
+  released meanwhile stays so), and the spawn's own task when it is open and unowned then (even
+  one released meanwhile: it is the spawn's), to the new agent, so they stay owned after the old
+  one's `agent.down`, and tells the lead `HANDOFF` (`ref` the new name): `<old> → <new>, profile
+  <profile> (<why>)`, so review tells and FIX requests go to the new agent.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
-  `agent.down`) is `409`, unless it already owns the task or the assigner is on its lead chain or
+  `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
+  continues that PR, #477, and the handoff's host may still move the predecessor's work to it) is `409`, unless it already owns the task or the assigner is on its lead chain or
   the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
   claims no new work itself and no other agent gives it any. A task done or a tell sent without a
   `READY` binds nothing, and only `implementer` is bound. Only the hub refuses: the fold keeps
@@ -1493,7 +1495,9 @@ root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet 
 `orphan-<host>-<path words>`; trees whose keys differ only in punctuation share it, each ask
 naming its own `--context`) that puts the worktree to the operator (push, remove it, or keep
 it); nothing pushes it. Agentless is `Worktree.orphaned`, set when the tree's last worker
-goes down and kept across changes to its data; a tree no worker was seen in counts from its
+goes down and kept across changes to its data, and moved to the time of each `agent.usage` that
+puts a worker's cwd in the tree (#477): one that leaves without a down leaves it counting from
+its last sight; a tree no worker was seen in counts from its
 last `worktree.state` change. It is told once per stretch: a new tell needs a new stretch (a
 worker that comes and goes again, or for a tree without the clock a new `worktree.state`
 change), or the last tell aged out of the log the host keeps in memory.

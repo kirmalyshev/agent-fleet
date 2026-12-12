@@ -271,6 +271,13 @@
               "description": "What the screen showed, or what was done about it.",
               "type": "string"
             },
+            "session": {
+              "description": "The session (`agent.up` id) the record is about; the fold refuses another one's (#477).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "until": {
               "description": "When the condition lifts: a quota window's reset, a rate-limit's retry.",
               "format": "date-time",
