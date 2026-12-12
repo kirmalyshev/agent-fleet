@@ -1464,6 +1464,14 @@ impl State {
 
     /// Whether an event naming `session` (an `agent.up` id) is about `agent`'s current session:
     /// one that names none (an older writer) is (#455).
+    /// The session (`agent.up` id) `agent` is up in, if it is up.
+    pub fn session_of(&self, agent: &str) -> Option<String> {
+        self.agents
+            .get(agent)
+            .filter(|a| !a.session.is_empty())
+            .map(|a| a.session.clone())
+    }
+
     fn same_session(&self, agent: &str, session: Option<&str>) -> bool {
         session.is_none_or(|s| self.agents.get(agent).is_none_or(|a| a.session == s))
     }
@@ -1497,10 +1505,15 @@ impl State {
     /// Whether `by` is the host of a spawn of `agent` that replaces `old` (#474): it may move
     /// `old`'s tasks to `agent`.
     pub fn takes_over(&self, agent: &str, old: &str, by: &str) -> bool {
-        self.spawns.values().any(|s| {
-            s.request.agent == agent
-                && s.request.replaces.as_deref() == Some(old)
-                && by == format!("host:{}", s.request.host)
+        self.replaced_by(agent, by).any(|r| r == old)
+    }
+
+    /// The agents a spawn of `agent` whose host is `by` replaces (#474).
+    pub fn replaced_by<'a>(&'a self, agent: &'a str, by: &'a str) -> impl Iterator<Item = &'a str> {
+        self.spawns.values().filter_map(move |s| {
+            (s.request.agent == agent && by == format!("host:{}", s.request.host))
+                .then_some(s.request.replaces.as_deref())
+                .flatten()
         })
     }
 
@@ -1941,6 +1954,19 @@ impl State {
                 // A re-up (host or herdr restart) keeps what the entry already knows: the last
                 // working time, the current stretch when the state did not change, the usage.
                 let old = self.agents.get(&d.agent);
+                // A handoff's replacement continues its predecessor's PR: that `READY` binds it
+                // too (#477).
+                if old.is_none()
+                    && let Some(was) = self
+                        .spawns
+                        .values()
+                        .filter(|s| s.request.agent == d.agent)
+                        .filter_map(|s| s.request.replaces.as_ref())
+                        .find_map(|r| self.delivered.get(r))
+                {
+                    self.delivered.insert(d.agent.clone(), was.clone());
+                }
+                let old = self.agents.get(&d.agent);
                 if old.is_none() {
                     // A new incarnation owes nothing to a previous one's ask.
                     clear_asks(
@@ -2011,6 +2037,15 @@ impl State {
                         cwd: d.cwd.clone(),
                         ts,
                     });
+                    // A worker in the tree again: it is not agentless; a later down restarts
+                    // the clock (#477).
+                    let a = a.clone();
+                    if let Some((key, _)) = crate::doctor::worktree_of(self, &a) {
+                        let key = key.clone();
+                        if let Some(w) = self.worktrees.get_mut(&key) {
+                            w.orphaned = None;
+                        }
+                    }
                 }
             }
             Known::WorktreeState(d) => {
@@ -2217,7 +2252,9 @@ impl State {
                 }
             }
             // A stuck record of an agent that is not up names no live episode (#455).
-            Known::AgentStuck(d) if !self.agents.contains_key(&d.agent) => {}
+            Known::AgentStuck(d)
+                if !self.agents.contains_key(&d.agent)
+                    || !self.same_session(&d.agent, d.session.as_deref()) => {}
             Known::AgentStuck(d) => match &d.cause {
                 Some(cause) => {
                     self.stuck.insert(
@@ -2827,10 +2864,17 @@ impl State {
                                     agent: d.agent.clone(),
                                     started,
                                 });
-                            // Another agent's session is never this one's.
                             if j.agent == d.agent {
                                 j.started = j.started.min(started);
+                            } else if d.pid == sid && started > j.started {
+                                // A later job that leads the session itself: the old session
+                                // ended and its number was reused (#477).
+                                *j = JobSession {
+                                    agent: d.agent.clone(),
+                                    started,
+                                };
                             }
+                            // Otherwise another agent's session is never this one's.
                         }
                         self.detached.insert(
                             key,
@@ -2847,11 +2891,14 @@ impl State {
                     None if e.actor.kind == crate::event::ActorKind::Host
                         && e.actor.id == format!("host:{}", d.host) =>
                     {
-                        self.detached.remove(&key);
-                        // With `sid`: no live process holds that session any more, so its
-                        // number may be reused (#470).
-                        if let Some(sid) = d.sid {
-                            self.job_sessions.remove(&format!("{}:{sid}", d.host));
+                        // With `sid`: the session ended (#470), which names no group (#477).
+                        match d.sid {
+                            Some(sid) => {
+                                self.job_sessions.remove(&format!("{}:{sid}", d.host));
+                            }
+                            None => {
+                                self.detached.remove(&key);
+                            }
                         }
                     }
                     _ => {}
@@ -4741,7 +4788,7 @@ mod tests {
             )
             .into_event()
         };
-        let stuck = || {
+        let stuck_of = |session: Option<&str>| {
             ev(
                 ActorKind::Host,
                 Known::AgentStuck(crate::event::AgentStuck {
@@ -4749,10 +4796,12 @@ mod tests {
                     cause: Some(crate::event::StuckCause::Quota),
                     detail: "q".into(),
                     until: None,
+                    session: session.map(str::to_string),
                 }),
             )
             .into_event()
         };
+        let stuck = || stuck_of(None);
         let signal = || {
             ev(
                 ActorKind::Agent,
@@ -4767,8 +4816,12 @@ mod tests {
         };
         let (first, second) = (up(), up());
         let s = State::fold([&first, &second]);
-        // An older session's state and down are refused.
-        for e in [state(Some(&first.id)), down(Some(&first.id))] {
+        // An older session's state, down and stuck record are refused (#477).
+        for e in [
+            state(Some(&first.id)),
+            down(Some(&first.id)),
+            stuck_of(Some(&first.id)),
+        ] {
             let mut refused = s.clone();
             refused.apply(&e);
             refused.last = s.last.clone();
@@ -4792,6 +4845,8 @@ mod tests {
         // A host restart re-ups the same program in the same pane: its stuck record and signal
         // (an account stop, a quota wait) still stand. Another pane or program ends them.
         let mut t = s.clone();
+        t.apply(&stuck_of(Some(&second.id)));
+        assert!(t.stuck.contains_key(&a), "the current session's applies");
         t.apply(&stuck());
         t.apply(&signal());
         assert!(t.stuck.contains_key(&a) && t.signals.contains_key(&a));
@@ -4818,6 +4873,81 @@ mod tests {
             t.stuck.is_empty() && t.signals.is_empty(),
             "another program"
         );
+    }
+
+    /// #477: a handoff's replacement continues its predecessor's PR: the predecessor's `READY`
+    /// binds it too (one implementer, one PR), from the moment it is up.
+    #[test]
+    fn a_replacement_inherits_its_predecessors_delivery() {
+        let (a, a2) = ("agent:h/s/a", "agent:h/s/a-2");
+        let up = |id: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{id}")),
+                }),
+            )
+            .into_event()
+        };
+        let mut ready = agent_ev(Known::MsgSent(MsgSent {
+            to: "agent:h/s/lead".into(),
+            kind: "READY".into(),
+            reference: "o/r#5".into(),
+            text: "ready".into(),
+            closes: Vec::new(),
+            group: None,
+        }))
+        .into_event();
+        ready.actor.id = a.into();
+        let req = |replaces: Option<&str>, agent: &str| {
+            let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a-2", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            r.replaces = replaces.map(str::to_string);
+            ev(ActorKind::Host, Known::SpawnRequested(Box::new(r))).into_event()
+        };
+        let role = ev(
+            ActorKind::Host,
+            Known::AgentRole(crate::event::AgentRole {
+                agent: a2.into(),
+                level: Some(crate::event::Level::Implementer),
+                lead: Some("agent:h/s/lead".into()),
+                domain: None,
+            }),
+        )
+        .into_event();
+        let mut s = State::fold([&up(a), &ready, &req(Some(a), a2), &up(a2), &role]);
+        assert_eq!(s.delivered.get(a2), s.delivered.get(a));
+        assert!(s.delivered.contains_key(a2));
+        assert!(
+            s.refuses_assignment(a2, "task:r/9", "agent:h/s/x")
+                .is_some(),
+            "no second task"
+        );
+        // Nothing delivered, or no handoff: nothing inherited.
+        let fresh = State::fold([&up(a), &req(Some(a), a2), &up(a2)]);
+        assert!(!fresh.delivered.contains_key(a2));
+        let other = State::fold([&up(a), &ready, &req(None, a2), &up(a2)]);
+        assert!(!other.delivered.contains_key(a2));
+        // Its own down ends it.
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a2.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.delivered.contains_key(a2));
     }
 
     /// #470: the session a `run --detach` job started in outlives its group's record, belongs to
@@ -4888,11 +5018,36 @@ mod tests {
         );
         assert!(!s.job_sessions.contains_key("h:500"), "gone with its agent");
         assert!(s.job_sessions.contains_key("h:600"));
-        // Its host ends a session no live process holds any more.
+        // #477: a later job that leads session 600 itself proves the old session ended (its
+        // number was reused): the session is the new job's.
+        let mut later = job(a, 600, Some(t0 + chrono::Duration::minutes(1)), Some(600));
+        later.actor.id = a.into();
+        s.apply(&later);
+        assert_eq!(s.job_sessions["h:600"].agent, a);
+        assert_eq!(
+            s.job_sessions["h:600"].started,
+            t0 + chrono::Duration::minutes(1)
+        );
+        // An older leader record proves nothing, even once the group's record is gone.
+        let mut t = s.clone();
+        let mut gone = job("host:h", 600, None, None);
+        gone.actor.id = "host:h".into();
+        t.apply(&gone);
+        let mut older = job(b, 600, Some(t0), Some(600));
+        older.actor.id = b.into();
+        t.apply(&older);
+        assert_eq!(t.job_sessions["h:600"].agent, a);
+        // Its host ends a session no live process holds any more; the clear leaves the group
+        // records alone (#477): a session clear names no group.
+        assert!(s.detached.contains_key("h:600"));
         let mut end = job("host:h", 600, None, Some(600));
         end.actor.id = "host:h".into();
         s.apply(&end);
         assert!(s.job_sessions.is_empty());
+        assert!(
+            s.detached.contains_key("h:600"),
+            "the group record is not the session's"
+        );
     }
 
     /// #455: `agent.up` opens a session (its own event id); `agent.seen` is the heartbeat of one

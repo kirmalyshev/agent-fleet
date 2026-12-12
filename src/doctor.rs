@@ -1786,6 +1786,35 @@ mod tests {
         ));
         assert!(!due(&s, 103));
         assert!(due(&s, 105), "a day after its worker went down");
+        // #477: a worker back in the tree clears the clock; leaving it without a down falls
+        // back to the tree's own `since`.
+        let b = "agent:h/s/b";
+        s.agents
+            .insert(b.into(), agent(AgentState::Working, t0, "/elsewhere", 0, 0));
+        s.apply(&at(
+            104,
+            Known::AgentUsage(crate::event::AgentUsage {
+                agent: b.into(),
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some("/w/gone/src".into()),
+            }),
+        ));
+        assert_eq!(s.worktrees["h:/w/gone"].orphaned, None);
+        // Elsewhere: another tree's clock stays.
+        s.worktrees.get_mut("h:/w/gone").unwrap().orphaned = Some(t0);
+        s.apply(&at(
+            105,
+            Known::AgentUsage(crate::event::AgentUsage {
+                agent: b.into(),
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some("/w/other".into()),
+            }),
+        ));
+        assert_eq!(s.worktrees["h:/w/gone"].orphaned, Some(t0));
     }
 
     #[test]

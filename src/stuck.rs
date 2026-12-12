@@ -1506,6 +1506,7 @@ pub async fn check(
             cause: Some(cause.kind),
             detail: cause.detail.clone(),
             until: cause.until,
+            session: s.session_of(id),
         })))
         .await;
     }
@@ -1587,6 +1588,7 @@ async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episod
             cause: None,
             detail: "back at work".into(),
             until: None,
+            session: s.session_of(id),
         })))
         .await;
     }
