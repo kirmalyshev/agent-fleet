@@ -1454,6 +1454,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             args: None,
             started: t(started),
             pgid: Some(pgid),
+            sid: None,
             zombie: false,
             service: None,
         };

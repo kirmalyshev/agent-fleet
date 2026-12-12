@@ -4003,6 +4003,19 @@ impl Host {
                 .await;
             }
         }
+        // A detached job's session ends when no live process holds it: from then on its number
+        // may be reused, so the record must not outlive it (#470).
+        for (sid, agent) in scan::ended_sessions(state, &self.cfg.host, &procs) {
+            self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
+                host: self.cfg.host.clone(),
+                pid: sid,
+                agent,
+                cmd: None,
+                started: None,
+                sid: Some(sid),
+            })))
+            .await;
+        }
         // Only now, with the orphan proofs in hand, judge hot groups. Three scans and fifteen
         // minutes make a report; automatic stopping stays narrower than the report — every
         // member must carry a proof, then the same identity-checked TERM/KILL path as a
@@ -8218,6 +8231,7 @@ pub(crate) mod tests {
             args: None,
             started,
             pgid: None,
+            sid: None,
             zombie: false,
             service: None,
         };
@@ -8301,6 +8315,7 @@ pub(crate) mod tests {
             args: None,
             started: Some(now - chrono::Duration::hours(1)),
             pgid: Some(41),
+            sid: None,
             zombie: false,
             service: None,
         };
@@ -8355,6 +8370,7 @@ pub(crate) mod tests {
             args: None,
             started: Some(now - chrono::Duration::hours(1)),
             pgid: Some(41),
+            sid: None,
             zombie: false,
             service: None,
         };
@@ -8491,6 +8507,7 @@ pub(crate) mod tests {
             args: None,
             started: Some(now - chrono::Duration::hours(1)),
             pgid: Some(40),
+            sid: None,
             zombie: false,
             service: None,
         };

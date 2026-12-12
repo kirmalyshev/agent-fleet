@@ -24,6 +24,9 @@ pub struct Proc {
     pub started: Option<DateTime<Utc>>,
     /// The process-group id — the group leader's pid — when the platform reports it.
     pub pgid: Option<u32>,
+    /// The session id (Linux `/proc/<pid>/stat`, readable even under `PR_SET_DUMPABLE=0`);
+    /// macOS `ps` reports none (#470).
+    pub sid: Option<u32>,
     /// STAT Z: exited, waiting for its parent to reap it.
     pub zombie: bool,
     /// The service manager unit that owns it (a systemd `*.service`, a launchd label):
@@ -64,7 +67,7 @@ impl Procs {
             let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
                 continue;
             };
-            let Some((ppid, ticks, pages, boot_ticks, pgid)) = parse_stat(&stat) else {
+            let Some((ppid, ticks, pages, boot_ticks, pgid, sid)) = parse_stat(&stat) else {
                 continue;
             };
             let cwd = std::fs::read_link(entry.path().join("cwd"))
@@ -102,6 +105,7 @@ impl Procs {
                     args,
                     started,
                     pgid: Some(pgid),
+                    sid: Some(sid),
                     zombie: stat_zombie(&stat),
                     service,
                 },
@@ -325,6 +329,7 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
                     args,
                     started,
                     pgid: Some(pgid),
+                    sid: None,
                     zombie,
                     service: None,
                 },
@@ -361,7 +366,7 @@ fn parse_ps_time(s: &str) -> Option<u64> {
 
 /// `/proc/<pid>/stat` → (ppid, utime + stime + cutime + cstime ticks, rss pages,
 /// starttime ticks since boot, pgrp).
-pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32)> {
+pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32, u32)> {
     // The command name may hold spaces and parens; the fields after the last `)` do not.
     let f: Vec<&str> = s[s.rfind(')')? + 1..].split_whitespace().collect();
     let n = |i: usize| f.get(i)?.parse::<u64>().ok();
@@ -371,26 +376,8 @@ pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32)> {
         n(21)?,
         n(19)?,
         n(2)? as u32,
+        n(3)? as u32,
     ))
-}
-
-/// The session id in `/proc/<pid>/stat` (the fourth field after the command).
-pub fn parse_sid(s: &str) -> Option<u32> {
-    s[s.rfind(')')? + 1..]
-        .split_whitespace()
-        .nth(3)?
-        .parse()
-        .ok()
-}
-
-/// `pid`'s session id: Linux reads `/proc/<pid>/stat`, readable even for a process that set
-/// `PR_SET_DUMPABLE=0` (#470). `None` elsewhere: macOS `ps` reports no session id.
-pub fn sid_of(pid: u32) -> Option<u32> {
-    if cfg!(target_os = "linux") {
-        parse_sid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-    } else {
-        None
-    }
 }
 
 /// Whether `/proc/<pid>/stat` says STAT Z (the state is the first field after the command).
@@ -2732,13 +2719,25 @@ pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option
     })
 }
 
-/// #470: `pid` is `agent`'s `run --detach` job by its session (`sid`), for an explicit `kill`
-/// by that agent: one whose environment is unreadable (`PR_SET_DUMPABLE=0`) and that left its
-/// recorded group. Its session is one a job of `agent` on `host` started in (`sessions`), it
-/// started no earlier than that job, the session is no person's (`logins`, the login shells),
-/// and no live process holds the session's pid as a newer leader (a reused session). Zombies,
-/// a service manager's own and what attribution never signals stay out.
-#[allow(clippy::too_many_arguments)]
+/// #470: the job sessions on `host` (`State::job_sessions`) no live process holds any more, with
+/// their agents: their numbers may be reused, so the host ends them.
+pub fn ended_sessions(s: &crate::state::State, host: &str, procs: &Procs) -> Vec<(u32, String)> {
+    s.job_sessions
+        .iter()
+        .filter_map(|(key, j)| {
+            let sid: u32 = key.strip_prefix(&format!("{host}:"))?.parse().ok()?;
+            (!procs.0.values().any(|p| p.sid == Some(sid))).then(|| (sid, j.agent.clone()))
+        })
+        .collect()
+}
+
+/// #470: `pid` is `agent`'s `run --detach` job by its session, for an explicit `kill` by that
+/// agent: one whose environment is unreadable (`PR_SET_DUMPABLE=0`) and that left its recorded
+/// group. `run --detach` gives each job its own session, so the session is the job's subtree.
+/// Its session is one a job of `agent` on `host` started (`sessions`), it started no earlier
+/// than that job, the session is no person's (`logins`, the login shells), and no live process
+/// holds the session's pid as a newer leader (a reused session). Zombies, a service manager's
+/// own and what attribution never signals stay out.
 pub fn own_session_job(
     procs: &Procs,
     pid: u32,
@@ -2746,13 +2745,12 @@ pub fn own_session_job(
     host: &str,
     sessions: &BTreeMap<String, crate::state::JobSession>,
     logins: &[u32],
-    sid: impl Fn(u32) -> Option<u32>,
 ) -> bool {
     let guarded = nosignal_pids(procs);
     let Some(p) = procs.0.get(&pid) else {
         return false;
     };
-    let Some(s) = sid(pid) else { return false };
+    let Some(s) = p.sid else { return false };
     let Some(j) = sessions.get(&format!("{host}:{s}")) else {
         return false;
     };
@@ -3050,6 +3048,7 @@ mod tests {
                             args: None,
                             started: None,
                             pgid: Some(pgid),
+                            sid: None,
                             zombie: false,
                             service: None,
                         },
@@ -3151,6 +3150,7 @@ mod tests {
             args: Some(args.into()),
             started: Some(now - chrono::Duration::minutes(m)),
             pgid: Some(pgid),
+            sid: None,
             zombie: false,
             service: None,
         };
@@ -3360,7 +3360,10 @@ mod tests {
     #[test]
     fn stat_line_with_a_tricky_name() {
         let s = "42 (a) b (c)) S 7 42 42 0 -1 4194560 100 0 0 0 150 50 10 5 20 0 3 0 1000 9000 512 rest";
-        assert_eq!(parse_stat(s), Some((7, 215, 512, 1000, 42)));
+        assert_eq!(
+            parse_stat(s).map(|t| (t.0, t.1, t.2, t.3, t.4)),
+            Some((7, 215, 512, 1000, 42))
+        );
         assert_eq!(parse_stat("garbage"), None);
     }
 
@@ -3558,6 +3561,7 @@ mod tests {
             args: None,
             started: None,
             pgid: None,
+            sid: None,
             zombie: false,
             service: None,
         }
@@ -4684,6 +4688,7 @@ mod tests {
         let job = now - chrono::Duration::minutes(30);
         let mut p = reparented(41, now);
         p.started = Some(job + chrono::Duration::seconds(1));
+        p.sid = Some(500);
         let t = Procs(HashMap::from([(41, p.clone())]));
         let sessions = BTreeMap::from([(
             "h:500".to_string(),
@@ -4692,9 +4697,8 @@ mod tests {
                 started: job,
             },
         )]);
-        let sid = |pid: u32| (pid == 41).then_some(500);
         let own = |t: &Procs, agent: &str, logins: &[u32]| {
-            own_session_job(t, 41, agent, "h", &sessions, logins, sid)
+            own_session_job(t, 41, agent, "h", &sessions, logins)
         };
         assert!(own(&t, "agent:h/s/b-1", &[]));
         assert!(!own(&t, "agent:h/s/x-2", &[]), "another agent's");
@@ -4703,13 +4707,17 @@ mod tests {
             "a person's login session"
         );
         assert!(
-            !own_session_job(&t, 41, "agent:h/s/b-1", "h2", &sessions, &[], sid),
+            !own_session_job(&t, 41, "agent:h/s/b-1", "h2", &sessions, &[]),
             "another host's session"
         );
-        assert!(
-            !own_session_job(&t, 41, "agent:h/s/b-1", "h", &sessions, &[], |_| None),
-            "no session read"
-        );
+        let mut nosid = p.clone();
+        nosid.sid = None;
+        let t1 = Procs(HashMap::from([(41, nosid)]));
+        assert!(!own(&t1, "agent:h/s/b-1", &[]), "no session read");
+        let mut other = p.clone();
+        other.sid = Some(501);
+        let t1 = Procs(HashMap::from([(41, other)]));
+        assert!(!own(&t1, "agent:h/s/b-1", &[]), "another session");
         let mut old = p.clone();
         old.started = Some(job - chrono::Duration::seconds(1));
         let t2 = Procs(HashMap::from([(41, old)]));
@@ -4723,14 +4731,37 @@ mod tests {
         zombie.zombie = true;
         let t4 = Procs(HashMap::from([(41, zombie)]));
         assert!(!own(&t4, "agent:h/s/b-1", &[]), "a zombie");
-        let mut svc = p;
+        let mut svc = p.clone();
         svc.service = Some("unit".into());
         let t5 = Procs(HashMap::from([(41, svc)]));
         assert!(!own(&t5, "agent:h/s/b-1", &[]), "a service manager's own");
-        assert_eq!(
-            parse_sid("1031523 (brain) S 1 1031523 1031511 0 -1 4194560 1 0 0 0"),
-            Some(1031511)
+        // A session no live process holds has ended: its host ends the record.
+        let mut st = crate::state::State {
+            job_sessions: sessions.clone(),
+            ..Default::default()
+        };
+        st.job_sessions.insert(
+            "h:600".into(),
+            crate::state::JobSession {
+                agent: "agent:h/s/c-1".into(),
+                started: job,
+            },
         );
+        st.job_sessions.insert(
+            "h2:700".into(),
+            crate::state::JobSession {
+                agent: "agent:h2/s/d-1".into(),
+                started: job,
+            },
+        );
+        assert_eq!(
+            ended_sessions(&st, "h", &t),
+            [(600, "agent:h/s/c-1".to_string())],
+            "500 is held by pid 41; h2's is its own host's to end"
+        );
+        let stat =
+            "1031523 (brain) S 1 1031523 1031511 0 -1 4194560 1 0 0 0 1 2 3 4 20 0 1 0 99 5 6";
+        assert_eq!(parse_stat(stat).map(|t| t.5), Some(1031511));
     }
 
     #[test]

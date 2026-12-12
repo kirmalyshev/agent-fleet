@@ -2838,6 +2838,11 @@ impl State {
                         && e.actor.id == format!("host:{}", d.host) =>
                     {
                         self.detached.remove(&key);
+                        // With `sid`: no live process holds that session any more, so its
+                        // number may be reused (#470).
+                        if let Some(sid) = d.sid {
+                            self.job_sessions.remove(&format!("{}:{sid}", d.host));
+                        }
                     }
                     _ => {}
                 }
@@ -4873,6 +4878,11 @@ mod tests {
         );
         assert!(!s.job_sessions.contains_key("h:500"), "gone with its agent");
         assert!(s.job_sessions.contains_key("h:600"));
+        // Its host ends a session no live process holds any more.
+        let mut end = job("host:h", 600, None, Some(600));
+        end.actor.id = "host:h".into();
+        s.apply(&end);
+        assert!(s.job_sessions.is_empty());
     }
 
     /// #455: `agent.up` opens a session (its own event id); `agent.seen` is the heartbeat of one

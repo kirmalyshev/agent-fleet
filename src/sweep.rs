@@ -2047,6 +2047,7 @@ mod tests {
                             args: Some(args.into()),
                             started: None,
                             pgid: Some(pid),
+                            sid: None,
                             zombie: false,
                             service: None,
                         },
@@ -2218,6 +2219,7 @@ mod tests {
             args: None,
             started,
             pgid: Some(pid),
+            sid: None,
             zombie: false,
             service: None,
         };

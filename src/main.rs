@@ -2527,7 +2527,6 @@ async fn main() -> Result<()> {
                                     &host,
                                     &s.job_sessions,
                                     &logins,
-                                    scan::sid_of,
                                 )
                             }));
                         }
@@ -2769,11 +2768,20 @@ async fn main() -> Result<()> {
             let out = std::fs::File::create(&tmp)?;
             let err = out.try_clone()?;
             let mut c = std::process::Command::new(prog);
+            // Its own session, so its own process group too (pid == pgid == sid): the session
+            // is the job's subtree alone, never the caller's terminal or pane (#470). No
+            // stdin, output to the log. The job mark is `AGENT_FLEET_JOB` —
+            // `AGENT_FLEET_AGENT` is the human's CLI identity and attributes nobody.
+            // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+            unsafe {
+                c.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             c.args(args)
-                // Its own process group (pid == pgid), no stdin, output to the log. The
-                // job mark is `AGENT_FLEET_JOB` — `AGENT_FLEET_AGENT` is the human's CLI
-                // identity and attributes nobody.
-                .process_group(0)
                 .env("AGENT_FLEET_JOB", &actor.id)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::from(out))
@@ -2786,7 +2794,8 @@ async fn main() -> Result<()> {
             // The record pins the leader by its start time; a job that died at once — or
             // whose start cannot be read — cannot be attributed and is stopped, not left
             // running as a stray.
-            let started = scan::Procs::read().0.get(&pid).and_then(|p| p.started);
+            let leader = scan::Procs::read().0.get(&pid).cloned();
+            let started = leader.as_ref().and_then(|p| p.started);
             let Some(started) = started else {
                 unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
                 bail!("the detached job's start time could not be read; it was stopped");
@@ -2797,8 +2806,8 @@ async fn main() -> Result<()> {
                 agent: actor.id.clone(),
                 cmd: Some(cmd.join(" ")),
                 started: Some(started),
-                // The session it started in: the caller's, which outlives the leader (#470).
-                sid: scan::sid_of(pid),
+                // Its own session, which outlives the leader (#470); only when it is one.
+                sid: leader.and_then(|p| p.sid).filter(|&s| s == pid),
             });
             if let Err(e) = ctx
                 .write(Envelope::new(actor, &ctx.cli.project, body))

@@ -2987,6 +2987,7 @@ mod tests {
                 args: None,
                 started: None,
                 pgid: Some(50),
+                sid: None,
                 zombie: false,
                 service: None,
             },
