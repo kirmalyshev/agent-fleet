@@ -3998,6 +3998,7 @@ impl Host {
                     agent: d.agent.clone(),
                     cmd: None,
                     started: None,
+                    sid: None,
                 })))
                 .await;
             }

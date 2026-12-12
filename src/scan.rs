@@ -374,6 +374,25 @@ pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32)> {
     ))
 }
 
+/// The session id in `/proc/<pid>/stat` (the fourth field after the command).
+pub fn parse_sid(s: &str) -> Option<u32> {
+    s[s.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(3)?
+        .parse()
+        .ok()
+}
+
+/// `pid`'s session id: Linux reads `/proc/<pid>/stat`, readable even for a process that set
+/// `PR_SET_DUMPABLE=0` (#470). `None` elsewhere: macOS `ps` reports no session id.
+pub fn sid_of(pid: u32) -> Option<u32> {
+    if cfg!(target_os = "linux") {
+        parse_sid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    } else {
+        None
+    }
+}
+
 /// Whether `/proc/<pid>/stat` says STAT Z (the state is the first field after the command).
 #[cfg(any(target_os = "linux", test))]
 pub fn stat_zombie(s: &str) -> bool {
@@ -2713,6 +2732,44 @@ pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option
     })
 }
 
+/// #470: `pid` is `agent`'s `run --detach` job by its session (`sid`), for an explicit `kill`
+/// by that agent: one whose environment is unreadable (`PR_SET_DUMPABLE=0`) and that left its
+/// recorded group. Its session is one a job of `agent` on `host` started in (`sessions`), it
+/// started no earlier than that job, the session is no person's (`logins`, the login shells),
+/// and no live process holds the session's pid as a newer leader (a reused session). Zombies,
+/// a service manager's own and what attribution never signals stay out.
+#[allow(clippy::too_many_arguments)]
+pub fn own_session_job(
+    procs: &Procs,
+    pid: u32,
+    agent: &str,
+    host: &str,
+    sessions: &BTreeMap<String, crate::state::JobSession>,
+    logins: &[u32],
+    sid: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    let guarded = nosignal_pids(procs);
+    let Some(p) = procs.0.get(&pid) else {
+        return false;
+    };
+    let Some(s) = sid(pid) else { return false };
+    let Some(j) = sessions.get(&format!("{host}:{s}")) else {
+        return false;
+    };
+    let reused = procs
+        .0
+        .get(&s)
+        .is_some_and(|l| l.started.is_none_or(|t| t > j.started));
+    j.agent == agent
+        && !p.zombie
+        && p.service.is_none()
+        && !guarded.contains(&pid)
+        && !procs.under_any(pid, &guarded)
+        && p.started.is_some_and(|t| t >= j.started)
+        && !logins.contains(&s)
+        && !reused
+}
+
 /// The leftovers `attrib` proves `agent`'s anywhere — its fleet-marked or group-recorded
 /// processes and the subtrees under them — that a retire stops like the tree's own
 /// (`occupants` covers the in-tree ones). Only `signal_owner` names them: a pane marker's
@@ -4615,6 +4672,64 @@ mod tests {
         assert!(
             !own_job(&t, 41, "agent:h/s/d-1", env),
             "a service manager's own"
+        );
+    }
+
+    /// #470: a job that hides its environment (`PR_SET_DUMPABLE=0`) and left its group is its
+    /// agent's by the session it started in; never another agent's, a person's login session,
+    /// a reused session, or a process older than the job.
+    #[test]
+    fn a_job_that_hides_its_environment_is_its_agents_by_its_session() {
+        let now = Utc::now();
+        let job = now - chrono::Duration::minutes(30);
+        let mut p = reparented(41, now);
+        p.started = Some(job + chrono::Duration::seconds(1));
+        let t = Procs(HashMap::from([(41, p.clone())]));
+        let sessions = BTreeMap::from([(
+            "h:500".to_string(),
+            crate::state::JobSession {
+                agent: "agent:h/s/b-1".into(),
+                started: job,
+            },
+        )]);
+        let sid = |pid: u32| (pid == 41).then_some(500);
+        let own = |t: &Procs, agent: &str, logins: &[u32]| {
+            own_session_job(t, 41, agent, "h", &sessions, logins, sid)
+        };
+        assert!(own(&t, "agent:h/s/b-1", &[]));
+        assert!(!own(&t, "agent:h/s/x-2", &[]), "another agent's");
+        assert!(
+            !own(&t, "agent:h/s/b-1", &[500]),
+            "a person's login session"
+        );
+        assert!(
+            !own_session_job(&t, 41, "agent:h/s/b-1", "h2", &sessions, &[], sid),
+            "another host's session"
+        );
+        assert!(
+            !own_session_job(&t, 41, "agent:h/s/b-1", "h", &sessions, &[], |_| None),
+            "no session read"
+        );
+        let mut old = p.clone();
+        old.started = Some(job - chrono::Duration::seconds(1));
+        let t2 = Procs(HashMap::from([(41, old)]));
+        assert!(!own(&t2, "agent:h/s/b-1", &[]), "older than the job");
+        // The session's pid now leads a newer process: a reused session.
+        let mut leader = reparented(500, now);
+        leader.started = Some(now);
+        let t3 = Procs(HashMap::from([(41, p.clone()), (500, leader)]));
+        assert!(!own(&t3, "agent:h/s/b-1", &[]), "a reused session");
+        let mut zombie = p.clone();
+        zombie.zombie = true;
+        let t4 = Procs(HashMap::from([(41, zombie)]));
+        assert!(!own(&t4, "agent:h/s/b-1", &[]), "a zombie");
+        let mut svc = p;
+        svc.service = Some("unit".into());
+        let t5 = Procs(HashMap::from([(41, svc)]));
+        assert!(!own(&t5, "agent:h/s/b-1", &[]), "a service manager's own");
+        assert_eq!(
+            parse_sid("1031523 (brain) S 1 1031523 1031511 0 -1 4194560 1 0 0 0"),
+            Some(1031511)
         );
     }
 

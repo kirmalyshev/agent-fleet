@@ -2516,6 +2516,21 @@ async fn main() -> Result<()> {
                                 .copied()
                                 .filter(|&p| scan::own_job(&sp, p, &a.id, scan::env_mark)),
                         );
+                        // One that hides its environment (`PR_SET_DUMPABLE=0`) is its job by
+                        // the session it started in (#470). No login-shell list: none is.
+                        if let Ok(logins) = kill::login_shells() {
+                            h.marked.extend(pids.iter().copied().filter(|&p| {
+                                scan::own_session_job(
+                                    &sp,
+                                    p,
+                                    &a.id,
+                                    &host,
+                                    &s.job_sessions,
+                                    &logins,
+                                    scan::sid_of,
+                                )
+                            }));
+                        }
                     }
                     // A tree the caller holds here by record, marker or name: its job started
                     // over ssh has sshd for an ancestor, yet it is the caller's (#325).
@@ -2782,6 +2797,8 @@ async fn main() -> Result<()> {
                 agent: actor.id.clone(),
                 cmd: Some(cmd.join(" ")),
                 started: Some(started),
+                // The session it started in: the caller's, which outlives the leader (#470).
+                sid: scan::sid_of(pid),
             });
             if let Err(e) = ctx
                 .write(Envelope::new(actor, &ctx.cli.project, body))
