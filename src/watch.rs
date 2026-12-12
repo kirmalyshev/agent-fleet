@@ -1039,7 +1039,8 @@ pub fn recipients(s: &State, agent: Option<&str>) -> Vec<String> {
 }
 
 /// Who hears about a process at this tick. A live owner is asked alone first; after it has had
-/// one sweep to act, the notice escalates to its lead and the root coordinator. An owner down or
+/// one sweep to act, the notice escalates to its lead (the root coordinator only when it has no
+/// lead in the tree, #456). An owner down or
 /// unknown cannot act, so the escalation hears immediately. With `about`, only a tell whose
 /// text holds it is this notice (`untold`): a new proof gives the owner its sweep again.
 #[allow(clippy::too_many_arguments)]
@@ -1524,7 +1525,7 @@ pub fn untold(
 
 /// Every `EVERY`: classify what the agents started, report hung processes, and tell the owning
 /// agent about a hung or orphaned process and a wait past `WAIT_MAX`; one sweep later a still
-/// standing one escalates to its lead and the root coordinator.
+/// standing one escalates to its lead (the root coordinator without one, #456).
 pub(crate) async fn watch_loop(host: Arc<Host>) {
     let mut w = Watch::default();
     let mut tick = tokio::time::interval(EVERY);

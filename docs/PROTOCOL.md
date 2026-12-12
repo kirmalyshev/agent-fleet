@@ -1449,7 +1449,8 @@ that owns the agent, not to the coordinator too: host notices are the owning lea
 coordinator keeps decisions, blockers and READY PRs (#456). The root coordinator hears only when
 there is no lead in the fleet tree (no agent, no lead, or a lead outside the tree). The disk
 sweep's `INFO` about what it removed for a retired agent goes to that agent's lead as well, as
-its `BLOCKED` about what it kept already did. When the
+its `BLOCKED` about what it kept already did, and so do a dead agent's worktree lines
+(`dead_tree_after`): one `INFO` per lead, the coordinator keeping only what has no lead. When the
 agent is down or unknown, that escalation is immediate. Each recipient is told once per episode,
 and a hung tell waits until its report is in the log. An episode is the process itself: it
 dates from the process's start, not from its `process.hung` or `proc.orphaned` record, so a

@@ -2044,14 +2044,25 @@ impl Host {
             if let Ok(c) = &job.target_cfg {
                 match c.dead_tree_after() {
                     Ok(after) => {
-                        let mut drep = crate::sweep::Report::default();
-                        self.retire_dead(&mut drep, &made, after).await;
+                        // Each dead agent's trees are its lead's to hear about (#456); the
+                        // coordinator's share (no lead) joins the host-wide report.
+                        let mut by_lead = BTreeMap::new();
+                        self.retire_dead(&mut by_lead, &made, after).await;
                         let key = |p: &str, w: &str| format!("dead-tree {p} {w}");
-                        drep.kept.retain(|(p, _, w)| !job.told.contains(&key(p, w)));
-                        fresh.extend(drep.kept.iter().map(|(p, _, w)| key(p, w)));
-                        rep.freed += drep.freed;
-                        rep.removed.extend(drep.removed);
-                        rep.kept.extend(drep.kept);
+                        for (lead, mut drep) in by_lead {
+                            drep.kept.retain(|(p, _, w)| !job.told.contains(&key(p, w)));
+                            let told: Vec<String> =
+                                drep.kept.iter().map(|(p, _, w)| key(p, w)).collect();
+                            if lead == crate::event::COORDINATOR {
+                                fresh.extend(told);
+                                rep.freed += drep.freed;
+                                rep.removed.extend(drep.removed);
+                                rep.kept.extend(drep.kept);
+                            } else if !drep.empty() && self.tell(lead, "INFO", drep.text(why)).await
+                            {
+                                done.told.extend(told);
+                            }
+                        }
                     }
                     Err(e) => rep.kept.push((
                         "dead worktrees".into(),
@@ -2601,7 +2612,7 @@ impl Host {
     /// agent still claiming the tree is resolved failed first, so it stops naming the path.
     async fn retire_dead(
         &self,
-        rep: &mut crate::sweep::Report,
+        reps: &mut BTreeMap<String, crate::sweep::Report>,
         made: &[(PathBuf, String)],
         after: Duration,
     ) {
@@ -2710,6 +2721,13 @@ impl Host {
                 siblings: true,
                 stash_kept: false,
             };
+            // Its lines are its owner's lead's (#456): the first owner a spawn record names.
+            let lead = claim
+                .os
+                .iter()
+                .find_map(|o| crate::spawn::find_spawn(&state, o).map(crate::spawn::lead_of))
+                .unwrap_or_else(|| crate::event::COORDINATOR.into());
+            let rep = reps.entry(lead).or_default();
             self.retire_tree(rep, &mut cx, tree, &t, repo, &claim).await;
         }
     }
@@ -8722,9 +8740,28 @@ pub(crate) mod tests {
             .zip([&co1, &_co2, &_co3, &co4, &_co5])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
-        let mut rep = crate::sweep::Report::default();
-        host.retire_dead(&mut rep, &made, Duration::from_secs(3600))
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600))
             .await;
+        // #456: the dead agent's tree is its lead's to hear about (its spawn's writer here).
+        let ret = |r: &crate::sweep::Report| {
+            r.removed.iter().any(|l| l.contains("ret-wt"))
+                || r.kept.iter().any(|(p, ..)| p.contains("ret-wt"))
+        };
+        assert_eq!(
+            by_lead
+                .iter()
+                .filter(|(_, r)| ret(r))
+                .map(|(l, _)| l.as_str())
+                .collect::<Vec<_>>(),
+            ["agent:h/s/lead"],
+            "{by_lead:?}"
+        );
+        let mut rep = crate::sweep::Report::default();
+        for r in by_lead.into_values() {
+            rep.removed.extend(r.removed);
+            rep.kept.extend(r.kept);
+        }
         unsafe {
             libc::kill(sh4 as i32, libc::SIGKILL);
         }
