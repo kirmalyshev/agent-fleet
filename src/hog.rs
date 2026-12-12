@@ -231,6 +231,7 @@ mod tests {
                 args: Some(format!("{name} --run")),
                 started: Some(at(0)),
                 pgid: Some(pgid),
+                sid: None,
                 zombie: false,
                 service: None,
             },

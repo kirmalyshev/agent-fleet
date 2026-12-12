@@ -1159,6 +1159,15 @@
               "minimum": 0,
               "type": "integer"
             },
+            "sid": {
+              "description": "The session the job started in (Linux `/proc/<pid>/stat`): its processes stay its\nagent's once the leader exits or they leave the group, even when their environment is\nunreadable (#470).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "started": {
               "description": "The leader's start time; absent clears the record.",
               "format": "date-time",
@@ -3814,6 +3823,24 @@
           ],
           "type": "object"
         },
+        "JobSession": {
+          "description": "The session a detached job started in (#470).",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "started": {
+              "description": "The earliest job's start in it: nothing older is that job's.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "started"
+          ],
+          "type": "object"
+        },
         "Kept": {
           "description": "A `proc.kept` fold: the declaration, who wrote it (`by` is the envelope actor — the\nowning agent or its lead), and when it was written.",
           "properties": {
@@ -5886,6 +5913,14 @@
           },
           "default": {},
           "description": "When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`\n(key: the id + `UNMANAGED_KEY`); gone once the agent works or goes down.",
+          "type": "object"
+        },
+        "job_sessions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JobSession"
+          },
+          "default": {},
+          "description": "The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the\ngroup's record clears, so a job that left its group and hides its environment is still\nits agent's; dropped on that agent's `agent.down`.",
           "type": "object"
         },
         "kept": {

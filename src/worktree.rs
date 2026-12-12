@@ -603,6 +603,7 @@ mod tests {
             args: Some(format!("{name} --flag")),
             started: None,
             pgid: None,
+            sid: None,
             zombie: false,
             service: None,
         }

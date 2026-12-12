@@ -160,6 +160,11 @@ pub struct State {
     /// Detached groups `run --detach` started, keyed `<host>:<leader pid>` — the group id.
     #[serde(default)]
     pub detached: BTreeMap<String, Detached>,
+    /// The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the
+    /// group's record clears, so a job that left its group and hides its environment is still
+    /// its agent's; dropped on that agent's `agent.down`.
+    #[serde(default)]
+    pub job_sessions: BTreeMap<String, JobSession>,
     /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
     #[serde(default)]
     pub hogs: BTreeMap<String, Hog>,
@@ -679,6 +684,14 @@ pub struct Detached {
     pub started: DateTime<Utc>,
     /// First recorded.
     pub since: DateTime<Utc>,
+}
+
+/// The session a detached job started in (#470).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct JobSession {
+    pub agent: String,
+    /// The earliest job's start in it: nothing older is that job's.
+    pub started: DateTime<Utc>,
 }
 
 /// A hot process-group report and when it was last refreshed.
@@ -2133,6 +2146,7 @@ impl State {
                     self.gone.insert(d.agent.clone(), ts);
                 }
                 self.first_cwd.remove(&d.agent);
+                self.job_sessions.retain(|_, j| j.agent != d.agent);
                 self.stuck.remove(&d.agent);
                 self.signals.remove(&d.agent);
                 self.release_tasks_of_gone(&d.agent);
@@ -2795,6 +2809,19 @@ impl State {
                             && agent_host(&d.agent) == Some(d.host.as_str())
                             && self.detached.get(&key).is_none_or(|x| x.agent == d.agent) =>
                     {
+                        if let Some(sid) = d.sid {
+                            let j = self
+                                .job_sessions
+                                .entry(format!("{}:{sid}", d.host))
+                                .or_insert_with(|| JobSession {
+                                    agent: d.agent.clone(),
+                                    started,
+                                });
+                            // Another agent's session is never this one's.
+                            if j.agent == d.agent {
+                                j.started = j.started.min(started);
+                            }
+                        }
                         self.detached.insert(
                             key,
                             Detached {
@@ -2811,6 +2838,11 @@ impl State {
                         && e.actor.id == format!("host:{}", d.host) =>
                     {
                         self.detached.remove(&key);
+                        // With `sid`: no live process holds that session any more, so its
+                        // number may be reused (#470).
+                        if let Some(sid) = d.sid {
+                            self.job_sessions.remove(&format!("{}:{sid}", d.host));
+                        }
                     }
                     _ => {}
                 }
@@ -4776,6 +4808,81 @@ mod tests {
             t.stuck.is_empty() && t.signals.is_empty(),
             "another program"
         );
+    }
+
+    /// #470: the session a `run --detach` job started in outlives its group's record, belongs to
+    /// the first agent that recorded it, keeps its earliest job's start, and goes with that
+    /// agent's `agent.down`.
+    #[test]
+    fn a_detached_jobs_session_outlives_its_record_until_its_agent_is_down() {
+        use crate::event::ProcessDetached;
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        let job = |by: &str, pid: u32, started: Option<DateTime<Utc>>, sid| {
+            let host = by == "host:h";
+            ev(
+                if host {
+                    ActorKind::Host
+                } else {
+                    ActorKind::Agent
+                },
+                Known::ProcessDetached(ProcessDetached {
+                    host: "h".into(),
+                    pid,
+                    agent: if host { a.into() } else { by.into() },
+                    cmd: None,
+                    started,
+                    sid,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        for e in [
+            job(a, 10, Some(t0), Some(500)),
+            job(a, 11, Some(t0 - chrono::Duration::minutes(5)), Some(500)),
+            job(b, 12, Some(t0), Some(500)),
+            job(b, 13, Some(t0), Some(600)),
+        ] {
+            let mut e = e;
+            e.actor.id = match &e.body {
+                Body::Known(Known::ProcessDetached(d)) => d.agent.clone(),
+                _ => unreachable!(),
+            };
+            s.apply(&e);
+        }
+        let j = &s.job_sessions["h:500"];
+        assert_eq!(j.agent, a, "b never takes a's session");
+        assert_eq!(
+            j.started,
+            t0 - chrono::Duration::minutes(5),
+            "the earliest job"
+        );
+        assert_eq!(s.job_sessions["h:600"].agent, b);
+        // The host clears the group's record when its leader exits: the session stays.
+        let mut clear = job("host:h", 10, None, None);
+        clear.actor.id = "host:h".into();
+        s.apply(&clear);
+        assert!(!s.detached.contains_key("h:10"));
+        assert!(s.job_sessions.contains_key("h:500"));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.job_sessions.contains_key("h:500"), "gone with its agent");
+        assert!(s.job_sessions.contains_key("h:600"));
+        // Its host ends a session no live process holds any more.
+        let mut end = job("host:h", 600, None, Some(600));
+        end.actor.id = "host:h".into();
+        s.apply(&end);
+        assert!(s.job_sessions.is_empty());
     }
 
     /// #455: `agent.up` opens a session (its own event id); `agent.seen` is the heartbeat of one

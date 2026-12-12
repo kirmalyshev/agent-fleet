@@ -2516,6 +2516,20 @@ async fn main() -> Result<()> {
                                 .copied()
                                 .filter(|&p| scan::own_job(&sp, p, &a.id, scan::env_mark)),
                         );
+                        // One that hides its environment (`PR_SET_DUMPABLE=0`) is its job by
+                        // the session it started in (#470). No login-shell list: none is.
+                        if let Ok(logins) = kill::login_shells() {
+                            h.marked.extend(pids.iter().copied().filter(|&p| {
+                                scan::own_session_job(
+                                    &sp,
+                                    p,
+                                    &a.id,
+                                    &host,
+                                    &s.job_sessions,
+                                    &logins,
+                                )
+                            }));
+                        }
                     }
                     // A tree the caller holds here by record, marker or name: its job started
                     // over ssh has sshd for an ancestor, yet it is the caller's (#325).
@@ -2754,11 +2768,20 @@ async fn main() -> Result<()> {
             let out = std::fs::File::create(&tmp)?;
             let err = out.try_clone()?;
             let mut c = std::process::Command::new(prog);
+            // Its own session, so its own process group too (pid == pgid == sid): the session
+            // is the job's subtree alone, never the caller's terminal or pane (#470). No
+            // stdin, output to the log. The job mark is `AGENT_FLEET_JOB` —
+            // `AGENT_FLEET_AGENT` is the human's CLI identity and attributes nobody.
+            // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+            unsafe {
+                c.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             c.args(args)
-                // Its own process group (pid == pgid), no stdin, output to the log. The
-                // job mark is `AGENT_FLEET_JOB` — `AGENT_FLEET_AGENT` is the human's CLI
-                // identity and attributes nobody.
-                .process_group(0)
                 .env("AGENT_FLEET_JOB", &actor.id)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::from(out))
@@ -2771,7 +2794,8 @@ async fn main() -> Result<()> {
             // The record pins the leader by its start time; a job that died at once — or
             // whose start cannot be read — cannot be attributed and is stopped, not left
             // running as a stray.
-            let started = scan::Procs::read().0.get(&pid).and_then(|p| p.started);
+            let leader = scan::Procs::read().0.get(&pid).cloned();
+            let started = leader.as_ref().and_then(|p| p.started);
             let Some(started) = started else {
                 unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
                 bail!("the detached job's start time could not be read; it was stopped");
@@ -2782,6 +2806,8 @@ async fn main() -> Result<()> {
                 agent: actor.id.clone(),
                 cmd: Some(cmd.join(" ")),
                 started: Some(started),
+                // Its own session, which outlives the leader (#470); only when it is one.
+                sid: leader.and_then(|p| p.sid).filter(|&s| s == pid),
             });
             if let Err(e) = ctx
                 .write(Envelope::new(actor, &ctx.cli.project, body))

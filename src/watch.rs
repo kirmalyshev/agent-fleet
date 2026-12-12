@@ -2219,6 +2219,7 @@ mod tests {
                             args: Some(args.into()),
                             started: Some(t0() - Duration::minutes(age)),
                             pgid: None,
+                            sid: None,
                             zombie: false,
                             service: None,
                         },
