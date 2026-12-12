@@ -42,6 +42,13 @@
                 "string",
                 "null"
               ]
+            },
+            "session": {
+              "description": "The session (`agent.up` event id) this down ends; the fold refuses another session's\n(#455). Absent from older writers: then it ends whichever session is up.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -225,6 +232,13 @@
           "properties": {
             "agent": {
               "type": "string"
+            },
+            "session": {
+              "description": "The session (`agent.up` event id) this state belongs to; the fold refuses another\nsession's (#455). Absent from older writers.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "state": {
               "$ref": "#/$defs/AgentState"
@@ -5533,6 +5547,14 @@
         },
         "Worktree": {
           "properties": {
+            "orphaned": {
+              "description": "When its last worker went down (#455): the agentless-since clock of an orphan. Kept\nacross its data changes; a tree no worker was seen in has none.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "since": {
               "description": "When it last changed.",
               "format": "date-time",

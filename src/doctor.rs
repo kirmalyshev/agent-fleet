@@ -214,7 +214,7 @@ fn containing<'a>(s: &'a State, host: &str, dir: &str) -> Option<(&'a String, &'
 
 /// #455: the worktrees on `host` the fleet made (herdr or a spawn) that no agent holds, with
 /// commits on no remote that main does not already hold (a squash-merged branch whose remote
-/// was pruned), unchanged for `ORPHAN_ASK`. Each is the coordinator's to ask about;
+/// was pruned), agentless for `ORPHAN_ASK` (`Worktree::agentless_since`). Each is the coordinator's to ask about;
 /// nothing pushes them.
 pub fn orphan_asks<'a>(
     s: &'a State,
@@ -229,7 +229,7 @@ pub fn orphan_asks<'a>(
                 && w.state.herdr
                 && w.state.unpushed > 0
                 && !w.state.in_main
-                && now - w.since >= ORPHAN_ASK
+                && now - w.agentless_since() >= ORPHAN_ASK
                 && !workers.contains_key(*key)
         })
         .collect()
@@ -1551,6 +1551,7 @@ mod tests {
                 herdr: true,
             },
             since,
+            orphaned: None,
         }
     }
 
@@ -1735,6 +1736,56 @@ mod tests {
         assert!(due(Duration::hours(23)).is_empty(), "not before a day");
         assert_eq!(due(Duration::hours(25)), ["h:/w/gone"]);
         assert!(orphan_asks(&s, "other", t0 + Duration::hours(25)).is_empty());
+    }
+
+    /// #455 part 3: the orphan clock is agentless-since: a tree unchanged for days whose worker
+    /// went down an hour ago is not asked about until a day after that `agent.down`, and a
+    /// change to its data does not restart the clock.
+    #[test]
+    fn an_orphan_is_counted_from_its_last_workers_down() {
+        use crate::event::{Actor, ActorKind, AgentDown, Envelope, Known, WorktreeState};
+        let t0 = Utc::now() - Duration::hours(100);
+        let at = |h: i64, body| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                body,
+            )
+            .into_event();
+            e.ts = t0 + Duration::hours(h);
+            e
+        };
+        let w = tree("/w/gone", &[], 3, 0, t0).state;
+        let mut s = State::fold(&[at(0, Known::WorktreeState(w.clone()))]);
+        let a = "agent:h/s/a";
+        s.agents
+            .insert(a.into(), agent(AgentState::Done, t0, "/w/gone/src", 0, 0));
+        s.agents.get_mut(a).unwrap().session = "up1".into();
+        let due = |s: &State, h| !orphan_asks(s, "h", t0 + Duration::hours(h)).is_empty();
+        assert!(!due(&s, 90), "a worker holds it");
+        s.apply(&at(
+            80,
+            Known::AgentDown(AgentDown {
+                agent: a.into(),
+                reason: None,
+                session: None,
+            }),
+        ));
+        assert_eq!(
+            s.worktrees["h:/w/gone"].orphaned,
+            Some(t0 + Duration::hours(80))
+        );
+        assert!(!due(&s, 100), "20 h agentless, though unchanged for 100 h");
+        // New data (one more commit) keeps the clock.
+        s.apply(&at(
+            90,
+            Known::WorktreeState(WorktreeState { unpushed: 4, ..w }),
+        ));
+        assert!(!due(&s, 103));
+        assert!(due(&s, 105), "a day after its worker went down");
     }
 
     #[test]

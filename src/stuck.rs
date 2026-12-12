@@ -2744,6 +2744,7 @@ mod tests {
                     dirty_submodules: 0,
                 },
                 since: now,
+                orphaned: None,
             },
         );
         s2.resources.insert(

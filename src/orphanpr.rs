@@ -1060,6 +1060,7 @@ esac
                         herdr: false,
                     },
                     since: now(),
+                    orphaned: None,
                 },
             );
         }

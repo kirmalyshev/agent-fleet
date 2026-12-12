@@ -839,6 +839,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: WORKER.into(),
                 reason: None,
+                session: None,
             }),
         ));
         let s = fold(&events);

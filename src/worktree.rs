@@ -771,6 +771,7 @@ mod tests {
                 herdr: true,
             },
             since: now,
+            orphaned: None,
         };
         s.worktrees.insert(worktree_key("h", path), w);
         s.agents.insert(

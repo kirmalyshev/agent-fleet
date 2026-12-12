@@ -70,9 +70,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | Family | Type | `data` | Envelope needs | Written by |
 |---|---|---|---|---|
 | presence | `agent.up` | agent, host, kind?, state, pane? — the agent is born: its event id opens the agent's session | | host |
-| | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`) | | host |
+| | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`), session? (the `agent.up` id it belongs to) — one naming another session changes nothing; one naming none is folded (older writers) | | host |
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
-| | `agent.down` | agent, reason? | | host |
+| | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down | | host |
 | | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
 | | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
@@ -120,7 +120,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.detached` | host, pid, agent, cmd?, started? — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
-| | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record | | host |
+| | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record; one for an agent that is not up is dropped, and an `agent.up` (a new session) clears the record and the agent's hook signal | | host |
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal; a signal of an agent that is not up is dropped | | agent, host |
 | update | `update.requested` | host? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
@@ -1453,13 +1453,15 @@ told again; only a new `why` for the same process is (#307). Its `kill:` line na
 pids `agent-fleet kill` accepts, by the same rule; when it would refuse the top, the tell says why
 instead of giving a line that fails (#302).
 A worktree the fleet made (herdr or a spawn) that no agent holds, with unpushed commits that
-main does not already hold (`in_main`), unchanged for 24 h, raises one `ORPHAN` tell to the
+main does not already hold (`in_main`), agentless for 24 h, raises one `ORPHAN` tell to the
 root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet ask` (task
 `orphan-<host>-<path words>`; trees whose keys differ only in punctuation share it, each ask
 naming its own `--context`) that puts the worktree to the operator (push, remove it, or keep
-it); nothing pushes it. It is told once per stretch: a new tell needs a new `worktree.state`
-change, or the last tell aged out of the log the host keeps in memory. A `keep` answer does
-not stop it: any later change to the tree starts a new stretch, told again 24 h on.
+it); nothing pushes it. Agentless is `Worktree.orphaned`, set when the tree's last worker
+goes down and kept across changes to its data; a tree no worker was seen in counts from its
+last `worktree.state` change. It is told once per stretch: a new tell needs a new stretch (a
+worker that comes and goes again, or for a tree without the clock a new `worktree.state`
+change), or the last tell aged out of the log the host keeps in memory.
 An orphan proved by a
 dead lock owner also lists the simulators booted on the host, which may keep its holder alive,
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings

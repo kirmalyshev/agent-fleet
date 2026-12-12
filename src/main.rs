@@ -4195,6 +4195,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: c.into(),
                 reason: Some("agent left the pane".into()),
+                session: None,
             }),
         ));
         s.apply(&up("u1", 29));
@@ -4741,6 +4742,7 @@ mod tests {
                 Known::AgentDown(AgentDown {
                     agent: "agent:h/t/dv-3956b".into(),
                     reason: None,
+                    session: None,
                 }),
             )
             .into_event(),

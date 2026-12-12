@@ -617,6 +617,7 @@ mod tests {
             let e = host(Known::AgentState(AgentStateChanged {
                 agent: "agent:h/s/a".into(),
                 state,
+                session: None,
             }));
             (at(e, t0 + Duration::seconds(sec)), None)
         };

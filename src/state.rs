@@ -401,6 +401,18 @@ pub struct Worktree {
     pub state: WorktreeState,
     /// When it last changed.
     pub since: DateTime<Utc>,
+    /// When its last worker went down (#455): the agentless-since clock of an orphan. Kept
+    /// across its data changes; a tree no worker was seen in has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphaned: Option<DateTime<Utc>>,
+}
+
+impl Worktree {
+    /// Since when no agent has worked in it, as far as the log knows: its last worker's
+    /// `agent.down`, else when it was last seen changed.
+    pub fn agentless_since(&self) -> DateTime<Utc> {
+        self.orphaned.unwrap_or(self.since)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1413,6 +1425,12 @@ impl State {
             })
     }
 
+    /// Whether an event naming `session` (an `agent.up` id) is about `agent`'s current session:
+    /// one that names none (an older writer) is (#455).
+    fn same_session(&self, agent: &str, session: Option<&str>) -> bool {
+        session.is_none_or(|s| self.agents.get(agent).is_none_or(|a| a.session == s))
+    }
+
     /// The agent holding `task`, if the task is assigned and still open.
     pub fn owner_of(&self, task: &str) -> Option<&str> {
         let t = self.tasks.get(task)?;
@@ -1862,6 +1880,10 @@ impl State {
                 if old.is_some_and(|a| a.state != d.state) {
                     self.held_streak.remove(&d.agent);
                 }
+                // A new session: the previous one's stuck episode and hook signal end with it
+                // (#455). A re-listing of the same session is an `agent.seen`.
+                self.stuck.remove(&d.agent);
+                self.signals.remove(&d.agent);
                 self.agents.insert(
                     d.agent.clone(),
                     Agent {
@@ -1916,11 +1938,14 @@ impl State {
                 }
             }
             Known::WorktreeState(d) => {
+                let key = worktree_key(&d.host, &d.path);
+                let orphaned = self.worktrees.get(&key).and_then(|w| w.orphaned);
                 self.worktrees.insert(
-                    worktree_key(&d.host, &d.path),
+                    key,
                     Worktree {
                         state: d.clone(),
                         since: ts,
+                        orphaned,
                     },
                 );
             }
@@ -1997,7 +2022,12 @@ impl State {
             Known::WorktreeGone(d) => {
                 self.worktrees.remove(&worktree_key(&d.host, &d.path));
             }
-            Known::AgentState(d) => self.agent_state(&d.agent, d.state, ts),
+            // Only the session it names, when it names one (#455).
+            Known::AgentState(d) => {
+                if self.same_session(&d.agent, d.session.as_deref()) {
+                    self.agent_state(&d.agent, d.state, ts);
+                }
+            }
             // A heartbeat of the current session only: an older session's is refused (#455).
             Known::AgentSeen(d) => {
                 if self
@@ -2025,7 +2055,11 @@ impl State {
                     }
                 }
             }
+            // A late `agent.down` of an older session leaves the current one up (#455).
+            Known::AgentDown(d) if !self.same_session(&d.agent, d.session.as_deref()) => {}
             Known::AgentDown(d) => {
+                // The trees whose last worker this was start their agentless clock.
+                let worked = crate::doctor::workers(self);
                 clear_asks(
                     &mut self.waiting,
                     &mut self.idle_rung,
@@ -2047,6 +2081,15 @@ impl State {
                 self.stuck.remove(&d.agent);
                 self.signals.remove(&d.agent);
                 self.release_tasks_of_gone(&d.agent);
+                let left = crate::doctor::workers(self);
+                for (key, ids) in worked {
+                    if ids.contains(&d.agent)
+                        && !left.contains_key(&key)
+                        && let Some(w) = self.worktrees.get_mut(&key)
+                    {
+                        w.orphaned = Some(ts);
+                    }
+                }
             }
             // Hooks of an agent that is not up (a pane-id name after a rename) are dropped (#455).
             Known::AgentSignal(d) if !self.agents.contains_key(&d.agent) => {}
@@ -2086,6 +2129,8 @@ impl State {
                     );
                 }
             }
+            // A stuck record of an agent that is not up names no live episode (#455).
+            Known::AgentStuck(d) if !self.agents.contains_key(&d.agent) => {}
             Known::AgentStuck(d) => match &d.cause {
                 Some(cause) => {
                     self.stuck.insert(
@@ -3267,6 +3312,7 @@ mod tests {
             Known::AgentState(AgentStateChanged {
                 agent: "agent:h/s/other".into(),
                 state: AgentState::Idle,
+                session: None,
             }),
         );
         later.ts = now;
@@ -3604,6 +3650,7 @@ mod tests {
                 Known::AgentDown(AgentDown {
                     agent: a.clone(),
                     reason: None,
+                    session: None,
                 }),
             )
             .into_event(),
@@ -4025,6 +4072,7 @@ mod tests {
         let mut down = agent_ev(Known::AgentDown(AgentDown {
             agent: "agent:h/s/a".into(),
             reason: None,
+            session: None,
         }))
         .into_event();
         down.ts = now - KEEP_DOWN_GRACE / 2;
@@ -4112,6 +4160,7 @@ mod tests {
                 Known::AgentState(AgentStateChanged {
                     agent: "agent:h/s/a".into(),
                     state,
+                    session: None,
                 }),
             )
             .into_event()
@@ -4126,6 +4175,7 @@ mod tests {
                 Known::AgentDown(AgentDown {
                     agent: "agent:h/s/a".into(),
                     reason: None,
+                    session: None,
                 }),
             )
             .into_event(),
@@ -4516,6 +4566,7 @@ mod tests {
             Known::AgentState(AgentStateChanged {
                 agent: a.clone(),
                 state: AgentState::Working,
+                session: None,
             }),
         );
         let events = [up.into_event(), busy.into_event()];
@@ -4528,10 +4579,109 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: a.clone(),
                 reason: None,
+                session: None,
             }),
         );
         let s = State::fold(events.iter().chain([&down.into_event()]));
         assert!(s.agents.is_empty());
+    }
+
+    /// #455 part 3: `agent.down` and `agent.state` that name an older session change nothing;
+    /// one naming none (an older writer) still applies. `agent.stuck` of an agent that is not up
+    /// is dropped, and a new session ends the previous one's stuck record and hook signal.
+    #[test]
+    fn events_of_an_older_session_leave_the_current_one_alone() {
+        let a = "agent:h/s/a".to_string();
+        let up = || {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event()
+        };
+        let state = |session: Option<&str>| {
+            ev(
+                ActorKind::Host,
+                Known::AgentState(AgentStateChanged {
+                    agent: a.clone(),
+                    state: AgentState::Working,
+                    session: session.map(str::to_string),
+                }),
+            )
+            .into_event()
+        };
+        let down = |session: Option<&str>| {
+            ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.clone(),
+                    reason: None,
+                    session: session.map(str::to_string),
+                }),
+            )
+            .into_event()
+        };
+        let stuck = || {
+            ev(
+                ActorKind::Host,
+                Known::AgentStuck(crate::event::AgentStuck {
+                    agent: a.clone(),
+                    cause: Some(crate::event::StuckCause::Quota),
+                    detail: "q".into(),
+                    until: None,
+                }),
+            )
+            .into_event()
+        };
+        let signal = || {
+            ev(
+                ActorKind::Agent,
+                Known::AgentSignal(crate::event::AgentSignal {
+                    agent: a.clone(),
+                    program: "claude".into(),
+                    signal: "quota".into(),
+                    detail: None,
+                }),
+            )
+            .into_event()
+        };
+        let (first, second) = (up(), up());
+        let s = State::fold([&first, &second]);
+        // An older session's state and down are refused.
+        for e in [state(Some(&first.id)), down(Some(&first.id))] {
+            let mut refused = s.clone();
+            refused.apply(&e);
+            refused.last = s.last.clone();
+            assert_eq!(refused, s, "{:?}", e.body);
+        }
+        // The current session's, or one naming none, apply.
+        for st in [state(Some(&second.id)), state(None)] {
+            let mut t = s.clone();
+            t.apply(&st);
+            assert_eq!(t.agents[&a].state, AgentState::Working);
+        }
+        for d in [down(Some(&second.id)), down(None)] {
+            let mut t = s.clone();
+            t.apply(&d);
+            assert!(t.agents.is_empty());
+        }
+        // A stuck record of an agent that is not up is dropped.
+        let mut gone = State::default();
+        gone.apply(&stuck());
+        assert!(gone.stuck.is_empty());
+        // A new session ends the previous one's stuck record and signal, whatever its state.
+        let mut t = s.clone();
+        t.apply(&stuck());
+        t.apply(&signal());
+        assert!(t.stuck.contains_key(&a) && t.signals.contains_key(&a));
+        t.apply(&up());
+        assert!(t.stuck.is_empty() && t.signals.is_empty());
     }
 
     /// #455: `agent.up` opens a session (its own event id); `agent.seen` is the heartbeat of one
@@ -4635,6 +4785,7 @@ mod tests {
                 Known::AgentDown(AgentDown {
                     agent: a.clone(),
                     reason: None,
+                    session: None,
                 }),
             )
             .into_event(),
@@ -4679,6 +4830,7 @@ mod tests {
             Known::AgentState(AgentStateChanged {
                 agent: a.into(),
                 state: st,
+                session: None,
             })
         };
         ev(
@@ -4736,6 +4888,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: a.into(),
                 reason: None,
+                session: None,
             }),
         );
         assert!(s.held_streak.is_empty());
@@ -4772,6 +4925,7 @@ mod tests {
             Known::AgentState(AgentStateChanged {
                 agent: a.into(),
                 state: st,
+                session: None,
             })
         };
         let mut s = State::default();
@@ -4806,6 +4960,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: a.into(),
                 reason: None,
+                session: None,
             }),
         ));
         assert!(s.reports.is_empty() && s.idle_rung.is_empty() && s.lead_idled.is_empty());
@@ -4872,6 +5027,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: a.into(),
                 reason: None,
+                session: None,
             }),
         ));
         assert!(s.told.is_empty());
@@ -5026,6 +5182,7 @@ mod tests {
             Known::AgentState(AgentStateChanged {
                 agent: a.into(),
                 state: AgentState::Working,
+                session: None,
             }),
         ));
         assert!(s.unanswered("h", at20, min).is_empty());
@@ -6218,6 +6375,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: "agent:h/s/a".into(),
                 reason: None,
+                session: None,
             })
         };
         s.apply(&ev(ActorKind::Host, down()).into_event());
@@ -6254,6 +6412,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: a.into(),
                 reason: Some(reason.into()),
+                session: None,
             })
         };
         let spawn = |s: &mut State| {
@@ -6317,6 +6476,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: format!("agent:h/s/{name}"),
                 reason: None,
+                session: None,
             })
         };
         let sent = Known::MsgSent(MsgSent {
@@ -6590,6 +6750,7 @@ mod tests {
                 Known::AgentDown(AgentDown {
                     agent: owner.into(),
                     reason: None,
+                    session: None,
                 }),
             )
             .into_event(),
@@ -6674,6 +6835,7 @@ mod tests {
                 Known::AgentDown(AgentDown {
                     agent: owner.into(),
                     reason: None,
+                    session: None,
                 }),
             )
             .into_event(),
@@ -6694,6 +6856,7 @@ mod tests {
                         Known::AgentDown(AgentDown {
                             agent: owner.into(),
                             reason: None,
+                            session: None,
                         }),
                     )
                     .into_event(),
@@ -6786,6 +6949,7 @@ mod tests {
                 Known::AgentDown(AgentDown {
                     agent: "agent:h/s/gone".into(),
                     reason: None,
+                    session: None,
                 }),
             )
             .into_event(),
@@ -7253,6 +7417,7 @@ mod tests {
                 Known::AgentDown(AgentDown {
                     agent: a.clone(),
                     reason: None,
+                    session: None,
                 }),
             )
             .into_event(),
@@ -7263,6 +7428,7 @@ mod tests {
                 Known::AgentState(AgentStateChanged {
                     agent: a,
                     state: AgentState::Working,
+                    session: None,
                 }),
             )
             .into_event(),
