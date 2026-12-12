@@ -204,6 +204,8 @@ pub enum Known {
     AgentUp(AgentUp),
     #[serde(rename = "agent.state")]
     AgentState(AgentStateChanged),
+    #[serde(rename = "agent.seen")]
+    AgentSeen(AgentSeen),
     #[serde(rename = "agent.down")]
     AgentDown(AgentDown),
     #[serde(rename = "host.health")]
@@ -330,6 +332,17 @@ pub struct AgentUp {
 #[serde(deny_unknown_fields)]
 pub struct AgentStateChanged {
     pub agent: String,
+    pub state: AgentState,
+}
+
+/// An agent already up seen again in the same pane (a re-listing after a herdr reconnect): the
+/// heartbeat of the session its `agent.up` opened. Only `agent.up` opens a session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSeen {
+    pub agent: String,
+    /// The id of the `agent.up` that opened the session.
+    pub session: String,
     pub state: AgentState,
 }
 
@@ -1308,6 +1321,7 @@ impl Known {
         match self {
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
+            Self::AgentSeen(_) => "agent.seen",
             Self::AgentDown(_) => "agent.down",
             Self::HostHealth(_) => "host.health",
             Self::AgentUsage(_) => "agent.usage",
@@ -1372,6 +1386,7 @@ impl Known {
         match self {
             Self::AgentUp(_)
             | Self::AgentState(_)
+            | Self::AgentSeen(_)
             | Self::AgentDown(_)
             | Self::HostHealth(_)
             | Self::AgentUsage(_)

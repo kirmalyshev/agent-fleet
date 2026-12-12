@@ -409,6 +409,7 @@ mod tests {
                 since: at(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );

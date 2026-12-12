@@ -313,6 +313,7 @@ mod tests {
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );

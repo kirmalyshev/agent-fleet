@@ -811,6 +811,7 @@ mod tests {
                     since: now,
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -924,6 +925,7 @@ mod tests {
                 since: now,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -953,7 +955,8 @@ mod tests {
         let out = role(&s, "agent:h/s/lead-a", now);
         assert!(out.contains("agent:h/s/lead-a  domain-lead · payments"));
         assert!(out.contains("root (root)"));
-        assert!(out.contains("impl-1 (impl), impl-2 (impl)"), "{out}");
+        // #455: impl-2 is not up, so it is no report any more.
+        assert!(out.contains("reports: impl-1 (impl)\n"), "{out}");
         assert!(role(&s, "agent:h/s/nobody", now).contains("no role declared"));
     }
 
@@ -1058,6 +1061,7 @@ mod tests {
                 since: now - chrono::Duration::minutes(10),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -1110,6 +1114,7 @@ mod tests {
                 since: now - chrono::Duration::minutes(10),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -1277,6 +1282,7 @@ mod tests {
                 since: now,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );

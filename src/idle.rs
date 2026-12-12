@@ -97,10 +97,7 @@ pub fn due(
         let level = s.roles.get(id).map(|r| r.level);
         let is_lead = matches!(level, Some(Level::DomainLead | Level::RootCoordinator));
         // A lead is not finished while anyone it leads is up; a standing lead never is (#201, #288).
-        let leads_live = s
-            .reports(id)
-            .into_iter()
-            .any(|r| s.agents.contains_key(r.as_str()));
+        let leads_live = !s.reports(id).is_empty();
         let report = s
             .reports
             .get(id)
@@ -243,6 +240,7 @@ mod tests {
                     since: t0(),
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );

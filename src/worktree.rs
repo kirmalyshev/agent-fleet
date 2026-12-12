@@ -783,6 +783,7 @@ mod tests {
                 since: now,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: Some(Usage {
                     rss_kb: None,
                     cpu_pct: None,
