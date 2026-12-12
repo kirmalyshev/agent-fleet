@@ -1086,7 +1086,9 @@ host is its and its lead's to stop. It also kills a process marked for the calle
 fleet-issued mark — `AGENT_FLEET_JOB` in its environment or an ancestor's, or a
 `proc.detached` group the caller recorded, or the pane's `HERDR_SESSION`/`HERDR_PANE_ID`
 where the reparented root's working directory sits in a tree the caller ran — wherever
-it runs: a detached job or a reparented leftover may run in no recorded worktree at all.
+it runs: a detached job or a reparented leftover may run in no recorded worktree at all. A
+named pid whose own environment carries the caller's `AGENT_FLEET_JOB` is the caller's even
+after it left the recorded group (a server that set its own process group and was reparented).
 A pane mark alone never signals a daemon or an app the pane's tenant merely started
 elsewhere (#224, #143, #449). A worktree recorded for another agent at the same depth or deeper still wins (paths
 compared resolved), and a person's session is never held ground: a process that is, or runs
