@@ -1444,7 +1444,7 @@ mod tests {
             up(a),
             role(a, Level::Implementer, Some(lead)),
             up(b),
-            role(b, Level::Implementer, Some(lead)),
+            role(b, Level::Implementer, None),
             up(lead),
             role(lead, Level::DomainLead, Some(root)),
             up(root),
@@ -1481,6 +1481,13 @@ mod tests {
         assert!(h.state.refuses_assignment(a, "task:p/2", a).is_none());
         // b has not delivered; a domain-lead that sent a READY is not bound.
         post(&mut h, assign(b, b, "task:p/7")).unwrap();
+        // b has no lead, so no chain: after its READY the root coordinator may still assign it.
+        post(&mut h, tell(b, "READY")).unwrap();
+        assert!(matches!(
+            post(&mut h, assign(lead, b, "task:p/10")),
+            Err(Reject::Conflict(_))
+        ));
+        post(&mut h, assign(root, b, "task:p/10")).unwrap();
         post(&mut h, tell(lead, "READY")).unwrap();
         post(&mut h, assign(lead, lead, "task:p/8")).unwrap();
         // A new incarnation starts clean.
