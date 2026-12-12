@@ -1986,8 +1986,9 @@ impl Host {
             }
             if news {
                 // ponytail: a lost INFO is not retried; the removal is in the host log.
+                // The agent's own lead hears of its sweep, the coordinator only without one (#456).
                 self.tell(
-                    crate::event::COORDINATOR.into(),
+                    job.leads[agent].clone(),
                     "INFO",
                     rep.text(&format!("{agent} retired")),
                 )
