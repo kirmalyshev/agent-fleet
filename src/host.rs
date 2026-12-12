@@ -3431,9 +3431,25 @@ impl Host {
         let mut unanswered: HashSet<String> = HashSet::new();
         let herdr = scan::herdr_worktrees();
         for repo in repos {
-            let Some(found) = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await else {
-                // A repo that did not answer cannot prove its trees gone: `gone` below must
-                // not count them (a transient git error is not `rm -rf`).
+            let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
+            let ours = known
+                .values()
+                .filter(mine)
+                .filter(|k| k.state.repo == repo)
+                .map(|k| k.state.path.as_str());
+            let listed: Option<Vec<&str>> = found
+                .as_ref()
+                .map(|f| f.iter().map(|w| w.path.as_str()).collect());
+            for path in scan::gone_trees(ours, listed.as_deref()) {
+                self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
+                    host: self.cfg.host.clone(),
+                    path,
+                })))
+                .await;
+            }
+            let Some(found) = found else {
+                // A repo that did not answer cannot prove its other trees gone: `gone` below
+                // must not count them (a transient git error is not `rm -rf`).
                 unanswered.insert(repo);
                 continue;
             };
@@ -3442,15 +3458,6 @@ impl Host {
                 if known.get(&key).map(|k| &k.state) != Some(w) {
                     self.publish(self.presence(Known::WorktreeState(w.clone())))
                         .await;
-                }
-            }
-            for k in known.values().filter(mine).filter(|k| k.state.repo == repo) {
-                if !found.iter().any(|w| w.path == k.state.path) {
-                    self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
-                        host: self.cfg.host.clone(),
-                        path: k.state.path.clone(),
-                    })))
-                    .await;
                 }
             }
             all.extend(found.iter().map(worktree_ground));

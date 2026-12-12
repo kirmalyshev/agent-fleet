@@ -620,7 +620,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   call on macOS.
 - **Worktrees.** Every git worktree of every repository an agent works in, plus `--repo`
   extras: branch, HEAD, commits no remote has, dirty files, files changed against the default
-  branch, last commit (`worktree.state`, sent when it changes; `worktree.gone` when removed).
+  branch, last commit (`worktree.state`, sent when it changes; `worktree.gone` when removed:
+  its repo no longer lists it, or, when the repo does not answer, its directory surely holds no
+  `.git` any more; a stat error proves nothing).
 - **What repositories run.** A repository runs its own processes: dev servers, bundlers,
   databases, test suites. Processes whose working directory is in a worktree, outside every
   agent's tree, are grouped per worktree (`worktree.procs`). A process still running in a
