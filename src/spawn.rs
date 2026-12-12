@@ -3465,10 +3465,12 @@ async fn stuck(
         // Why the agent is stopped: read its screen, record `agent.stuck`, act once per episode.
         let cause =
             crate::stuck::check(host, state, events, &mut seen.episodes, handed, id, a, now).await;
-        // An intentional hold and a resource wait are no stall: no push, no escalation.
-        let suppressed = cause
-            .as_ref()
-            .is_some_and(|(c, _)| matches!(c.kind, StuckCause::Held | StuckCause::Resource));
+        // An intentional hold and a resource wait are no stall, and an agent stopped on its
+        // account waits on a login (#460): no push, no escalation. Its ACCOUNT notice says so.
+        let suppressed = state.stopped_on_account(id)
+            || cause
+                .as_ref()
+                .is_some_and(|(c, _)| matches!(c.kind, StuckCause::Held | StuckCause::Resource));
         if suppressed {
             continue;
         }

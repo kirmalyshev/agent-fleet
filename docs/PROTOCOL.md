@@ -749,6 +749,10 @@ pass:
   agent: one tell to the lead. No keystrokes, no handoffs — those two were the dangerous
   guesses: an Escape could wipe a long pasted brief, and an automatic handoff on anything
   but quota spawned agents the fleet could not pay for.
+- An agent stopped on its account (its `account` signal stands and it has not worked since)
+  waits on a human login, not on work (#460): after that one `ACCOUNT` tell it gets no
+  `STALLED`/`HUNG` push or escalation, no `IDLE` "retire?" ring, and a tell it leaves unread does
+  not go back `UNREAD`.
 
 When a stalled agent's tell got no reaction — the lead stayed idle/done for `--stall-min`
 after the `HUNG`/`STALLED` push, an escalation, or the agent's own message was delivered —
