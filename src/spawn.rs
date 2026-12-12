@@ -2055,6 +2055,20 @@ fn agy_log_arg(host: &Host, name: &str, prof: &mut Profile) -> Result<()> {
     Ok(())
 }
 
+/// Kirill (#466): every coordinator session is named `coordinator`, a spawned root's too. A
+/// claude spawn at `root-coordinator` gets claude's `--name coordinator`, unless its profile
+/// already names the session.
+fn coordinator_name_args(kind: &str, level: Option<Level>, args: &[String]) -> Vec<String> {
+    let named = args
+        .iter()
+        .any(|a| a == "-n" || a == "--name" || a.starts_with("--name="));
+    if kind == "claude" && level == Some(Level::RootCoordinator) && !named {
+        vec!["--name".into(), "coordinator".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Result<()> {
     let mut err = anyhow!("agent.start never ran");
     for _ in 0..BUSY_TRIES {
@@ -2714,6 +2728,8 @@ async fn run_spawn(
     if prof.kind == "codex" {
         prof.args.extend(codex_trust_args(&wt));
     }
+    prof.args
+        .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
     // A test's spawn never reads the operator's own agent configs.
     let home = if cfg!(test) {
         crate::tmpdir::base()
@@ -7872,6 +7888,64 @@ profile = "devin"
                 assert_eq!(asked.len(), 1);
                 assert_eq!(asked[0].to, "agent:h/s/lead");
             }
+        }
+    }
+
+    /// #466: a spawned root coordinator's claude session is named `coordinator`; an implementer's
+    /// is not, nor one whose profile names it already, nor another program's.
+    #[tokio::test]
+    async fn a_spawned_root_coordinator_is_named_coordinator() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        std::fs::write(
+            &toml_path,
+            format!("{body}\n[profiles.cl]\nkind = \"claude\"\nbrowser = true\nprefix = \"cl-\"\n"),
+        )
+        .unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "cl".into();
+        r.name = "coordinator".into();
+        r.agent = "agent:h/s/coordinator".into();
+        r.level = Some(Level::RootCoordinator);
+        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        assert!(result(&host).unwrap().ok);
+        let start = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "agent.start")
+            .unwrap()
+            .1
+            .clone();
+        let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
+        assert!(
+            args.windows(2).any(|w| w == ["--name", "coordinator"]),
+            "{args:?}"
+        );
+        let none: &[String] = &[];
+        assert!(coordinator_name_args("claude", Some(Level::Implementer), none).is_empty());
+        assert!(coordinator_name_args("claude", None, none).is_empty());
+        assert!(coordinator_name_args("codex", Some(Level::RootCoordinator), none).is_empty());
+        // A profile that names the session already, in any of claude's spellings.
+        for named in [
+            vec!["-n".to_string(), "c".to_string()],
+            vec!["--name".to_string(), "c".to_string()],
+            vec!["--name=c".to_string()],
+        ] {
+            assert!(
+                coordinator_name_args("claude", Some(Level::RootCoordinator), &named).is_empty(),
+                "{named:?}"
+            );
         }
     }
 

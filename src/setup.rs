@@ -821,7 +821,15 @@ pub fn coordinator_argv(
         bail!("coordinator: `{program}` is not supported yet; only `claude` takes a system prompt");
     }
     let file = prompt_file.to_string_lossy();
-    let args = ["--append-system-prompt-file", &file, opening].map(String::from);
+    // The session's display name (#466): every coordinator session is `coordinator`.
+    let args = [
+        "--name",
+        "coordinator",
+        "--append-system-prompt-file",
+        &file,
+        opening,
+    ]
+    .map(String::from);
     let mut argv: Vec<String> = match pane {
         Some((p, name)) => [
             "herdr", "agent", "start", name, "--kind", program, "--pane", p, "--",
@@ -1363,10 +1371,16 @@ digest_sec = 0
     fn coordinator_argv_passes_the_prompt_by_file_and_in_a_pane_through_herdr() {
         let f = Path::new("/cfg/coordinator-prompt.md");
         let a = coordinator_argv("claude", f, None, COORDINATOR_OPENING).unwrap();
-        let file = ["--append-system-prompt-file", "/cfg/coordinator-prompt.md"];
+        // Every coordinator session is named `coordinator` (#466): /resume and the app list it so.
+        let file = [
+            "--name",
+            "coordinator",
+            "--append-system-prompt-file",
+            "/cfg/coordinator-prompt.md",
+        ];
         assert_eq!(a[0], "claude");
-        assert_eq!(a[1..3], file);
-        assert_eq!(a[3], COORDINATOR_OPENING);
+        assert_eq!(a[1..5], file);
+        assert_eq!(a[5], COORDINATOR_OPENING);
         let a = coordinator_argv("claude", f, Some(("p1", "coordinator")), "GO").unwrap();
         let head = [
             "herdr",
@@ -1380,8 +1394,8 @@ digest_sec = 0
             "--",
         ];
         assert_eq!(a[..9], head);
-        assert_eq!(a[9..11], file);
-        assert_eq!(a[11..], ["GO"]);
+        assert_eq!(a[9..13], file);
+        assert_eq!(a[13..], ["GO"]);
         assert!(coordinator_argv("codex", f, None, "GO").is_err());
         // herdr 0.9.5 refuses an agent argument with a newline (#402); tried live, it takes
         // quotes, backticks, `;` and spaces. No argument may carry one.
