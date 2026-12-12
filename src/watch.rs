@@ -1769,37 +1769,25 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         {
             evidence += &format!("; holds the {r} lock");
         }
-        let p = &procs.0[top];
-        let known = s.hung.get(&key).filter(|k| k.started == p.started);
-        let since = known.and_then(|k| k.since).unwrap_or(now);
-        // Every tick it is confirmed: `checked` keeps it kill proof.
-        {
-            let ok = host
-                .publish(host.presence(Known::ProcessHung(ProcessHung {
-                    host: me.clone(),
-                    pid: *top,
-                    pids: pids.clone(),
-                    agent: c.agent.clone(),
-                    command: Some(p.args.clone().unwrap_or_else(|| p.name.clone())),
-                    started: p.started,
-                    evidence: Some(evidence.clone()),
-                    since: Some(since),
-                    checked: Some(now),
-                })))
-                .await;
-            // Its kill line only works once the report is in the log.
-            if !ok && known.is_none() {
-                continue;
-            }
-        }
-        let (cmd, age) = up(*top);
-        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-        // One notice per process (#456): a report that clears and comes back is the same hang.
-        let told_since = episode(procs, *top, since);
-        let text = format!(
-            "{cmd} (pid {top}{age}) is hung: {evidence} — kill: agent-fleet kill {}",
-            list.join(" ")
+        let n = hung_notice(
+            s,
+            procs,
+            &me,
+            *top,
+            pids,
+            c.agent.clone(),
+            evidence,
+            up(*top),
+            now,
         );
+        // Every tick it is confirmed: `checked` keeps it kill proof. Its kill line only works
+        // once the report is in the log.
+        let ok = host
+            .publish(host.presence(Known::ProcessHung(n.record)))
+            .await;
+        if !ok && !n.known {
+            continue;
+        }
         tell(
             host,
             &view.events,
@@ -1807,9 +1795,9 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             c.agent.as_deref(),
             "HUNG",
             &key,
-            told_since,
+            n.since,
             now,
-            text,
+            n.text,
             None,
         )
         .await;
@@ -1924,6 +1912,61 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     }
     tell_orphans(host, now).await;
     Ok(())
+}
+
+/// A hung process's report and its tell.
+struct HungNotice {
+    /// The `process.hung` record: dated from when it was first seen, kept while it stands.
+    record: ProcessHung,
+    /// Whether the log already holds a report of this process.
+    known: bool,
+    /// The tell's episode: the process's own start (#456), so a report that clears and comes
+    /// back is the same hang, told once.
+    since: DateTime<Utc>,
+    text: String,
+}
+
+/// The `HUNG` report and tell for `top` (hung, with the killable `pids`) at `now`; `cmd_age` is
+/// its command and uptime as the tell shows them.
+#[allow(clippy::too_many_arguments)]
+fn hung_notice(
+    s: &State,
+    procs: &Procs,
+    me: &str,
+    top: u32,
+    pids: &[u32],
+    agent: Option<String>,
+    evidence: String,
+    (cmd, age): (String, String),
+    now: DateTime<Utc>,
+) -> HungNotice {
+    let p = &procs.0[&top];
+    let known = s
+        .hung
+        .get(&format!("{me}:{top}"))
+        .filter(|k| k.started == p.started);
+    let first_seen = known.and_then(|k| k.since).unwrap_or(now);
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let text = format!(
+        "{cmd} (pid {top}{age}) is hung: {evidence} — kill: agent-fleet kill {}",
+        list.join(" ")
+    );
+    HungNotice {
+        record: ProcessHung {
+            host: me.to_string(),
+            pid: top,
+            pids: pids.to_vec(),
+            agent,
+            command: Some(p.args.clone().unwrap_or_else(|| p.name.clone())),
+            started: p.started,
+            evidence: Some(evidence),
+            since: Some(first_seen),
+            checked: Some(now),
+        },
+        known: known.is_some(),
+        since: episode(procs, top, first_seen),
+        text,
+    }
 }
 
 /// When a process notice's episode began: the process's own start, so one process is told once
@@ -4415,17 +4458,22 @@ mod tests {
         )];
         let lead = || vec!["agent:h/s/lead".to_string()];
         // The report came back now: its record is new, the process is not.
-        assert!(
-            untold(
-                &log,
-                lead(),
-                "HUNG",
-                "h:30",
-                episode(&procs, 30, at(0)),
-                None
-            )
-            .is_empty()
+        let n = hung_notice(
+            &State::default(),
+            &procs,
+            "h",
+            30,
+            &[30],
+            None,
+            "no CPU".into(),
+            ("sleep".into(), String::new()),
+            at(0),
         );
+        assert_eq!(n.record.since, Some(at(0)), "the record is dated from now");
+        assert!(!n.known);
+        assert_eq!(n.since, started, "the tell from the process's start");
+        assert!(n.text.contains("kill: agent-fleet kill 30"), "{}", n.text);
+        assert!(untold(&log, lead(), "HUNG", "h:30", n.since, None).is_empty());
         assert_eq!(
             untold(&log, lead(), "HUNG", "h:30", at(0), None),
             lead(),
