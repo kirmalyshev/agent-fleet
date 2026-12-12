@@ -1461,12 +1461,18 @@ except when its argv or that of a process under it names `agent-fleet merge <rep
 (the merge, or the shell that ran it): then it is the actor of the latest `merge.requested` for
 that repo, PR and sha. A merge run on its own host writes no request, and the directory rule
 decides (#377). When the agent that started it is up, the first tell goes to that agent
-alone; when the process is still there one watch sweep later, the notice escalates to its lead
-and the root coordinator. When the agent is down or unknown, that escalation is immediate.
-Each recipient is told once per episode, and a hung tell waits until its report is in the log.
-An orphan's episode is the process itself and its proof: it dates from the process's start, not
-from its `proc.orphaned` record, so a proof that drops out for one scan and comes back is not
-told again; only a new `why` for the same process is (#307). Its `kill:` line names only the
+alone; when the process is still there one watch sweep later, the notice escalates to the lead
+that owns the agent, not to the coordinator too: host notices are the owning lead's, the
+coordinator keeps decisions, blockers and READY PRs (#456). The root coordinator hears only when
+there is no lead in the fleet tree (no agent, no lead, or a lead outside the tree). The disk
+sweep's `INFO` about what it removed for a retired agent goes to that agent's lead as well, as
+its `BLOCKED` about what it kept already did, and so do a dead agent's worktree lines
+(`dead_tree_after`): one `INFO` per lead, the coordinator keeping only what has no lead. When the
+agent is down or unknown, that escalation is immediate. Each recipient is told once per episode,
+and a hung tell waits until its report is in the log. An episode is the process itself: it
+dates from the process's start, not from its `process.hung` or `proc.orphaned` record, so a
+report that drops out for one scan and comes back is not told again (#307, #456); for an
+orphan, only a new `why` for the same process is. Its `kill:` line names only the
 pids `agent-fleet kill` accepts, by the same rule; when it would refuse the top, the tell says why
 instead of giving a line that fails (#302).
 A worktree the fleet made (herdr or a spawn) that no agent holds, with unpushed commits that

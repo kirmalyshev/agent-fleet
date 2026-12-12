@@ -1021,13 +1021,16 @@ pub fn verdict_of(
     ("no report", None)
 }
 
-/// The agent, its lead and the root coordinator, deduplicated: everyone a process notice can
-/// reach once it escalates.
+/// The agent and the lead that owns it, deduplicated: everyone a process notice can reach once
+/// it escalates. The root coordinator only when there is no lead in the fleet tree (#456: host
+/// notices are the owning lead's; the coordinator keeps decisions, blockers and READY PRs).
 pub fn recipients(s: &State, agent: Option<&str>) -> Vec<String> {
-    let root = s.coordinator();
-    let lead = agent.and_then(|a| crate::doctor::escalate(s, a));
+    let lead = agent
+        .and_then(|a| crate::doctor::escalate(s, a))
+        .filter(|l| s.in_tree(l))
+        .or_else(|| s.coordinator());
     let mut out: Vec<String> = Vec::new();
-    for to in [agent, lead, root].into_iter().flatten() {
+    for to in [agent, lead].into_iter().flatten() {
         if !out.iter().any(|o| o == to) {
             out.push(to.to_string());
         }
@@ -1036,7 +1039,8 @@ pub fn recipients(s: &State, agent: Option<&str>) -> Vec<String> {
 }
 
 /// Who hears about a process at this tick. A live owner is asked alone first; after it has had
-/// one sweep to act, the notice escalates to its lead and the root coordinator. An owner down or
+/// one sweep to act, the notice escalates to its lead (the root coordinator only when it has no
+/// lead in the tree, #456). An owner down or
 /// unknown cannot act, so the escalation hears immediately. With `about`, only a tell whose
 /// text holds it is this notice (`untold`): a new proof gives the owner its sweep again.
 #[allow(clippy::too_many_arguments)]
@@ -1521,7 +1525,7 @@ pub fn untold(
 
 /// Every `EVERY`: classify what the agents started, report hung processes, and tell the owning
 /// agent about a hung or orphaned process and a wait past `WAIT_MAX`; one sweep later a still
-/// standing one escalates to its lead and the root coordinator.
+/// standing one escalates to its lead (the root coordinator without one, #456).
 pub(crate) async fn watch_loop(host: Arc<Host>) {
     let mut w = Watch::default();
     let mut tick = tokio::time::interval(EVERY);
@@ -1765,35 +1769,25 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         {
             evidence += &format!("; holds the {r} lock");
         }
-        let p = &procs.0[top];
-        let known = s.hung.get(&key).filter(|k| k.started == p.started);
-        let since = known.and_then(|k| k.since).unwrap_or(now);
-        // Every tick it is confirmed: `checked` keeps it kill proof.
-        {
-            let ok = host
-                .publish(host.presence(Known::ProcessHung(ProcessHung {
-                    host: me.clone(),
-                    pid: *top,
-                    pids: pids.clone(),
-                    agent: c.agent.clone(),
-                    command: Some(p.args.clone().unwrap_or_else(|| p.name.clone())),
-                    started: p.started,
-                    evidence: Some(evidence.clone()),
-                    since: Some(since),
-                    checked: Some(now),
-                })))
-                .await;
-            // Its kill line only works once the report is in the log.
-            if !ok && known.is_none() {
-                continue;
-            }
-        }
-        let (cmd, age) = up(*top);
-        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-        let text = format!(
-            "{cmd} (pid {top}{age}) is hung: {evidence} — kill: agent-fleet kill {}",
-            list.join(" ")
+        let n = hung_notice(
+            s,
+            procs,
+            &me,
+            *top,
+            pids,
+            c.agent.clone(),
+            evidence,
+            up(*top),
+            now,
         );
+        // Every tick it is confirmed: `checked` keeps it kill proof. Its kill line only works
+        // once the report is in the log.
+        let ok = host
+            .publish(host.presence(Known::ProcessHung(n.record)))
+            .await;
+        if !ok && !n.known {
+            continue;
+        }
         tell(
             host,
             &view.events,
@@ -1801,9 +1795,9 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             c.agent.as_deref(),
             "HUNG",
             &key,
-            since,
+            n.since,
             now,
-            text,
+            n.text,
             None,
         )
         .await;
@@ -1872,7 +1866,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         // Dated from the process's own start, not the record's: a proof that drops for one
         // scan and comes back gets a new record `since`, yet it is the same notice (#307).
         // Only a new proof (`why`) for the same process is news again.
-        let since = procs.0.get(&top).and_then(|p| p.started).unwrap_or(o.since);
+        let since = episode(procs, top, o.since);
         let about = format!(" is an orphan: {why} —");
         tell(
             host,
@@ -1918,6 +1912,71 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     }
     tell_orphans(host, now).await;
     Ok(())
+}
+
+/// A hung process's report and its tell.
+struct HungNotice {
+    /// The `process.hung` record: dated from when it was first seen, kept while it stands.
+    record: ProcessHung,
+    /// Whether the log already holds a report of this process.
+    known: bool,
+    /// The tell's episode: the process's own start (#456), so a report that clears and comes
+    /// back is the same hang, told once.
+    since: DateTime<Utc>,
+    text: String,
+}
+
+/// The `HUNG` report and tell for `top` (hung, with the killable `pids`) at `now`; `cmd_age` is
+/// its command and uptime as the tell shows them.
+#[allow(clippy::too_many_arguments)]
+fn hung_notice(
+    s: &State,
+    procs: &Procs,
+    me: &str,
+    top: u32,
+    pids: &[u32],
+    agent: Option<String>,
+    evidence: String,
+    (cmd, age): (String, String),
+    now: DateTime<Utc>,
+) -> HungNotice {
+    let p = &procs.0[&top];
+    let known = s
+        .hung
+        .get(&format!("{me}:{top}"))
+        .filter(|k| k.started == p.started);
+    let first_seen = known.and_then(|k| k.since).unwrap_or(now);
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let text = format!(
+        "{cmd} (pid {top}{age}) is hung: {evidence} — kill: agent-fleet kill {}",
+        list.join(" ")
+    );
+    HungNotice {
+        record: ProcessHung {
+            host: me.to_string(),
+            pid: top,
+            pids: pids.to_vec(),
+            agent,
+            command: Some(p.args.clone().unwrap_or_else(|| p.name.clone())),
+            started: p.started,
+            evidence: Some(evidence),
+            since: Some(first_seen),
+            checked: Some(now),
+        },
+        known: known.is_some(),
+        since: episode(procs, top, first_seen),
+        text,
+    }
+}
+
+/// When a process notice's episode began: the process's own start, so one process is told once
+/// however often its report clears and comes back (#307, #456); `fallback` when it is unknown.
+fn episode(procs: &Procs, pid: u32, fallback: DateTime<Utc>) -> DateTime<Utc> {
+    procs
+        .0
+        .get(&pid)
+        .and_then(|p| p.started)
+        .unwrap_or(fallback)
 }
 
 /// Publishes `orphan_tells` for this host from the replica's view (#455).
@@ -4385,6 +4444,44 @@ mod tests {
         );
     }
 
+    /// #456: one HUNG per process: a report that cleared and came back is dated from the
+    /// process's start, so the lead told about it then is not told again.
+    #[test]
+    fn a_process_is_told_once_however_often_its_report_comes_back() {
+        let procs = table(&[(30, 1, "sleep", "sleep 99", 0, 60)]);
+        let started = t0() - Duration::minutes(60);
+        assert_eq!(episode(&procs, 30, at(0)), started);
+        assert_eq!(episode(&procs, 31, at(0)), at(0), "unknown: the record's");
+        let log = [notice_sent(
+            started + Duration::minutes(5),
+            "agent:h/s/lead",
+            "HUNG",
+        )];
+        let lead = || vec!["agent:h/s/lead".to_string()];
+        // The report came back now: its record is new, the process is not.
+        let n = hung_notice(
+            &State::default(),
+            &procs,
+            "h",
+            30,
+            &[30],
+            None,
+            "no CPU".into(),
+            ("sleep".into(), String::new()),
+            at(0),
+        );
+        assert_eq!(n.record.since, Some(at(0)), "the record is dated from now");
+        assert!(!n.known);
+        assert_eq!(n.since, started, "the tell from the process's start");
+        assert!(n.text.contains("kill: agent-fleet kill 30"), "{}", n.text);
+        assert!(untold(&log, lead(), "HUNG", "h:30", n.since, None).is_empty());
+        assert_eq!(
+            untold(&log, lead(), "HUNG", "h:30", at(0), None),
+            lead(),
+            "dated from the record"
+        );
+    }
+
     fn notice_routing(s: &State, log: &[Event], agent: Option<&str>, kind: &str) -> Vec<String> {
         notice_recipients(s, log, agent, kind, "h:30", at(-3), at(0), None)
     }
@@ -4475,14 +4572,11 @@ mod tests {
         for kind in ["HUNG", "ORPHAN", "WAITING"] {
             let log = [notice_sent(at(-2), "agent:h/s/worker", kind)];
             let to = notice_routing(&s, &log, Some("agent:h/s/worker"), kind);
-            assert_eq!(
-                to,
-                vec!["agent:h/s/worker", "agent:h/s/lead", "agent:h/s/root"],
-                "{kind}"
-            );
+            // #456: the owner's lead, not the coordinator too.
+            assert_eq!(to, vec!["agent:h/s/worker", "agent:h/s/lead"], "{kind}");
             assert_eq!(
                 unsent(&log, to, kind, "h:30", at(-3)),
-                vec!["agent:h/s/lead", "agent:h/s/root"],
+                vec!["agent:h/s/lead"],
                 "{kind}: the agent is not rung again"
             );
         }
@@ -4494,10 +4588,16 @@ mod tests {
         s.agents.remove("agent:h/s/worker");
         assert_eq!(
             notice_routing(&s, &[], Some("agent:h/s/worker"), "ORPHAN"),
-            vec!["agent:h/s/lead", "agent:h/s/root"]
+            vec!["agent:h/s/lead"]
         );
         assert_eq!(
             notice_routing(&s, &[], None, "ORPHAN"),
+            vec!["agent:h/s/root"]
+        );
+        // #456: a lead outside the fleet tree is never rung; the coordinator hears instead.
+        s.roles.remove("agent:h/s/lead");
+        assert_eq!(
+            notice_routing(&s, &[], Some("agent:h/s/worker"), "ORPHAN"),
             vec!["agent:h/s/root"]
         );
     }

@@ -1997,8 +1997,9 @@ impl Host {
             }
             if news {
                 // ponytail: a lost INFO is not retried; the removal is in the host log.
+                // The agent's own lead hears of its sweep, the coordinator only without one (#456).
                 self.tell(
-                    crate::event::COORDINATOR.into(),
+                    job.leads[agent].clone(),
                     "INFO",
                     rep.text(&format!("{agent} retired")),
                 )
@@ -2054,14 +2055,20 @@ impl Host {
             if let Ok(c) = &job.target_cfg {
                 match c.dead_tree_after() {
                     Ok(after) => {
-                        let mut drep = crate::sweep::Report::default();
-                        self.retire_dead(&mut drep, &made, after).await;
-                        let key = |p: &str, w: &str| format!("dead-tree {p} {w}");
-                        drep.kept.retain(|(p, _, w)| !job.told.contains(&key(p, w)));
-                        fresh.extend(drep.kept.iter().map(|(p, _, w)| key(p, w)));
-                        rep.freed += drep.freed;
-                        rep.removed.extend(drep.removed);
-                        rep.kept.extend(drep.kept);
+                        // Each dead agent's trees are its lead's to hear about (#456); the
+                        // coordinator's share (no lead) joins the host-wide report.
+                        let mut by_lead = BTreeMap::new();
+                        self.retire_dead(&mut by_lead, &made, after).await;
+                        let (own, leads) = split_dead(by_lead, &job.told);
+                        fresh.extend(own.told);
+                        rep.freed += own.report.freed;
+                        rep.removed.extend(own.report.removed);
+                        rep.kept.extend(own.report.kept);
+                        for (lead, d) in leads {
+                            if self.tell(lead, "INFO", d.report.text(why)).await {
+                                done.told.extend(d.told);
+                            }
+                        }
                     }
                     Err(e) => rep.kept.push((
                         "dead worktrees".into(),
@@ -2611,7 +2618,7 @@ impl Host {
     /// agent still claiming the tree is resolved failed first, so it stops naming the path.
     async fn retire_dead(
         &self,
-        rep: &mut crate::sweep::Report,
+        reps: &mut BTreeMap<String, crate::sweep::Report>,
         made: &[(PathBuf, String)],
         after: Duration,
     ) {
@@ -2720,6 +2727,13 @@ impl Host {
                 siblings: true,
                 stash_kept: false,
             };
+            // Its lines are its owner's lead's (#456): the first owner a spawn record names.
+            let lead = claim
+                .os
+                .iter()
+                .find_map(|o| crate::spawn::find_spawn(&state, o).map(crate::spawn::lead_of))
+                .unwrap_or_else(|| crate::event::COORDINATOR.into());
+            let rep = reps.entry(lead).or_default();
             self.retire_tree(rep, &mut cx, tree, &t, repo, &claim).await;
         }
     }
@@ -5163,6 +5177,36 @@ struct Sweeps {
 }
 
 /// What `run_sweep` is given: a snapshot, so the task never touches the scan's state.
+/// One recipient's share of the dead-tree sweep: its lines, and the keys that mark its kept
+/// ones told once sent.
+#[derive(Debug, Default)]
+struct DeadShare {
+    report: crate::sweep::Report,
+    told: Vec<String>,
+}
+
+/// The dead-tree report per lead (#456), less what `told` already holds: the coordinator's share
+/// (trees with no lead) joins the host-wide report, each other lead's non-empty share is its own
+/// `INFO`.
+fn split_dead(
+    by_lead: BTreeMap<String, crate::sweep::Report>,
+    told: &HashSet<String>,
+) -> (DeadShare, Vec<(String, DeadShare)>) {
+    let key = |p: &str, w: &str| format!("dead-tree {p} {w}");
+    let mut own = DeadShare::default();
+    let mut leads = Vec::new();
+    for (lead, mut report) in by_lead {
+        report.kept.retain(|(p, _, w)| !told.contains(&key(p, w)));
+        let keys = report.kept.iter().map(|(p, _, w)| key(p, w)).collect();
+        if lead == crate::event::COORDINATOR {
+            own = DeadShare { report, told: keys };
+        } else if !report.empty() {
+            leads.push((lead, DeadShare { report, told: keys }));
+        }
+    }
+    (own, leads)
+}
+
 struct SweepJob {
     attr: crate::sweep::Attribution,
     told: HashSet<String>,
@@ -8622,6 +8666,38 @@ pub(crate) mod tests {
         assert!(!live.iter().any(|p| retired.contains(p) || gone.contains(p)));
     }
 
+    /// #456: the dead-tree sweep's lines go per lead; the coordinator keeps only what has no
+    /// lead, and a kept line already told is not told again.
+    #[test]
+    fn the_dead_tree_report_is_split_per_lead() {
+        let report = |removed: &[&str], kept: &[&str]| crate::sweep::Report {
+            removed: removed.iter().map(|r| r.to_string()).collect(),
+            kept: kept
+                .iter()
+                .map(|k| (k.to_string(), 0, "w".to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let by_lead = BTreeMap::from([
+            (COORDINATOR.to_string(), report(&["/w/c"], &["/w/ck"])),
+            ("agent:h/s/l1".to_string(), report(&["/w/a"], &["/w/ak"])),
+            ("agent:h/s/l2".to_string(), report(&[], &["/w/told"])),
+        ]);
+        let told = HashSet::from(["dead-tree /w/told w".to_string()]);
+        let (own, leads) = split_dead(by_lead, &told);
+        assert_eq!(own.report.removed, ["/w/c"]);
+        assert_eq!(own.told, ["dead-tree /w/ck w"]);
+        assert_eq!(
+            leads.len(),
+            1,
+            "l2's only line was told: nothing to send, {leads:?}"
+        );
+        let (lead, d) = &leads[0];
+        assert_eq!(lead, "agent:h/s/l1");
+        assert_eq!(d.report.removed, ["/w/a"]);
+        assert_eq!(d.told, ["dead-tree /w/ak w"]);
+    }
+
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
     /// removed; a lead's, an in-place spawn's, a stranger's-shell and a live owner's stay.
     #[tokio::test]
@@ -8763,9 +8839,28 @@ pub(crate) mod tests {
             .zip([&co1, &_co2, &_co3, &co4, &_co5])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
-        let mut rep = crate::sweep::Report::default();
-        host.retire_dead(&mut rep, &made, Duration::from_secs(3600))
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600))
             .await;
+        // #456: the dead agent's tree is its lead's to hear about (its spawn's writer here).
+        let ret = |r: &crate::sweep::Report| {
+            r.removed.iter().any(|l| l.contains("ret-wt"))
+                || r.kept.iter().any(|(p, ..)| p.contains("ret-wt"))
+        };
+        assert_eq!(
+            by_lead
+                .iter()
+                .filter(|(_, r)| ret(r))
+                .map(|(l, _)| l.as_str())
+                .collect::<Vec<_>>(),
+            ["agent:h/s/lead"],
+            "{by_lead:?}"
+        );
+        let mut rep = crate::sweep::Report::default();
+        for r in by_lead.into_values() {
+            rep.removed.extend(r.removed);
+            rep.kept.extend(r.kept);
+        }
         unsafe {
             libc::kill(sh4 as i32, libc::SIGKILL);
         }
