@@ -6028,6 +6028,15 @@
           "description": "When each agent's lead last told it anything: new work after a `MERGED`, so `auto_retire`\nwaits for a fresh one. Gone when the agent goes down.",
           "type": "object"
         },
+        "turns": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "default": {},
+          "description": "When an agent of each program on each host last ended a turn (`agent.signal` `turn_end`),\nby `<host>:<program>`: one host's program runs on one login, so a turn ending after an\nagent stopped on its account proves that login works again (#460).",
+          "type": "object"
+        },
         "unknown": {
           "description": "Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in\nthe log, skipped here.",
           "format": "uint64",

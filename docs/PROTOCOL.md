@@ -762,6 +762,16 @@ pass:
   not go back `UNREAD`. Its cause stays `account` even when herdr shows it `blocked` or its
   worktree holds a resource, and with every task it owns closed. Claude's `idle` signal a
   minute after the failed turn does not replace the `account` one.
+- Such an agent is resumed once the login works again (#460): when an agent of the same program
+  on the same host (one login) ends a turn (`agent.signal` `turn_end`, folded per
+  `<host>:<program>` in `turns`) after the stop, the host sends it one `CONTINUE` `account`, or
+  without `--stuck-act` one `RESUME` tell (`ref` the agent's id) to its lead. So the human's
+  `/login` and one message in any pane resume the rest. A turn from before the stop never
+  counts, a later outage needs a later turn, and only this host process's agents in the fleet
+  tree are resumed. One resume per agent until it ends a turn of its own: a login broken for
+  that agent alone fails each resume anew, and is not resumed in a loop.
+- While an agent is stopped on its account, its unread tells are not typed again; they ring
+  once it works.
 
 When a stalled agent's tell got no reaction — the lead stayed idle/done for `--stall-min`
 after the `HUNG`/`STALLED` push, an escalation, or the agent's own message was delivered —

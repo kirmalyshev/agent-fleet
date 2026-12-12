@@ -168,6 +168,11 @@ pub struct State {
     /// `turn_end` signal opens a new episode, and when the agent turns `working` or goes down.
     #[serde(default)]
     pub signals: BTreeMap<String, Signal>,
+    /// When an agent of each program on each host last ended a turn (`agent.signal` `turn_end`),
+    /// by `<host>:<program>`: one host's program runs on one login, so a turn ending after an
+    /// agent stopped on its account proves that login works again (#460).
+    #[serde(default)]
+    pub turns: BTreeMap<String, DateTime<Utc>>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -2046,6 +2051,15 @@ impl State {
             // Hooks of an agent that is not up (a pane-id name after a rename) are dropped (#455).
             Known::AgentSignal(d) if !self.agents.contains_key(&d.agent) => {}
             Known::AgentSignal(d) => {
+                if d.signal == "turn_end"
+                    && let Some(a) = self.agents.get(&d.agent)
+                {
+                    let t = self
+                        .turns
+                        .entry(format!("{}:{}", a.host, d.program))
+                        .or_insert(ts);
+                    *t = (*t).max(ts);
+                }
                 // `prompt`/`turn_end` open a new episode: the stored signal is cleared, and
                 // a stale event that arrives out of order never rewinds a newer one.
                 let stale = self.signals.get(&d.agent).is_some_and(|s| s.since > ts)
