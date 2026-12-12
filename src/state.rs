@@ -1494,6 +1494,16 @@ impl State {
         })
     }
 
+    /// Whether `by` is the host of a spawn of `agent` that replaces `old` (#474): it may move
+    /// `old`'s tasks to `agent`.
+    pub fn takes_over(&self, agent: &str, old: &str, by: &str) -> bool {
+        self.spawns.values().any(|s| {
+            s.request.agent == agent
+                && s.request.replaces.as_deref() == Some(old)
+                && by == format!("host:{}", s.request.host)
+        })
+    }
+
     /// The agent holding `task`, if the task is assigned and still open.
     pub fn owner_of(&self, task: &str) -> Option<&str> {
         let t = self.tasks.get(task)?;
