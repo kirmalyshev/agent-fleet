@@ -212,7 +212,8 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `replaces` may assign the replaced agent's task to that spawn's agent; nobody else may, and
   not to another agent.
 - **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host assigns
-  the replaced agent's open tasks (and the spawn's own issue task) to the new agent, so they
+  the replaced agent's open tasks (and the spawn's own task when open and unowned), as they
+  stand once the spawn is done (a task finished or released meanwhile stays so), to the new agent, so they
   stay owned after the old one's `agent.down`, and tells the lead `HANDOFF` (`ref` the new
   name): `<old> → <new>: <why>`, so review tells and FIX requests go to the new agent.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that

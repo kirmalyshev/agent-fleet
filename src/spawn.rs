@@ -1294,17 +1294,28 @@ pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
     }
 }
 
-/// #474: the open tasks the replaced agent of a handoff still owns: its replacement takes
-/// them over.
+/// #474: what a handoff's replacement takes over, judged on `s` as it is once the spawn is
+/// done (a spawn takes minutes; a task finished or released meanwhile stays so): the open
+/// tasks the replaced agent still owns, and the spawn's own task when it is open and unowned.
 pub fn handoff_moves(s: &State, r: &SpawnRequested) -> Vec<String> {
     let Some(old) = &r.replaces else {
         return Vec::new();
     };
-    s.tasks
+    let mut out: Vec<String> = s
+        .tasks
         .iter()
         .filter(|(_, t)| !t.state.is_terminal() && t.owner.as_ref() == Some(old))
         .map(|(id, _)| id.clone())
-        .collect()
+        .collect();
+    if let Some(own) = spawn_task(r)
+        && !out.contains(&own)
+        && s.tasks
+            .get(&own)
+            .is_some_and(|t| !t.state.is_terminal() && t.owner.is_none())
+    {
+        out.push(own);
+    }
+    out
 }
 
 /// #474: the tell to `lead` that a handoff's replacement is up: both names, so review tells and
@@ -2968,12 +2979,15 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
                 })))
                 .await;
             }
-            let mut tasks: Vec<String> = spawn_task(r).into_iter().collect();
-            for t in handoff_moves(state, r) {
-                if !tasks.contains(&t) {
-                    tasks.push(t);
+            // A handoff moves what the old agent still owns now, not at the request.
+            let tasks = match (&r.replaces, host.view()) {
+                (None, _) => spawn_task(r).into_iter().collect(),
+                (Some(_), Ok(v)) => handoff_moves(&v.state, r),
+                (Some(_), Err(e)) => {
+                    eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
+                    Vec::new()
                 }
-            }
+            };
             for task in &tasks {
                 assign_task(host, sp, task).await;
             }
@@ -5516,15 +5530,15 @@ profile = "devin"
             })
         };
         for (t, owner) in [
-            ("task:o/r/7", "agent:h/s/dv-7"),
-            ("task:o/r/8", "agent:h/s/dv-7"),
-            ("task:o/r/9", "agent:h/s/other"),
+            ("task:r/7", "agent:h/s/dv-7"),
+            ("task:r/8", "agent:h/s/dv-7"),
+            ("task:r/9", "agent:h/s/other"),
         ] {
             s.apply(&by(owner, t, assign(owner)));
         }
         s.apply(&by(
             "agent:h/s/dv-7",
-            "task:o/r/8",
+            "task:r/8",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: TaskState::Completed,
             }),
@@ -5535,7 +5549,29 @@ profile = "devin"
         r.issue = None;
         r.replaces = Some("agent:h/s/dv-7".into());
         r.why = "3 compactions".into();
-        assert_eq!(handoff_moves(&s, &r), ["task:o/r/7"]);
+        assert_eq!(handoff_moves(&s, &r), ["task:r/7"]);
+        // The spawn's own task: taken when open and unowned; never reopened when finished
+        // or someone else's.
+        r.issue = Some(10);
+        s.apply(&by("agent:h/s/x", "task:r/10", assign("agent:h/s/x")));
+        assert_eq!(handoff_moves(&s, &r), ["task:r/7"], "someone else's");
+        s.apply(&by(
+            "agent:h/s/x",
+            "task:r/10",
+            Known::TaskUnassigned(crate::event::TaskUnassigned { reason: None }),
+        ));
+        assert_eq!(handoff_moves(&s, &r), ["task:r/7", "task:r/10"]);
+        s.apply(&by(
+            "agent:h/s/x",
+            "task:r/10",
+            Known::TaskState(crate::event::TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        ));
+        assert_eq!(handoff_moves(&s, &r), ["task:r/7"], "finished, unowned");
+        r.issue = Some(8);
+        assert_eq!(handoff_moves(&s, &r), ["task:r/7"], "finished");
+        r.issue = None;
         assert!(handoff_moves(&s, &req(None)).is_empty(), "no handoff");
         let m = handoff_tell(&r, "agent:h/s/me").unwrap();
         assert_eq!(
