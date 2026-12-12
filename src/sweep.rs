@@ -741,6 +741,91 @@ async fn sweep_target_caches_with(
     }
 }
 
+/// How deep under Claude's scratch root a cargo target is looked for: `s/<id>/scratchpad/<dir>/
+/// target` is five down.
+const SCRATCH_DEPTH: usize = 6;
+
+/// The cargo targets under `dir`, `depth` levels down at most: directories holding the
+/// `CACHEDIR.TAG` cargo writes. A target is not descended into; a symlink is never followed.
+fn cargo_targets(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let tagged = std::fs::read_to_string(dir.join("CACHEDIR.TAG"))
+        .is_ok_and(|t| t.contains("created by cargo"));
+    if tagged {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth == 0 {
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            cargo_targets(&e.path(), depth - 1, out);
+        }
+    }
+}
+
+/// #484: the cargo targets agents built in their Claude scratchpads (under `root`, Claude's
+/// per-uid scratch root): reviewers keep a private one so their gates do not queue on the
+/// shared target's lock, and nothing else ever removes it. Under the same pressure as the
+/// target caches (`[sweep] target_cache_free_gb`, checked again before each), a target nothing
+/// in which was touched for `TARGET_IDLE` goes when nothing has it open. Build output only:
+/// a wrong guess costs a rebuild.
+pub async fn sweep_scratch_targets(
+    root: &Path,
+    cfg: &crate::setup::SweepConfig,
+    probe: Prober,
+    rep: &mut Report,
+) {
+    sweep_scratch_targets_with(root, cfg, probe, rep, free_gb).await;
+}
+
+async fn sweep_scratch_targets_with(
+    root: &Path,
+    cfg: &crate::setup::SweepConfig,
+    probe: Prober,
+    rep: &mut Report,
+    free: impl Fn(&Path) -> Result<f64, String>,
+) {
+    let short = |rep: &mut Report| match free(root) {
+        Ok(f) => f < cfg.target_cache_free_gb,
+        Err(e) => {
+            rep.kept.push((
+                root.display().to_string(),
+                0,
+                format!("scratch targets skipped: {e}"),
+            ));
+            false
+        }
+    };
+    if !root.is_dir() || !short(rep) {
+        return;
+    }
+    let walk = root.to_path_buf();
+    let mut targets = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        cargo_targets(&walk, SCRATCH_DEPTH, &mut out);
+        out
+    })
+    .await
+    .unwrap_or_default();
+    targets.sort();
+    for t in targets {
+        if !short(rep) {
+            return;
+        }
+        let fresh = SystemTime::now() - TARGET_IDLE;
+        let walk = t.clone();
+        let idle = tokio::task::spawn_blocking(move || newest_under(&walk, fresh))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|n| n <= fresh);
+        if idle {
+            reap_target(&t, probe, None, rep).await;
+        }
+    }
+}
+
 /// A connected repo's own cleanup, `[sweep] clean` in its committed `.agent-fleet/fleet.toml`
 /// (#430): the disk sweep runs it in the checkout, at most once a pressure interval.
 const REPO_CLEAN_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -1793,6 +1878,75 @@ mod tests {
         assert!(
             cache.join(".c-target").exists(),
             "a dot-name is never taken"
+        );
+    }
+
+    /// #484: under disk pressure, a cargo target an agent left in its Claude scratchpad goes once
+    /// it is idle; a fresh or busy one, a directory cargo did not tag and anything while the disk
+    /// has room stay.
+    #[tokio::test]
+    async fn the_scratch_sweep_takes_idle_cargo_targets_left_in_scratchpads() {
+        let root = tmp("t484");
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+        let mk = |rel: &str, tag: Option<&str>, aged: bool| {
+            let d = root.join(rel);
+            std::fs::create_dir_all(d.join("debug")).unwrap();
+            std::fs::write(d.join("debug/f"), vec![0u8; 100]).unwrap();
+            if let Some(t) = tag {
+                std::fs::write(d.join("CACHEDIR.TAG"), t).unwrap();
+            }
+            if aged {
+                for f in ["debug/f", "debug", "CACHEDIR.TAG", ""] {
+                    let f = d.join(f);
+                    if f.exists() {
+                        ancient(&f);
+                    }
+                }
+            }
+            d
+        };
+        let idle = mk("s/1/scratchpad/target", Some(tag), true);
+        let deep = mk("s/2/scratchpad/pr480/target", Some(tag), true);
+        let fresh = mk("s/3/scratchpad/target", Some(tag), false);
+        let untagged = mk("s/4/scratchpad/target", None, true);
+        let other = mk(
+            "s/5/scratchpad/cache",
+            Some("Signature: 8a477f597d28d172789f06886806bc55\n# a browser cache\n"),
+            true,
+        );
+        let c = cfg28();
+        let short = |_: &Path| Ok(1.0);
+        let roomy = |_: &Path| Ok(1e6);
+        let mut rep = Report::default();
+        sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, roomy).await;
+        assert!(idle.exists() && rep.removed.is_empty(), "the disk has room");
+        sweep_scratch_targets_with(&root, &c, busy_probe(), &mut rep, short).await;
+        assert!(idle.exists() && deep.exists(), "busy: {rep:?}");
+        let mut rep = Report::default();
+        sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, short).await;
+        assert!(!idle.exists() && !deep.exists(), "{rep:?}");
+        assert!(fresh.exists(), "touched within the hour");
+        assert!(untagged.exists(), "no cargo tag: not a target");
+        assert!(other.exists(), "another program's cache");
+        assert_eq!(rep.removed.len(), 2, "{rep:?}");
+        assert_eq!(
+            rep.freed,
+            2 * (100 + tag.len() as u64),
+            "the files and the tags"
+        );
+        // It stops once there is room: short for the gate, the fresh s/3 and s/6 only.
+        let a = mk("s/6/scratchpad/target", Some(tag), true);
+        let b = mk("s/7/scratchpad/target", Some(tag), true);
+        let calls = std::cell::Cell::new(0);
+        let free = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Ok(if calls.get() <= 3 { 1.0 } else { 1e6 })
+        };
+        let mut rep = Report::default();
+        sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, free).await;
+        assert!(
+            !a.exists() && b.exists(),
+            "stopped once above the limit: {rep:?}"
         );
     }
 
