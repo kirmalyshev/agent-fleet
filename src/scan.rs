@@ -559,6 +559,21 @@ fn herdr_dir(config: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// Of `known`, the trees of one repo that are gone: no `.git` left in the directory (removed or
+/// emptied), whether the repo answered or not, so a repo that never answers cannot keep a dead
+/// tree; or, when it answered (`found`), not among its trees. A repo that did not answer proves
+/// nothing more: a transient git error is not `rm -rf`.
+pub fn gone_trees<'a>(
+    known: impl IntoIterator<Item = &'a str>,
+    found: Option<&[&str]>,
+) -> Vec<String> {
+    known
+        .into_iter()
+        .filter(|k| !Path::new(k).join(".git").exists() || found.is_some_and(|f| !f.contains(k)))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
 /// `None` when the repo did not answer — the caller must not count its trees as gone on a
 /// transient git failure.
@@ -2849,6 +2864,38 @@ pub fn bytes(b: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// #455 follow-up: four emptied trees of a repo that never answered stayed in the state and
+    /// were asked about as orphans.
+    #[test]
+    fn a_tree_without_git_is_gone_whether_its_repo_answers_or_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = |name: &str, git: bool| {
+            let p = dir.path().join(name);
+            std::fs::create_dir(&p).unwrap();
+            if git {
+                std::fs::write(p.join(".git"), "gitdir: x").unwrap();
+            }
+            p.to_string_lossy().into_owned()
+        };
+        let (live, emptied, unlisted) = (
+            tree("live", true),
+            tree("emptied", false),
+            tree("unlisted", true),
+        );
+        let removed = dir.path().join("nowhere").to_string_lossy().into_owned();
+        let known = [live.as_str(), &emptied, &unlisted, &removed];
+        assert_eq!(
+            gone_trees(known, None),
+            [emptied.clone(), removed.clone()],
+            "a repo that did not answer"
+        );
+        assert_eq!(
+            gone_trees(known, Some(&[live.as_str()])),
+            [emptied, unlisted.clone(), removed],
+            "a repo that answered"
+        );
+    }
+
     use super::*;
 
     #[test]
