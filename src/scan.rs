@@ -2679,6 +2679,22 @@ pub fn spare_live(
     proved.retain(|pid, _| attrib.owner(procs, *pid).is_none_or(|a| !up.contains(&a)));
 }
 
+/// Whether `pid` is `agent`'s own job by its own environment: an `AGENT_FLEET_JOB` mark that
+/// only `run --detach` issues. For an explicit `kill` by that agent: a server that set its own
+/// process group and was reparented to init has left the recorded group, yet it is the job
+/// the agent started. What attribution never signals (`nosignal_pids`, a service manager's
+/// own) stays out, and the retire and orphan sweeps keep their narrower rule.
+pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option<Marks>) -> bool {
+    let guarded = nosignal_pids(procs);
+    procs.0.get(&pid).is_some_and(|p| {
+        !p.zombie
+            && p.service.is_none()
+            && !guarded.contains(&pid)
+            && !procs.under_any(pid, &guarded)
+            && env(pid).and_then(|m| m.agent).as_deref() == Some(agent)
+    })
+}
+
 /// The leftovers `attrib` proves `agent`'s anywhere — its fleet-marked or group-recorded
 /// processes and the subtrees under them — that a retire stops like the tree's own
 /// (`occupants` covers the in-tree ones). Only `signal_owner` names them: a pane marker's
@@ -4504,6 +4520,30 @@ mod tests {
                 (40, "its agent d-1 gone".to_string()),
                 (41, "its agent d-1 gone".to_string())
             ])
+        );
+    }
+
+    /// A `run --detach` server that set its own process group and was reparented to init is
+    /// its agent's own job by its mark, for that agent alone.
+    #[test]
+    fn a_job_that_left_its_group_is_still_its_agents_own() {
+        let now = Utc::now();
+        let t = Procs(HashMap::from([(41, reparented(41, now))]));
+        let env = |pid: u32| {
+            (pid == 41).then(|| Marks {
+                agent: Some("agent:h/s/d-1".into()),
+                pane: None,
+            })
+        };
+        assert!(own_job(&t, 41, "agent:h/s/d-1", env));
+        assert!(!own_job(&t, 41, "agent:h/s/x-2", env), "another agent's");
+        assert!(!own_job(&t, 41, "agent:h/s/d-1", |_| None), "no mark");
+        let mut svc = t.0[&41].clone();
+        svc.service = Some("unit".into());
+        let t = Procs(HashMap::from([(41, svc)]));
+        assert!(
+            !own_job(&t, 41, "agent:h/s/d-1", env),
+            "a service manager's own"
         );
     }
 
