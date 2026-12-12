@@ -1930,7 +1930,7 @@ pub(crate) async fn tell_orphans(host: &Host, now: DateTime<Utc>) {
 
 /// #455: one `ORPHAN` tell to the coordinator per worktree `doctor::orphan_asks` names on
 /// `host`, with the `agent-fleet ask` that puts it to the operator; nothing is pushed. The same
-/// orphan stretch (the worktree's `since`) is told once.
+/// orphan stretch (`Worktree::agentless_since`) is told once.
 pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>) -> Vec<MsgSent> {
     let mut out = Vec::new();
     for (key, w) in crate::doctor::orphan_asks(s, host, now) {
@@ -1948,13 +1948,13 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
         let question = format!(
             "Worktree {key} (branch {branch}) has {} commits on no remote and no agent for {}. What do we do with them?",
             st.unpushed,
-            crate::ui::ago(now, w.since)
+            crate::ui::ago(now, w.agentless_since())
         );
         let q = crate::rotate::sh_quote;
         let text = format!(
             "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --option push --option 'remove the worktree' --option keep --context {}",
             st.unpushed,
-            crate::ui::ago(now, w.since),
+            crate::ui::ago(now, w.agentless_since()),
             q(&task),
             q(&question),
             q(key)
@@ -1964,7 +1964,7 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
             vec![crate::event::COORDINATOR.into()],
             "ORPHAN",
             key,
-            w.since,
+            w.agentless_since(),
             None,
         ) {
             out.push(MsgSent {
@@ -2099,6 +2099,7 @@ mod tests {
                     herdr: true,
                 },
                 since,
+                orphaned: None,
             },
         );
         let told = orphan_tells(&s, &[], "h", now);
@@ -4598,6 +4599,7 @@ mod tests {
                     herdr: false,
                 },
                 since: at(-60),
+                orphaned: None,
             },
         );
         let request = |repo: &str, sha: &str, by: &str, since| crate::state::Merge {

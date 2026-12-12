@@ -1497,6 +1497,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: a.into(),
                 reason: None,
+                session: None,
             }),
             None,
         );

@@ -333,6 +333,10 @@ pub struct AgentUp {
 pub struct AgentStateChanged {
     pub agent: String,
     pub state: AgentState,
+    /// The session (`agent.up` event id) this state belongs to; the fold refuses another
+    /// session's (#455). Absent from older writers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// An agent already up seen again in the same pane (a re-listing after a herdr reconnect): the
@@ -368,6 +372,10 @@ pub struct AgentDown {
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The session (`agent.up` event id) this down ends; the fold refuses another session's
+    /// (#455). Absent from older writers: then it ends whichever session is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1772,6 +1780,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: "agent:h/s/a".into(),
                 reason: None,
+                session: None,
             }),
         );
         let v3 = serde_json::to_value(down).unwrap();
@@ -1789,6 +1798,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: "agent:h/s/a".into(),
                 reason: None,
+                session: None,
             }),
         );
         let v = serde_json::to_value(e).unwrap();

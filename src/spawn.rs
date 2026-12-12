@@ -4905,6 +4905,7 @@ profile = ["devin", "codex", "agy"]
             Known::AgentDown(AgentDown {
                 agent: "agent:h/s/z".into(),
                 reason: None,
+                session: None,
             }),
         )
         .into_event();
@@ -6971,6 +6972,7 @@ profile = "devin"
             Known::AgentDown(AgentDown {
                 agent: "agent:h/s/x".into(),
                 reason: None,
+                session: None,
             }),
         )
         .into_event();
@@ -7775,6 +7777,7 @@ profile = "devin"
                             dirty_submodules: 0,
                         },
                         since: now - chrono::Duration::minutes(40),
+                        orphaned: None,
                     },
                 );
                 s.resources.insert(
@@ -8822,6 +8825,7 @@ profile = "devin"
                     dirty_submodules: 0,
                 },
                 since: now - chrono::Duration::minutes(40),
+                orphaned: None,
             },
         );
         s.agents

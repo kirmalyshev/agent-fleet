@@ -848,6 +848,7 @@ mod tests {
         s.apply(&ev(Known::AgentDown(AgentDown {
             agent: id("lead-b"),
             reason: Some("gone".into()),
+            session: None,
         })));
         assert_eq!(standing_leads(&s), [id("lead-a")]);
     }

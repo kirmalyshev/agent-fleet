@@ -312,6 +312,7 @@ mod tests {
                         herdr: true,
                     },
                     since: now,
+                    orphaned: None,
                 },
             );
         }

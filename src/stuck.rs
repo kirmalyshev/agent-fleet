@@ -1951,6 +1951,7 @@ mod tests {
                 Known::AgentState(AgentStateChanged {
                     agent: id.into(),
                     state: st,
+                    session: None,
                 }),
             )
         };
@@ -2079,6 +2080,7 @@ mod tests {
             Known::AgentDown(AgentDown {
                 agent: a.into(),
                 reason: None,
+                session: None,
             }),
         ));
         log.push(up(a));
@@ -3047,6 +3049,7 @@ mod tests {
                     dirty_submodules: 0,
                 },
                 since: now,
+                orphaned: None,
             },
         );
         s2.resources.insert(

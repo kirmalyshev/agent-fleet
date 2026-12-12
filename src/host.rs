@@ -1112,6 +1112,14 @@ impl Host {
         self.draining.load(Ordering::SeqCst)
     }
 
+    /// The session (the `agent.up` id) the replica holds for `agent`: what its `agent.down` and
+    /// `agent.state` carry, so the fold refuses them for any later session (#455).
+    fn session_of(&self, agent: &str) -> Option<String> {
+        let view = self.view().ok()?;
+        let a = view.state.agents.get(agent)?;
+        (!a.session.is_empty()).then(|| a.session.clone())
+    }
+
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
     /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {
@@ -1543,9 +1551,11 @@ impl Host {
             .map(|l| l.agent.clone());
         let held = self.panes.lock().unwrap().values().any(|l| l.agent == old);
         if let Some(new) = new.filter(|n| *n != old && !held) {
+            let session = self.session_of(&old);
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 agent: old,
                 reason: Some(format!("adopted as {}", crate::spawn::short(&new))),
+                session,
             })))
             .await;
         }
@@ -1571,6 +1581,7 @@ impl Host {
             let closed = matches!(reason, "pane closed" | "workspace closed");
             let target = closed.then(|| self.retire_target(&l.agent)).flatten();
             self.publish(self.presence(Known::AgentDown(AgentDown {
+                session: self.session_of(&l.agent),
                 agent: l.agent.clone(),
                 reason: Some(reason.into()),
             })))
@@ -2880,6 +2891,7 @@ impl Host {
             .collect();
         for agent in down {
             self.publish(self.presence(Known::AgentDown(AgentDown {
+                session: self.session_of(&agent),
                 agent,
                 reason: Some("gone from herdr".into()),
             })))
@@ -2961,7 +2973,11 @@ impl Host {
             _ => return,
         };
         let logged = self
-            .publish(self.presence(Known::AgentState(AgentStateChanged { agent, state })))
+            .publish(self.presence(Known::AgentState(AgentStateChanged {
+                session: self.session_of(&agent),
+                agent,
+                state,
+            })))
             .await;
         if let Some(l) = self.panes.lock().unwrap().get_mut(pane)
             && l.epoch == epoch
@@ -7076,6 +7092,30 @@ pub(crate) mod tests {
         assert!(!dedupe_worthy(&signal("idle")));
     }
 
+    /// #455 part 3: the host's `agent.state` and `agent.down` name the session it is about, so
+    /// the fold refuses either for a later one.
+    #[tokio::test]
+    async fn the_hosts_state_and_down_name_the_agents_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let session = host.view().unwrap().state.agents["agent:h/s/a"]
+            .session
+            .clone();
+        assert!(!session.is_empty());
+        let last = |host: &Host| host.replica.lock().unwrap().all().unwrap().pop().unwrap();
+        let epoch = host.panes.lock().unwrap()["w:1"].epoch;
+        host.observe("w:1", epoch, AgentState::Working).await;
+        match last(&host).body {
+            Body::Known(Known::AgentState(d)) => assert_eq!(d.session.as_deref(), Some(&*session)),
+            b => panic!("{b:?}"),
+        }
+        host.agent_down("w:1", "agent left the pane").await;
+        match last(&host).body {
+            Body::Known(Known::AgentDown(d)) => assert_eq!(d.session.as_deref(), Some(&*session)),
+            b => panic!("{b:?}"),
+        }
+    }
+
     /// #455: an agent this host let go of in the pane is born again, even while the hub has
     /// it up there (its `agent.down` still in flight).
     #[tokio::test]
@@ -8348,6 +8388,7 @@ pub(crate) mod tests {
             ev(Known::AgentDown(AgentDown {
                 agent: agent.into(),
                 reason: None,
+                session: None,
             }))
         };
         let role = |agent: &str, level: Level, lead: Option<&str>| {
@@ -8653,6 +8694,7 @@ pub(crate) mod tests {
                 Known::AgentDown(AgentDown {
                     agent: agent.into(),
                     reason: Some("gone".into()),
+                    session: None,
                 }),
             );
             d.ts = old;
@@ -9011,6 +9053,7 @@ pub(crate) mod tests {
                 Known::AgentDown(AgentDown {
                     agent: dv.into(),
                     reason: Some("gone".into()),
+                    session: None,
                 }),
                 chrono::Utc::now(),
             ),
@@ -9028,6 +9071,7 @@ pub(crate) mod tests {
                 Known::AgentDown(AgentDown {
                     agent: "agent:h/s/fx2".into(),
                     reason: Some("gone".into()),
+                    session: None,
                 }),
                 old,
             ),
