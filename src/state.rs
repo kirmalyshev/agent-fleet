@@ -1072,7 +1072,8 @@ impl State {
             let Some(a) = self.agents.get(to) else {
                 continue;
             };
-            if a.host != host || m.from == to {
+            // An agent stopped on its account cannot read until a human logs in (#460).
+            if a.host != host || m.from == to || self.stopped_on_account(to) {
                 continue;
             }
             // An agent that just turned idle or blocked has had no chance to read yet: give it
@@ -1428,6 +1429,19 @@ impl State {
             at = self.roles.get(lead).and_then(|r| r.lead.as_deref());
         }
         out
+    }
+
+    /// #460: `id`'s last turn failed on its account (login expired, billing, org): its
+    /// `account` signal stands and it has not worked since. It waits on a human, not on work.
+    pub fn stopped_on_account(&self, id: &str) -> bool {
+        self.signals
+            .get(id)
+            .filter(|sig| sig.signal == "account")
+            .is_some_and(|sig| {
+                self.agents
+                    .get(id)
+                    .is_some_and(|a| a.worked.is_none_or(|w| sig.since >= w))
+            })
     }
 
     /// The agents up that report to `id`, by declared role; a report that is down is not listed.
@@ -2034,7 +2048,14 @@ impl State {
             Known::AgentSignal(d) => {
                 // `prompt`/`turn_end` open a new episode: the stored signal is cleared, and
                 // a stale event that arrives out of order never rewinds a newer one.
-                let stale = self.signals.get(&d.agent).is_some_and(|s| s.since > ts);
+                let stale = self.signals.get(&d.agent).is_some_and(|s| s.since > ts)
+                    // Claude's `idle_prompt` follows a failed turn by a minute: the agent idles
+                    // because of its account stop, which still stands (#460).
+                    || (d.signal == "idle"
+                        && self
+                            .signals
+                            .get(&d.agent)
+                            .is_some_and(|s| s.signal == "account"));
                 if matches!(d.signal.as_str(), "prompt" | "turn_end") {
                     if !stale {
                         self.signals.remove(&d.agent);
@@ -4059,6 +4080,11 @@ mod tests {
         old.ts = s.signals["agent:h/s/a"].since - chrono::Duration::minutes(1);
         s.apply(&old);
         assert_eq!(s.signals["agent:h/s/a"].signal, "question");
+        // Claude's idle_prompt a minute after a failed login keeps the account stop (#460)
+        s.apply(&sig("account", Some("authentication_failed")));
+        s.apply(&sig("idle", None));
+        assert_eq!(s.signals["agent:h/s/a"].signal, "account");
+        assert!(s.stopped_on_account("agent:h/s/a"));
         // prompt and turn_end open a new episode: the stored signal clears
         s.apply(&sig("turn_end", None));
         assert!(s.signals.is_empty());
@@ -5749,6 +5775,23 @@ mod tests {
             s.escalations("k", now).is_empty(),
             "only the recipient's host"
         );
+        // #460: stopped on its account, the agent cannot read until a human logs in.
+        let mut stopped = s.clone();
+        stopped.signals.insert(
+            "agent:h/s/a".into(),
+            Signal {
+                signal: "account".into(),
+                detail: None,
+                program: "claude".into(),
+                since: now,
+            },
+        );
+        let ids: Vec<String> = stopped
+            .escalations("h", now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, ["rung"], "only b's tell goes back");
         // Mid-turn, the agent cannot read: no escalation.
         up(&mut s, "agent:h/s/a", "working");
         up(&mut s, "agent:h/s/b", "working");

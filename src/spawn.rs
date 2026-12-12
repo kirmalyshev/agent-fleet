@@ -3467,10 +3467,12 @@ async fn stuck(
         // Why the agent is stopped: read its screen, record `agent.stuck`, act once per episode.
         let cause =
             crate::stuck::check(host, state, events, &mut seen.episodes, handed, id, a, now).await;
-        // An intentional hold and a resource wait are no stall: no push, no escalation.
-        let suppressed = cause
-            .as_ref()
-            .is_some_and(|(c, _)| matches!(c.kind, StuckCause::Held | StuckCause::Resource));
+        // An intentional hold and a resource wait are no stall, and an agent stopped on its
+        // account waits on a login (#460): no push, no escalation. Its ACCOUNT notice says so.
+        let suppressed = state.stopped_on_account(id)
+            || cause
+                .as_ref()
+                .is_some_and(|(c, _)| matches!(c.kind, StuckCause::Held | StuckCause::Resource));
         if suppressed {
             continue;
         }
@@ -7628,6 +7630,106 @@ profile = "devin"
                 since: Utc::now(),
             },
         );
+    }
+
+    /// #460: an agent stopped on its account gets exactly its ACCOUNT tell: no STALLED push,
+    /// also when herdr shows it `blocked` or every task it owns is closed.
+    #[tokio::test]
+    async fn an_agent_stopped_on_its_account_gets_only_its_account_tell() {
+        for case in ["idle", "blocked", "closed", "resource"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            let a = s.agents.get_mut("agent:h/s/a").unwrap();
+            a.kind = Some("claude".into());
+            if case == "blocked" {
+                a.state = AgentState::Blocked;
+            }
+            s.stuck.get_mut("agent:h/s/a").unwrap().cause = crate::event::StuckCause::Account;
+            s.signals.insert(
+                "agent:h/s/a".into(),
+                crate::state::Signal {
+                    signal: "account".into(),
+                    detail: Some("authentication_failed".into()),
+                    program: "claude".into(),
+                    since: Utc::now() - chrono::Duration::minutes(20),
+                },
+            );
+            if case == "closed" {
+                s.tasks.insert(
+                    "t1".into(),
+                    crate::state::Task {
+                        project: "p".into(),
+                        title: "T".into(),
+                        url: None,
+                        state: crate::event::TaskState::Completed,
+                        since: Utc::now() - chrono::Duration::hours(1),
+                        owner: Some("agent:h/s/a".into()),
+                        lead: None,
+                        assigned_at: None,
+                        expect: None,
+                        blocked_by: Default::default(),
+                        handoffs: vec![],
+                    },
+                );
+            }
+            if case == "resource" {
+                // Its worktree holds a resource: a resource wait, were the login not broken.
+                let now = Utc::now();
+                s.agents.get_mut("agent:h/s/a").unwrap().usage = Some(crate::state::Usage {
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some("/w/a".into()),
+                    ts: now,
+                });
+                s.worktrees.insert(
+                    crate::state::worktree_key("h", "/w/a"),
+                    crate::state::Worktree {
+                        state: crate::event::WorktreeState {
+                            host: "h".into(),
+                            path: "/w/a".into(),
+                            repo: "/r/main".into(),
+                            branch: Some("b".into()),
+                            head: "abc".into(),
+                            unpushed: 0,
+                            dirty: 0,
+                            files: vec![],
+                            last_commit: now,
+                            in_main: false,
+                            herdr: false,
+                            dirty_submodules: 0,
+                        },
+                        since: now - chrono::Duration::minutes(40),
+                    },
+                );
+                s.resources.insert(
+                    "h:sim".into(),
+                    crate::state::Resource {
+                        host: "h".into(),
+                        resource: "sim".into(),
+                        holder: Some(crate::state::Hold {
+                            pid: 9,
+                            cwd: Some("/w/a".into()),
+                            scope: None,
+                            since: now,
+                        }),
+                        waiting: vec![],
+                    },
+                );
+                assert!(crate::doctor::resource_wait(&s, &s.agents["agent:h/s/a"]).is_some());
+            }
+            stuck(
+                &host,
+                &s,
+                &[],
+                &mut crate::stuck::Seen::default(),
+                &HashSet::new(),
+            )
+            .await;
+            let kinds: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
+            assert_eq!(kinds, ["ACCOUNT"], "{case}");
+        }
     }
 
     fn msgs(host: &Host) -> Vec<crate::event::MsgSent> {

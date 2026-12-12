@@ -823,6 +823,17 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
             until: None,
         };
     }
+    // A failed login outranks a prompt on screen and a resource wait: its ACCOUNT tell is the
+    // one notice such an agent gets (#460).
+    if let Some(
+        c @ Cause {
+            kind: StuckCause::Account,
+            ..
+        },
+    ) = detected
+    {
+        return c;
+    }
     // A limit blocks too: Devin's rate-limit notice and Codex's usage-limit notice make their
     // host record `blocked` (#310, #335).
     if a.state == AgentState::Blocked
@@ -1350,6 +1361,16 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
     Some(to.to_string())
 }
 
+/// Whether `check` reads why `id` is stopped: idle or blocked, deaf to a tell, hung mid-turn,
+/// or stopped on its account whatever herdr shows (a claude pane sits `done` and has no screen
+/// reader; its ACCOUNT tell is the one notice it gets, #460).
+fn eligible(s: &State, id: &str, a: &Agent, deaf: bool, now: DateTime<Utc>) -> bool {
+    matches!(a.state, AgentState::Idle | AgentState::Blocked)
+        || s.stopped_on_account(id)
+        || deaf
+        || (a.state == AgentState::Working && crate::doctor::hung(s, id, a, now).is_some())
+}
+
 /// Read the agent's screen, record `agent.stuck` when the cause appears or changes (and
 /// once with none when it works again), and run the cause's once-per-episode action.
 /// Returns the cause for the caller's report — `None` when the agent is not stuck.
@@ -1368,9 +1389,7 @@ pub async fn check(
     let deaf = crate::doctor::deaf(s, id, a, now, stall);
     // The stretch's start: the unread tell's send for a deaf agent, else its state's own.
     let start = deaf.as_ref().map_or(a.since, |(t, _)| *t);
-    let eligible = matches!(a.state, AgentState::Idle | AgentState::Blocked)
-        || deaf.is_some()
-        || (a.state == AgentState::Working && crate::doctor::hung(s, id, a, now).is_some());
+    let eligible = eligible(s, id, a, deaf.is_some(), now);
     // herdr reports codex `done` on its fresh screen (#305) and when a turn ends, at its
     // usage-limit notice too (#381): a `done` agent whose program has a screen reader is read
     // too, and stopped only on a blocking startup screen (#368) or that quota notice.
@@ -1488,8 +1507,9 @@ pub async fn check(
         .await;
     }
     let tail = last_n(&screen, 5);
-    // Never act on an agent whose work is finished.
-    let closed = task_closed(s, id);
+    // Never act on an agent whose work is finished. An account stop still gets its one tell: it
+    // is the only notice such an agent gets (#460), and a tell acts on nothing.
+    let closed = task_closed(s, id) && cause.kind != StuckCause::Account;
     // An agent `handoffs` just handed this pass is busy: its `spawn.requested` has not
     // folded back yet, so `replacement_open` alone would let a cause hand it off twice.
     let busy = handed.contains(id)
@@ -1667,6 +1687,30 @@ async fn run(
 mod tests {
     use super::*;
     use crate::state::Quota;
+
+    /// #460: a claude agent herdr shows `done` after its turn failed on its account is read,
+    /// so its ACCOUNT tell goes; a plain `done` one is not.
+    #[test]
+    fn a_done_agent_stopped_on_its_account_is_read_for_its_cause() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let a: Agent = serde_json::from_value(serde_json::json!({
+            "host": "h", "kind": "claude", "state": "done", "since": now
+        }))
+        .unwrap();
+        s.agents.insert("agent:h/s/a".into(), a.clone());
+        assert!(!eligible(&s, "agent:h/s/a", &a, false, now));
+        s.signals.insert(
+            "agent:h/s/a".into(),
+            crate::state::Signal {
+                signal: "account".into(),
+                detail: Some("authentication_failed".into()),
+                program: "claude".into(),
+                since: now,
+            },
+        );
+        assert!(eligible(&s, "agent:h/s/a", &a, false, now));
+    }
 
     /// A Devin screen: `above` the input box, `input` in it.
     fn devin(above: &str, input: &str) -> String {
