@@ -2559,6 +2559,7 @@ mod tests {
                 since: chrono::Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -2852,6 +2853,7 @@ mod tests {
                 since: chrono::Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: Some(crate::state::Usage {
                     rss_kb: None,
                     cpu_pct: None,

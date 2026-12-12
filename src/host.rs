@@ -165,6 +165,7 @@ fn dedupe_worthy(e: &Event) -> bool {
         Body::Known(Known::MsgSent(_) | Known::MsgDelivered(_) | Known::AgentRenamed(_)) => true,
         Body::Known(Known::AgentState(d)) => d.state == AgentState::Working,
         Body::Known(Known::AgentUp(u)) => u.state == AgentState::Working,
+        Body::Known(Known::AgentSeen(u)) => u.state == AgentState::Working,
         // A program's own `prompt` proves a ring started its turn (#349).
         Body::Known(Known::AgentSignal(d)) => d.signal == "prompt",
         _ => false,
@@ -1310,14 +1311,32 @@ impl Host {
             };
             panes.insert(pane.to_string(), local);
         }
-        self.publish(self.presence(Known::AgentUp(AgentUp {
-            agent,
-            host: self.cfg.host.clone(),
-            kind: info["agent"].as_str().map(str::to_string),
-            state,
-            pane: Some(pane.to_string()),
-        })))
-        .await;
+        let kind = info["agent"].as_str().map(str::to_string);
+        // The same program the hub already has up in this pane (a re-listing after a herdr
+        // reconnect) is seen again in its session, not born again (#455).
+        let session = self.view().ok().and_then(|v| {
+            v.state
+                .agents
+                .get(&agent)
+                .filter(|a| a.pane.as_deref() == Some(pane) && !a.session.is_empty())
+                .filter(|a| kind.is_none() || a.kind == kind)
+                .map(|a| a.session.clone())
+        });
+        let body = match session {
+            Some(session) => Known::AgentSeen(AgentSeen {
+                agent,
+                session,
+                state,
+            }),
+            None => Known::AgentUp(AgentUp {
+                agent,
+                host: self.cfg.host.clone(),
+                kind,
+                state,
+                pane: Some(pane.to_string()),
+            }),
+        };
+        self.publish(self.presence(body)).await;
         self.wake.notify_one();
         epoch
     }
@@ -6925,6 +6944,28 @@ pub(crate) mod tests {
         assert!(!host.current("w:1", old) && host.current("w:1", new));
     }
 
+    /// #455: a re-listing of an agent the hub has up in the same pane is its session's
+    /// heartbeat; the same agent in another pane, or another program, is born again.
+    #[tokio::test]
+    async fn a_relisted_agent_is_seen_in_its_session_not_born_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let session = host.view().unwrap().state.agents["agent:h/s/a"]
+            .session
+            .clone();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
+        host.agent_up("w:1", &info).await;
+        let s = host.view().unwrap().state.clone();
+        assert_eq!(types(&host).last().unwrap(), "agent.seen");
+        assert_eq!(s.agents["agent:h/s/a"].session, session);
+        assert_eq!(s.agents["agent:h/s/a"].state, AgentState::Working);
+        let codex = json!({ "name": "a", "agent": "codex", "agent_status": "idle" });
+        host.agent_up("w:1", &codex).await;
+        assert_eq!(types(&host).last().unwrap(), "agent.up");
+        host.agent_up("w:2", &info).await;
+        assert_eq!(types(&host).last().unwrap(), "agent.up");
+    }
+
     #[tokio::test]
     async fn closing_an_old_pane_does_not_down_the_agent_alive_in_a_new_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -8644,6 +8685,7 @@ pub(crate) mod tests {
                     since,
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );

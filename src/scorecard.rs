@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
-use crate::event::{ActorKind, Body, Event, Known, StuckCause};
+use crate::event::{ActorKind, AgentSeen, AgentStateChanged, Body, Event, Known, StuckCause};
 use crate::stats::Dist;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -178,8 +178,9 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
                     runs[i].last = Some(e.ts);
                 }
             }
-            Known::AgentState(u) => {
-                if let Some(i) = resolve(&u.agent) {
+            Known::AgentState(AgentStateChanged { agent, .. })
+            | Known::AgentSeen(AgentSeen { agent, .. }) => {
+                if let Some(i) = resolve(agent) {
                     runs[i].last = Some(e.ts);
                 }
             }

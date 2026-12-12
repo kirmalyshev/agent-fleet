@@ -69,8 +69,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 
 | Family | Type | `data` | Envelope needs | Written by |
 |---|---|---|---|---|
-| presence | `agent.up` | agent, host, kind?, state, pane? | | host |
+| presence | `agent.up` | agent, host, kind?, state, pane? — the agent is born: its event id opens the agent's session | | host |
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`) | | host |
+| | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason? | | host |
 | | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
 | | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
@@ -120,7 +121,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.detached` | host, pid, agent, cmd?, started? — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
 | | `agent.stuck` | agent, cause?, detail, until? — no `cause` clears the record | | host |
-| | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal | | agent, host |
+| | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal; a signal of an agent that is not up is dropped | | agent, host |
 | update | `update.requested` | host? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
 
@@ -169,7 +170,8 @@ from a stale replica or spool it for later. Running it again is a no-op.
 domain lead owns. Whoever spawns the agent, or the agent itself, writes it
 (`agent-fleet role <agent> <level> --lead <lead> --domain <domain>`); it is never guessed from a
 name or a pane. A role can be declared before the agent's first `agent.up`, survives the agent
-going down and coming back, and only an `agent.role` without `level` removes it.
+going down and coming back, and only an `agent.role` without `level` removes it. An agent's
+reports (`agent-fleet role`, and what keeps a lead from being idle) are only those that are up.
 
 `agent.quota` is the usage quota of one agent program on one host — each machine is logged in to
 its own account, so `kind` (`claude`, `codex`, `devin`, `agy`, or anything new) is scoped per host.
@@ -484,8 +486,9 @@ The host agent talks to herdr over its socket API (newline-delimited JSON, herdr
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence
 retries with backoff instead of misreading events; replica sync and delivery keep running.
 
-- `agent.list` gives `agent.up` for every agent. Agents the hub believes are up in this session
-  but herdr no longer has are marked `agent.down`.
+- `agent.list` gives `agent.up` for every agent, or `agent.seen` for one the hub already has up
+  in that pane with the same program. Agents the hub believes are up in this session but herdr
+  no longer has are marked `agent.down`.
 - `events.subscribe` to `pane.agent_detected` drives `agent.up`; `pane.closed`, `pane.exited`
   and `workspace.closed` drive `agent.down`.
 - One `pane.agent_status_changed` subscription per agent drives `agent.state`, on change only.
