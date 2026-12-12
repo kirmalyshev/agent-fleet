@@ -7933,8 +7933,17 @@ profile = "devin"
         assert!(coordinator_name_args("claude", Some(Level::Implementer), none).is_empty());
         assert!(coordinator_name_args("claude", None, none).is_empty());
         assert!(coordinator_name_args("codex", Some(Level::RootCoordinator), none).is_empty());
-        let named = ["-n".to_string(), "c".to_string()];
-        assert!(coordinator_name_args("claude", Some(Level::RootCoordinator), &named).is_empty());
+        // A profile that names the session already, in any of claude's spellings.
+        for named in [
+            vec!["-n".to_string(), "c".to_string()],
+            vec!["--name".to_string(), "c".to_string()],
+            vec!["--name=c".to_string()],
+        ] {
+            assert!(
+                coordinator_name_args("claude", Some(Level::RootCoordinator), &named).is_empty(),
+                "{named:?}"
+            );
+        }
     }
 
     fn msgs(host: &Host) -> Vec<crate::event::MsgSent> {
