@@ -73,7 +73,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`) | | host |
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason? | | host |
-| | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
+| | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
 | | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
@@ -486,10 +486,12 @@ The host agent talks to herdr over its socket API (newline-delimited JSON, herdr
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence
 retries with backoff instead of misreading events; replica sync and delivery keep running.
 
-- `agent.list` gives `agent.up` for every agent, or `agent.seen` for one the hub already has up
-  in that pane with the same program. Agents the hub believes are up in this session but herdr
+- `agent.list` gives `agent.up` for every agent, or `agent.seen` for one this host process
+  still holds in that pane and the hub's own state has up there with the same program (its
+  session). Without the hub's word it is `agent.up`, so an agent the hub lost comes back. A host
+  restart opens new sessions on purpose: the new process holds no pane yet. Agents the hub believes are up in this session but herdr
   no longer has are marked `agent.down`.
-- `events.subscribe` to `pane.agent_detected` drives `agent.up`; `pane.closed`, `pane.exited`
+- `events.subscribe` to `pane.agent_detected` drives `agent.up`, always a birth; `pane.closed`, `pane.exited`
   and `workspace.closed` drive `agent.down`.
 - One `pane.agent_status_changed` subscription per agent drives `agent.state`, on change only.
   Right after subscribing it reads the agent's current state, so a change made before the

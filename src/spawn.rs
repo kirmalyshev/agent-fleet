@@ -3726,6 +3726,31 @@ mod tests {
 
     use super::*;
 
+    /// #455: an `agent.seen` already `working` is a sighting of `working` too.
+    #[test]
+    fn an_agent_seen_working_counts_as_reaching_working() {
+        let since = Utc::now();
+        let seen = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentSeen(AgentSeen {
+                agent: "agent:h/s/a".into(),
+                session: "01S".into(),
+                state: AgentState::Working,
+            }),
+        )
+        .into_event();
+        assert!(reached_working(
+            std::slice::from_ref(&seen),
+            "agent:h/s/a",
+            since
+        ));
+        assert!(!reached_working(&[seen], "agent:h/s/b", since));
+    }
+
     #[test]
     fn a_target_with_no_issue_parses_and_a_title_makes_a_name() {
         assert_eq!(parse_target("o/r#12").unwrap(), ("o/r".into(), Some(12)));

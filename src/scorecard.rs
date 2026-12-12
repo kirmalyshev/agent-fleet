@@ -985,6 +985,33 @@ mod tests {
         assert_eq!(row(&s, "sonnet").interventions_per_hour, Some(0.5)); // 1 over 2h
     }
 
+    /// #455: an `agent.seen` heartbeat is news from the agent, like `agent.state`.
+    #[test]
+    fn an_agent_seen_counts_as_the_runs_latest_news() {
+        let a = "agent:h/s/a";
+        let log = vec![
+            spawn("01", 0, "a", "sonnet", 1),
+            ev(
+                "02",
+                0,
+                "host:h",
+                "spawn.result",
+                json!({"agent": a, "ok": true}),
+            ),
+            up("03", 0, "a", "claude"),
+            ev_host_tell("06", 30, "IDLE", a),
+            ev(
+                "07",
+                120,
+                "host:h",
+                "agent.seen",
+                json!({"agent": a, "session": "03", "state": "idle"}),
+            ),
+        ];
+        let s = compute(&log, at(120), Duration::days(1), By::Profile);
+        assert_eq!(row(&s, "sonnet").interventions_per_hour, Some(0.5)); // 1 over 2h
+    }
+
     #[test]
     fn a_stuck_record_without_a_cause_or_with_a_pause_cause_and_events_after_now_do_not_count() {
         let mut log = fixture();
