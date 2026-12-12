@@ -743,8 +743,8 @@ pass:
 - Worn out by its context (#457): an `implementer` whose context was compacted automatically 3
   times this incarnation (`agent.signal` `compacting`, counted in `State.compactions` and
   cleared on its `agent.down`) goes to a fresh session of its own profile once its turn is over
-  (`idle` or `done`, no work in flight cut), unless its tasks are all finished or a retire is
-  under way. It is the same worktree and branch, the new agent takes the next free `<name>-N`
+  (`idle` or `done`, no work in flight cut), unless its tasks are all finished, a PR it sent a
+  `READY` for has its `merge.done`, or a retire is under way. It is the same worktree and branch, the new agent takes the next free `<name>-N`
   (`cl-7-2`, then `cl-7-3`; an issue-less `cl-a-2` gives `cl-a-2-2`, cut to herdr's 32), and
   `replaces` closes the old pane: one implementer, one PR, one context. Without `--stuck-act`, or
   when the host's own handoff fails, its lead gets one `HANDOFF?` tell (`ref` the agent's id)

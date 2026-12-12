@@ -1692,8 +1692,9 @@ pub const COMPACTIONS: u32 = 3;
 
 /// #457: the implementers of this host process (`prefix`) worn out by context compactions:
 /// `COMPACTIONS` or more this incarnation, the turn over (idle or done, so no work in flight is
-/// cut), a spawn record to hand over, no replacement open, its tasks not all finished and no
-/// retire under way. One that its lead was already
+/// cut), a spawn record to hand over, no replacement open (also what keeps a host restart from
+/// handing it off twice), its tasks not all finished, no PR of its `READY` merged and no retire
+/// under way. One that its lead was already
 /// asked about (`HANDOFF?` since its latest compaction) is left out.
 pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) -> Vec<&'a String> {
     s.compactions
@@ -1709,8 +1710,9 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
                     .is_some_and(|r| r.level == crate::event::Level::Implementer)
                 && s.spawn_of(id).is_some()
                 && !crate::spawn::replacement_open(s, id)
-                // Finished work, or a retire under way, is nobody's to continue.
+                // Finished work, a merged PR, or a retire under way is nobody's to continue.
                 && !task_closed(s, id)
+                && !merged(s, events, id)
                 && !s
                     .retires
                     .values()
@@ -1723,6 +1725,18 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
         })
         .map(|(id, _)| id)
         .collect()
+}
+
+/// Whether a PR `id` sent a `READY` for has ended its merge lifecycle (`merge.done`): its work
+/// is delivered and merged, whatever its task's state says.
+fn merged(s: &State, events: &[Event], id: &str) -> bool {
+    events.iter().any(|e| {
+        e.actor.id == id
+            && matches!(&e.body, Body::Known(Known::MsgSent(m))
+                if m.kind == "READY"
+                    && crate::review::pr_of(&m.reference, &m.text)
+                        .is_some_and(|(slug, n)| s.done_prs.contains(&State::verdict_key(&slug, n))))
+    })
 }
 
 /// #457: the one tell that asks `id`'s lead to hand it to a fresh session, saying `why` the
@@ -2000,6 +2014,48 @@ mod tests {
             }),
         ));
         assert!(worn(&retiring).is_empty(), "a retire under way");
+        // A READY PR merged: delivered, never handed on (qaf457 a); an unmerged one is no bar.
+        let mut ready = log.clone();
+        ready.push(ev(
+            4,
+            a,
+            Known::MsgSent(MsgSent {
+                to: c.into(),
+                kind: "READY".into(),
+                reference: "o/r#12".into(),
+                text: "t".into(),
+                closes: vec![],
+                group: None,
+            }),
+        ));
+        assert_eq!(worn(&ready), [a], "READY, not merged");
+        ready.push(ev(
+            4,
+            c,
+            Known::MergeDone(crate::event::MergeDone {
+                repo: "o/r".into(),
+                pr: 12,
+                sha: "s".into(),
+                commit: None,
+                skip_review: None,
+            }),
+        ));
+        assert!(worn(&ready).is_empty(), "its PR merged");
+        // No spawn record: nothing to hand over.
+        let mut st = State::fold(&log);
+        st.spawns.retain(|_, sp| sp.request.agent != a);
+        assert!(
+            worn_out(&st, &log, "h", "agent:h/s/").is_empty(),
+            "no spawn record"
+        );
+        // A replacement already requested (and not failed): the restart dedupe.
+        let mut replaced = log.clone();
+        let mut r = spawn("agent:h/s/a-2", "a-2");
+        if let Body::Known(Known::SpawnRequested(q)) = &mut r.body {
+            q.replaces = Some(a.into());
+        }
+        replaced.push(r);
+        assert!(worn(&replaced).is_empty(), "a replacement is open");
         assert!(
             worn_out(&State::fold(&log), &log, "h", "agent:h/t/").is_empty(),
             "another session's"
