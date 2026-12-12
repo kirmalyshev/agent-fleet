@@ -747,6 +747,16 @@ pass:
   agent out of quota is never handed to it on the same host. codex's model-switch picker is
   acted on at once, without the grace, and handed off whatever reset is known, since it holds
   the agent past any reset; without a fallback the lead is told once. The host never answers the picker.
+- Worn out by its context (#457): an `implementer` whose context was compacted automatically 3
+  times this incarnation (`agent.signal` `compacting`, counted in `State.compactions` and
+  cleared on its `agent.down`) goes to a fresh session of its own profile once its turn is over
+  (`idle` or `done`, no work in flight cut), unless its tasks are all finished, a PR it sent a
+  `READY` for has its `merge.done`, or a retire is under way. It is the same worktree and branch, the new agent takes the next free `<name>-N`
+  (`cl-7-2`, then `cl-7-3`; an issue-less `cl-a-2` gives `cl-a-2-2`, cut to herdr's 32), and
+  `replaces` closes the old pane: one implementer, one PR, one context. Without `--stuck-act`, or
+  when the host's own handoff fails, its lead gets one `HANDOFF?` tell (`ref` the agent's id)
+  after each later compaction instead. A handoff to an agent's own profile takes the next free
+  `<name>-N` from the CLI as well.
 - `rate_limit`: one `RATE_LIMIT` tell to the lead naming `until` while it is ahead; `continue`
   once after `until`. A `blocked` agent with a `rate_limit` cause is rate limited, not at a
   permission prompt; for Devin both act at once, without the `--stall-min` grace.
@@ -769,6 +779,16 @@ pass:
   not go back `UNREAD`. Its cause stays `account` even when herdr shows it `blocked` or its
   worktree holds a resource, and with every task it owns closed. Claude's `idle` signal a
   minute after the failed turn does not replace the `account` one.
+- Such an agent is resumed once the login works again (#460): when an agent of the same program
+  on the same host (one login) ends a turn (`agent.signal` `turn_end`, folded per
+  `<host>:<program>` in `turns`) after the stop, the host sends it one `CONTINUE` `account`, or
+  without `--stuck-act` one `RESUME` tell (`ref` the agent's id) to its lead. So the human's
+  `/login` and one message in any pane resume the rest. A turn from before the stop never
+  counts, a later outage needs a later turn, and only this host process's agents in the fleet
+  tree are resumed. One resume per agent until it ends a turn of its own: a login broken for
+  that agent alone fails each resume anew, and is not resumed in a loop.
+- While an agent is stopped on its account, its unread tells are not typed again; they ring
+  once it works.
 
 When a stalled agent's tell got no reaction — the lead stayed idle/done for `--stall-min`
 after the `HUNG`/`STALLED` push, an escalation, or the agent's own message was delivered —
