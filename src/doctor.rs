@@ -21,6 +21,9 @@ pub const HEAVY_RSS_KB: u64 = 4 * 1024 * 1024;
 pub const HEAVY_CPU_PCT: u32 = 200;
 /// Commits this old and still on no remote are worth a nudge.
 pub const UNPUSHED: Duration = Duration::hours(1);
+/// How long a worktree no agent holds keeps commits on no remote before the coordinator is asked
+/// about it (#455).
+pub const ORPHAN_ASK: Duration = Duration::hours(24);
 /// A clean worktree nobody works in, untouched this long, is clutter.
 pub const ABANDONED: Duration = Duration::days(3);
 /// A clean worktree nobody works in, still running processes this long after it last changed.
@@ -211,6 +214,27 @@ fn containing<'a>(s: &'a State, host: &str, dir: &str) -> Option<(&'a String, &'
 
 /// Worktree key → the live agents that work in it: their cwd is in it, or they were spawned into
 /// it (`State::assigned_worktrees`). Neither `forgotten` nor `dev clean` touches these.
+/// #455: the worktrees on `host` the fleet made (herdr or a spawn) that no agent holds, with
+/// commits on no remote and unchanged for `ORPHAN_ASK`. Each is the coordinator's to ask about;
+/// nothing pushes them.
+pub fn orphan_asks<'a>(
+    s: &'a State,
+    host: &str,
+    now: DateTime<Utc>,
+) -> Vec<(&'a String, &'a Worktree)> {
+    let workers = workers(s);
+    s.worktrees
+        .iter()
+        .filter(|(key, w)| {
+            w.state.host == host
+                && w.state.herdr
+                && w.state.unpushed > 0
+                && now - w.since >= ORPHAN_ASK
+                && !workers.contains_key(*key)
+        })
+        .collect()
+}
+
 pub fn workers(s: &State) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut add = |key: String, id: &str| {
@@ -1647,6 +1671,54 @@ mod tests {
                     && x.detail.ends_with("dv-1.old; agent down")),
             "{f:#?}"
         );
+    }
+
+    /// #455 done-when: an orphan with unpushed commits is asked about once, after 24 h.
+    #[test]
+    fn an_orphan_with_unpushed_commits_is_asked_about_after_a_day() {
+        use crate::event::{Actor, ActorKind, Envelope, Known, WorktreeState};
+        let t0 = Utc::now() - Duration::hours(30);
+        let host = |body| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                body,
+            )
+            .into_event();
+            e.ts = t0;
+            e
+        };
+        let w = tree("/w/gone", &[], 3, 0, t0).state;
+        let clean = WorktreeState {
+            path: "/w/clean".into(),
+            unpushed: 0,
+            ..w.clone()
+        };
+        let mine = WorktreeState {
+            path: "/w/mine".into(),
+            ..w.clone()
+        };
+        let mut s = State::fold(&[
+            host(Known::WorktreeState(w)),
+            host(Known::WorktreeState(clean)),
+            host(Known::WorktreeState(mine)),
+        ]);
+        s.agents.insert(
+            "agent:h/s/mine".into(),
+            agent(AgentState::Working, t0, "/w/mine", 0, 0),
+        );
+        let due = |at| {
+            orphan_asks(&s, "h", t0 + at)
+                .into_iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert!(due(Duration::hours(23)).is_empty(), "not before a day");
+        assert_eq!(due(Duration::hours(25)), ["h:/w/gone"]);
+        assert!(orphan_asks(&s, "other", t0 + Duration::hours(25)).is_empty());
     }
 
     #[test]
