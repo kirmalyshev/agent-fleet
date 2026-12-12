@@ -1421,19 +1421,27 @@ impl State {
             })
     }
 
-    /// Why the hub refuses `task` to `agent`: one implementer, one PR (#457). An implementer
-    /// that already sent a `READY` this incarnation (`delivered`) gets no task it does not own.
-    /// The hub alone decides: the fold never re-decides an assignment the hub accepted.
-    pub fn refuses_assignment(&self, agent: &str, task: &str) -> Option<String> {
+    /// Why the hub refuses `task` to `agent` when `by` assigns it: one implementer, one PR
+    /// (#457), unless its lead says otherwise. An implementer that already sent a `READY` this
+    /// incarnation (`delivered`) gets no task it does not own, except from its lead chain or the
+    /// root coordinator: whether one PR or several is faster is the lead's call (qaf456). The
+    /// hub alone decides: the fold never re-decides an assignment the hub accepted.
+    pub fn refuses_assignment(&self, agent: &str, task: &str, by: &str) -> Option<String> {
         let d = self.delivered.get(agent)?;
         let implementer = self
             .roles
             .get(agent)
             .is_some_and(|r| r.level == crate::event::Level::Implementer);
         let owns = self.tasks.get(task).and_then(|t| t.owner.as_deref()) == Some(agent);
-        (implementer && !owns).then(|| {
+        let lead = self.chain(agent).contains(&by)
+            || self
+                .roles
+                .get(by)
+                .is_some_and(|r| r.level == crate::event::Level::RootCoordinator);
+        (implementer && !owns && !lead).then(|| {
             format!(
-                "{agent} is an implementer that already delivered ({}): one implementer, one PR; spawn a fresh one",
+                "{agent} is an implementer that already delivered ({}): one implementer, one PR; \
+                 only its lead or the coordinator may give it more, else spawn a fresh one",
                 d.what
             )
         })

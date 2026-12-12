@@ -209,11 +209,13 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   one lock. Release with `task.unassigned` or finish the task to free it. Claiming a finished
   task reopens it (`working`), so it is exclusive again. Reopening it through `task.state`
   clears the old owner.
-- **One implementer, one PR (#457).** `task.assigned` to an `implementer` that already sent a
-  `READY` in its current incarnation (`State.delivered`, cleared on its `agent.down`) is `409`,
-  unless it already owns the task. A task done without a `READY` binds nothing, a lead is not
-  bound, and new work goes to a fresh implementer. Only the hub refuses: the fold keeps every
-  assignment the hub accepted, older logs included.
+- **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
+  already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
+  `agent.down`) is `409`, unless it already owns the task or the assigner is on its lead chain or
+  the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
+  claims no new work itself and no other agent gives it any. A task done or a tell sent without a
+  `READY` binds nothing, and only `implementer` is bound. Only the hub refuses: the fold keeps
+  every assignment the hub accepted, older logs included.
 - **Idempotent append.** An event whose `id` is already in the log is acknowledged as
   `{"duplicate": true}` and not appended again, before any other check, so replaying an
   accepted event never fails, even after the rules tighten.
