@@ -1880,10 +1880,13 @@ impl State {
                 if old.is_some_and(|a| a.state != d.state) {
                     self.held_streak.remove(&d.agent);
                 }
-                // A new session: the previous one's stuck episode and hook signal end with it
-                // (#455). A re-listing of the same session is an `agent.seen`.
-                self.stuck.remove(&d.agent);
-                self.signals.remove(&d.agent);
+                // Another pane or program: the previous one's stuck episode and hook signal end
+                // with it (#455). A host restart re-ups the same program in the same pane, whose
+                // account stop or quota wait still stands; a down already cleared both.
+                if old.is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind)) {
+                    self.stuck.remove(&d.agent);
+                    self.signals.remove(&d.agent);
+                }
                 self.agents.insert(
                     d.agent.clone(),
                     Agent {
@@ -4588,7 +4591,8 @@ mod tests {
 
     /// #455 part 3: `agent.down` and `agent.state` that name an older session change nothing;
     /// one naming none (an older writer) still applies. `agent.stuck` of an agent that is not up
-    /// is dropped, and a new session ends the previous one's stuck record and hook signal.
+    /// is dropped; an `agent.up` in another pane or of another program ends the previous one's
+    /// stuck record and hook signal, a host restart's re-up keeps them.
     #[test]
     fn events_of_an_older_session_leave_the_current_one_alone() {
         let a = "agent:h/s/a".to_string();
@@ -4675,13 +4679,35 @@ mod tests {
         let mut gone = State::default();
         gone.apply(&stuck());
         assert!(gone.stuck.is_empty());
-        // A new session ends the previous one's stuck record and signal, whatever its state.
+        // A host restart re-ups the same program in the same pane: its stuck record and signal
+        // (an account stop, a quota wait) still stand. Another pane or program ends them.
         let mut t = s.clone();
         t.apply(&stuck());
         t.apply(&signal());
         assert!(t.stuck.contains_key(&a) && t.signals.contains_key(&a));
         t.apply(&up());
-        assert!(t.stuck.is_empty() && t.signals.is_empty());
+        assert!(
+            t.stuck.contains_key(&a) && t.signals.contains_key(&a),
+            "a re-up keeps them"
+        );
+        let mut moved = up();
+        if let Body::Known(Known::AgentUp(u)) = &mut moved.body {
+            u.pane = Some("w:2".into());
+        }
+        t.apply(&moved);
+        assert!(t.stuck.is_empty() && t.signals.is_empty(), "another pane");
+        t.apply(&stuck());
+        t.apply(&signal());
+        let mut other = up();
+        if let Body::Known(Known::AgentUp(u)) = &mut other.body {
+            u.pane = Some("w:2".into());
+            u.kind = Some("codex".into());
+        }
+        t.apply(&other);
+        assert!(
+            t.stuck.is_empty() && t.signals.is_empty(),
+            "another program"
+        );
     }
 
     /// #455: `agent.up` opens a session (its own event id); `agent.seen` is the heartbeat of one
