@@ -2064,11 +2064,8 @@ impl Host {
                         rep.freed += own.report.freed;
                         rep.removed.extend(own.report.removed);
                         rep.kept.extend(own.report.kept);
-                        for (lead, d) in leads {
-                            if self.tell(lead, "INFO", d.report.text(why)).await {
-                                done.told.extend(d.told);
-                            }
-                        }
+                        done.told
+                            .extend(tell_leads(leads, why, |l, t| self.tell(l, "INFO", t)).await);
                     }
                     Err(e) => rep.kept.push((
                         "dead worktrees".into(),
@@ -5192,7 +5189,6 @@ struct Sweeps {
     clean_job: Option<tokio::task::JoinHandle<Option<String>>>,
 }
 
-/// What `run_sweep` is given: a snapshot, so the task never touches the scan's state.
 /// One recipient's share of the dead-tree sweep: its lines, and the keys that mark its kept
 /// ones told once sent.
 #[derive(Debug, Default)]
@@ -5223,6 +5219,23 @@ fn split_dead(
     (own, leads)
 }
 
+/// Each lead's dead-tree share as its own `INFO` through `send(lead, text)`; the told keys of
+/// the shares that went out, so a lead whose tell failed hears its kept trees next time.
+async fn tell_leads<F, Fut>(leads: Vec<(String, DeadShare)>, why: &str, mut send: F) -> Vec<String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut told = Vec::new();
+    for (lead, d) in leads {
+        if send(lead, d.report.text(why)).await {
+            told.extend(d.told);
+        }
+    }
+    told
+}
+
+/// What `run_sweep` is given: a snapshot, so the task never touches the scan's state.
 struct SweepJob {
     attr: crate::sweep::Attribution,
     told: HashSet<String>,
@@ -8716,6 +8729,43 @@ pub(crate) mod tests {
         assert_eq!(lead, "agent:h/s/l1");
         assert_eq!(d.report.removed, ["/w/a"]);
         assert_eq!(d.told, ["dead-tree /w/ak w"]);
+    }
+
+    /// #476: each lead's share goes out as its own tell, and only a share whose tell went out
+    /// counts its kept trees as told; a failed one is told again next time.
+    #[tokio::test]
+    async fn only_a_dead_tree_share_that_was_sent_counts_as_told() {
+        let share = |kept: &str| DeadShare {
+            report: crate::sweep::Report {
+                kept: vec![(kept.to_string(), 0, "w".to_string())],
+                ..Default::default()
+            },
+            told: vec![format!("dead-tree {kept} w")],
+        };
+        let leads = vec![
+            ("agent:h/s/l1".to_string(), share("/w/a")),
+            ("agent:h/s/l2".to_string(), share("/w/b")),
+        ];
+        let sent = std::cell::RefCell::new(Vec::new());
+        let told = tell_leads(leads, "sweep", |lead, text| {
+            let ok = lead != "agent:h/s/l2";
+            sent.borrow_mut().push((lead, text));
+            async move { ok }
+        })
+        .await;
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 2, "one tell per lead");
+        assert_eq!(sent[0].0, "agent:h/s/l1");
+        assert!(
+            sent[0].1.contains("/w/a") && !sent[0].1.contains("/w/b"),
+            "{sent:?}"
+        );
+        assert!(sent[1].1.contains("/w/b"), "{sent:?}");
+        assert_eq!(
+            told,
+            ["dead-tree /w/a w"],
+            "l2's tell failed: told again later"
+        );
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
