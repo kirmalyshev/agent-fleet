@@ -213,7 +213,8 @@ fn containing<'a>(s: &'a State, host: &str, dir: &str) -> Option<(&'a String, &'
 }
 
 /// #455: the worktrees on `host` the fleet made (herdr or a spawn) that no agent holds, with
-/// commits on no remote and unchanged for `ORPHAN_ASK`. Each is the coordinator's to ask about;
+/// commits on no remote that main does not already hold (a squash-merged branch whose remote
+/// was pruned), unchanged for `ORPHAN_ASK`. Each is the coordinator's to ask about;
 /// nothing pushes them.
 pub fn orphan_asks<'a>(
     s: &'a State,
@@ -227,6 +228,7 @@ pub fn orphan_asks<'a>(
             w.state.host == host
                 && w.state.herdr
                 && w.state.unpushed > 0
+                && !w.state.in_main
                 && now - w.since >= ORPHAN_ASK
                 && !workers.contains_key(*key)
         })
@@ -1701,10 +1703,22 @@ mod tests {
             path: "/w/mine".into(),
             ..w.clone()
         };
+        let merged = WorktreeState {
+            path: "/w/merged".into(),
+            in_main: true,
+            ..w.clone()
+        };
+        let own = WorktreeState {
+            path: "/w/own".into(),
+            herdr: false,
+            ..w.clone()
+        };
         let mut s = State::fold(&[
             host(Known::WorktreeState(w)),
             host(Known::WorktreeState(clean)),
             host(Known::WorktreeState(mine)),
+            host(Known::WorktreeState(merged)),
+            host(Known::WorktreeState(own)),
         ]);
         s.agents.insert(
             "agent:h/s/mine".into(),

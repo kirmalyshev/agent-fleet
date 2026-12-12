@@ -1902,10 +1902,16 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         )
         .await;
     }
-    for m in orphan_tells(s, &view.events, &me, now) {
+    tell_orphans(host, now).await;
+    Ok(())
+}
+
+/// Publishes `orphan_tells` for this host from the replica's view (#455).
+pub(crate) async fn tell_orphans(host: &Host, now: DateTime<Utc>) {
+    let Ok(view) = host.view() else { return };
+    for m in orphan_tells(&view.state, &view.events, &host.cfg.host, now) {
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
-    Ok(())
 }
 
 /// #455: one `ORPHAN` tell to the coordinator per worktree `doctor::orphan_asks` names on
@@ -1916,7 +1922,14 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
     for (key, w) in crate::doctor::orphan_asks(s, host, now) {
         let st = &w.state;
         let branch = st.branch.as_deref().unwrap_or("(detached)");
-        let task = st.path.rsplit('/').next().unwrap_or(&st.path);
+        // One task per tree, never an `ask` subcommand: `orphan-` and the key's words.
+        let task = format!(
+            "orphan-{}",
+            key.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join("-")
+        );
         let question = format!(
             "Worktree {key} (branch {branch}) has {} commits on no remote and no agent for {}. What do we do with them?",
             st.unpushed,
@@ -1927,7 +1940,7 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
             "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --option push --option 'remove the worktree' --option keep --context {}",
             st.unpushed,
             crate::ui::ago(now, w.since),
-            q(task),
+            q(&task),
             q(&question),
             q(key)
         );
@@ -2079,7 +2092,7 @@ mod tests {
         assert_eq!((m.to.as_str(), m.kind.as_str()), ("coordinator", "ORPHAN"));
         assert_eq!(m.reference, "h:/w/gone");
         assert!(
-            m.text.contains("agent-fleet ask gone 'Worktree"),
+            m.text.contains("agent-fleet ask orphan-h-w-gone 'Worktree"),
             "{}",
             m.text
         );
