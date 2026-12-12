@@ -3460,6 +3460,11 @@ async fn stuck(
         .iter()
         .filter(|e| matches!(&e.body, Body::Known(Known::MsgDelivered(_))))
         .collect();
+    for m in
+        crate::stuck::account_resumes(state, events, &host.cfg.host, &prefix, host.cfg.stuck_act)
+    {
+        host.publish(host.presence(Known::MsgSent(m))).await;
+    }
     for (id, a) in &state.agents {
         if !id.starts_with(&prefix) {
             continue;

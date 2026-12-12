@@ -157,8 +157,8 @@ const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 
 
 /// What the dedupe scans keep from the log (`View.events`): `msg.sent` and `msg.delivered`
 /// (`unsent`, `stuck`'s escalation index), `agent.renamed` (`adopt::serve`), `agent.up` /
-/// `agent.state` sightings of `working` (`reached_working`), and `agent.signal` `prompt`
-/// (`Host::took_turn`). The rest — health, usage, other signals — is the bulk of the log and
+/// `agent.state` sightings of `working` (`reached_working`), `agent.signal` `prompt`
+/// (`Host::took_turn`) and `turn_end` (`stuck::account_resumes`). The rest — health, usage, other signals — is the bulk of the log and
 /// none of the scans'.
 fn dedupe_worthy(e: &Event) -> bool {
     match &e.body {
@@ -167,7 +167,7 @@ fn dedupe_worthy(e: &Event) -> bool {
         Body::Known(Known::AgentUp(u)) => u.state == AgentState::Working,
         Body::Known(Known::AgentSeen(u)) => u.state == AgentState::Working,
         // A program's own `prompt` proves a ring started its turn (#349).
-        Body::Known(Known::AgentSignal(d)) => d.signal == "prompt",
+        Body::Known(Known::AgentSignal(d)) => matches!(d.signal.as_str(), "prompt" | "turn_end"),
         _ => false,
     }
 }
@@ -4399,6 +4399,12 @@ impl Host {
                     u.rings < MAX_RINGS
                         && now - u.delivered >= retransmit_after(u.rings)
                         && !u.msg.expired(now)
+                        // Stopped on its account, it cannot read: typing again only fails
+                        // again (#460). Its tells ring once it works.
+                        && view
+                            .state
+                            .recipient(&u.msg.to)
+                            .is_none_or(|to| !view.state.stopped_on_account(to))
                 })
                 .map(|(id, u)| (id, &u.msg, Some(u.rings)));
             for (id, msg, cycle) in pending.iter().map(|(id, m)| (id, m, None)).chain(due) {
@@ -6045,6 +6051,32 @@ pub(crate) mod tests {
         // Twice delivered, the last 6 min ago: the backoff is now 10 min, so not yet.
         let dir = tempfile::tempdir().unwrap();
         let (_host, fake) = host_with_delivered(dir.path(), "idle", 6, 2, false).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    /// #460: an agent stopped on its account cannot read; its unread tell is not typed again
+    /// until it works.
+    #[tokio::test]
+    async fn an_agent_stopped_on_its_account_is_not_rung_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = host_with_delivered(dir.path(), "idle", 6, 1, false).await;
+        // The loop has not run yet (one thread, no await since its spawn).
+        let sig = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentSignal(AgentSignal {
+                agent: "agent:h/s/a".into(),
+                program: "claude".into(),
+                signal: "account".into(),
+                detail: Some("authentication_failed".into()),
+            }),
+        )
+        .into_event();
+        host.replica.lock().unwrap().append(&sig).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(fake.prompts.lock().unwrap().is_empty());
     }

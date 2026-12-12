@@ -1683,6 +1683,76 @@ async fn run(
     }
 }
 
+/// #460: once a turn of the same login ended after an agent stopped on its account (an agent
+/// of the same program on the same host, `State::turns`), each such agent of this host process
+/// (`prefix`) in the fleet tree is resumed once: one `CONTINUE` `account` when the host may act
+/// (`--stuck-act`), else one `RESUME` tell to its lead naming it. So the human's `/login` and
+/// one message in any pane resume the rest. A turn from before the stop never counts; the log
+/// holds one until the agent ends a turn of its own, however often it stops again.
+pub fn account_resumes(
+    s: &State,
+    events: &[Event],
+    host: &str,
+    prefix: &str,
+    act: bool,
+) -> Vec<MsgSent> {
+    s.agents
+        .iter()
+        .filter(|(id, a)| {
+            a.host == host && id.starts_with(prefix) && s.in_tree(id) && s.stopped_on_account(id)
+        })
+        .filter_map(|(id, _)| {
+            let sig = &s.signals[id];
+            let fixed = s
+                .turns
+                .get(&format!("{host}:{}", sig.program))
+                .is_some_and(|t| *t > sig.since);
+            // One resume until the agent ends a turn of its own: a login broken for this agent
+            // alone fails each CONTINUE anew, and each failure is a new stop (#460).
+            let own = events
+                .iter()
+                .filter(|e| {
+                    matches!(&e.body, Body::Known(Known::AgentSignal(d))
+                        if &d.agent == id && d.signal == "turn_end")
+                })
+                .map(|e| e.ts)
+                .max();
+            let sent = events.iter().any(|e| {
+                own.is_none_or(|t| e.ts > t)
+                    && matches!(&e.body, Body::Known(Known::MsgSent(m))
+                        if (m.kind == "CONTINUE" && m.reference == "account" && &m.to == id)
+                            || (m.kind == "RESUME" && &m.reference == id))
+            });
+            if !fixed || sent {
+                return None;
+            }
+            let name = crate::host::short(id);
+            Some(if act {
+                MsgSent {
+                    to: id.clone(),
+                    kind: "CONTINUE".into(),
+                    reference: "account".into(),
+                    text: "the login works again: continue where you stopped".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }
+            } else {
+                MsgSent {
+                    to: crate::doctor::escalate(s, id)
+                        .unwrap_or(crate::event::COORDINATOR)
+                        .to_string(),
+                    kind: "RESUME".into(),
+                    reference: id.clone(),
+                    text: format!(
+                        "{name} stopped on its account and the login works again: tell it to continue (this host does not act, no --stuck-act)"
+                    ),
+                    closes: Vec::new(),
+                    group: None,
+                }
+            })
+        })
+        .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1710,6 +1780,118 @@ mod tests {
             },
         );
         assert!(eligible(&s, "agent:h/s/a", &a, false, now));
+    }
+
+    /// #460: after a login expiry, an agent stopped on its account gets one CONTINUE once a turn
+    /// of the same login (same host, same program) ends after its stop; a turn from before the
+    /// stop, another host's or another program's never resumes it.
+    #[test]
+    fn a_turn_of_the_same_login_after_the_stop_resumes_an_agent_stopped_on_its_account() {
+        use crate::event::{Actor, ActorKind, AgentSignal, AgentUp, Envelope};
+        let t0 = Utc::now() - Duration::minutes(30);
+        let ev = |mins: i64, actor: (ActorKind, &str), body| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: actor.0,
+                    id: actor.1.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event();
+            e.ts = t0 + Duration::minutes(mins);
+            e
+        };
+        let up = |name: &str, host: &str| {
+            ev(
+                0,
+                (ActorKind::Host, "host:h"),
+                Known::AgentUp(AgentUp {
+                    agent: format!("agent:{host}/s/{name}"),
+                    host: host.into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Done,
+                    pane: None,
+                }),
+            )
+        };
+        let sig = |mins, agent: &str, program: &str, signal: &str| {
+            ev(
+                mins,
+                (ActorKind::Agent, agent),
+                Known::AgentSignal(AgentSignal {
+                    agent: agent.into(),
+                    program: program.into(),
+                    signal: signal.into(),
+                    detail: None,
+                }),
+            )
+        };
+        let (a, c) = ("agent:h/s/a", "agent:h/s/c");
+        let role = |agent: &str, level, lead: Option<&str>| {
+            ev(
+                0,
+                (ActorKind::Agent, c),
+                Known::AgentRole(crate::event::AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                }),
+            )
+        };
+        let mut log = vec![
+            up("a", "h"),
+            up("c", "h"),
+            up("x", "k"),
+            role(c, crate::event::Level::RootCoordinator, None),
+            role(a, crate::event::Level::Implementer, Some(c)),
+        ];
+        log.push(sig(1, c, "claude", "turn_end")); // before the stop
+        log.push(sig(2, a, "claude", "account"));
+        // Claude's idle_prompt a minute later keeps the stop.
+        log.push(sig(3, a, "claude", "idle"));
+        log.push(sig(3, "agent:k/s/x", "claude", "turn_end")); // another host's login
+        log.push(sig(4, c, "codex", "turn_end")); // another program's
+        let resumes =
+            |log: &[Event]| account_resumes(&State::fold(log), log, "h", "agent:h/s/", true);
+        assert!(resumes(&log).is_empty(), "nothing proves this login fixed");
+        log.push(sig(5, c, "claude", "turn_end"));
+        let got = resumes(&log);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].to.as_str(), got[0].kind.as_str()), (a, "CONTINUE"));
+        assert_eq!(got[0].reference, "account");
+        log.push(ev(
+            6,
+            (ActorKind::Host, "host:h"),
+            Known::MsgSent(got[0].clone()),
+        ));
+        assert!(resumes(&log).is_empty(), "already sent");
+        // The CONTINUE fails: a stops again. The turn at minute 5 does not resume that stop.
+        log.push(sig(7, a, "claude", "account"));
+        assert!(resumes(&log).is_empty(), "a turn from before the new stop");
+        // Nor does a later turn of its login: a has not ended a turn of its own since its last
+        // resume, so its login may be broken for it alone. No loop.
+        log.push(sig(8, c, "claude", "turn_end"));
+        assert!(resumes(&log).is_empty(), "one resume until a ends a turn");
+        // a works again and ends a turn; a later outage is resumed again. Without --stuck-act
+        // the lead is told instead, once; another session's agents are not this process's.
+        log.push(sig(9, a, "claude", "prompt"));
+        log.push(sig(10, a, "claude", "turn_end"));
+        log.push(sig(11, a, "claude", "account"));
+        log.push(sig(12, c, "claude", "turn_end"));
+        let st = State::fold(&log);
+        let told = account_resumes(&st, &log, "h", "agent:h/s/", false);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((told[0].to.as_str(), told[0].kind.as_str()), (c, "RESUME"));
+        assert_eq!(told[0].reference, a);
+        log.push(ev(
+            13,
+            (ActorKind::Host, "host:h"),
+            Known::MsgSent(told[0].clone()),
+        ));
+        assert!(account_resumes(&State::fold(&log), &log, "h", "agent:h/s/", false).is_empty());
+        assert!(account_resumes(&st, &[], "h", "agent:h/t/", true).is_empty());
     }
 
     /// A Devin screen: `above` the input box, `input` in it.
