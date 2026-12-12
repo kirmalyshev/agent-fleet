@@ -6952,6 +6952,50 @@ pub(crate) mod tests {
         assert!(!host.current("w:1", old) && host.current("w:1", new));
     }
 
+    /// #455: the sweep's orphan step publishes the ORPHAN tell from the replica, once.
+    #[tokio::test]
+    async fn the_orphan_step_tells_the_coordinator_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let now = Utc::now();
+        let mut tree = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::WorktreeState(WorktreeState {
+                host: "h".into(),
+                path: "/w/gone".into(),
+                repo: "/r/main".into(),
+                branch: Some("b".into()),
+                head: "abc".into(),
+                unpushed: 2,
+                dirty: 0,
+                dirty_submodules: 0,
+                files: Vec::new(),
+                last_commit: now,
+                in_main: false,
+                herdr: true,
+            }),
+        )
+        .into_event();
+        tree.ts = now - chrono::Duration::hours(25);
+        host.replica.lock().unwrap().append(&tree).unwrap();
+        let orphans = |host: &Host| {
+            host.view()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "ORPHAN"))
+                .count()
+        };
+        crate::watch::tell_orphans(&host, now).await;
+        assert_eq!(orphans(&host), 1);
+        crate::watch::tell_orphans(&host, now).await;
+        assert_eq!(orphans(&host), 1, "told once");
+    }
+
     /// #455: a `working` heartbeat is a `working` sighting the dedupe scans keep.
     #[test]
     fn the_dedupe_scans_keep_a_working_agent_seen() {

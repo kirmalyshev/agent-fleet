@@ -1432,6 +1432,14 @@ from its `proc.orphaned` record, so a proof that drops out for one scan and come
 told again; only a new `why` for the same process is (#307). Its `kill:` line names only the
 pids `agent-fleet kill` accepts, by the same rule; when it would refuse the top, the tell says why
 instead of giving a line that fails (#302).
+A worktree the fleet made (herdr or a spawn) that no agent holds, with unpushed commits that
+main does not already hold (`in_main`), unchanged for 24 h, raises one `ORPHAN` tell to the
+root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet ask` (task
+`orphan-<host>-<path words>`; trees whose keys differ only in punctuation share it, each ask
+naming its own `--context`) that puts the worktree to the operator (push, remove it, or keep
+it); nothing pushes it. It is told once per stretch: a new tell needs a new `worktree.state`
+change, or the last tell aged out of the log the host keeps in memory. A `keep` answer does
+not stop it: any later change to the tree starts a new stretch, told again 24 h on.
 An orphan proved by a
 dead lock owner also lists the simulators booted on the host, which may keep its holder alive,
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings

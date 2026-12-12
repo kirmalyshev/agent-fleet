@@ -1916,7 +1916,68 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         )
         .await;
     }
+    tell_orphans(host, now).await;
     Ok(())
+}
+
+/// Publishes `orphan_tells` for this host from the replica's view (#455).
+pub(crate) async fn tell_orphans(host: &Host, now: DateTime<Utc>) {
+    let Ok(view) = host.view() else { return };
+    for m in orphan_tells(&view.state, &view.events, &host.cfg.host, now) {
+        host.publish(host.presence(Known::MsgSent(m))).await;
+    }
+}
+
+/// #455: one `ORPHAN` tell to the coordinator per worktree `doctor::orphan_asks` names on
+/// `host`, with the `agent-fleet ask` that puts it to the operator; nothing is pushed. The same
+/// orphan stretch (the worktree's `since`) is told once.
+pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>) -> Vec<MsgSent> {
+    let mut out = Vec::new();
+    for (key, w) in crate::doctor::orphan_asks(s, host, now) {
+        let st = &w.state;
+        let branch = st.branch.as_deref().unwrap_or("(detached)");
+        // Never an `ask` subcommand: `orphan-` and the key's words. Trees whose keys differ only
+        // in punctuation share the task; each ask still names its own `--context`.
+        let task = format!(
+            "orphan-{}",
+            key.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join("-")
+        );
+        let question = format!(
+            "Worktree {key} (branch {branch}) has {} commits on no remote and no agent for {}. What do we do with them?",
+            st.unpushed,
+            crate::ui::ago(now, w.since)
+        );
+        let q = crate::rotate::sh_quote;
+        let text = format!(
+            "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --option push --option 'remove the worktree' --option keep --context {}",
+            st.unpushed,
+            crate::ui::ago(now, w.since),
+            q(&task),
+            q(&question),
+            q(key)
+        );
+        for to in untold(
+            events,
+            vec![crate::event::COORDINATOR.into()],
+            "ORPHAN",
+            key,
+            w.since,
+            None,
+        ) {
+            out.push(MsgSent {
+                to,
+                kind: "ORPHAN".into(),
+                reference: key.clone(),
+                text: text.clone(),
+                closes: Vec::new(),
+                group: None,
+            });
+        }
+    }
+    out
 }
 
 /// A `msg.sent` of `kind` about `key` to each recipient not yet told since `since`.
@@ -2011,6 +2072,66 @@ fn same(a: &Proc, b: &Proc) -> bool {
 mod tests {
     use super::*;
     use crate::event::Level;
+
+    /// #455: an orphan with unpushed commits gets one ORPHAN tell to the coordinator, carrying
+    /// the ask; the next sweep sends none.
+    #[test]
+    fn an_orphan_with_unpushed_commits_is_told_to_the_coordinator_once() {
+        use crate::event::{Actor, ActorKind, Envelope, WorktreeState};
+        let now = Utc::now();
+        let since = now - Duration::hours(25);
+        let mut s = State::default();
+        s.worktrees.insert(
+            "h:/w/gone".into(),
+            crate::state::Worktree {
+                state: WorktreeState {
+                    host: "h".into(),
+                    path: "/w/gone".into(),
+                    repo: "/r/main".into(),
+                    branch: Some("b".into()),
+                    head: "abc".into(),
+                    unpushed: 3,
+                    dirty: 0,
+                    dirty_submodules: 0,
+                    files: Vec::new(),
+                    last_commit: since,
+                    in_main: false,
+                    herdr: true,
+                },
+                since,
+            },
+        );
+        let told = orphan_tells(&s, &[], "h", now);
+        assert_eq!(told.len(), 1);
+        let m = &told[0];
+        assert_eq!((m.to.as_str(), m.kind.as_str()), ("coordinator", "ORPHAN"));
+        assert_eq!(m.reference, "h:/w/gone");
+        assert!(
+            m.text.contains("agent-fleet ask orphan-h-w-gone 'Worktree"),
+            "{}",
+            m.text
+        );
+        // A quote in the branch and a space in the path stay inside their shell words.
+        let mut odd = s.clone();
+        let mut w = odd.worktrees.remove("h:/w/gone").unwrap();
+        w.state.branch = Some("fix-don't".into());
+        w.state.path = "/w/a b".into();
+        odd.worktrees.insert("h:/w/a b".into(), w);
+        let text = &orphan_tells(&odd, &[], "h", now)[0].text;
+        assert!(text.contains(r"(branch fix-don'\''t)"), "{text}");
+        assert!(text.contains("--context 'h:/w/a b'"), "{text}");
+        assert!(m.text.contains("nothing is pushed"), "{}", m.text);
+        let sent = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MsgSent(m.clone()),
+        )
+        .into_event();
+        assert!(orphan_tells(&s, &[sent], "h", now).is_empty(), "told once");
+    }
 
     const AGENT: u32 = 10;
     const SHELL: u32 = 20;
