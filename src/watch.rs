@@ -732,8 +732,9 @@ impl<'a> Tick<'a> {
     }
 
     /// Idle by design, never HUNG: a follower of a file (`tail -f/-F/--follow`, `less +F`,
-    /// `journalctl -f/--follow`) has no producer process to wait on, and Xcode's simulator
-    /// service daemons sit idle for as long as their device is booted.
+    /// `journalctl -f/--follow`) has no producer process to wait on, Xcode's simulator
+    /// service daemons sit idle for as long as their device is booted, and `git fsmonitor--daemon
+    /// run` waits on file events.
     // ponytail: daemons are spared by name without asking whether a device is booted; add the
     // `simctl list` check if one is ever seen hung with its device shut down.
     fn idle_by_design(p: &Proc) -> bool {
@@ -748,6 +749,11 @@ impl<'a> Tick<'a> {
             "journalctl" => words().any(|w| flag(w, "--follow", &['f'])),
             "less" => words().any(|w| w == "+F" || w == "--follow-name"),
             "DTServiceHub" | "launchd_sim" | "SimulatorTrampoline" => true,
+            // Claude Code's git file-system watcher waits on file events (#463).
+            "git" => words()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w == ["fsmonitor--daemon", "run"]),
             _ => false,
         }
     }
@@ -3616,6 +3622,31 @@ mod tests {
             assert!(
                 !matches!(verdict(&v, 40), Some(Verdict::Hung(_))),
                 "{name}: {v:#?}"
+            );
+        }
+    }
+
+    /// #463: Claude Code's git file-system watcher waits on file events at 0% CPU; any other
+    /// idle git is judged as before.
+    #[test]
+    fn a_git_fsmonitor_daemon_is_never_hung_and_another_idle_git_is() {
+        for (args, hung) in [
+            (
+                "git -c core.hooksPath=/dev/null -c core.fsmonitor= fsmonitor--daemon run",
+                false,
+            ),
+            ("git fetch origin", true),
+            ("git fsmonitor--daemon status", true),
+        ] {
+            let mut w = Watch::default();
+            let only = || tree(&[(40, SHELL, "git", args, 0, 20)]);
+            w.step(only(), at(0), &seen());
+            w.step(only(), at(2), &seen());
+            let v = w.step(only(), at(4), &seen());
+            assert_eq!(
+                matches!(verdict(&v, 40), Some(Verdict::Hung(_))),
+                hung,
+                "{args}: {v:#?}"
             );
         }
     }

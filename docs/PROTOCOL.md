@@ -1390,7 +1390,8 @@ waits by design (`agent-fleet merge` on pending checks, `spawn`, `self-update`) 
 way, by its own deadline (merge: its 75 min hub wait plus a 60 min gate; spawn: 10 min;
 self-update: 20 min plus its 35 min lock wait), and so are the filters reading its pipe and the
 shell that only wraps them (#316). A file follower (`tail -f`, `less +F`, `journalctl -f`)
-and Xcode's simulator service daemons are idle by design, never `hung`; a wrapper that only
+Xcode's simulator service daemons and `git fsmonitor--daemon run` (Claude Code's file watcher,
+#463) are idle by design, never `hung`; a wrapper that only
 launches one waits with it. Simulator start order is part of the attribution: work started
 before this `xcodebuild` proves nothing, and booted-device daemons such as SpringBoard never
 count as the test's progress because they predate the app under test. This proof has a known
