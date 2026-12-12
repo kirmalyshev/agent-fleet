@@ -1344,10 +1344,10 @@ mod tests {
         serde_json::to_value(e).unwrap()
     }
 
-    /// #457, one implementer, one PR: an implementer that delivered (a completed task, or a
-    /// READY) in this incarnation is assigned no other task; the fold refuses it too. A lead
-    /// is not bound, a task it already owns may be assigned again, and a new incarnation
-    /// starts clean.
+    /// #457, one implementer, one PR: an implementer that sent a READY in this incarnation is
+    /// assigned no other task. A task done without a PR binds nothing, a lead is not bound, a
+    /// task it already owns may be assigned again, and a new incarnation starts clean. The hub
+    /// alone refuses: the fold keeps what the hub accepted.
     #[test]
     fn an_implementer_that_delivered_gets_no_second_task() {
         let ev = |kind, id: &str, body, task: Option<&str>| {
@@ -1429,43 +1429,39 @@ mod tests {
         }
         post(&mut h, assign(a, "task:p/1")).unwrap();
         post(&mut h, assign(a, "task:p/2")).unwrap(); // an issue and its PR: both before delivery
+        // A task done without a READY (a chore, an investigation) binds nothing.
         post(&mut h, done(a, "task:p/1")).unwrap();
-        let refused = post(&mut h, assign(a, "task:p/3"));
+        post(&mut h, assign(a, "task:p/3")).unwrap();
+        let ready = |who: &str| {
+            ev(
+                ActorKind::Agent,
+                who,
+                Known::MsgSent(MsgSent {
+                    to: lead.into(),
+                    kind: "READY".into(),
+                    reference: "o/r#12".into(),
+                    text: "gates green".into(),
+                    closes: vec![],
+                    group: None,
+                }),
+                None,
+            )
+        };
+        post(&mut h, ready(a)).unwrap();
+        let refused = post(&mut h, assign(a, "task:p/4"));
         assert!(
-            matches!(&refused, Err(Reject::Conflict(m)) if m.contains("one implementer, one PR") && m.contains("task:p/1 completed")),
+            matches!(&refused, Err(Reject::Conflict(m)) if m.contains("one implementer, one PR") && m.contains("READY o/r#12")),
             "{refused:?}"
         );
-        // The fold refuses it too: replay a log that holds the assignment anyway.
+        // The fold keeps what the hub accepted: an older log with such an assignment replays.
         let mut events = h.store.all().unwrap();
-        events.push(serde_json::from_value(assign(a, "task:p/3")).unwrap());
+        events.push(serde_json::from_value(assign(a, "task:p/4")).unwrap());
         let folded = crate::state::State::fold(&events);
-        assert_eq!(
-            folded
-                .tasks
-                .get("task:p/3")
-                .and_then(|t| t.owner.as_deref()),
-            None
-        );
+        assert_eq!(folded.tasks["task:p/4"].owner.as_deref(), Some(a));
         // A task it already owns may be assigned again.
         assert!(h.state.refuses_assignment(a, "task:p/2").is_none());
-        // A READY delivers too.
-        let ready = ev(
-            ActorKind::Agent,
-            b,
-            Known::MsgSent(MsgSent {
-                to: lead.into(),
-                kind: "READY".into(),
-                reference: "o/r#12".into(),
-                text: "gates green".into(),
-                closes: vec![],
-                group: None,
-            }),
-            None,
-        );
-        post(&mut h, ready).unwrap();
-        assert!(
-            matches!(post(&mut h, assign(b, "task:p/4")), Err(Reject::Conflict(m)) if m.contains("READY o/r#12"))
-        );
+        // b has not delivered.
+        post(&mut h, assign(b, "task:p/8")).unwrap();
         // A lead is not bound.
         post(&mut h, assign(lead, "task:p/5")).unwrap();
         post(&mut h, done(lead, "task:p/5")).unwrap();

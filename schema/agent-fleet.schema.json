@@ -3467,7 +3467,7 @@
               "type": "string"
             },
             "what": {
-              "description": "`READY <ref>` or `<task> completed`.",
+              "description": "`READY <ref>`: the PR it delivered.",
               "type": "string"
             }
           },
@@ -5733,8 +5733,7 @@
             "$ref": "#/$defs/Delivered"
           },
           "default": {},
-          "description": "or a task it owns completing. One implementer, one PR: an implementer that delivered is\nassigned no other task. Gone when the agent goes down.",
-          "title": "457: what each up agent delivered in this incarnation, the first of a `READY` it sent",
+          "description": "The first `READY` each up agent sent in this incarnation: what it delivered. One\nimplementer, one PR: the hub assigns an implementer that delivered no other task (#457).\nGone when the agent goes down.",
           "type": "object"
         },
         "detached": {

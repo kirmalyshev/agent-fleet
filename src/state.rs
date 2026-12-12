@@ -52,9 +52,9 @@ pub struct State {
     /// waits for a fresh one. Gone when the agent goes down.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
-    /// #457: what each up agent delivered in this incarnation, the first of a `READY` it sent
-    /// or a task it owns completing. One implementer, one PR: an implementer that delivered is
-    /// assigned no other task. Gone when the agent goes down.
+    /// The first `READY` each up agent sent in this incarnation: what it delivered. One
+    /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
+    /// Gone when the agent goes down.
     #[serde(default)]
     pub delivered: BTreeMap<String, Delivered>,
     /// When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`
@@ -788,7 +788,7 @@ pub struct Waiting {
 /// What an implementer delivered (#457).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Delivered {
-    /// `READY <ref>` or `<task> completed`.
+    /// `READY <ref>`: the PR it delivered.
     pub what: String,
     pub since: DateTime<Utc>,
 }
@@ -1421,9 +1421,9 @@ impl State {
             })
     }
 
-    /// The agent holding `task`, if the task is assigned and still open.
-    /// #457, one implementer, one PR: why `task` may not go to `agent`, an implementer that
-    /// already delivered in this incarnation (`delivered`) and does not own `task` already.
+    /// Why the hub refuses `task` to `agent`: one implementer, one PR (#457). An implementer
+    /// that already sent a `READY` this incarnation (`delivered`) gets no task it does not own.
+    /// The hub alone decides: the fold never re-decides an assignment the hub accepted.
     pub fn refuses_assignment(&self, agent: &str, task: &str) -> Option<String> {
         let d = self.delivered.get(agent)?;
         let implementer = self
@@ -1439,6 +1439,7 @@ impl State {
         })
     }
 
+    /// The agent holding `task`, if the task is assigned and still open.
     pub fn owner_of(&self, task: &str) -> Option<&str> {
         let t = self.tasks.get(task)?;
         if t.state.is_terminal() {
@@ -2193,12 +2194,6 @@ impl State {
                 }
             }
             Known::TaskAssigned(d) => {
-                if e.task
-                    .as_deref()
-                    .is_some_and(|t| self.refuses_assignment(&d.agent, t).is_some())
-                {
-                    return;
-                }
                 if let Some(t) = self.task_for(e) {
                     t.owner = Some(d.agent.clone());
                     t.assigned_at = Some(ts);
@@ -2222,16 +2217,6 @@ impl State {
                 }
             }
             Known::TaskState(d) => {
-                if d.state == TaskState::Completed
-                    && let Some(task) = &e.task
-                    && let Some(o) = self.tasks.get(task).and_then(|t| t.owner.clone())
-                    && self.agents.contains_key(&o)
-                {
-                    self.delivered.entry(o).or_insert(Delivered {
-                        what: format!("{task} completed"),
-                        since: ts,
-                    });
-                }
                 if let Some(t) = self.task_for(e)
                     && t.state != d.state
                 {
