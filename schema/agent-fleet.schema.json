@@ -3459,6 +3459,25 @@
           ],
           "type": "object"
         },
+        "Compactions": {
+          "description": "An agent's automatic context compactions (#457).",
+          "properties": {
+            "count": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "last": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "count",
+            "last"
+          ],
+          "type": "object"
+        },
         "Detached": {
           "description": "A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —\nand the agent whose retire stops it. `started` pins the leader against pid reuse.",
           "properties": {
@@ -5708,6 +5727,15 @@
             "$ref": "#/$defs/Blocker"
           },
           "description": "Open blockers by the id of their `blocker.raised`.",
+          "type": "object"
+        },
+        "compactions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Compactions"
+          },
+          "default": {},
+          "description": "`compacting`): how many, and when the latest began. Gone when the agent goes down.",
+          "title": "457: each up agent's automatic context compactions this incarnation (`agent.signal`",
           "type": "object"
         },
         "detached": {

@@ -1361,6 +1361,32 @@ pub fn handoff_request(
     if let Some(why) = name_problem(&name) {
         bail!("handoff of {}: {why}", old.name);
     }
+    // A handoff to the agent's own profile is a fresh session of it (#457): the next free
+    // `<name>-N`, never the agent it replaces nor one up, down or spawned under that name.
+    let id_of = |n: &str| format!("agent:{}/{}/{n}", old.host, cfg.session);
+    let mut name = name;
+    if old.name == name || old.name.starts_with(&format!("{name}-")) {
+        let taken = |id: &str| {
+            id == old.agent
+                || state.agents.contains_key(id)
+                || state.gone.contains_key(id)
+                || state.spawns.values().any(|s| s.request.agent == id)
+        };
+        // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
+        // (`cl-a-2` → `cl-a-2-2`): a name cannot tell a generation from an issue number.
+        let base = name.as_str();
+        name = (2..)
+            .map(|n| {
+                let suffix = format!("-{n}");
+                let cut = &base[..base.len().min(32 - suffix.len())];
+                format!("{}{suffix}", cut.trim_end_matches(['-', '_']))
+            })
+            .find(|c| !taken(&id_of(c)))
+            .expect("some generation is free");
+        if let Some(why) = name_problem(&name) {
+            bail!("handoff of {}: {why}", old.name);
+        }
+    }
     let level = old.level.unwrap_or(Level::Implementer);
     let lead = old
         .lead
@@ -1410,10 +1436,7 @@ pub fn handoff_request(
         true => format!("handoff: {} → {to}", old.name),
         false => format!("handoff: {} → {to} ({extra})", old.name),
     };
-    let agent = format!("agent:{}/{}/{name}", old.host, cfg.session);
-    if agent == old.agent {
-        bail!("profile {to:?} names the same agent {agent}; a handoff must replace it");
-    }
+    let agent = id_of(&name);
     Ok(SpawnRequested {
         expect: old.expect,
         name: name.clone(),
@@ -3464,6 +3487,33 @@ async fn stuck(
         crate::stuck::account_resumes(state, events, &host.cfg.host, &prefix, host.cfg.stuck_act)
     {
         host.publish(host.presence(Known::MsgSent(m))).await;
+    }
+    // #457: a fresh session of its profile takes over an implementer worn out by compactions.
+    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix) {
+        if !host.cfg.stuck_act {
+            let m = crate::stuck::handoff_suggestion(
+                state,
+                id,
+                "this host does not act, no --stuck-act",
+            );
+            host.publish(host.presence(Known::MsgSent(m))).await;
+            continue;
+        }
+        let Some(sp) = state.spawn_of(id) else {
+            continue;
+        };
+        if !seen.worn.insert(id.clone()) {
+            continue;
+        }
+        let n = state.compactions.get(id).map_or(0, |c| c.count);
+        let note = format!("its context was compacted {n} times; a fresh session continues");
+        if let Err(err) = hand_off(host, state, sp, &sp.request.profile, &note).await {
+            // The lead decides instead: one HANDOFF? naming why the host could not.
+            eprintln!("agent-fleet host: {id}: handoff after {n} compactions: {err:#}");
+            let why = format!("the host's own handoff failed: {err:#}");
+            let m = crate::stuck::handoff_suggestion(state, id, &why);
+            host.publish(host.presence(Known::MsgSent(m))).await;
+        }
     }
     for (id, a) in &state.agents {
         if !id.starts_with(&prefix) {
@@ -7148,20 +7198,39 @@ profile = "devin"
             since: Utc::now(),
             answered: Some(Utc::now()),
         };
-        // --to devin regenerates dv-7, the very agent being replaced.
-        let e = handoff_request(
-            &State::default(),
-            &c,
-            dir.path(),
-            &sp,
-            "devin",
-            "",
-            "",
-            None,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(e.contains("same agent"), "{e}");
+        // --to devin would regenerate dv-7, the very agent being replaced: a handoff to its own
+        // profile is a fresh session of it under the next free generation (#457).
+        let to_own = |state: &State, sp: &Spawn| {
+            handoff_request(state, &c, dir.path(), sp, "devin", "", "", None).unwrap()
+        };
+        let r = to_own(&State::default(), &sp);
+        assert_eq!(
+            (r.name.as_str(), r.agent.as_str()),
+            ("dv-7-2", "agent:h/s/dv-7-2")
+        );
+        assert_eq!(r.replaces.as_deref(), Some("agent:h/s/dv-7"));
+        assert!(r.brief.contains("dv-7-2"), "the brief names the new agent");
+        // A generation already used (down, or spawned) is skipped.
+        let mut st = State::default();
+        st.gone.insert("agent:h/s/dv-7-2".into(), Utc::now());
+        assert_eq!(to_own(&st, &sp).name, "dv-7-3");
+        // The fresh session's own handoff counts on from the base name.
+        let mut next = sp.clone();
+        next.request.name = "dv-7-2".into();
+        next.request.agent = "agent:h/s/dv-7-2".into();
+        assert_eq!(to_own(&State::default(), &next).name, "dv-7-3");
+        // Without an issue the base is the old name, cut so `<base>-N` fits herdr's 32.
+        let mut bare = sp.clone();
+        bare.request.issue = None;
+        bare.request.name = "dv-a-2".into();
+        bare.request.agent = "agent:h/s/dv-a-2".into();
+        assert_eq!(to_own(&State::default(), &bare).name, "dv-a-2-2");
+        let long = format!("dv-{}", "x".repeat(29));
+        bare.request.name = long.clone();
+        bare.request.agent = format!("agent:h/s/{long}");
+        let r = to_own(&State::default(), &bare);
+        assert_eq!(r.name, format!("dv-{}-2", "x".repeat(27)));
+        assert!(name_problem(&r.name).is_none());
         // A profile pinned elsewhere cannot take a handoff: the worktree stays on the old host.
         let pinned =
             cfg(&CFG.replace("[profiles.sonnet]", "[profiles.sonnet]\nhost = \"other\"")).unwrap();
@@ -7734,6 +7803,72 @@ profile = "devin"
             .await;
             let kinds: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
             assert_eq!(kinds, ["ACCOUNT"], "{case}");
+        }
+    }
+
+    /// #457: an implementer worn out by 3 compactions is handed to a fresh session of its own
+    /// profile (`<name>-2`, same worktree) under --stuck-act, and its lead is asked
+    /// (`HANDOFF?`) without it.
+    #[tokio::test]
+    async fn a_worn_out_implementer_goes_to_a_fresh_session_of_its_profile() {
+        for act in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(
+                co.join(".agent-fleet/fleet.toml"),
+                "session = \"s\"\nbrief = \"b.md\"\n[profiles.cl]\nkind = \"claude\"\nprefix = \"cl-\"\n[[rules]]\nprofile = \"cl\"\n",
+            )
+            .unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            let (host, _stub) = run_with(dir.path(), &[], act).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("claude".into());
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "cl-a".into();
+            r.profile = "cl".into();
+            r.issue = None;
+            r.worktree = Some("/w/a".into());
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            s.compactions.insert(
+                "agent:h/s/a".into(),
+                crate::state::Compactions {
+                    count: 3,
+                    last: Utc::now() - chrono::Duration::minutes(10),
+                },
+            );
+            let mut seen = crate::stuck::Seen::default();
+            stuck(&host, &s, &[], &mut seen, &HashSet::new()).await;
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let handed: Vec<_> = all
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::SpawnRequested(r)) if r.replaces.is_some() => {
+                        Some(r.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let asked: Vec<_> = msgs(&host)
+                .into_iter()
+                .filter(|m| m.kind == "HANDOFF?")
+                .collect();
+            if act {
+                assert_eq!(handed.len(), 1, "{handed:?}");
+                assert_eq!(handed[0].name, "cl-a-2");
+                assert_eq!(handed[0].replaces.as_deref(), Some("agent:h/s/a"));
+                assert_eq!(handed[0].worktree.as_deref(), Some("/w/a"));
+                assert!(
+                    handed[0].why.contains("compacted 3 times"),
+                    "{}",
+                    handed[0].why
+                );
+                assert!(asked.is_empty());
+            } else {
+                assert!(handed.is_empty(), "{handed:?}");
+                assert_eq!(asked.len(), 1);
+                assert_eq!(asked[0].to, "agent:h/s/lead");
+            }
         }
     }
 
