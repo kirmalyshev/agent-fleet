@@ -3478,6 +3478,24 @@
           ],
           "type": "object"
         },
+        "Delivered": {
+          "description": "What an implementer delivered (#457).",
+          "properties": {
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "what": {
+              "description": "`READY <ref>`: the PR it delivered.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "what",
+            "since"
+          ],
+          "type": "object"
+        },
         "Detached": {
           "description": "A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —\nand the agent whose retire stops it. `started` pins the leader against pid reuse.",
           "properties": {
@@ -5736,6 +5754,14 @@
           "default": {},
           "description": "`compacting`): how many, and when the latest began. Gone when the agent goes down.",
           "title": "457: each up agent's automatic context compactions this incarnation (`agent.signal`",
+          "type": "object"
+        },
+        "delivered": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Delivered"
+          },
+          "default": {},
+          "description": "The first `READY` each up agent sent in this incarnation: what it delivered. One\nimplementer, one PR: the hub assigns an implementer that delivered no other task (#457).\nGone when the agent goes down.",
           "type": "object"
         },
         "detached": {

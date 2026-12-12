@@ -142,6 +142,11 @@ impl Hub {
                 "{task} is already assigned to {owner}"
             )));
         }
+        if let (Known::TaskAssigned(d), Some(task)) = (&e.body, &e.task)
+            && let Some(why) = self.state.refuses_assignment(&d.agent, task, &e.actor.id)
+        {
+            return Err(Reject::Conflict(why));
+        }
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
@@ -1337,6 +1342,167 @@ mod tests {
         )
         .task("task:p/1");
         serde_json::to_value(e).unwrap()
+    }
+
+    /// #457, one implementer, one PR, the lead's call (qaf456): an implementer that sent a READY
+    /// in this incarnation claims no other task and is given none by another agent; its lead
+    /// chain and the root coordinator may still give it more. A task done or a tell sent
+    /// without a READY binds nothing, a non-implementer is not bound, an owned task may be
+    /// assigned again, and a new incarnation starts clean. The hub alone refuses: the fold
+    /// keeps what the hub accepted.
+    #[test]
+    fn an_implementer_that_delivered_gets_no_second_task_but_from_its_lead() {
+        let ev = |kind, id: &str, body, task: Option<&str>| {
+            let e = Envelope::new(
+                Actor {
+                    kind,
+                    id: id.into(),
+                },
+                "p",
+                body,
+            );
+            serde_json::to_value(match task {
+                Some(t) => e.task(t),
+                None => e,
+            })
+            .unwrap()
+        };
+        let up = |a: &str| {
+            ev(
+                ActorKind::Host,
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Working,
+                    pane: None,
+                }),
+                None,
+            )
+        };
+        let role = |a: &str, level, lead: Option<&str>| {
+            ev(
+                ActorKind::Agent,
+                a,
+                Known::AgentRole(AgentRole {
+                    agent: a.into(),
+                    level: Some(level),
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                }),
+                None,
+            )
+        };
+        // `by` assigns `task` to `to`.
+        let assign = |by: &str, to: &str, task: &str| {
+            ev(
+                ActorKind::Agent,
+                by,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: to.into(),
+                    lead: None,
+                }),
+                Some(task),
+            )
+        };
+        let done = |a: &str, task: &str| {
+            ev(
+                ActorKind::Agent,
+                a,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+                Some(task),
+            )
+        };
+        let tell = |from: &str, kind: &str| {
+            ev(
+                ActorKind::Agent,
+                from,
+                Known::MsgSent(MsgSent {
+                    to: "agent:h/s/lead".into(),
+                    kind: kind.into(),
+                    reference: "o/r#12".into(),
+                    text: "t".into(),
+                    closes: vec![],
+                    group: None,
+                }),
+                None,
+            )
+        };
+        let (a, b, lead, root) = (
+            "agent:h/s/a",
+            "agent:h/s/b",
+            "agent:h/s/lead",
+            "agent:h/s/root",
+        );
+        let mut h = hub();
+        let post = |h: &mut Hub, v: Value| h.submit(&v);
+        for v in [
+            up(a),
+            role(a, Level::Implementer, Some(lead)),
+            up(b),
+            role(b, Level::Implementer, None),
+            up(lead),
+            role(lead, Level::DomainLead, Some(root)),
+            up(root),
+            role(root, Level::RootCoordinator, None),
+        ] {
+            post(&mut h, v).unwrap();
+        }
+        post(&mut h, assign(a, a, "task:p/1")).unwrap();
+        post(&mut h, assign(a, a, "task:p/2")).unwrap(); // an issue and its PR: before delivery
+        // A task done, or a tell that is not a READY, delivers nothing.
+        post(&mut h, done(a, "task:p/1")).unwrap();
+        post(&mut h, tell(a, "DONE")).unwrap();
+        post(&mut h, assign(a, a, "task:p/3")).unwrap();
+        // After a READY: no claim of its own, nothing from another agent.
+        post(&mut h, tell(a, "READY")).unwrap();
+        let refused = post(&mut h, assign(a, a, "task:p/4"));
+        assert!(
+            matches!(&refused, Err(Reject::Conflict(m)) if m.contains("one implementer, one PR") && m.contains("READY o/r#12")),
+            "{refused:?}"
+        );
+        assert!(matches!(
+            post(&mut h, assign(b, a, "task:p/4")),
+            Err(Reject::Conflict(_))
+        ));
+        // Its lead chain decides: one PR or several is the lead's call.
+        post(&mut h, assign(lead, a, "task:p/4")).unwrap();
+        post(&mut h, assign(root, a, "task:p/5")).unwrap();
+        // The fold keeps what the hub accepted: an older log with a self-claim replays.
+        let mut events = h.store.all().unwrap();
+        events.push(serde_json::from_value(assign(a, a, "task:p/6")).unwrap());
+        let folded = crate::state::State::fold(&events);
+        assert_eq!(folded.tasks["task:p/6"].owner.as_deref(), Some(a));
+        // A task it already owns may be assigned again.
+        assert!(h.state.refuses_assignment(a, "task:p/2", a).is_none());
+        // b has not delivered; a domain-lead that sent a READY is not bound.
+        post(&mut h, assign(b, b, "task:p/7")).unwrap();
+        // b has no lead, so no chain: after its READY the root coordinator may still assign it.
+        post(&mut h, tell(b, "READY")).unwrap();
+        assert!(matches!(
+            post(&mut h, assign(lead, b, "task:p/10")),
+            Err(Reject::Conflict(_))
+        ));
+        post(&mut h, assign(root, b, "task:p/10")).unwrap();
+        post(&mut h, tell(lead, "READY")).unwrap();
+        post(&mut h, assign(lead, lead, "task:p/8")).unwrap();
+        // A new incarnation starts clean.
+        let down = ev(
+            ActorKind::Host,
+            "host:h",
+            Known::AgentDown(AgentDown {
+                agent: a.into(),
+                reason: None,
+            }),
+            None,
+        );
+        post(&mut h, down).unwrap();
+        post(&mut h, up(a)).unwrap();
+        post(&mut h, assign(a, a, "task:p/9")).unwrap();
     }
 
     #[test]

@@ -52,6 +52,11 @@ pub struct State {
     /// waits for a fresh one. Gone when the agent goes down.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
+    /// The first `READY` each up agent sent in this incarnation: what it delivered. One
+    /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
+    /// Gone when the agent goes down.
+    #[serde(default)]
+    pub delivered: BTreeMap<String, Delivered>,
     /// When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`
     /// (key: the id + `UNMANAGED_KEY`); gone once the agent works or goes down.
     #[serde(default)]
@@ -789,6 +794,14 @@ pub struct Waiting {
     pub rung: bool,
 }
 
+/// What an implementer delivered (#457).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Delivered {
+    /// `READY <ref>`: the PR it delivered.
+    pub what: String,
+    pub since: DateTime<Utc>,
+}
+
 /// An agent's automatic context compactions (#457).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Compactions {
@@ -1424,6 +1437,32 @@ impl State {
             })
     }
 
+    /// Why the hub refuses `task` to `agent` when `by` assigns it: one implementer, one PR
+    /// (#457), unless its lead says otherwise. An implementer that already sent a `READY` this
+    /// incarnation (`delivered`) gets no task it does not own, except from its lead chain or the
+    /// root coordinator: whether one PR or several is faster is the lead's call (qaf456). The
+    /// hub alone decides: the fold never re-decides an assignment the hub accepted.
+    pub fn refuses_assignment(&self, agent: &str, task: &str, by: &str) -> Option<String> {
+        let d = self.delivered.get(agent)?;
+        let implementer = self
+            .roles
+            .get(agent)
+            .is_some_and(|r| r.level == crate::event::Level::Implementer);
+        let owns = self.tasks.get(task).and_then(|t| t.owner.as_deref()) == Some(agent);
+        let lead = self.chain(agent).contains(&by)
+            || self
+                .roles
+                .get(by)
+                .is_some_and(|r| r.level == crate::event::Level::RootCoordinator);
+        (implementer && !owns && !lead).then(|| {
+            format!(
+                "{agent} is an implementer that already delivered ({}): one implementer, one PR; \
+                 only its lead or the coordinator may give it more, else spawn a fresh one",
+                d.what
+            )
+        })
+    }
+
     /// The agent holding `task`, if the task is assigned and still open.
     pub fn owner_of(&self, task: &str) -> Option<&str> {
         let t = self.tasks.get(task)?;
@@ -2045,6 +2084,7 @@ impl State {
                 );
                 self.reports.remove(&d.agent);
                 self.told.remove(&d.agent);
+                self.delivered.remove(&d.agent);
                 self.compactions.remove(&d.agent);
                 self.lead_idled.remove(&d.agent);
                 if d.reason.as_deref() == Some("agent left the pane") {
@@ -2337,6 +2377,14 @@ impl State {
                             {
                                 self.pr_implementers.insert(key, e.actor.id.clone());
                             }
+                        }
+                        if d.kind == "READY" && self.agents.contains_key(&e.actor.id) {
+                            self.delivered
+                                .entry(e.actor.id.clone())
+                                .or_insert(Delivered {
+                                    what: format!("READY {}", d.reference),
+                                    since: ts,
+                                });
                         }
                         if self.agents.contains_key(&e.actor.id) {
                             self.reports.insert(
