@@ -1911,6 +1911,7 @@ mod tests {
             since: now,
             worked: worked.then_some(now),
             finished: None,
+            session: String::new(),
             usage: None,
         }
     }

@@ -2274,6 +2274,7 @@ mod tests {
                 since: now - chrono::Duration::hours(3),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -2501,6 +2502,7 @@ mod tests {
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -2789,6 +2791,7 @@ mod tests {
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );

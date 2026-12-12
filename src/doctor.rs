@@ -1479,6 +1479,7 @@ mod tests {
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -1516,6 +1517,7 @@ mod tests {
             since,
             worked: None,
             finished: None,
+            session: String::new(),
             usage: Some(Usage {
                 rss_kb: Some(rss_kb),
                 cpu_pct: Some(cpu),
@@ -2250,6 +2252,7 @@ mod tests {
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -3426,6 +3429,7 @@ mod tests {
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );

@@ -165,6 +165,7 @@ fn dedupe_worthy(e: &Event) -> bool {
         Body::Known(Known::MsgSent(_) | Known::MsgDelivered(_) | Known::AgentRenamed(_)) => true,
         Body::Known(Known::AgentState(d)) => d.state == AgentState::Working,
         Body::Known(Known::AgentUp(u)) => u.state == AgentState::Working,
+        Body::Known(Known::AgentSeen(u)) => u.state == AgentState::Working,
         // A program's own `prompt` proves a ring started its turn (#349).
         Body::Known(Known::AgentSignal(d)) => d.signal == "prompt",
         _ => false,
@@ -1254,6 +1255,14 @@ impl Host {
 
     /// Records the agent in `pane` and publishes `agent.up`. Returns the generation to watch.
     pub(crate) async fn agent_up(&self, pane: &str, info: &Value) -> u64 {
+        self.agent_listed(pane, info, None).await
+    }
+
+    /// As `agent_up`, for a re-listing checked against `hub`, the hub's own state: the same
+    /// program this host still holds and the hub has up in this pane is seen again in its
+    /// session (`agent.seen`), not born again (#455). Without the hub's word it is a birth, so
+    /// an agent the hub lost (a replaced log, a refused `agent.up`) comes back.
+    async fn agent_listed(&self, pane: &str, info: &Value, hub: Option<&State>) -> u64 {
         let named = info["name"].as_str().filter(|n| !n.is_empty());
         let kept = match named {
             Some(_) => None,
@@ -1295,29 +1304,46 @@ impl Host {
         self.note_session(&agent, pane, info);
         let state = agent_state(&info["agent_status"]);
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
-        {
+        let held = {
             let mut panes = self.panes.lock().unwrap();
             // The same agent re-detected keeps its counter, so a delivery in flight still sees it.
-            let working = panes
+            let held = panes
                 .get(pane)
                 .filter(|l| l.agent == agent)
-                .map_or(0, |l| l.working);
+                .map(|l| l.working);
             let local = Local {
                 agent: agent.clone(),
                 state,
-                working,
+                working: held.unwrap_or(0),
                 epoch,
             };
             panes.insert(pane.to_string(), local);
-        }
-        self.publish(self.presence(Known::AgentUp(AgentUp {
-            agent,
-            host: self.cfg.host.clone(),
-            kind: info["agent"].as_str().map(str::to_string),
-            state,
-            pane: Some(pane.to_string()),
-        })))
-        .await;
+            held.is_some()
+        };
+        let kind = info["agent"].as_str().map(str::to_string);
+        // A pane this host let go (its `agent.down` may still be in flight) is a birth.
+        let session = hub.filter(|_| held).and_then(|hub| {
+            hub.agents
+                .get(&agent)
+                .filter(|a| a.pane.as_deref() == Some(pane) && !a.session.is_empty())
+                .filter(|a| kind.is_none() || a.kind == kind)
+                .map(|a| a.session.clone())
+        });
+        let body = match session {
+            Some(session) => Known::AgentSeen(AgentSeen {
+                agent,
+                session,
+                state,
+            }),
+            None => Known::AgentUp(AgentUp {
+                agent,
+                host: self.cfg.host.clone(),
+                kind,
+                state,
+                pane: Some(pane.to_string()),
+            }),
+        };
+        self.publish(self.presence(body)).await;
         self.wake.notify_one();
         epoch
     }
@@ -2806,9 +2832,10 @@ impl Host {
             .collect();
         // The hub's view, not the replica's: at start the replica may not have synced yet. Read
         // before this pass takes anyone down: who was up decides who is reported at a shell.
-        let known = match self.client.state().await {
-            Ok(s) => s,
-            Err(_) => self.view()?.state.clone(),
+        let hub = self.client.state().await.ok();
+        let known = match &hub {
+            Some(s) => s.clone(),
+            None => self.view()?.state.clone(),
         };
         // Panes with no agent any more are forgotten before the listed ones come up, so an agent
         // herdr restored in a new pane is not up "elsewhere"; their downs follow, unless the
@@ -2834,7 +2861,7 @@ impl Host {
         let mut watch = Vec::new();
         for a in entries.iter().filter(|a| !a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default().to_string();
-            let epoch = self.agent_up(&pane, a).await;
+            let epoch = self.agent_listed(&pane, a, hub.as_ref()).await;
             watch.push((pane, epoch));
         }
         let live: HashSet<String> = self
@@ -6969,6 +6996,81 @@ pub(crate) mod tests {
         assert_eq!(orphans(&host), 1, "told once");
     }
 
+    /// #455: a `working` heartbeat is a `working` sighting the dedupe scans keep.
+    #[test]
+    fn the_dedupe_scans_keep_a_working_agent_seen() {
+        let seen = |state| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::AgentSeen(AgentSeen {
+                    agent: "agent:h/s/a".into(),
+                    session: "01S".into(),
+                    state,
+                }),
+            )
+            .into_event()
+        };
+        assert!(dedupe_worthy(&seen(AgentState::Working)));
+        assert!(!dedupe_worthy(&seen(AgentState::Idle)));
+    }
+
+    /// #455: an agent this host let go of in the pane is born again, even while the hub has
+    /// it up there (its `agent.down` still in flight).
+    #[tokio::test]
+    async fn an_agent_back_in_a_pane_this_host_let_go_is_born_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let hub = host.view().unwrap().state.clone();
+        host.panes.lock().unwrap().remove("w:1");
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
+        host.agent_listed("w:1", &info, Some(&hub)).await;
+        assert_eq!(types(&host).last().unwrap(), "agent.up");
+    }
+
+    /// #455: a re-listing is the heartbeat of the session the hub itself has for the agent in
+    /// that pane. The hub lacking the agent (its log replaced, an `agent.up` refused) or its
+    /// session, an unknown hub, another program, another pane, or a detection: a birth.
+    #[tokio::test]
+    async fn a_relisted_agent_is_seen_in_the_hubs_session_not_born_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let hub = host.view().unwrap().state.clone();
+        let session = hub.agents["agent:h/s/a"].session.clone();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
+        host.agent_listed("w:1", &info, Some(&hub)).await;
+        assert_eq!(types(&host).last().unwrap(), "agent.seen");
+        let s = host.view().unwrap().state.clone();
+        assert_eq!(s.agents["agent:h/s/a"].session, session);
+        assert_eq!(s.agents["agent:h/s/a"].state, AgentState::Working);
+        let mut no_session = hub.clone();
+        no_session
+            .agents
+            .get_mut("agent:h/s/a")
+            .unwrap()
+            .session
+            .clear();
+        let codex = json!({ "name": "a", "agent": "codex", "agent_status": "idle" });
+        for (why, pane, info, hub) in [
+            ("the hub lost it", "w:1", &info, Some(&State::default())),
+            ("an older build's state", "w:1", &info, Some(&no_session)),
+            ("no word from the hub", "w:1", &info, None),
+            ("another program", "w:1", &codex, Some(&hub)),
+            ("another pane", "w:2", &info, Some(&hub)),
+        ] {
+            let before = types(&host).len();
+            host.agent_listed(pane, info, hub).await;
+            let t = types(&host);
+            assert_eq!(t[before..], ["agent.up"], "{why}");
+        }
+        // A detection (`agent_up`) is always a birth.
+        host.agent_up("w:1", &info).await;
+        assert_eq!(types(&host).last().unwrap(), "agent.up");
+    }
+
     #[tokio::test]
     async fn closing_an_old_pane_does_not_down_the_agent_alive_in_a_new_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -8688,6 +8790,7 @@ pub(crate) mod tests {
                     since,
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );

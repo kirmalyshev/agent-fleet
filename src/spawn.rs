@@ -2939,15 +2939,17 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
     }
 }
 
-/// Did the log see `agent` turn `working` at or after `since`? `agent.up` already `working`
-/// counts.
+/// Did the log see `agent` turn `working` at or after `since`? `agent.up` or `agent.seen`
+/// already `working` counts.
 fn reached_working(events: &[Event], agent: &str, since: DateTime<Utc>) -> bool {
     events.iter().any(|e| {
         e.ts >= since
             && (matches!(&e.body,
                 Body::Known(Known::AgentState(d)) if d.agent == agent && d.state == AgentState::Working)
                 || matches!(&e.body,
-                Body::Known(Known::AgentUp(u)) if u.agent == agent && u.state == AgentState::Working))
+                Body::Known(Known::AgentUp(u)) if u.agent == agent && u.state == AgentState::Working)
+                || matches!(&e.body,
+                Body::Known(Known::AgentSeen(u)) if u.agent == agent && u.state == AgentState::Working))
     })
 }
 
@@ -3724,6 +3726,31 @@ mod tests {
 
     use super::*;
 
+    /// #455: an `agent.seen` already `working` is a sighting of `working` too.
+    #[test]
+    fn an_agent_seen_working_counts_as_reaching_working() {
+        let since = Utc::now();
+        let seen = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentSeen(AgentSeen {
+                agent: "agent:h/s/a".into(),
+                session: "01S".into(),
+                state: AgentState::Working,
+            }),
+        )
+        .into_event();
+        assert!(reached_working(
+            std::slice::from_ref(&seen),
+            "agent:h/s/a",
+            since
+        ));
+        assert!(!reached_working(&[seen], "agent:h/s/b", since));
+    }
+
     #[test]
     fn a_target_with_no_issue_parses_and_a_title_makes_a_name() {
         assert_eq!(parse_target("o/r#12").unwrap(), ("o/r".into(), Some(12)));
@@ -4397,6 +4424,7 @@ host = ["rule-a", "rule-b"]
                     since: Utc::now(),
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -4588,6 +4616,7 @@ profile = ["devin", "codex", "agy"]
                     since: Utc::now(),
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -5618,6 +5647,7 @@ profile = "devin"
             since: Utc::now(),
             worked: None,
             finished: None,
+            session: String::new(),
             usage: None,
         }
     }
@@ -6868,6 +6898,7 @@ profile = "devin"
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -7173,6 +7204,7 @@ profile = "devin"
                     since: Utc::now(),
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -7494,6 +7526,7 @@ profile = "devin"
                 since: Utc::now() - chrono::Duration::minutes(20),
                 worked: Some(Utc::now() - chrono::Duration::minutes(40)),
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -7581,6 +7614,7 @@ profile = "devin"
                 since: Utc::now(),
                 worked: Some(Utc::now()),
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -8786,6 +8820,7 @@ profile = "devin"
                 since: Utc::now(),
                 worked: Some(Utc::now()),
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -8827,6 +8862,7 @@ profile = "devin"
                 since: Utc::now(),
                 worked: Some(Utc::now()),
                 finished: None,
+                session: String::new(),
                 usage: Some(crate::state::Usage {
                     rss_kb: None,
                     cpu_pct: None,
@@ -9165,6 +9201,7 @@ profile = "devin"
                 since: now - chrono::Duration::minutes(60),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -9180,6 +9217,7 @@ profile = "devin"
                 since: now - chrono::Duration::minutes(15),
                 worked: Some(now - min - chrono::Duration::seconds(90)),
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -9193,6 +9231,7 @@ profile = "devin"
                 since: now,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -9591,6 +9630,7 @@ profile = "devin"
                 since: Utc::now() - chrono::Duration::minutes(20),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -10266,6 +10306,7 @@ profile = "devin"
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -10364,6 +10405,7 @@ profile = "devin"
                 since: Utc::now(),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -10501,6 +10543,7 @@ profile = "devin"
                 since: Utc::now() - chrono::Duration::minutes(20),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );

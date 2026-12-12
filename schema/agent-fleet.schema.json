@@ -158,6 +158,28 @@
           ],
           "type": "object"
         },
+        "AgentSeen": {
+          "additionalProperties": false,
+          "description": "An agent already up seen again in the same pane (a re-listing after a herdr reconnect): the\nheartbeat of the session its `agent.up` opened. Only `agent.up` opens a session.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "session": {
+              "description": "The id of the `agent.up` that opened the session.",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/AgentState"
+            }
+          },
+          "required": [
+            "agent",
+            "session",
+            "state"
+          ],
+          "type": "object"
+        },
         "AgentSignal": {
           "additionalProperties": false,
           "description": "A structured signal from the agent's own program — a harness hook (`agent-fleet hook\nsignal` / the statusline wrapper) writes it, or the host does for a program whose log is\nthe structured stream (agy). `prompt` and `turn_end` open a new episode:\nthe fold drops the agent's stored signal on them. `detail` carries the program's own\ntext (an error message, a question) when there is one.",
@@ -2305,6 +2327,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/AgentSeen"
+            },
+            "type": {
+              "const": "agent.seen",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/AgentDown"
             },
             "type": {
@@ -3222,6 +3260,11 @@
                 "string",
                 "null"
               ]
+            },
+            "session": {
+              "default": "",
+              "description": "The id of the `agent.up` that opened this session: an `agent.seen` of any other is refused.",
+              "type": "string"
             },
             "since": {
               "format": "date-time",

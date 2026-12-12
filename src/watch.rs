@@ -732,8 +732,9 @@ impl<'a> Tick<'a> {
     }
 
     /// Idle by design, never HUNG: a follower of a file (`tail -f/-F/--follow`, `less +F`,
-    /// `journalctl -f/--follow`) has no producer process to wait on, and Xcode's simulator
-    /// service daemons sit idle for as long as their device is booted.
+    /// `journalctl -f/--follow`) has no producer process to wait on, Xcode's simulator
+    /// service daemons sit idle for as long as their device is booted, and `git fsmonitor--daemon
+    /// run` waits on file events.
     // ponytail: daemons are spared by name without asking whether a device is booted; add the
     // `simctl list` check if one is ever seen hung with its device shut down.
     fn idle_by_design(p: &Proc) -> bool {
@@ -748,6 +749,12 @@ impl<'a> Tick<'a> {
             "journalctl" => words().any(|w| flag(w, "--follow", &['f'])),
             "less" => words().any(|w| w == "+F" || w == "--follow-name"),
             "DTServiceHub" | "launchd_sim" | "SimulatorTrampoline" => true,
+            // Claude Code's git file-system watcher waits on file events, and the stopper
+            // subshell of its `sh -c … "$@"` wrapper (a fork, same argv) on its stdin (#463).
+            "git" | "sh" => words()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w == ["fsmonitor--daemon", "run"]),
             _ => false,
         }
     }
@@ -1423,7 +1430,8 @@ async fn booted() -> Vec<SimDevice> {
 /// The `proc.hung` reports on `host` to clear. A report that is still a top (`tops`) stands;
 /// so does one whose agent's tree this tick could not walk, for a while. It clears when its
 /// pid is gone or is now another process, when another report now covers it, when its walked
-/// tree found it working or waiting, or when no tick confirmed it for `HUNG_FRESH`.
+/// tree found it working or waiting, when it is idle by design, or when no tick confirmed it
+/// for `HUNG_FRESH`.
 pub fn to_clear(
     s: &State,
     host: &str,
@@ -1454,7 +1462,13 @@ pub fn to_clear(
             let stale = !idle
                 && h.checked
                     .is_none_or(|c| now - c > crate::doctor::HUNG_FRESH);
-            (h.started.is_some() && p.started != h.started) || covered || (seen && works) || stale
+            // Idle by design is never hung: a report an older binary logged for one clears (#463).
+            let by_design = Tick::idle_by_design(p);
+            (h.started.is_some() && p.started != h.started)
+                || covered
+                || (seen && works)
+                || stale
+                || by_design
         })
         .map(|(k, _)| k.clone())
         .collect()
@@ -1922,7 +1936,8 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
     for (key, w) in crate::doctor::orphan_asks(s, host, now) {
         let st = &w.state;
         let branch = st.branch.as_deref().unwrap_or("(detached)");
-        // One task per tree, never an `ask` subcommand: `orphan-` and the key's words.
+        // Never an `ask` subcommand: `orphan-` and the key's words. Trees whose keys differ only
+        // in punctuation share the task; each ask still names its own `--context`.
         let task = format!(
             "orphan-{}",
             key.split(|c: char| !c.is_ascii_alphanumeric())
@@ -2264,6 +2279,7 @@ mod tests {
                     since: at(0),
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -3740,6 +3756,57 @@ mod tests {
         }
     }
 
+    /// #463: Claude Code runs its git file-system watcher as `sh -c '… "$@" & …; (read -r _ <&3;
+    /// kill 0) & …' sh git … fsmonitor--daemon run`: the daemon and the stopper subshell (a fork
+    /// of that `sh`, same argv) both wait by design. An idle `sh` and an idle git of anything
+    /// else are judged as before.
+    #[test]
+    fn a_git_fsmonitor_daemon_and_its_stopper_are_never_hung() {
+        const WRAP: &str = r#"/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh git -c core.fsmonitor= fsmonitor--daemon run"#;
+        const DAEMON: &str =
+            "git -c core.hooksPath=/dev/null -c core.fsmonitor= fsmonitor--daemon run";
+        let hung = |members: &[(u32, &str, &str)]| {
+            let rows: Vec<_> = members
+                .iter()
+                .map(|&(pid, name, args)| (pid, SHELL, name, args, 0, 20))
+                .collect();
+            let mut w = Watch::default();
+            w.step(tree(&rows), at(0), &seen());
+            w.step(tree(&rows), at(2), &seen());
+            let v = w.step(tree(&rows), at(4), &seen());
+            members
+                .iter()
+                .filter(|(pid, ..)| matches!(verdict(&v, *pid), Some(Verdict::Hung(_))))
+                .map(|(pid, ..)| *pid)
+                .collect::<Vec<_>>()
+        };
+        assert!(hung(&[(40, "git", DAEMON), (41, "sh", WRAP)]).is_empty());
+        assert_eq!(
+            hung(&[(40, "git", "git fetch origin"), (41, "sh", "sh -c read x")]),
+            [40, 41]
+        );
+        assert_eq!(hung(&[(40, "git", "git fsmonitor--daemon status")]), [40]);
+    }
+
+    /// #463: a `proc.hung` an older binary logged for a process idle by design clears.
+    #[test]
+    fn a_report_on_a_process_idle_by_design_clears() {
+        let procs = tree(&[(40, SHELL, "git", "git fsmonitor--daemon run", 0, 20)]);
+        let mut s = State::default();
+        s.hung
+            .insert("h:40".into(), report(40, procs.0[&40].started));
+        let idle = vec![Classified {
+            pid: 40,
+            agent: Some("agent:h/s/o-1".into()),
+            verdict: Verdict::Idle,
+        }];
+        let walked: HashSet<String> = ["agent:h/s/o-1".to_string()].into();
+        assert_eq!(
+            to_clear(&s, "h", &idle, &procs, &[], &walked, at(0)),
+            vec!["h:40"]
+        );
+    }
+
     #[test]
     fn a_wedged_sibling_beside_a_listener_stays_hung() {
         let mut w = Watch::default();
@@ -4236,6 +4303,7 @@ mod tests {
                     since: at(0),
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -4502,6 +4570,7 @@ mod tests {
                 since: at(-60),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: Some(crate::state::Usage {
                     rss_kb: None,
                     cpu_pct: None,
@@ -4662,6 +4731,7 @@ mod tests {
                 since: at(-60),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
