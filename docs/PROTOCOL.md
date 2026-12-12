@@ -209,6 +209,13 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   one lock. Release with `task.unassigned` or finish the task to free it. Claiming a finished
   task reopens it (`working`), so it is exclusive again. Reopening it through `task.state`
   clears the old owner.
+- **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
+  already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
+  `agent.down`) is `409`, unless it already owns the task or the assigner is on its lead chain or
+  the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
+  claims no new work itself and no other agent gives it any. A task done or a tell sent without a
+  `READY` binds nothing, and only `implementer` is bound. Only the hub refuses: the fold keeps
+  every assignment the hub accepted, older logs included.
 - **Idempotent append.** An event whose `id` is already in the log is acknowledged as
   `{"duplicate": true}` and not appended again, before any other check, so replaying an
   accepted event never fails, even after the rules tighten.
@@ -740,6 +747,16 @@ pass:
   agent out of quota is never handed to it on the same host. codex's model-switch picker is
   acted on at once, without the grace, and handed off whatever reset is known, since it holds
   the agent past any reset; without a fallback the lead is told once. The host never answers the picker.
+- Worn out by its context (#457): an `implementer` whose context was compacted automatically 3
+  times this incarnation (`agent.signal` `compacting`, counted in `State.compactions` and
+  cleared on its `agent.down`) goes to a fresh session of its own profile once its turn is over
+  (`idle` or `done`, no work in flight cut), unless its tasks are all finished, a PR it sent a
+  `READY` for has its `merge.done`, or a retire is under way. It is the same worktree and branch, the new agent takes the next free `<name>-N`
+  (`cl-7-2`, then `cl-7-3`; an issue-less `cl-a-2` gives `cl-a-2-2`, cut to herdr's 32), and
+  `replaces` closes the old pane: one implementer, one PR, one context. Without `--stuck-act`, or
+  when the host's own handoff fails, its lead gets one `HANDOFF?` tell (`ref` the agent's id)
+  after each later compaction instead. A handoff to an agent's own profile takes the next free
+  `<name>-N` from the CLI as well.
 - `rate_limit`: one `RATE_LIMIT` tell to the lead naming `until` while it is ahead; `continue`
   once after `until`. A `blocked` agent with a `rate_limit` cause is rate limited, not at a
   permission prompt; for Devin both act at once, without the `--stall-min` grace.
