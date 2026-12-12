@@ -1296,25 +1296,27 @@ impl Host {
         self.note_session(&agent, pane, info);
         let state = agent_state(&info["agent_status"]);
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
-        {
+        let held = {
             let mut panes = self.panes.lock().unwrap();
             // The same agent re-detected keeps its counter, so a delivery in flight still sees it.
-            let working = panes
+            let held = panes
                 .get(pane)
                 .filter(|l| l.agent == agent)
-                .map_or(0, |l| l.working);
+                .map(|l| l.working);
             let local = Local {
                 agent: agent.clone(),
                 state,
-                working,
+                working: held.unwrap_or(0),
                 epoch,
             };
             panes.insert(pane.to_string(), local);
-        }
+            held.is_some()
+        };
         let kind = info["agent"].as_str().map(str::to_string);
-        // The same program the hub already has up in this pane (a re-listing after a herdr
-        // reconnect) is seen again in its session, not born again (#455).
-        let session = self.view().ok().and_then(|v| {
+        // The same program this host still holds and the hub has up in this pane (a re-listing
+        // after a herdr reconnect) is seen again in its session, not born again (#455). A pane
+        // this host let go (its `agent.down` may still be in flight) is a birth.
+        let session = held.then(|| self.view().ok()).flatten().and_then(|v| {
             v.state
                 .agents
                 .get(&agent)
@@ -6942,6 +6944,18 @@ pub(crate) mod tests {
         let new = host.agent_up("w:1", &info).await;
         assert!(new > old);
         assert!(!host.current("w:1", old) && host.current("w:1", new));
+    }
+
+    /// #455: an agent this host let go of in the pane is born again, even while the hub (here
+    /// the replica, its `agent.down` still in flight) has it up there.
+    #[tokio::test]
+    async fn an_agent_back_in_a_pane_this_host_let_go_is_born_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        host.panes.lock().unwrap().remove("w:1");
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
+        host.agent_up("w:1", &info).await;
+        assert_eq!(types(&host).last().unwrap(), "agent.up");
     }
 
     /// #455: a re-listing of an agent the hub has up in the same pane is its session's
