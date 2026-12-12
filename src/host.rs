@@ -158,8 +158,8 @@ const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 
 /// What the dedupe scans keep from the log (`View.events`): `msg.sent` and `msg.delivered`
 /// (`unsent`, `stuck`'s escalation index), `agent.renamed` (`adopt::serve`), `agent.up` /
 /// `agent.state` sightings of `working` (`reached_working`), `agent.signal` `prompt`
-/// (`Host::took_turn`) and `turn_end` (`stuck::account_resumes`). The rest — health, usage, other signals — is the bulk of the log and
-/// none of the scans'.
+/// (`Host::took_turn`) and `turn_end` (`stuck::account_resumes`). The rest — health, usage,
+/// other signals — is the bulk of the log and none of the scans'.
 fn dedupe_worthy(e: &Event) -> bool {
     match &e.body {
         Body::Known(Known::MsgSent(_) | Known::MsgDelivered(_) | Known::AgentRenamed(_)) => true,
@@ -7004,6 +7004,25 @@ pub(crate) mod tests {
         };
         assert!(dedupe_worthy(&seen(AgentState::Working)));
         assert!(!dedupe_worthy(&seen(AgentState::Idle)));
+        // #460: the resume cap reads an agent's own `turn_end` from the view.
+        let signal = |signal: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::AgentSignal(AgentSignal {
+                    agent: "agent:h/s/a".into(),
+                    program: "claude".into(),
+                    signal: signal.into(),
+                    detail: None,
+                }),
+            )
+            .into_event()
+        };
+        assert!(dedupe_worthy(&signal("turn_end")));
+        assert!(!dedupe_worthy(&signal("idle")));
     }
 
     /// #455: an agent this host let go of in the pane is born again, even while the hub has

@@ -767,8 +767,9 @@ pass:
   `/login` and one message in any pane resume the rest. A turn from before the stop never
   counts, a later outage needs a later turn, and only this host process's agents in the fleet
   tree are resumed. One resume per agent until it ends a turn of its own: a login broken for
-  that agent alone fails each resume anew, and is not resumed in a loop. While an agent is stopped on its account, its unread tells are not typed
-  again; they ring once it works.
+  that agent alone fails each resume anew, and is not resumed in a loop.
+- While an agent is stopped on its account, its unread tells are not typed again; they ring
+  once it works.
 
 When a stalled agent's tell got no reaction — the lead stayed idle/done for `--stall-min`
 after the `HUNG`/`STALLED` push, an escalation, or the agent's own message was delivered —
