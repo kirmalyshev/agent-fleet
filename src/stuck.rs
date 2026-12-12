@@ -1037,6 +1037,9 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
 pub struct Seen {
     pub reported: HashSet<String>,
     pub episodes: HashMap<String, Episode>,
+    /// #457: worn-out agents this host process tried to hand off: one try each, so a handoff
+    /// that fails is logged once, not every pass.
+    pub worn: HashSet<String>,
 }
 
 /// The agent's visible screen, or `None` when herdr cannot read it.
@@ -1683,6 +1686,57 @@ async fn run(
     }
 }
 
+/// #457: automatic context compactions after which an implementer's work moves to a fresh
+/// session of its profile.
+pub const COMPACTIONS: u32 = 3;
+
+/// #457: the implementers of this host process (`prefix`) worn out by context compactions:
+/// `COMPACTIONS` or more this incarnation, the turn over (idle or done, so no work in flight is
+/// cut), a spawn record to hand over and no replacement open. One that its lead was already
+/// asked about (`HANDOFF?` since its latest compaction) is left out.
+pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) -> Vec<&'a String> {
+    s.compactions
+        .iter()
+        .filter(|(id, c)| {
+            c.count >= COMPACTIONS
+                && id.starts_with(prefix)
+                && s.agents.get(*id).is_some_and(|a| {
+                    a.host == host && matches!(a.state, AgentState::Idle | AgentState::Done)
+                })
+                && s.roles
+                    .get(*id)
+                    .is_some_and(|r| r.level == crate::event::Level::Implementer)
+                && s.spawn_of(id).is_some()
+                && !crate::spawn::replacement_open(s, id)
+                && !events.iter().any(|e| {
+                    e.ts > c.last
+                        && matches!(&e.body, Body::Known(Known::MsgSent(m))
+                            if m.kind == "HANDOFF?" && &m.reference == *id)
+                })
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// #457, without `--stuck-act`: the one tell that asks `id`'s lead to hand it to a fresh
+/// session.
+pub fn handoff_suggestion(s: &State, id: &str) -> MsgSent {
+    let name = crate::host::short(id);
+    let n = s.compactions.get(id).map_or(0, |c| c.count);
+    MsgSent {
+        to: crate::doctor::escalate(s, id)
+            .unwrap_or(crate::event::COORDINATOR)
+            .to_string(),
+        kind: "HANDOFF?".into(),
+        reference: id.to_string(),
+        text: format!(
+            "{name} compacted its context {n} times on one PR: hand it to a fresh session (`agent-fleet handoff {name} --to <its profile>`); this host does not act, no --stuck-act"
+        ),
+        closes: Vec::new(),
+        group: None,
+    }
+}
+
 /// #460: once a turn of the same login ended after an agent stopped on its account (an agent
 /// of the same program on the same host, `State::turns`), each such agent of this host process
 /// (`prefix`) in the fleet tree is resumed once: one `CONTINUE` `account` when the host may act
@@ -1780,6 +1834,157 @@ mod tests {
             },
         );
         assert!(eligible(&s, "agent:h/s/a", &a, false, now));
+    }
+
+    /// #457: an implementer whose context was compacted 3 times this incarnation is worn out
+    /// once its turn is over; its lead is asked once per compaction without --stuck-act.
+    #[test]
+    fn an_implementer_compacted_three_times_is_worn_out_once_its_turn_is_over() {
+        use crate::event::{
+            Actor, ActorKind, AgentDown, AgentSignal, AgentStateChanged, AgentUp, Envelope, Level,
+        };
+        let t0 = Utc::now() - Duration::minutes(30);
+        let (a, c) = ("agent:h/s/a", "agent:h/s/c");
+        let ev = |mins: i64, actor: &str, body| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: if actor.starts_with("host:") {
+                        ActorKind::Host
+                    } else {
+                        ActorKind::Agent
+                    },
+                    id: actor.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event();
+            e.ts = t0 + Duration::minutes(mins);
+            e
+        };
+        let up = |id: &str| {
+            ev(
+                0,
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Done,
+                    pane: None,
+                }),
+            )
+        };
+        let role = |id: &str, level, lead: Option<&str>| {
+            ev(
+                0,
+                c,
+                Known::AgentRole(crate::event::AgentRole {
+                    agent: id.into(),
+                    level: Some(level),
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                }),
+            )
+        };
+        let spawn = |id: &str, name: &str| {
+            ev(
+                0,
+                c,
+                Known::SpawnRequested(Box::new(crate::event::SpawnRequested {
+                    expect: None,
+                    name: name.into(),
+                    agent: id.into(),
+                    host: "h".into(),
+                    session: "s".into(),
+                    repo: "o/r".into(),
+                    issue: Some(7),
+                    branch: "b".into(),
+                    profile: "cl".into(),
+                    brief: "do it".into(),
+                    level: Some(Level::Implementer),
+                    lead: Some(c.into()),
+                    worktree: None,
+                    replaces: None,
+                    in_place: false,
+                    why: "t".into(),
+                })),
+            )
+        };
+        let compact = |mins, id: &str| {
+            ev(
+                mins,
+                id,
+                Known::AgentSignal(AgentSignal {
+                    agent: id.into(),
+                    program: "claude".into(),
+                    signal: "compacting".into(),
+                    detail: None,
+                }),
+            )
+        };
+        let state = |mins, id: &str, st| {
+            ev(
+                mins,
+                "host:h",
+                Known::AgentState(AgentStateChanged {
+                    agent: id.into(),
+                    state: st,
+                }),
+            )
+        };
+        let mut log = vec![
+            up(a),
+            up(c),
+            role(c, Level::RootCoordinator, None),
+            role(a, Level::Implementer, Some(c)),
+            spawn(a, "a"),
+            spawn(c, "c"),
+        ];
+        for m in 1..=3 {
+            log.push(compact(m, c)); // a lead is never worn out
+        }
+        let worn = |log: &[Event]| -> Vec<String> {
+            worn_out(&State::fold(log), log, "h", "agent:h/s/")
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        log.push(compact(1, a));
+        log.push(compact(2, a));
+        assert!(worn(&log).is_empty(), "two compactions");
+        log.push(compact(3, a));
+        log.push(state(3, a, AgentState::Working));
+        assert!(worn(&log).is_empty(), "mid-turn: no work in flight is cut");
+        log.push(state(4, a, AgentState::Done));
+        assert_eq!(worn(&log), [a]);
+        assert!(
+            worn_out(&State::fold(&log), &log, "h", "agent:h/t/").is_empty(),
+            "another session's"
+        );
+        // Without --stuck-act its lead is asked, once per compaction.
+        let st = State::fold(&log);
+        let m = handoff_suggestion(&st, a);
+        assert_eq!(
+            (m.to.as_str(), m.kind.as_str(), m.reference.as_str()),
+            (c, "HANDOFF?", a)
+        );
+        assert!(m.text.contains("3 times"), "{}", m.text);
+        log.push(ev(5, "host:h", Known::MsgSent(m)));
+        assert!(worn(&log).is_empty(), "asked");
+        log.push(compact(6, a));
+        assert_eq!(worn(&log), [a], "asked again after a later compaction");
+        // A new incarnation starts at zero.
+        log.push(ev(
+            7,
+            "host:h",
+            Known::AgentDown(AgentDown {
+                agent: a.into(),
+                reason: None,
+            }),
+        ));
+        log.push(up(a));
+        assert!(!State::fold(&log).compactions.contains_key(a));
     }
 
     /// #460: after a login expiry, an agent stopped on its account gets one CONTINUE once a turn
