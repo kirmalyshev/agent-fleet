@@ -3341,6 +3341,8 @@ impl Host {
             Instant::now(),
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
+        // What started after this is not in the table yet: no clear below may judge it gone.
+        let read_at = Utc::now();
         let procs = scan::table_wait().await.unwrap_or_else(scan::Procs::read);
         let gap = t0.elapsed().as_millis() as u64;
         let mut repos: BTreeSet<String> = self.cfg.repos.iter().cloned().collect();
@@ -3991,7 +3993,7 @@ impl Host {
                 .0
                 .get(&d.pid)
                 .is_some_and(|p| p.started == Some(d.started));
-            if !alive {
+            if !alive && !scan::after_read(d.started, read_at) {
                 self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
                     host: self.cfg.host.clone(),
                     pid: d.pid,
@@ -4005,7 +4007,7 @@ impl Host {
         }
         // A detached job's session ends when no live process holds it: from then on its number
         // may be reused, so the record must not outlive it (#470).
-        for (sid, agent) in scan::ended_sessions(state, &self.cfg.host, &procs) {
+        for (sid, agent) in scan::ended_sessions(state, &self.cfg.host, &procs, read_at) {
             self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
                 host: self.cfg.host.clone(),
                 pid: sid,

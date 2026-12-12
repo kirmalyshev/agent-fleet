@@ -2719,14 +2719,27 @@ pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option
     })
 }
 
+/// Whether a job that `started` may be missing from a process table read at `read_at`: it
+/// started after the read, or within a clock tick of it.
+pub fn after_read(started: DateTime<Utc>, read_at: DateTime<Utc>) -> bool {
+    started >= read_at - chrono::Duration::seconds(1)
+}
+
 /// #470: the job sessions on `host` (`State::job_sessions`) no live process holds any more, with
-/// their agents: their numbers may be reused, so the host ends them.
-pub fn ended_sessions(s: &crate::state::State, host: &str, procs: &Procs) -> Vec<(u32, String)> {
+/// their agents: their numbers may be reused, so the host ends them. One whose job started after
+/// the table was read (`read_at`) is not judged: its processes are not in `procs` yet.
+pub fn ended_sessions(
+    s: &crate::state::State,
+    host: &str,
+    procs: &Procs,
+    read_at: DateTime<Utc>,
+) -> Vec<(u32, String)> {
     s.job_sessions
         .iter()
         .filter_map(|(key, j)| {
             let sid: u32 = key.strip_prefix(&format!("{host}:"))?.parse().ok()?;
-            (!procs.0.values().any(|p| p.sid == Some(sid))).then(|| (sid, j.agent.clone()))
+            (!after_read(j.started, read_at) && !procs.0.values().any(|p| p.sid == Some(sid)))
+                .then(|| (sid, j.agent.clone()))
         })
         .collect()
 }
@@ -4755,10 +4768,12 @@ mod tests {
             },
         );
         assert_eq!(
-            ended_sessions(&st, "h", &t),
+            ended_sessions(&st, "h", &t, now),
             [(600, "agent:h/s/c-1".to_string())],
             "500 is held by pid 41; h2's is its own host's to end"
         );
+        // A job started after the table was read is not in it yet: not ended.
+        assert!(ended_sessions(&st, "h", &t, job).is_empty());
         let stat =
             "1031523 (brain) S 1 1031523 1031511 0 -1 4194560 1 0 0 0 1 2 3 4 20 0 1 0 99 5 6";
         assert_eq!(parse_stat(stat).map(|t| t.5), Some(1031511));
