@@ -930,8 +930,10 @@ the host re-reads it each minute.
   knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
   cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
   their gates do not queue on a shared target's lock): a directory up to six levels under Claude's
-  per-uid scratch root (`/tmp/claude-<uid>`) holding the `CACHEDIR.TAG` cargo writes, untouched for
-  1 h and that nothing has open, free disk again checked before each.
+  per-uid scratch root (`/tmp/claude-<uid>`) holding cargo's `CACHEDIR.TAG` line and the
+  `.rustc_info.json` only a target root has (never cargo's registry or git cache), untouched for
+  1 h and that nothing has open, free disk again checked before each. The root is walked only
+  when it is a real directory of this user that no one else may write in.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, never a
   tree the fleet did not make — once every agent the record or marker names has been down that

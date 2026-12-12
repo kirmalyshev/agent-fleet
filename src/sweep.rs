@@ -745,11 +745,17 @@ async fn sweep_target_caches_with(
 /// target` is five down.
 const SCRATCH_DEPTH: usize = 6;
 
-/// The cargo targets under `dir`, `depth` levels down at most: directories holding the
-/// `CACHEDIR.TAG` cargo writes. A target is not descended into; a symlink is never followed.
+/// The line cargo's `CACHEDIR.TAG` carries.
+const CARGO_TAG: &str = "# This file is a cache directory tag created by cargo.";
+
+/// The cargo targets under `dir`, `depth` levels down at most: directories holding cargo's
+/// `CACHEDIR.TAG` and the `.rustc_info.json` only a target root has (cargo tags its registry
+/// and git caches too, which are not build output). A target is not descended into; a symlink
+/// is never followed.
 fn cargo_targets(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let tagged = std::fs::read_to_string(dir.join("CACHEDIR.TAG"))
-        .is_ok_and(|t| t.contains("created by cargo"));
+        .is_ok_and(|t| t.lines().any(|l| l.trim_end() == CARGO_TAG))
+        && dir.join(".rustc_info.json").is_file();
     if tagged {
         out.push(dir.to_path_buf());
         return;
@@ -797,7 +803,24 @@ async fn sweep_scratch_targets_with(
             false
         }
     };
-    if !root.is_dir() || !short(rep) {
+    // The root is a name in world-writable /tmp: only one this user made and no one else may
+    // write in is walked, or another user could plant or swap what it deletes.
+    let mine = std::fs::symlink_metadata(root).is_ok_and(|m| {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getuid only reads the process's real user id.
+        m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.permissions().mode() & 0o022 == 0
+    });
+    if !mine {
+        if root.exists() {
+            rep.kept.push((
+                root.display().to_string(),
+                0,
+                "scratch targets skipped: not a private directory of this user".into(),
+            ));
+        }
+        return;
+    }
+    if !short(rep) {
         return;
     }
     let walk = root.to_path_buf();
@@ -1894,9 +1917,10 @@ mod tests {
             std::fs::write(d.join("debug/f"), vec![0u8; 100]).unwrap();
             if let Some(t) = tag {
                 std::fs::write(d.join("CACHEDIR.TAG"), t).unwrap();
+                std::fs::write(d.join(".rustc_info.json"), "{}").unwrap();
             }
             if aged {
-                for f in ["debug/f", "debug", "CACHEDIR.TAG", ""] {
+                for f in ["debug/f", "debug", "CACHEDIR.TAG", ".rustc_info.json", ""] {
                     let f = d.join(f);
                     if f.exists() {
                         ancient(&f);
@@ -1914,9 +1938,24 @@ mod tests {
             Some("Signature: 8a477f597d28d172789f06886806bc55\n# a browser cache\n"),
             true,
         );
+        // cargo tags its registry too: no `.rustc_info.json`, not build output.
+        let registry = mk("s/8/scratchpad/cargo-home/registry", Some(tag), true);
+        std::fs::remove_file(registry.join(".rustc_info.json")).unwrap();
+        ancient(&registry);
         let c = cfg28();
         let short = |_: &Path| Ok(1.0);
         let roomy = |_: &Path| Ok(1e6);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // A root others may write in is never walked.
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let mut rep = Report::default();
+            sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, short).await;
+            assert!(idle.exists(), "a shared root: {rep:?}");
+            assert!(rep.kept[0].2.contains("not a private directory"), "{rep:?}");
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let mut rep = Report::default();
         sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, roomy).await;
         assert!(idle.exists() && rep.removed.is_empty(), "the disk has room");
@@ -1928,10 +1967,11 @@ mod tests {
         assert!(fresh.exists(), "touched within the hour");
         assert!(untagged.exists(), "no cargo tag: not a target");
         assert!(other.exists(), "another program's cache");
+        assert!(registry.exists(), "cargo's registry is no target");
         assert_eq!(rep.removed.len(), 2, "{rep:?}");
         assert_eq!(
             rep.freed,
-            2 * (100 + tag.len() as u64),
+            2 * (100 + tag.len() as u64 + 2),
             "the files and the tags"
         );
         // It stops once there is room: short for the gate, the fresh s/3 and s/6 only.
