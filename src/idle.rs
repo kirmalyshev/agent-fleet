@@ -163,8 +163,9 @@ pub fn due(
         if held.is_none() && (leads_working || (sp.is_none() && level.is_none())) {
             continue;
         }
-        // An agent stopped on its account waits on a login, not on work: never "retire?" (#460).
-        if s.stopped_on_account(id) {
+        // An agent stopped on its account waits on a login, not on work: never "retire?"
+        // (#460). A declared wait still rings HELD: its stuck cause is `Held`, so no ACCOUNT.
+        if held.is_none() && s.stopped_on_account(id) {
             continue;
         }
         // A standing lead idles on purpose: asked once since it came up, and never "retire?".
@@ -475,6 +476,20 @@ mod tests {
         };
         assert_eq!(*kind, "HELD");
         assert!(text.contains("login for the operator"), "{text}");
+        // #460: a held agent that also stopped on its account still rings HELD.
+        s.signals.insert(
+            "agent:h/s/a".into(),
+            crate::state::Signal {
+                signal: "account".into(),
+                detail: None,
+                program: "claude".into(),
+                since: t0(),
+            },
+        );
+        let Act::Ring { kind, .. } = &acts(&s, 20, Config::default())[0].1 else {
+            panic!()
+        };
+        assert_eq!(*kind, "HELD");
     }
 
     #[test]
