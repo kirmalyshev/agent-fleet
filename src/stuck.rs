@@ -1692,7 +1692,8 @@ pub const COMPACTIONS: u32 = 3;
 
 /// #457: the implementers of this host process (`prefix`) worn out by context compactions:
 /// `COMPACTIONS` or more this incarnation, the turn over (idle or done, so no work in flight is
-/// cut), a spawn record to hand over and no replacement open. One that its lead was already
+/// cut), a spawn record to hand over, no replacement open, its tasks not all finished and no
+/// retire under way. One that its lead was already
 /// asked about (`HANDOFF?` since its latest compaction) is left out.
 pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) -> Vec<&'a String> {
     s.compactions
@@ -1708,6 +1709,12 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
                     .is_some_and(|r| r.level == crate::event::Level::Implementer)
                 && s.spawn_of(id).is_some()
                 && !crate::spawn::replacement_open(s, id)
+                // Finished work, or a retire under way, is nobody's to continue.
+                && !task_closed(s, id)
+                && !s
+                    .retires
+                    .values()
+                    .any(|r| &r.request.agent == *id && r.result.is_none())
                 && !events.iter().any(|e| {
                     e.ts > c.last
                         && matches!(&e.body, Body::Known(Known::MsgSent(m))
@@ -1718,9 +1725,9 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
         .collect()
 }
 
-/// #457, without `--stuck-act`: the one tell that asks `id`'s lead to hand it to a fresh
-/// session.
-pub fn handoff_suggestion(s: &State, id: &str) -> MsgSent {
+/// #457: the one tell that asks `id`'s lead to hand it to a fresh session, saying `why` the
+/// host does not: no `--stuck-act`, or its own handoff failed.
+pub fn handoff_suggestion(s: &State, id: &str, why: &str) -> MsgSent {
     let name = crate::host::short(id);
     let n = s.compactions.get(id).map_or(0, |c| c.count);
     MsgSent {
@@ -1730,7 +1737,7 @@ pub fn handoff_suggestion(s: &State, id: &str) -> MsgSent {
         kind: "HANDOFF?".into(),
         reference: id.to_string(),
         text: format!(
-            "{name} compacted its context {n} times on one PR: hand it to a fresh session (`agent-fleet handoff {name} --to <its profile>`); this host does not act, no --stuck-act"
+            "{name} compacted its context {n} times on one PR: hand it to a fresh session (`agent-fleet handoff {name} --to <its profile>`); {why}"
         ),
         closes: Vec::new(),
         group: None,
@@ -1958,13 +1965,48 @@ mod tests {
         assert!(worn(&log).is_empty(), "mid-turn: no work in flight is cut");
         log.push(state(4, a, AgentState::Done));
         assert_eq!(worn(&log), [a]);
+        // Finished work, or a retire under way, is not handed on.
+        let mut st = State::fold(&log);
+        st.tasks.insert(
+            "t".into(),
+            crate::state::Task {
+                project: "p".into(),
+                title: "T".into(),
+                url: None,
+                state: crate::event::TaskState::Completed,
+                since: t0,
+                owner: Some(a.into()),
+                lead: None,
+                assigned_at: None,
+                expect: None,
+                blocked_by: Default::default(),
+                handoffs: vec![],
+            },
+        );
+        assert!(
+            worn_out(&st, &log, "h", "agent:h/s/").is_empty(),
+            "its task is done"
+        );
+        let mut retiring = log.clone();
+        retiring.push(ev(
+            4,
+            c,
+            Known::RetireRequested(crate::event::RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        ));
+        assert!(worn(&retiring).is_empty(), "a retire under way");
         assert!(
             worn_out(&State::fold(&log), &log, "h", "agent:h/t/").is_empty(),
             "another session's"
         );
         // Without --stuck-act its lead is asked, once per compaction.
         let st = State::fold(&log);
-        let m = handoff_suggestion(&st, a);
+        let m = handoff_suggestion(&st, a, "no --stuck-act");
         assert_eq!(
             (m.to.as_str(), m.kind.as_str(), m.reference.as_str()),
             (c, "HANDOFF?", a)

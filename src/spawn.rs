@@ -1372,9 +1372,15 @@ pub fn handoff_request(
                 || state.gone.contains_key(id)
                 || state.spawns.values().any(|s| s.request.agent == id)
         };
-        let base = name.clone();
+        // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
+        // (`cl-a-2` → `cl-a-2-2`): a name cannot tell a generation from an issue number.
+        let base = name.as_str();
         name = (2..)
-            .map(|n| format!("{base}-{n}"))
+            .map(|n| {
+                let suffix = format!("-{n}");
+                let cut = &base[..base.len().min(32 - suffix.len())];
+                format!("{}{suffix}", cut.trim_end_matches(['-', '_']))
+            })
             .find(|c| !taken(&id_of(c)))
             .expect("some generation is free");
         if let Some(why) = name_problem(&name) {
@@ -3485,7 +3491,11 @@ async fn stuck(
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.
     for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix) {
         if !host.cfg.stuck_act {
-            let m = crate::stuck::handoff_suggestion(state, id);
+            let m = crate::stuck::handoff_suggestion(
+                state,
+                id,
+                "this host does not act, no --stuck-act",
+            );
             host.publish(host.presence(Known::MsgSent(m))).await;
             continue;
         }
@@ -3498,7 +3508,11 @@ async fn stuck(
         let n = state.compactions.get(id).map_or(0, |c| c.count);
         let note = format!("its context was compacted {n} times; a fresh session continues");
         if let Err(err) = hand_off(host, state, sp, &sp.request.profile, &note).await {
+            // The lead decides instead: one HANDOFF? naming why the host could not.
             eprintln!("agent-fleet host: {id}: handoff after {n} compactions: {err:#}");
+            let why = format!("the host's own handoff failed: {err:#}");
+            let m = crate::stuck::handoff_suggestion(state, id, &why);
+            host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
     for (id, a) in &state.agents {
@@ -7205,6 +7219,18 @@ profile = "devin"
         next.request.name = "dv-7-2".into();
         next.request.agent = "agent:h/s/dv-7-2".into();
         assert_eq!(to_own(&State::default(), &next).name, "dv-7-3");
+        // Without an issue the base is the old name, cut so `<base>-N` fits herdr's 32.
+        let mut bare = sp.clone();
+        bare.request.issue = None;
+        bare.request.name = "dv-a-2".into();
+        bare.request.agent = "agent:h/s/dv-a-2".into();
+        assert_eq!(to_own(&State::default(), &bare).name, "dv-a-2-2");
+        let long = format!("dv-{}", "x".repeat(29));
+        bare.request.name = long.clone();
+        bare.request.agent = format!("agent:h/s/{long}");
+        let r = to_own(&State::default(), &bare);
+        assert_eq!(r.name, format!("dv-{}-2", "x".repeat(27)));
+        assert!(name_problem(&r.name).is_none());
         // A profile pinned elsewhere cannot take a handoff: the worktree stays on the old host.
         let pinned =
             cfg(&CFG.replace("[profiles.sonnet]", "[profiles.sonnet]\nhost = \"other\"")).unwrap();

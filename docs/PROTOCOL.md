@@ -743,11 +743,13 @@ pass:
 - Worn out by its context (#457): an `implementer` whose context was compacted automatically 3
   times this incarnation (`agent.signal` `compacting`, counted in `State.compactions` and
   cleared on its `agent.down`) goes to a fresh session of its own profile once its turn is over
-  (`idle` or `done`, no work in flight cut). It is the same worktree and branch, the new agent is
-  named `<name>-2` (then `-3`), and `replaces` closes the old pane: one implementer, one PR,
-  one context. Without `--stuck-act` its lead gets one `HANDOFF?` tell (`ref` the agent's id)
-  after each later compaction instead. A handoff to an agent's own profile always takes the next
-  free `<name>-N`, from the CLI as well.
+  (`idle` or `done`, no work in flight cut), unless its tasks are all finished or a retire is
+  under way. It is the same worktree and branch, the new agent takes the next free `<name>-N`
+  (`cl-7-2`, then `cl-7-3`; an issue-less `cl-a-2` gives `cl-a-2-2`, cut to herdr's 32), and
+  `replaces` closes the old pane: one implementer, one PR, one context. Without `--stuck-act`, or
+  when the host's own handoff fails, its lead gets one `HANDOFF?` tell (`ref` the agent's id)
+  after each later compaction instead. A handoff to an agent's own profile takes the next free
+  `<name>-N` from the CLI as well.
 - `rate_limit`: one `RATE_LIMIT` tell to the lead naming `until` while it is ahead; `continue`
   once after `until`. A `blocked` agent with a `rate_limit` cause is rate limited, not at a
   permission prompt; for Devin both act at once, without the `--stall-min` grace.
