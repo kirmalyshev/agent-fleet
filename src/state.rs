@@ -52,6 +52,11 @@ pub struct State {
     /// waits for a fresh one. Gone when the agent goes down.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
+    /// #457: what each up agent delivered in this incarnation, the first of a `READY` it sent
+    /// or a task it owns completing. One implementer, one PR: an implementer that delivered is
+    /// assigned no other task. Gone when the agent goes down.
+    #[serde(default)]
+    pub delivered: BTreeMap<String, Delivered>,
     /// When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`
     /// (key: the id + `UNMANAGED_KEY`); gone once the agent works or goes down.
     #[serde(default)]
@@ -780,6 +785,14 @@ pub struct Waiting {
     pub rung: bool,
 }
 
+/// What an implementer delivered (#457).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Delivered {
+    /// `READY <ref>` or `<task> completed`.
+    pub what: String,
+    pub since: DateTime<Utc>,
+}
+
 /// An agent's last `msg.sent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Report {
@@ -1409,6 +1422,23 @@ impl State {
     }
 
     /// The agent holding `task`, if the task is assigned and still open.
+    /// #457, one implementer, one PR: why `task` may not go to `agent`, an implementer that
+    /// already delivered in this incarnation (`delivered`) and does not own `task` already.
+    pub fn refuses_assignment(&self, agent: &str, task: &str) -> Option<String> {
+        let d = self.delivered.get(agent)?;
+        let implementer = self
+            .roles
+            .get(agent)
+            .is_some_and(|r| r.level == crate::event::Level::Implementer);
+        let owns = self.tasks.get(task).and_then(|t| t.owner.as_deref()) == Some(agent);
+        (implementer && !owns).then(|| {
+            format!(
+                "{agent} is an implementer that already delivered ({}): one implementer, one PR; spawn a fresh one",
+                d.what
+            )
+        })
+    }
+
     pub fn owner_of(&self, task: &str) -> Option<&str> {
         let t = self.tasks.get(task)?;
         if t.state.is_terminal() {
@@ -2029,6 +2059,7 @@ impl State {
                 );
                 self.reports.remove(&d.agent);
                 self.told.remove(&d.agent);
+                self.delivered.remove(&d.agent);
                 self.lead_idled.remove(&d.agent);
                 if d.reason.as_deref() == Some("agent left the pane") {
                     self.left_pane.insert(d.agent.clone(), ts);
@@ -2162,6 +2193,12 @@ impl State {
                 }
             }
             Known::TaskAssigned(d) => {
+                if e.task
+                    .as_deref()
+                    .is_some_and(|t| self.refuses_assignment(&d.agent, t).is_some())
+                {
+                    return;
+                }
                 if let Some(t) = self.task_for(e) {
                     t.owner = Some(d.agent.clone());
                     t.assigned_at = Some(ts);
@@ -2185,6 +2222,16 @@ impl State {
                 }
             }
             Known::TaskState(d) => {
+                if d.state == TaskState::Completed
+                    && let Some(task) = &e.task
+                    && let Some(o) = self.tasks.get(task).and_then(|t| t.owner.clone())
+                    && self.agents.contains_key(&o)
+                {
+                    self.delivered.entry(o).or_insert(Delivered {
+                        what: format!("{task} completed"),
+                        since: ts,
+                    });
+                }
                 if let Some(t) = self.task_for(e)
                     && t.state != d.state
                 {
@@ -2303,6 +2350,14 @@ impl State {
                             {
                                 self.pr_implementers.insert(key, e.actor.id.clone());
                             }
+                        }
+                        if d.kind == "READY" && self.agents.contains_key(&e.actor.id) {
+                            self.delivered
+                                .entry(e.actor.id.clone())
+                                .or_insert(Delivered {
+                                    what: format!("READY {}", d.reference),
+                                    since: ts,
+                                });
                         }
                         if self.agents.contains_key(&e.actor.id) {
                             self.reports.insert(
