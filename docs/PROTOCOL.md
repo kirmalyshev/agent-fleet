@@ -208,7 +208,13 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   finished (`completed`, `failed`, `canceled`) is `409`. The check and the append happen under
   one lock. Release with `task.unassigned` or finish the task to free it. Claiming a finished
   task reopens it (`working`), so it is exclusive again. Reopening it through `task.state`
-  clears the old owner.
+  clears the old owner. A handoff is the one move (#474): the host of a `spawn.requested` with
+  `replaces` may assign the replaced agent's task to that spawn's agent; nobody else may, and
+  not to another agent.
+- **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host assigns
+  the replaced agent's open tasks (and the spawn's own issue task) to the new agent, so they
+  stay owned after the old one's `agent.down`, and tells the lead `HANDOFF` (`ref` the new
+  name): `<old> → <new>: <why>`, so review tells and FIX requests go to the new agent.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`) is `409`, unless it already owns the task or the assigner is on its lead chain or

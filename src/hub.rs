@@ -135,8 +135,10 @@ impl Hub {
                 e.actor.id
             )));
         }
-        if let (Known::TaskAssigned(_), Some(task)) = (&e.body, &e.task)
+        // A handoff's host moves the replaced agent's task to its replacement (#474).
+        if let (Known::TaskAssigned(d), Some(task)) = (&e.body, &e.task)
             && let Some(owner) = self.state.owner_of(task)
+            && !self.state.takes_over(&d.agent, owner, &e.actor.id)
         {
             return Err(Reject::Conflict(format!(
                 "{task} is already assigned to {owner}"
@@ -1520,6 +1522,78 @@ mod tests {
             "even for the owner"
         );
         assert_eq!(h.store.len().unwrap(), 1);
+    }
+
+    /// #474: a handoff's replacement takes the replaced agent's task over: its host may assign
+    /// it to the new agent while the old one still owns it. Nobody else may, and not for an
+    /// agent whose spawn replaces someone else.
+    #[test]
+    fn a_handoffs_host_moves_the_replaced_agents_task_to_the_new_agent() {
+        let mut h = hub();
+        h.submit(&assign("agent:h/s/a")).unwrap();
+        let spawn = |agent: &str, replaces: &str| {
+            let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "x", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t", "replaces": replaces
+            }))
+            .unwrap();
+            let e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(req)),
+            );
+            serde_json::to_value(e).unwrap()
+        };
+        h.submit(&spawn("agent:h/s/a-2", "agent:h/s/a")).unwrap();
+        h.submit(&spawn("agent:h/s/c-2", "agent:h/s/c")).unwrap();
+        let by = |actor: &str, kind, to: &str| {
+            let e = Envelope::new(
+                Actor {
+                    kind,
+                    id: actor.into(),
+                },
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: to.into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/1");
+            serde_json::to_value(e).unwrap()
+        };
+        for (actor, kind, to) in [
+            ("host:h2", ActorKind::Host, "agent:h/s/a-2"),
+            ("agent:h/s/lead", ActorKind::Agent, "agent:h/s/a-2"),
+            ("host:h", ActorKind::Host, "agent:h/s/c-2"),
+            ("host:h", ActorKind::Host, "agent:h/s/b"),
+        ] {
+            assert!(
+                matches!(h.submit(&by(actor, kind, to)), Err(Reject::Conflict(_))),
+                "{actor} → {to}"
+            );
+        }
+        h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2"))
+            .unwrap();
+        assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a-2"));
+        // The replaced agent's down leaves the task with the new one.
+        let down = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentDown(crate::event::AgentDown {
+                agent: "agent:h/s/a".into(),
+                reason: None,
+                session: None,
+            }),
+        );
+        h.submit(&serde_json::to_value(down).unwrap()).unwrap();
+        assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a-2"));
     }
 
     #[test]

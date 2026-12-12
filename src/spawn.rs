@@ -1294,6 +1294,37 @@ pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
     }
 }
 
+/// #474: the open tasks the replaced agent of a handoff still owns: its replacement takes
+/// them over.
+pub fn handoff_moves(s: &State, r: &SpawnRequested) -> Vec<String> {
+    let Some(old) = &r.replaces else {
+        return Vec::new();
+    };
+    s.tasks
+        .iter()
+        .filter(|(_, t)| !t.state.is_terminal() && t.owner.as_ref() == Some(old))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// #474: the tell to `lead` that a handoff's replacement is up: both names, so review tells and
+/// FIX requests go to the new one.
+pub fn handoff_tell(r: &SpawnRequested, lead: &str) -> Option<MsgSent> {
+    let old = r.replaces.as_deref()?;
+    let old = old.rsplit('/').next().unwrap_or(old);
+    Some(MsgSent {
+        to: lead.to_string(),
+        kind: "HANDOFF".into(),
+        reference: r.name.clone(),
+        text: format!(
+            "{old} → {}: {}. It took over {old}'s work and tasks; send it what was {old}'s.",
+            r.name, r.why
+        ),
+        closes: Vec::new(),
+        group: None,
+    })
+}
+
 /// The HANDOFF paragraph a takeover brief opens with.
 pub fn handoff_note(old: &str, extra: &str) -> String {
     let mut s = format!(
@@ -2932,13 +2963,19 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
                 host.publish(host.presence(Known::AgentRole(AgentRole {
                     agent: r.agent.clone(),
                     level: Some(level),
-                    lead,
+                    lead: lead.clone(),
                     domain: None,
                 })))
                 .await;
             }
-            if let Some(task) = spawn_task(r) {
-                assign_task(host, sp, &task).await;
+            let mut tasks: Vec<String> = spawn_task(r).into_iter().collect();
+            for t in handoff_moves(state, r) {
+                if !tasks.contains(&t) {
+                    tasks.push(t);
+                }
+            }
+            for task in &tasks {
+                assign_task(host, sp, task).await;
             }
             host.publish(
                 host.presence(Known::SpawnResult(SpawnResult {
@@ -2953,6 +2990,9 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
             .await;
             if let Some(old) = &r.replaces {
                 close_replaced(host, old).await;
+                if let Some(m) = lead.as_deref().and_then(|l| handoff_tell(r, l)) {
+                    host.publish(host.presence(Known::MsgSent(m))).await;
+                }
             }
         }
         Err(err) => {
@@ -5449,6 +5489,62 @@ profile = "devin"
             in_place: false,
             why: "t".into(),
         }
+    }
+
+    /// #474: a handoff's replacement takes over the replaced agent's open tasks, also one an
+    /// issue-less spawn names none of, and its lead is told `<old> → <new>`.
+    #[test]
+    fn a_handoff_moves_the_old_agents_tasks_and_tells_the_lead_both_names() {
+        let mut s = State::default();
+        let by = |id: &str, task: &str, body| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: id.into(),
+                },
+                "p",
+                body,
+            )
+            .task(task)
+            .into_event()
+        };
+        let assign = |to: &str| {
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: to.into(),
+                lead: None,
+            })
+        };
+        for (t, owner) in [
+            ("task:o/r/7", "agent:h/s/dv-7"),
+            ("task:o/r/8", "agent:h/s/dv-7"),
+            ("task:o/r/9", "agent:h/s/other"),
+        ] {
+            s.apply(&by(owner, t, assign(owner)));
+        }
+        s.apply(&by(
+            "agent:h/s/dv-7",
+            "task:o/r/8",
+            Known::TaskState(crate::event::TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        ));
+        let mut r = req(None);
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        r.issue = None;
+        r.replaces = Some("agent:h/s/dv-7".into());
+        r.why = "3 compactions".into();
+        assert_eq!(handoff_moves(&s, &r), ["task:o/r/7"]);
+        assert!(handoff_moves(&s, &req(None)).is_empty(), "no handoff");
+        let m = handoff_tell(&r, "agent:h/s/me").unwrap();
+        assert_eq!(
+            (m.to.as_str(), m.kind.as_str()),
+            ("agent:h/s/me", "HANDOFF")
+        );
+        assert!(m.text.contains("dv-7 → dv-7-2"), "{}", m.text);
+        assert!(m.text.contains("3 compactions"), "{}", m.text);
+        assert!(handoff_tell(&req(None), "agent:h/s/me").is_none());
     }
 
     #[test]
