@@ -397,6 +397,8 @@ agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 
 Its first message has it run `agent-fleet role me root-coordinator`. With no connected repository
 it still starts and tells you to `agent-fleet repo add`. Only `claude` takes a system prompt for now.
+The session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
+by that name.
 
 To have the hub run it for you, spawn it: `agent-fleet spawn owner/repo --title coordinator
 --name coordinator --level root-coordinator`. A root-coordinator spawn gets this prompt as its

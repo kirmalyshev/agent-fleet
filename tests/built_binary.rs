@@ -215,6 +215,9 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_other_programs() 
     assert!(go(&["coordinator", "claude"]).status.success());
     let argv = std::fs::read_to_string(&dump).unwrap();
     let mut lines = argv.lines();
+    // The session is named `coordinator` (#466).
+    assert_eq!(lines.next(), Some("--name"), "{argv}");
+    assert_eq!(lines.next(), Some("coordinator"), "{argv}");
     assert_eq!(lines.next(), Some("--append-system-prompt-file"), "{argv}");
     let prompt = std::fs::read_to_string(lines.next().unwrap()).unwrap();
     assert!(prompt.contains("name: coordinator") && prompt.contains("root-coordinator"));
