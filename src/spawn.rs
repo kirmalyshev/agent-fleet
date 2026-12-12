@@ -7632,6 +7632,60 @@ profile = "devin"
         );
     }
 
+    /// #460: an agent stopped on its account gets exactly its ACCOUNT tell: no STALLED push,
+    /// also when herdr shows it `blocked` or every task it owns is closed.
+    #[tokio::test]
+    async fn an_agent_stopped_on_its_account_gets_only_its_account_tell() {
+        for case in ["idle", "blocked", "closed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            let a = s.agents.get_mut("agent:h/s/a").unwrap();
+            a.kind = Some("claude".into());
+            if case == "blocked" {
+                a.state = AgentState::Blocked;
+            }
+            s.stuck.get_mut("agent:h/s/a").unwrap().cause = crate::event::StuckCause::Account;
+            s.signals.insert(
+                "agent:h/s/a".into(),
+                crate::state::Signal {
+                    signal: "account".into(),
+                    detail: Some("authentication_failed".into()),
+                    program: "claude".into(),
+                    since: Utc::now() - chrono::Duration::minutes(20),
+                },
+            );
+            if case == "closed" {
+                s.tasks.insert(
+                    "t1".into(),
+                    crate::state::Task {
+                        project: "p".into(),
+                        title: "T".into(),
+                        url: None,
+                        state: crate::event::TaskState::Completed,
+                        since: Utc::now() - chrono::Duration::hours(1),
+                        owner: Some("agent:h/s/a".into()),
+                        lead: None,
+                        assigned_at: None,
+                        expect: None,
+                        blocked_by: Default::default(),
+                        handoffs: vec![],
+                    },
+                );
+            }
+            stuck(
+                &host,
+                &s,
+                &[],
+                &mut crate::stuck::Seen::default(),
+                &HashSet::new(),
+            )
+            .await;
+            let kinds: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
+            assert_eq!(kinds, ["ACCOUNT"], "{case}");
+        }
+    }
+
     fn msgs(host: &Host) -> Vec<crate::event::MsgSent> {
         host.replica
             .lock()

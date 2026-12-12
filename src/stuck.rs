@@ -824,11 +824,14 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
         };
     }
     // A limit blocks too: Devin's rate-limit notice and Codex's usage-limit notice make their
-    // host record `blocked` (#310, #335).
+    // host record `blocked` (#310, #335). A failed login is no permission prompt either (#460).
     if a.state == AgentState::Blocked
-        && detected
-            .as_ref()
-            .is_none_or(|c| !matches!(c.kind, StuckCause::RateLimit | StuckCause::Quota))
+        && detected.as_ref().is_none_or(|c| {
+            !matches!(
+                c.kind,
+                StuckCause::RateLimit | StuckCause::Quota | StuckCause::Account
+            )
+        })
     {
         return Cause::simple(StuckCause::Permission, "a permission or trust prompt waits");
     }
@@ -1496,8 +1499,9 @@ pub async fn check(
         .await;
     }
     let tail = last_n(&screen, 5);
-    // Never act on an agent whose work is finished.
-    let closed = task_closed(s, id);
+    // Never act on an agent whose work is finished. An account stop still gets its one tell: it
+    // is the only notice such an agent gets (#460), and a tell acts on nothing.
+    let closed = task_closed(s, id) && cause.kind != StuckCause::Account;
     // An agent `handoffs` just handed this pass is busy: its `spawn.requested` has not
     // folded back yet, so `replacement_open` alone would let a cause hand it off twice.
     let busy = handed.contains(id)
