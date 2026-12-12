@@ -402,7 +402,8 @@ by that name.
 
 To have the hub run it for you, spawn it: `agent-fleet spawn owner/repo --title coordinator
 --name coordinator --level root-coordinator`. A root-coordinator spawn gets this prompt as its
-brief in place of `brief.md`, and the level declares its role. This repository also ships the
+brief in place of `brief.md`, and the level declares its role. Its claude session is named
+`coordinator` as well, unless the profile's `args` already name it. This repository also ships the
 agent for other harnesses as `.agents/coordinator.md` and `.claude/agents/coordinator.md`, both
 links to `agents/coordinator.md`.
 
