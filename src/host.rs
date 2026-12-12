@@ -3431,9 +3431,25 @@ impl Host {
         let mut unanswered: HashSet<String> = HashSet::new();
         let herdr = scan::herdr_worktrees();
         for repo in repos {
-            let Some(found) = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await else {
-                // A repo that did not answer cannot prove its trees gone: `gone` below must
-                // not count them (a transient git error is not `rm -rf`).
+            let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
+            let ours = known
+                .values()
+                .filter(mine)
+                .filter(|k| k.state.repo == repo)
+                .map(|k| k.state.path.as_str());
+            let listed: Option<Vec<&str>> = found
+                .as_ref()
+                .map(|f| f.iter().map(|w| w.path.as_str()).collect());
+            for path in scan::gone_trees(ours, listed.as_deref()) {
+                self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
+                    host: self.cfg.host.clone(),
+                    path,
+                })))
+                .await;
+            }
+            let Some(found) = found else {
+                // A repo that did not answer cannot prove its other trees gone: `gone` below
+                // must not count them (a transient git error is not `rm -rf`).
                 unanswered.insert(repo);
                 continue;
             };
@@ -3442,15 +3458,6 @@ impl Host {
                 if known.get(&key).map(|k| &k.state) != Some(w) {
                     self.publish(self.presence(Known::WorktreeState(w.clone())))
                         .await;
-                }
-            }
-            for k in known.values().filter(mine).filter(|k| k.state.repo == repo) {
-                if !found.iter().any(|w| w.path == k.state.path) {
-                    self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
-                        host: self.cfg.host.clone(),
-                        path: k.state.path.clone(),
-                    })))
-                    .await;
                 }
             }
             all.extend(found.iter().map(worktree_ground));
@@ -6982,6 +6989,50 @@ pub(crate) mod tests {
         let new = host.agent_up("w:1", &info).await;
         assert!(new > old);
         assert!(!host.current("w:1", old) && host.current("w:1", new));
+    }
+
+    /// #455: the sweep's orphan step publishes the ORPHAN tell from the replica, once.
+    #[tokio::test]
+    async fn the_orphan_step_tells_the_coordinator_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let now = Utc::now();
+        let mut tree = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::WorktreeState(WorktreeState {
+                host: "h".into(),
+                path: "/w/gone".into(),
+                repo: "/r/main".into(),
+                branch: Some("b".into()),
+                head: "abc".into(),
+                unpushed: 2,
+                dirty: 0,
+                dirty_submodules: 0,
+                files: Vec::new(),
+                last_commit: now,
+                in_main: false,
+                herdr: true,
+            }),
+        )
+        .into_event();
+        tree.ts = now - chrono::Duration::hours(25);
+        host.replica.lock().unwrap().append(&tree).unwrap();
+        let orphans = |host: &Host| {
+            host.view()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "ORPHAN"))
+                .count()
+        };
+        crate::watch::tell_orphans(&host, now).await;
+        assert_eq!(orphans(&host), 1);
+        crate::watch::tell_orphans(&host, now).await;
+        assert_eq!(orphans(&host), 1, "told once");
     }
 
     /// #455: a `working` heartbeat is a `working` sighting the dedupe scans keep.

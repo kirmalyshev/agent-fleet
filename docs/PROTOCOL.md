@@ -620,7 +620,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   call on macOS.
 - **Worktrees.** Every git worktree of every repository an agent works in, plus `--repo`
   extras: branch, HEAD, commits no remote has, dirty files, files changed against the default
-  branch, last commit (`worktree.state`, sent when it changes; `worktree.gone` when removed).
+  branch, last commit (`worktree.state`, sent when it changes; `worktree.gone` when removed:
+  its repo no longer lists it, or, when the repo does not answer, its directory surely holds no
+  `.git` any more; a stat error proves nothing).
 - **What repositories run.** A repository runs its own processes: dev servers, bundlers,
   databases, test suites. Processes whose working directory is in a worktree, outside every
   agent's tree, are grouped per worktree (`worktree.procs`). A process still running in a
@@ -1102,7 +1104,9 @@ host is its and its lead's to stop. It also kills a process marked for the calle
 fleet-issued mark — `AGENT_FLEET_JOB` in its environment or an ancestor's, or a
 `proc.detached` group the caller recorded, or the pane's `HERDR_SESSION`/`HERDR_PANE_ID`
 where the reparented root's working directory sits in a tree the caller ran — wherever
-it runs: a detached job or a reparented leftover may run in no recorded worktree at all.
+it runs: a detached job or a reparented leftover may run in no recorded worktree at all. A
+named pid whose own environment carries the caller's `AGENT_FLEET_JOB` is the caller's even
+after it left the recorded group (a server that set its own process group and was reparented).
 A pane mark alone never signals a daemon or an app the pane's tenant merely started
 elsewhere (#224, #143, #449). A worktree recorded for another agent at the same depth or deeper still wins (paths
 compared resolved), and a person's session is never held ground: a process that is, or runs
@@ -1410,8 +1414,10 @@ writer is judged instead. If the writer is hung too, the pipeline is one report.
 waits by design (`agent-fleet merge` on pending checks, `spawn`, `self-update`) is timed the same
 way, by its own deadline (merge: its 75 min hub wait plus a 60 min gate; spawn: 10 min;
 self-update: 20 min plus its 35 min lock wait), and so are the filters reading its pipe and the
-shell that only wraps them (#316). A file follower (`tail -f`, `less +F`, `journalctl -f`)
-and Xcode's simulator service daemons are idle by design, never `hung`; a wrapper that only
+shell that only wraps them (#316). A file follower (`tail -f`, `less +F`, `journalctl -f`),
+Xcode's simulator service daemons, and `git fsmonitor--daemon run` with the stopper subshell of
+its `sh` wrapper (Claude Code's file watcher, #463) are idle by design, never `hung`, and a
+`proc.hung` logged for one clears; a wrapper that only
 launches one waits with it. Simulator start order is part of the attribution: work started
 before this `xcodebuild` proves nothing, and booted-device daemons such as SpringBoard never
 count as the test's progress because they predate the app under test. This proof has a known
@@ -1446,6 +1452,14 @@ from its `proc.orphaned` record, so a proof that drops out for one scan and come
 told again; only a new `why` for the same process is (#307). Its `kill:` line names only the
 pids `agent-fleet kill` accepts, by the same rule; when it would refuse the top, the tell says why
 instead of giving a line that fails (#302).
+A worktree the fleet made (herdr or a spawn) that no agent holds, with unpushed commits that
+main does not already hold (`in_main`), unchanged for 24 h, raises one `ORPHAN` tell to the
+root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet ask` (task
+`orphan-<host>-<path words>`; trees whose keys differ only in punctuation share it, each ask
+naming its own `--context`) that puts the worktree to the operator (push, remove it, or keep
+it); nothing pushes it. It is told once per stretch: a new tell needs a new `worktree.state`
+change, or the last tell aged out of the log the host keeps in memory. A `keep` answer does
+not stop it: any later change to the tree starts a new stretch, told again 24 h on.
 An orphan proved by a
 dead lock owner also lists the simulators booted on the host, which may keep its holder alive,
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings

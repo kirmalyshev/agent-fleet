@@ -1923,6 +1923,48 @@ mod tests {
         assert_eq!(judge_in(&t, ME, 700, |_| false, &h, &cwd), Ok(()));
     }
 
+    /// #469: a pid `kill` marks as the caller's job (`Homes::marked`, from its own
+    /// `AGENT_FLEET_JOB`) is killable though reparented with no known cwd; never in a person's
+    /// session, never under another agent.
+    #[test]
+    fn a_marked_job_is_killable_but_not_in_a_session_or_another_agents_tree() {
+        let mut t = fleet();
+        for (pid, ppid, name) in [
+            (700, 1, "brain"),
+            (600, 1, "-bash"),
+            (601, 600, "brain"),
+            (702, 202, "brain"),
+        ] {
+            t.insert(
+                pid,
+                Proc {
+                    ppid,
+                    name: name.into(),
+                    args: None,
+                    service: None,
+                },
+            );
+        }
+        let cwd = |_: u32| None;
+        let unmarked = Homes {
+            sessions: vec![600],
+            ..Homes::default()
+        };
+        let why = judge_in(&t, ME, 700, |_| false, &unmarked, &cwd).unwrap_err();
+        assert!(why.contains("working directory is unknown"), "{why}");
+        let h = Homes {
+            marked: [700, 601, 702].into(),
+            ..unmarked
+        };
+        assert_eq!(judge_in(&t, ME, 700, |_| false, &h, &cwd), Ok(()));
+        assert!(
+            judge_in(&t, ME, 601, |_| false, &h, &cwd).is_err(),
+            "a person's session"
+        );
+        let why = judge_in(&t, ME, 702, |_| false, &h, &cwd).unwrap_err();
+        assert!(why.contains("another agent"), "{why}");
+    }
+
     #[test]
     fn a_lead_kills_an_orphan_in_an_unrecorded_checkout() {
         let mut t = fleet();

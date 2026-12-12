@@ -559,6 +559,24 @@ fn herdr_dir(config: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// Of `known`, the trees of one repo that are gone. When the repo answered (`found`): the ones
+/// it no longer lists. When it did not: only the ones with surely no `.git` left (removed or
+/// emptied), so a repo that never answers cannot keep a dead tree. A stat error is no proof: a
+/// transient git or mount failure is not `rm -rf`.
+pub fn gone_trees<'a>(
+    known: impl IntoIterator<Item = &'a str>,
+    found: Option<&[&str]>,
+) -> Vec<String> {
+    known
+        .into_iter()
+        .filter(|k| match found {
+            Some(f) => !f.contains(k),
+            None => matches!(Path::new(k).join(".git").try_exists(), Ok(false)),
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
 /// `None` when the repo did not answer — the caller must not count its trees as gone on a
 /// transient git failure.
@@ -2679,6 +2697,22 @@ pub fn spare_live(
     proved.retain(|pid, _| attrib.owner(procs, *pid).is_none_or(|a| !up.contains(&a)));
 }
 
+/// Whether `pid` is `agent`'s own job by its own environment: an `AGENT_FLEET_JOB` mark that
+/// only `run --detach` issues. For an explicit `kill` by that agent: a server that set its own
+/// process group and was reparented to init has left the recorded group, yet it is the job
+/// the agent started. What attribution never signals (`nosignal_pids`, a service manager's
+/// own) stays out, and the retire and orphan sweeps keep their narrower rule.
+pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option<Marks>) -> bool {
+    let guarded = nosignal_pids(procs);
+    procs.0.get(&pid).is_some_and(|p| {
+        !p.zombie
+            && p.service.is_none()
+            && !guarded.contains(&pid)
+            && !procs.under_any(pid, &guarded)
+            && env(pid).and_then(|m| m.agent).as_deref() == Some(agent)
+    })
+}
+
 /// The leftovers `attrib` proves `agent`'s anywhere — its fleet-marked or group-recorded
 /// processes and the subtrees under them — that a retire stops like the tree's own
 /// (`occupants` covers the in-tree ones). Only `signal_owner` names them: a pane marker's
@@ -2849,6 +2883,59 @@ pub fn bytes(b: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// #455 follow-up: four emptied trees of a repo that never answered stayed in the state and
+    /// were asked about as orphans.
+    #[test]
+    fn a_tree_is_gone_when_unlisted_or_when_its_silent_repo_left_no_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = |name: &str, git: bool| {
+            let p = dir.path().join(name);
+            std::fs::create_dir(&p).unwrap();
+            if git {
+                std::fs::write(p.join(".git"), "gitdir: x").unwrap();
+            }
+            p.to_string_lossy().into_owned()
+        };
+        let (live, emptied, unlisted) = (
+            tree("live", true),
+            tree("emptied", false),
+            tree("unlisted", true),
+        );
+        let removed = dir.path().join("nowhere").to_string_lossy().into_owned();
+        let known = [live.as_str(), &emptied, &unlisted, &removed];
+        assert_eq!(
+            gone_trees(known, None),
+            [emptied.clone(), removed.clone()],
+            "a repo that did not answer"
+        );
+        // A repo that answers is trusted: a listed tree with no `.git` (a submodule's or a
+        // separate git dir's main tree) is live.
+        assert_eq!(
+            gone_trees(known, Some(&[live.as_str(), &emptied])),
+            [unlisted.clone(), removed.clone()],
+            "a repo that answered"
+        );
+        // A stat error proves nothing (root reads anything: then there is nothing to check).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked");
+            std::fs::create_dir_all(locked.join("tree")).unwrap();
+            let tree = locked.join("tree").to_string_lossy().into_owned();
+            let mode =
+                |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+            mode(0o000);
+            let (probe, got) = (
+                Path::new(&tree).join(".git").try_exists(),
+                gone_trees([tree.as_str()], None),
+            );
+            mode(0o755);
+            if probe.is_err() {
+                assert!(got.is_empty(), "{got:?}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -4504,6 +4591,30 @@ mod tests {
                 (40, "its agent d-1 gone".to_string()),
                 (41, "its agent d-1 gone".to_string())
             ])
+        );
+    }
+
+    /// A `run --detach` server that set its own process group and was reparented to init is
+    /// its agent's own job by its mark, for that agent alone.
+    #[test]
+    fn a_job_that_left_its_group_is_still_its_agents_own() {
+        let now = Utc::now();
+        let t = Procs(HashMap::from([(41, reparented(41, now))]));
+        let env = |pid: u32| {
+            (pid == 41).then(|| Marks {
+                agent: Some("agent:h/s/d-1".into()),
+                pane: None,
+            })
+        };
+        assert!(own_job(&t, 41, "agent:h/s/d-1", env));
+        assert!(!own_job(&t, 41, "agent:h/s/x-2", env), "another agent's");
+        assert!(!own_job(&t, 41, "agent:h/s/d-1", |_| None), "no mark");
+        let mut svc = t.0[&41].clone();
+        svc.service = Some("unit".into());
+        let t = Procs(HashMap::from([(41, svc)]));
+        assert!(
+            !own_job(&t, 41, "agent:h/s/d-1", env),
+            "a service manager's own"
         );
     }
 

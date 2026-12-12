@@ -2508,6 +2508,14 @@ async fn main() -> Result<()> {
                         .into_iter()
                         .map(|l| l.pid)
                         .collect();
+                        // A named pid whose own environment carries the caller's job mark is
+                        // its job, also once it left the recorded group (a server that set
+                        // its own process group).
+                        h.marked.extend(
+                            pids.iter()
+                                .copied()
+                                .filter(|&p| scan::own_job(&sp, p, &a.id, scan::env_mark)),
+                        );
                     }
                     // A tree the caller holds here by record, marker or name: its job started
                     // over ssh has sshd for an ancestor, yet it is the caller's (#325).
