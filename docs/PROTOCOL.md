@@ -220,7 +220,7 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
-  continues that PR, #477) is `409`, unless it already owns the task or the assigner is on its lead chain or
+  continues that PR, #477, and the handoff's host may still move the predecessor's work to it) is `409`, unless it already owns the task or the assigner is on its lead chain or
   the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
   claims no new work itself and no other agent gives it any. A task done or a tell sent without a
   `READY` binds nothing, and only `implementer` is bound. Only the hub refuses: the fold keeps
@@ -1495,8 +1495,9 @@ root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet 
 `orphan-<host>-<path words>`; trees whose keys differ only in punctuation share it, each ask
 naming its own `--context`) that puts the worktree to the operator (push, remove it, or keep
 it); nothing pushes it. Agentless is `Worktree.orphaned`, set when the tree's last worker
-goes down and kept across changes to its data, cleared when an `agent.usage` puts a worker's
-cwd in the tree again (#477); a tree no worker was seen in counts from its
+goes down and kept across changes to its data, and moved to the time of each `agent.usage` that
+puts a worker's cwd in the tree (#477): one that leaves without a down leaves it counting from
+its last sight; a tree no worker was seen in counts from its
 last `worktree.state` change. It is told once per stretch: a new tell needs a new stretch (a
 worker that comes and goes again, or for a tree without the clock a new `worktree.state`
 change), or the last tell aged out of the log the host keeps in memory.

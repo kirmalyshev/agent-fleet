@@ -1492,7 +1492,9 @@ impl State {
             || self
                 .roles
                 .get(by)
-                .is_some_and(|r| r.level == crate::event::Level::RootCoordinator);
+                .is_some_and(|r| r.level == crate::event::Level::RootCoordinator)
+            // A handoff's host moves the work the replacement inherited with the READY (#477).
+            || self.replaced_by(agent, by).next().is_some();
         (implementer && !owns && !lead).then(|| {
             format!(
                 "{agent} is an implementer that already delivered ({}): one implementer, one PR; \
@@ -2037,13 +2039,13 @@ impl State {
                         cwd: d.cwd.clone(),
                         ts,
                     });
-                    // A worker in the tree again: it is not agentless; a later down restarts
-                    // the clock (#477).
+                    // A worker seen in the tree restarts its agentless clock: a worker that leaves
+                    // without a down leaves it counting from here (#477).
                     let a = a.clone();
                     if let Some((key, _)) = crate::doctor::worktree_of(self, &a) {
                         let key = key.clone();
                         if let Some(w) = self.worktrees.get_mut(&key) {
-                            w.orphaned = None;
+                            w.orphaned = Some(ts);
                         }
                     }
                 }
@@ -2864,15 +2866,15 @@ impl State {
                                     agent: d.agent.clone(),
                                     started,
                                 });
-                            if j.agent == d.agent {
-                                j.started = j.started.min(started);
-                            } else if d.pid == sid && started > j.started {
+                            if d.pid == sid && started > j.started {
                                 // A later job that leads the session itself: the old session
-                                // ended and its number was reused (#477).
+                                // ended and its number was reused, by any agent (#477).
                                 *j = JobSession {
                                     agent: d.agent.clone(),
                                     started,
                                 };
+                            } else if j.agent == d.agent {
+                                j.started = j.started.min(started);
                             }
                             // Otherwise another agent's session is never this one's.
                         }
@@ -4930,6 +4932,15 @@ mod tests {
                 .is_some(),
             "no second task"
         );
+        assert_eq!(
+            s.refuses_assignment(a2, "task:r/5", "host:h"),
+            None,
+            "its handoff's host still moves the predecessor's work to it"
+        );
+        assert!(
+            s.refuses_assignment(a2, "task:r/5", "host:h2").is_some(),
+            "another host is no handoff's"
+        );
         // Nothing delivered, or no handoff: nothing inherited.
         let fresh = State::fold([&up(a), &req(Some(a), a2), &up(a2)]);
         assert!(!fresh.delivered.contains_key(a2));
@@ -5027,6 +5038,18 @@ mod tests {
         assert_eq!(
             s.job_sessions["h:600"].started,
             t0 + chrono::Duration::minutes(1)
+        );
+        // The same agent's later leader too: the old session ended, its start is the new one's.
+        let mut t = s.clone();
+        let mut again = job(a, 600, Some(t0 + chrono::Duration::minutes(2)), Some(600));
+        again.actor.id = a.into();
+        let mut gone = job("host:h", 600, None, None);
+        gone.actor.id = "host:h".into();
+        t.apply(&gone);
+        t.apply(&again);
+        assert_eq!(
+            t.job_sessions["h:600"].started,
+            t0 + chrono::Duration::minutes(2)
         );
         // An older leader record proves nothing, even once the group's record is gone.
         let mut t = s.clone();
