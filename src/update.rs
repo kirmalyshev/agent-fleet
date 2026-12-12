@@ -1590,6 +1590,7 @@ chmod +x "$root/bin/agent-fleet"
             since: now,
             worked: None,
             finished: None,
+            session: String::new(),
             usage: None,
         };
         let mut s = State::default();

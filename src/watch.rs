@@ -2144,6 +2144,7 @@ mod tests {
                     since: at(0),
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -4116,6 +4117,7 @@ mod tests {
                     since: at(0),
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -4382,6 +4384,7 @@ mod tests {
                 since: at(-60),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: Some(crate::state::Usage {
                     rss_kb: None,
                     cpu_pct: None,
@@ -4542,6 +4545,7 @@ mod tests {
                 since: at(-60),
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );

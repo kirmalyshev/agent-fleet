@@ -335,6 +335,9 @@ pub struct Agent {
     pub finished: Option<DateTime<Utc>>,
     #[serde(default)]
     pub usage: Option<Usage>,
+    /// The id of the `agent.up` that opened this session: an `agent.seen` of any other is refused.
+    #[serde(default)]
+    pub session: String,
 }
 
 /// An agent's declared level and the lead it reports to; `by` and `since` record the
@@ -1441,11 +1444,11 @@ impl State {
             })
     }
 
-    /// The agents that report to `id`, by declared role.
+    /// The agents up that report to `id`, by declared role; a report that is down is not listed.
     pub fn reports(&self, id: &str) -> Vec<&String> {
         self.roles
             .iter()
-            .filter(|(_, r)| r.lead.as_deref() == Some(id))
+            .filter(|(k, r)| r.lead.as_deref() == Some(id) && self.agents.contains_key(*k))
             .map(|(k, _)| k)
             .collect()
     }
@@ -1800,6 +1803,33 @@ impl State {
             .map(|s| s.unit.as_str())
     }
 
+    /// An up agent's new state (`agent.state`, `agent.seen`). Only `agent.up` brings an agent
+    /// in: a late state change never revives a downed one.
+    fn agent_state(&mut self, agent: &str, state: AgentState, ts: DateTime<Utc>) {
+        let Some(a) = self.agents.get_mut(agent) else {
+            return;
+        };
+        if state == AgentState::Working {
+            clear_asks(
+                &mut self.waiting,
+                &mut self.idle_rung,
+                &mut self.held_streak,
+                agent,
+            );
+            a.worked = Some(ts);
+            a.finished = None;
+            self.signals.remove(agent);
+        }
+        if state == AgentState::Done {
+            a.finished = Some(ts);
+        }
+        if a.state != state {
+            self.held_streak.remove(agent);
+            a.state = state;
+            a.since = ts;
+        }
+    }
+
     pub fn apply(&mut self, e: &Event) {
         self.last = Some(e.id.clone());
         // A newer version of a known type may mean something else: skip it like an unknown type.
@@ -1858,6 +1888,7 @@ impl State {
                                 .or_else(|| old.and_then(|a| a.finished))
                         },
                         usage: old.and_then(|a| a.usage.clone()),
+                        session: e.id.clone(),
                     },
                 );
             }
@@ -1961,28 +1992,15 @@ impl State {
             Known::WorktreeGone(d) => {
                 self.worktrees.remove(&worktree_key(&d.host, &d.path));
             }
-            Known::AgentState(d) => {
-                // Only `agent.up` brings an agent in: a late state change never revives a downed one.
-                if let Some(a) = self.agents.get_mut(&d.agent) {
-                    if d.state == AgentState::Working {
-                        clear_asks(
-                            &mut self.waiting,
-                            &mut self.idle_rung,
-                            &mut self.held_streak,
-                            &d.agent,
-                        );
-                        a.worked = Some(ts);
-                        a.finished = None;
-                        self.signals.remove(&d.agent);
-                    }
-                    if d.state == AgentState::Done {
-                        a.finished = Some(ts);
-                    }
-                    if a.state != d.state {
-                        self.held_streak.remove(&d.agent);
-                        a.state = d.state;
-                        a.since = ts;
-                    }
+            Known::AgentState(d) => self.agent_state(&d.agent, d.state, ts),
+            // A heartbeat of the current session only: an older session's is refused (#455).
+            Known::AgentSeen(d) => {
+                if self
+                    .agents
+                    .get(&d.agent)
+                    .is_some_and(|a| a.session == d.session)
+                {
+                    self.agent_state(&d.agent, d.state, ts);
                 }
             }
             // The `agent.up` after a rename carries the new id; the role, and every role that
@@ -2025,6 +2043,8 @@ impl State {
                 self.signals.remove(&d.agent);
                 self.release_tasks_of_gone(&d.agent);
             }
+            // Hooks of an agent that is not up (a pane-id name after a rename) are dropped (#455).
+            Known::AgentSignal(d) if !self.agents.contains_key(&d.agent) => {}
             Known::AgentSignal(d) => {
                 // `prompt`/`turn_end` open a new episode: the stored signal is cleared, and
                 // a stale event that arrives out of order never rewinds a newer one.
@@ -3267,6 +3287,7 @@ mod tests {
                 since: now,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: Some(Usage {
                     rss_kb: None,
                     cpu_pct: None,
@@ -3355,6 +3376,7 @@ mod tests {
                 since: now,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -3426,6 +3448,7 @@ mod tests {
             since: now,
             worked: None,
             finished: None,
+            session: String::new(),
             usage: None,
         };
         let mut a = req.clone();
@@ -3611,6 +3634,7 @@ mod tests {
                     since: t0,
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -3763,6 +3787,7 @@ mod tests {
                 since: t0,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -3818,6 +3843,7 @@ mod tests {
                 since: t0,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -3878,6 +3904,7 @@ mod tests {
                 since: t0,
                 worked: None,
                 finished: None,
+                session: String::new(),
                 usage: None,
             },
         );
@@ -4024,7 +4051,18 @@ mod tests {
             }))
             .into_event()
         };
-        let mut s = State::default();
+        let born = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        let mut s = State::fold([&born]);
         s.apply(&sig("permission", None));
         assert_eq!(s.signals["agent:h/s/a"].signal, "permission");
         // a newer signal replaces; an older one arriving late does not rewind
@@ -4052,19 +4090,6 @@ mod tests {
             )
             .into_event()
         };
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::AgentUp(AgentUp {
-                    agent: "agent:h/s/a".into(),
-                    host: "h".into(),
-                    kind: Some("claude".into()),
-                    state: AgentState::Idle,
-                    pane: None,
-                }),
-            )
-            .into_event(),
-        );
         s.apply(&sig("error", Some("e")));
         s.apply(&up(AgentState::Working));
         assert!(s.signals.is_empty());
@@ -4481,6 +4506,75 @@ mod tests {
         );
         let s = State::fold(events.iter().chain([&down.into_event()]));
         assert!(s.agents.is_empty());
+    }
+
+    /// #455: `agent.up` opens a session (its own event id); `agent.seen` is the heartbeat of one
+    /// session, and a heartbeat of an older session changes nothing.
+    #[test]
+    fn an_agent_seen_of_an_older_session_does_not_change_the_state() {
+        let a = "agent:h/s/a".to_string();
+        let up = || {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event()
+        };
+        let seen = |session: &str, state| {
+            ev(
+                ActorKind::Host,
+                Known::AgentSeen(AgentSeen {
+                    agent: a.clone(),
+                    session: session.into(),
+                    state,
+                }),
+            )
+            .into_event()
+        };
+        let (first, second) = (up(), up());
+        let mut s = State::fold([&first, &second]);
+        assert_eq!(
+            s.agents[&a].session, second.id,
+            "the latest agent.up opens the session"
+        );
+        for stale in [first.id.as_str(), "01UNKNOWN"] {
+            let mut refused = s.clone();
+            refused.apply(&seen(stale, AgentState::Working));
+            refused.last = s.last.clone();
+            assert_eq!(refused, s, "the heartbeat of session {stale} is refused");
+        }
+        s.apply(&seen(&second.id, AgentState::Working));
+        assert_eq!(
+            s.agents[&a].state,
+            AgentState::Working,
+            "the current one is folded"
+        );
+        assert!(s.agents[&a].worked.is_some());
+        // A heartbeat never brings an agent in.
+        let mut gone = State::default();
+        gone.apply(&seen(&second.id, AgentState::Working));
+        assert!(gone.agents.is_empty());
+    }
+
+    /// #455: hooks of an agent that is not up (a pane-id name after a rename, an old pane) write
+    /// nothing into the state.
+    #[test]
+    fn a_signal_of_an_agent_that_is_not_up_is_dropped() {
+        let sig = agent_ev(Known::AgentSignal(AgentSignal {
+            agent: "agent:h/s/w:1".into(),
+            program: "claude".into(),
+            signal: "permission".into(),
+            detail: None,
+        }))
+        .into_event();
+        let s = State::fold([&sig]);
+        assert!(s.signals.is_empty());
     }
 
     #[test]
@@ -6270,6 +6364,24 @@ mod tests {
             s.chain(&a("loop-a")),
             ["agent:h/s/loop-b", "agent:h/s/loop-a"]
         );
+        assert!(
+            s.reports(&a("lead")).is_empty(),
+            "a report that is not up is not listed"
+        );
+        let mut s = s;
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a("impl"),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
         let reports: Vec<&str> = s.reports(&a("lead")).iter().map(|s| s.as_str()).collect();
         assert_eq!(reports, ["agent:h/s/impl"]);
     }
@@ -7893,6 +8005,7 @@ mod tests {
                     since: t0,
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
@@ -8067,6 +8180,7 @@ mod tests {
                     since: t0,
                     worked: None,
                     finished: None,
+                    session: String::new(),
                     usage: None,
                 },
             );
