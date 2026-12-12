@@ -559,17 +559,20 @@ fn herdr_dir(config: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// Of `known`, the trees of one repo that are gone: no `.git` left in the directory (removed or
-/// emptied), whether the repo answered or not, so a repo that never answers cannot keep a dead
-/// tree; or, when it answered (`found`), not among its trees. A repo that did not answer proves
-/// nothing more: a transient git error is not `rm -rf`.
+/// Of `known`, the trees of one repo that are gone. When the repo answered (`found`): the ones
+/// it no longer lists. When it did not: only the ones with surely no `.git` left (removed or
+/// emptied), so a repo that never answers cannot keep a dead tree. A stat error is no proof: a
+/// transient git or mount failure is not `rm -rf`.
 pub fn gone_trees<'a>(
     known: impl IntoIterator<Item = &'a str>,
     found: Option<&[&str]>,
 ) -> Vec<String> {
     known
         .into_iter()
-        .filter(|k| !Path::new(k).join(".git").exists() || found.is_some_and(|f| !f.contains(k)))
+        .filter(|k| match found {
+            Some(f) => !f.contains(k),
+            None => matches!(Path::new(k).join(".git").try_exists(), Ok(false)),
+        })
         .map(str::to_string)
         .collect()
 }
@@ -2867,7 +2870,7 @@ mod tests {
     /// #455 follow-up: four emptied trees of a repo that never answered stayed in the state and
     /// were asked about as orphans.
     #[test]
-    fn a_tree_without_git_is_gone_whether_its_repo_answers_or_not() {
+    fn a_tree_is_gone_when_unlisted_or_when_its_silent_repo_left_no_git() {
         let dir = tempfile::tempdir().unwrap();
         let tree = |name: &str, git: bool| {
             let p = dir.path().join(name);
@@ -2889,11 +2892,32 @@ mod tests {
             [emptied.clone(), removed.clone()],
             "a repo that did not answer"
         );
+        // A repo that answers is trusted: a listed tree with no `.git` (a submodule's or a
+        // separate git dir's main tree) is live.
         assert_eq!(
-            gone_trees(known, Some(&[live.as_str()])),
-            [emptied, unlisted.clone(), removed],
+            gone_trees(known, Some(&[live.as_str(), &emptied])),
+            [unlisted.clone(), removed.clone()],
             "a repo that answered"
         );
+        // A stat error proves nothing (root reads anything: then there is nothing to check).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked");
+            std::fs::create_dir_all(locked.join("tree")).unwrap();
+            let tree = locked.join("tree").to_string_lossy().into_owned();
+            let mode =
+                |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+            mode(0o000);
+            let (probe, got) = (
+                Path::new(&tree).join(".git").try_exists(),
+                gone_trees([tree.as_str()], None),
+            );
+            mode(0o755);
+            if probe.is_err() {
+                assert!(got.is_empty(), "{got:?}");
+            }
+        }
     }
 
     use super::*;
