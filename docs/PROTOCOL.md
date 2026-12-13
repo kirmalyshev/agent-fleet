@@ -1646,16 +1646,17 @@ dialog (`2. Trust all and continue`) and its "1 hook needs review before it can 
 "Approaching rate limits" model-switch picker (`Keep current model`): the fleet never picks a
 model for an agent.
 Claude's dialog is read on the whole pane, since Claude draws it from the top of a tall one,
-and matched by its options: a line starting with a "yes" label (`Yes, I trust this folder`,
-with or without `and its repository`, or `Yes, trust every listed worktree`) and one starting
-with a "no" label (`No, exit`, `No, continue without trusting`), after the cursor and an
-optional `N. `; a brief quoting the labels mid-line is none.
+and matched by its shape, since its labels change with the folder (a folder in a repository, a
+list of worktrees, settings that grant permissions or hooks): an option line starting `Yes, ` and
+one starting `No, ` (after the cursor and an optional `N. `), a line naming trust, and its
+`Accessing workspace:` title or `enter to confirm` footer alone on a line. A brief quoting the
+options lacks the title and footer, so it is none.
 For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
 remove the hook)`) and ends with the screen. The pane closes and the worktree retires as for
-any failed spawn. codex's known screens are one list in `src/spawn.rs`, Claude's dialog is matched by its options (`claude_trust_dialog`); the picker is matched on its own layout (its
+any failed spawn. codex's known screens are one list in `src/spawn.rs`, Claude's dialog is matched by its shape (`claude_trust_dialog`); the picker is matched on its own layout (its
 title alone on a line, then a numbered `Keep current model` option), so prose naming it is none.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user

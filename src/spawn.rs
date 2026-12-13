@@ -2564,16 +2564,13 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
         .map(|(_, _, cause)| *cause)
 }
 
-/// Claude Code 2.1's folder-trust dialog (#487), in any of its forms (a folder, a folder in a
-/// repository, a list of worktrees): a "yes" option and a "no" option, each a line of its own
-/// that starts with its label, after the cursor and an optional `N. `. Anchored to that layout,
-/// as the whole pane is read: a brief or prose quoting the labels mid-line is no dialog.
+/// Claude Code 2.1's folder-trust dialog (#487), in any of its forms: its labels change with
+/// the folder (a plain folder, a folder in a repository, a list of worktrees, settings that
+/// grant permissions or hooks), so it is matched by its shape. A "yes" and a "no" option, each a
+/// line of its own starting `yes, ` / `no, ` after the cursor and an optional `N. `; a line
+/// naming trust; and the dialog's own `Accessing workspace:` title or `enter to confirm` footer
+/// alone on a line. A brief or prose quoting the options lacks the title and footer.
 fn claude_trust_dialog(lines: &[String]) -> bool {
-    const YES: &[&str] = &[
-        "yes, i trust this folder",
-        "yes, trust every listed worktree",
-    ];
-    const NO: &[&str] = &["no, exit", "no, continue without trusting"];
     let options: Vec<&str> = lines
         .iter()
         .map(|l| {
@@ -2584,12 +2581,12 @@ fn claude_trust_dialog(lines: &[String]) -> bool {
             }
         })
         .collect();
-    let has = |labels: &[&str]| {
-        options
-            .iter()
-            .any(|o| labels.iter().any(|l| o.starts_with(l)))
-    };
-    has(YES) && has(NO)
+    let option = |label: &str| options.iter().any(|o| o.starts_with(label));
+    let frame = lines.iter().any(|l| {
+        let l = l.trim();
+        l == "accessing workspace:" || l.starts_with("enter to confirm")
+    });
+    frame && lines.iter().any(|l| l.contains("trust")) && option("yes, ") && option("no, ")
 }
 
 /// codex 0.172's pre-limit model-switch picker (#385), a blocking screen too: its title alone on
@@ -6495,6 +6492,15 @@ profile = "devin"
                 "❯ Yes, trust every listed worktree",
                 "  No, exit Claude Code",
             ),
+            // Its "no" changes with what the folder's settings grant.
+            (
+                "  1. Yes, I trust this folder and its repository",
+                "❯ 2. No, continue without these permissions",
+            ),
+            (
+                "  Yes, I trust this folder",
+                "❯ No, continue without this folder's plugins and agent hooks",
+            ),
         ] {
             let screen = format!(" Accessing workspace:\n\n {yes}\n {no}\n\n enter to confirm\n");
             assert_eq!(
@@ -6503,6 +6509,26 @@ profile = "devin"
                 "{screen}"
             );
         }
+        // The title or the footer alone frames it; another yes/no select is no trust dialog.
+        let opts = " ❯ 1. Yes, I trust this folder\n   2. No, exit\n";
+        for frame in [
+            " Accessing workspace:\n",
+            " enter to confirm · esc to cancel\n",
+        ] {
+            let screen = format!("{frame}{opts}");
+            assert_eq!(
+                blocking_screen(Some("claude"), &screen),
+                Some(CLAUDE_TRUST_CAUSE),
+                "{screen}"
+            );
+        }
+        let select = " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n";
+        assert_eq!(blocking_screen(Some("claude"), select), None);
+        // A brief quoting the options as a numbered list, echoed with its lines: no title, no
+        // footer, so no dialog.
+        let listed =
+            "> Claude shows:\n  1. Yes, I trust this folder and its repository\n  2. No, exit\n";
+        assert_eq!(blocking_screen(Some("claude"), listed), None);
         // A brief quoting both options is prose: neither stands alone on its line.
         let quoted = "fix #487: the dialog shows ❯ No, exit / Yes, I trust this folder\nit offers \"Yes, I trust this folder\" and \"No, exit\"\n";
         assert_eq!(blocking_screen(Some("claude"), quoted), None);
