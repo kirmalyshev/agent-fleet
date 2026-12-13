@@ -711,10 +711,6 @@ fn told(s: &State, id: &str) -> String {
     escalate(s, id).map_or_else(|| "; nobody to tell".to_string(), |t| format!("; {t} told"))
 }
 
-/// Pids on `host` that doctor proves orphaned, with the directory each runs in. A repo's main
-/// checkout is never included: its processes may be the human's. The host's own `proc.orphaned`
-/// proofs — a reparented tool whose device is gone, a lock whose recorded owner died — count
-/// the same: their `cwd`, when the platform reports one, is the directory to check.
 /// Whether the live process is the one an orphan proof recorded: its start time is the
 /// recorded one (to the second `ps` reports), so a pid reused since the scan is never killed on
 /// that proof (#506). No recorded start claims nothing; an unreadable live start fails closed.
@@ -726,6 +722,10 @@ pub fn same_start(recorded: Option<DateTime<Utc>>, live: Option<DateTime<Utc>>) 
     }
 }
 
+/// Pids on `host` that doctor proves orphaned, with the directory each runs in. A repo's main
+/// checkout is never included: its processes may be the human's. The host's own `proc.orphaned`
+/// proofs — a reparented tool whose device is gone, a lock whose recorded owner died — count
+/// the same: their `cwd`, when the platform reports one, is the directory to check.
 pub fn killable(
     s: &State,
     now: DateTime<Utc>,
