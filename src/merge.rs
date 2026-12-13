@@ -512,8 +512,8 @@ enum ReviewDue {
 
 /// The independent review due for `<repo>#<pr>` at `sha`, if the hub shows one. A reviewer
 /// spawn is the durable evidence; before it lands, a fresh READY at the same sha from a worker
-/// whose profile names `review` is enough. A failed spawn, retired reviewer or closed reviewer
-/// task is gone, not pending.
+/// whose profile names `review` is enough. A failed spawn, retired reviewer, reviewer down past
+/// `GONE_AFTER` or closed reviewer task is gone, not pending.
 fn review_due(
     state: &crate::state::State,
     repo: &str,
@@ -548,6 +548,16 @@ fn review_due(
         if retired {
             return Some(ReviewDue::Gone {
                 why: "its agent is retired".into(),
+            });
+        }
+        // Down and not back past `GONE_AFTER` (its pane closed, nobody retired it): nobody is
+        // left to post the review, so it must not hold the merge forever.
+        if !state.agents.contains_key(&sp.request.agent)
+            && let Some(down) = state.gone.get(&sp.request.agent)
+            && now - *down >= crate::state::GONE_AFTER
+        {
+            return Some(ReviewDue::Gone {
+                why: format!("its agent is down since {} UTC", down.format("%H:%M")),
             });
         }
         if state
@@ -2151,6 +2161,40 @@ esac
             said.iter()
                 .any(|l| l.contains("READY at 01234567 by agent:h/s/lead")),
             "merge says who gave the verdict: {said:?}"
+        );
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// A reviewer whose pane closed, never retired and never back past `GONE_AFTER`, does not
+    /// hold the merge forever; while it may still come back, it does.
+    #[tokio::test]
+    async fn a_reviewer_down_past_gone_after_merges_with_the_missing_note() {
+        let f = Fake::new();
+        let sp = reviewer_spawn(
+            H,
+            Some(crate::event::SpawnResult {
+                agent: "agent:h/s/s-rv7-01234567".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: None,
+                error: None,
+            }),
+        );
+        let agent = sp.request.agent.clone();
+        let mut state = with_spawn(sp);
+        let down = chrono::Utc::now() - crate::state::GONE_AFTER + chrono::Duration::minutes(1);
+        state.gone.insert(agent.clone(), down);
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_err(), "not gone yet: it may come back");
+        state
+            .gone
+            .insert(agent, down - chrono::Duration::minutes(2));
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("review missing") && l.contains("its agent is down")),
+            "{said:?}"
         );
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
     }
