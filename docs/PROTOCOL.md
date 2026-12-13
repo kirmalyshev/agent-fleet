@@ -1588,8 +1588,10 @@ host. A claude review profile never goes to a host whose last `host.health` list
 repository in `claude_untrusted`: the fleet never answers Claude's trust dialog. An unpinned one
 then goes to the live host (a `host.health` in the last 10 min) serving that repository under
 the same slug, sending `claude_untrusted` (a host that sends none proves nothing) and not
-listing it, with the freshest report; a pinned one, or one with no such host, starts nothing and
-the host logs why (the operator trusts the checkout once there, or pins the profile). It is placed in the PR's repository when it is connected on this host and its fleet.toml has the review
+listing it, with the freshest report; a pinned one, or one with no such host, starts nothing:
+the host logs why and tells the worker's lead `BLOCKED` once (the operator trusts the checkout
+once there, or pins the profile), and `merge` reports the review missing ("no reviewer host")
+at once rather than waiting the READY's hour. It is placed in the PR's repository when it is connected on this host and its fleet.toml has the review
 profile (that profile, prefix and `[idle]` then apply), else in the worker's (the brief
 then fetches the PR from `https://github.com/<owner/repo>.git`), with no issue (the worker keeps its task) and the worker's lead as lead. A `READY` older than
 1 h starts nothing; an existing task, agent or spawn of that name holds off a second one, so a
@@ -1643,6 +1645,8 @@ dialog (`2. Trust all and continue`) and its "1 hook needs review before it can 
 (`t trust all · enter review`) are the operator's security decision. So is codex's
 "Approaching rate limits" model-switch picker (`Keep current model`): the fleet never picks a
 model for an agent.
+Claude's dialog is read on the whole pane, since Claude draws it from the top of a tall one,
+and matched by its layout: each option alone on its line, so a brief quoting the words is none.
 For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause

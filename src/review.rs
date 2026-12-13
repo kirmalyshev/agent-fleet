@@ -72,6 +72,21 @@ pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssi
         .collect()
 }
 
+/// Why a fresh READY starts no reviewer: the host logs it once, and tells `tell` (the worker's
+/// lead) when only the operator can unblock it (#487): with no spawn written, nothing else
+/// would show it.
+#[derive(Debug)]
+pub struct Skip {
+    pub why: String,
+    pub tell: Option<String>,
+}
+
+impl From<String> for Skip {
+    fn from(why: String) -> Self {
+        Skip { why, tell: None }
+    }
+}
+
 /// What `due` asks for: the reviewer's task, and the spawn that starts it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Want {
@@ -128,7 +143,7 @@ pub fn due(
     session: &str,
     now: DateTime<Utc>,
     repos: &BTreeMap<String, Repo>,
-) -> Vec<Result<Want, String>> {
+) -> Vec<Result<Want, Skip>> {
     let mut out = Vec::new();
     for (id, r) in &s.reports {
         if !r.kind.eq_ignore_ascii_case("READY") || now - r.since > FRESH {
@@ -152,10 +167,10 @@ pub fn due(
             continue;
         };
         let (Some((slug, pr)), Some(sha)) = (pr_of(&r.reference, &r.text), sha_of(&r.text)) else {
-            out.push(Err(format!(
+            out.push(Err(Skip::from(format!(
                 "{id} READY names no <owner>/<repo>#<pr> and sha: {} {}",
                 r.reference, r.text
-            )));
+            ))));
             continue;
         };
         out.push(want(s, id, sp, repos, rv, (&slug, pr, &sha), now));
@@ -180,16 +195,16 @@ pub fn due(
 /// `host.health` does not list `repo` in `claude_untrusted`. An unpinned one falls back to the
 /// live host serving `repo` with the freshest report that sends the list and does not name it
 /// (an older host sends none: unproven); a pinned one stays pinned.
-fn reviewer_host(
+pub(crate) fn reviewer_host(
     s: &State,
-    prof: &crate::spawn::Profile,
+    (kind, pin): (&str, Option<&str>),
     worker_host: &str,
     repo: &str,
     now: DateTime<Utc>,
 ) -> Result<String, String> {
     // Slugs compare exactly: the target host finds its checkout by the request's spelling.
     let asks = |h: &str| {
-        prof.kind == "claude"
+        kind == "claude"
             && s.hosts
                 .get(h)
                 .and_then(|x| x.claude_untrusted.as_ref())
@@ -200,11 +215,11 @@ fn reviewer_host(
             "Claude Code would ask to trust {repo} on {h}, and the fleet never answers: the operator trusts it once there (start claude in the checkout and accept)"
         )
     };
-    if let Some(pin) = &prof.host {
+    if let Some(pin) = pin {
         return if asks(pin) {
             Err(why(pin))
         } else {
-            Ok(pin.clone())
+            Ok(pin.to_string())
         };
     }
     if !asks(worker_host) {
@@ -237,7 +252,7 @@ fn want(
     rv: &str,
     (slug, pr, sha): (&str, u64, &str),
     now: DateTime<Utc>,
-) -> Result<Want, String> {
+) -> Result<Want, Skip> {
     let w = &sp.request;
     let repo = &repos[&w.repo];
     // The reviewer's worktree is in the PR's repository when this host has it with the review
@@ -259,18 +274,27 @@ fn want(
     let sha8 = &sha[..sha.len().min(8)];
     let name = format!("{}rv{pr}-{sha8}", prof.prefix);
     if let Some(why) = name_problem(&name) {
-        return Err(format!("reviewer for {slug}#{pr}: {why}"));
+        return Err(format!("reviewer for {slug}#{pr}: {why}").into());
     }
-    let host = reviewer_host(s, prof, &w.host, &spawn_repo, now)
-        .map_err(|why| format!("reviewer for {slug}#{pr}: {why}"))?;
-    let agent = format!("agent:{host}/{}/{name}", w.session);
-    let task = format!("task:{}/{name}", task_project(&spawn_repo));
     let lead = s
         .roles
         .get(worker)
         .and_then(|r| r.lead.clone())
         .or_else(|| w.lead.clone())
         .unwrap_or_else(|| sp.by.clone());
+    let host = reviewer_host(
+        s,
+        (&prof.kind, prof.host.as_deref()),
+        &w.host,
+        &spawn_repo,
+        now,
+    )
+    .map_err(|why| Skip {
+        why: format!("reviewer for {slug}#{pr} at {sha8} not started: {why}"),
+        tell: Some(lead.clone()),
+    })?;
+    let agent = format!("agent:{host}/{}/{name}", w.session);
+    let task = format!("task:{}/{name}", task_project(&spawn_repo));
     let mut vals = repo.cfg.vars.clone();
     for (k, v) in [
         ("NAME", name.as_str()),
@@ -286,7 +310,7 @@ fn want(
         vals.insert(k.into(), v.into());
     }
     let brief = render(repo.brief.as_deref().unwrap_or(GENERIC), &vals)
-        .map_err(|e| format!("reviewer brief for {slug}#{pr}: {e:#}"))?;
+        .map_err(|e| Skip::from(format!("reviewer brief for {slug}#{pr}: {e:#}")))?;
     Ok(Want {
         title: format!("review {slug}#{pr} at {sha8}"),
         task,
@@ -379,13 +403,18 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
 /// problem to one log line.
 pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
     let mut warn = |msg: String| {
-        if warned.insert(msg.clone()) {
+        let new = warned.insert(msg.clone());
+        if new {
             eprintln!("agent-fleet host: review: {msg}");
         }
+        new
     };
     let checkouts = match host.cfg.checkouts_now() {
         Ok(c) => c,
-        Err(e) => return warn(format!("connected repositories unreadable: {e:#}")),
+        Err(e) => {
+            warn(format!("connected repositories unreadable: {e:#}"));
+            return;
+        }
     };
     let mut repos = BTreeMap::new();
     for (slug, dir) in checkouts {
@@ -396,7 +425,9 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
                 }
                 repos.insert(slug, repo);
             }
-            Err(e) => warn(format!("{slug}: fleet.toml: {e:#}")),
+            Err(e) => {
+                warn(format!("{slug}: fleet.toml: {e:#}"));
+            }
         }
     }
     let now = Utc::now();
@@ -404,7 +435,22 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
         let w = match w {
             Ok(w) => w,
             Err(e) => {
-                warn(e);
+                // Told once, like the log line: no spawn is written, so nothing else shows it.
+                if warn(e.why.clone())
+                    && let Some(lead) = e.tell
+                {
+                    let m = Known::MsgSent(crate::event::MsgSent {
+                        to: lead,
+                        kind: "BLOCKED".into(),
+                        reference: "review".into(),
+                        text: e.why,
+                        closes: Vec::new(),
+                        group: None,
+                    });
+                    if !host.publish(host.presence(m)).await {
+                        eprintln!("agent-fleet host: review: the lead was not told");
+                    }
+                }
                 continue;
             }
         };
@@ -585,7 +631,9 @@ mod tests {
         let got = |s: &State, toml: &str| due(s, "h", "s", Utc::now(), &repos(toml, None));
         // Nowhere to go: said, not spawned on the host that would stall.
         let e = got(&s, TOML).remove(0).unwrap_err();
-        assert!(e.contains("trust o/r on h"), "{e}");
+        assert!(e.why.contains("trust o/r on h"), "{e:?}");
+        // No spawn is written, so the worker's lead is told: nothing else would show it.
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
         health(&mut s, "old", &["o/r"], &[]);
         s.hosts.get_mut("old").unwrap().ts -= chrono::Duration::minutes(11);
         health(&mut s, "asks", &["o/r"], &["o/r"]);
@@ -614,7 +662,7 @@ mod tests {
         // A pinned claude profile stays pinned: refused there, not moved.
         let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"asks\"");
         let e = got(&s, &pinned).remove(0).unwrap_err();
-        assert!(e.contains("trust o/r on asks"), "{e}");
+        assert!(e.why.contains("trust o/r on asks"), "{e:?}");
         // Another program never sees the dialog: the worker's host as before.
         let codex = TOML.replace("kind = \"claude\"", "kind = \"codex\"");
         assert_eq!(got(&s, &codex).remove(0).unwrap().request.host, "h");

@@ -2516,14 +2516,9 @@ pub(crate) const SWITCH_PICKER_CAUSE: &str = "codex asks to switch models before
 /// Startup screens that hold an agent before its brief: for each entry, the program it shows
 /// in, and every phrase set must show together on one of the screen's last lines (case
 /// ignored); its cause names who must act. Answering one is a security decision for the
-/// operator: the fleet never types into it — no brief, no `t`, no Enter.
+/// operator: the fleet never types into it — no brief, no `t`, no Enter. Claude's trust dialog
+/// is matched by its layout instead (`claude_trust_dialog`).
 const BLOCKING_SCREENS: &[(&str, &[&[&str]], &str)] = &[
-    // Claude Code 2.1's folder-trust dialog, in a folder with no trusted folder above it.
-    (
-        "claude",
-        &[&["yes, i trust this folder"], &["no, exit"]],
-        CLAUDE_TRUST_CAUSE,
-    ),
     (
         "codex",
         &[
@@ -2549,6 +2544,11 @@ const BLOCKING_SCREENS: &[(&str, &[&[&str]], &str)] = &[
 pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'static str> {
     let kind = kind?;
     let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
+    // Claude draws its trust dialog from the top of a fresh pane: on a tall one it sits above
+    // a run of blank rows, so the whole pane is read, the dialog anchored to its layout.
+    if kind == "claude" {
+        return claude_trust_dialog(&lines).then_some(CLAUDE_TRUST_CAUSE);
+    }
     let tail = &lines[lines.len().saturating_sub(15)..];
     if kind == "codex" && switch_picker(tail) {
         return Some(SWITCH_PICKER_CAUSE);
@@ -2562,6 +2562,18 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
                     .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
         })
         .map(|(_, _, cause)| *cause)
+}
+
+/// Claude Code 2.1's folder-trust dialog (#487): its two options, each alone on a line, the
+/// cursor on either. Anchored to that layout, as the whole pane is read: a brief or prose
+/// quoting the words is no dialog.
+fn claude_trust_dialog(lines: &[String]) -> bool {
+    let option = |want: &str| {
+        lines
+            .iter()
+            .any(|l| l.trim().trim_start_matches(['❯', '>']).trim() == want)
+    };
+    option("yes, i trust this folder") && option("no, exit")
 }
 
 /// codex 0.172's pre-limit model-switch picker (#385), a blocking screen too: its title alone on
@@ -6446,6 +6458,15 @@ profile = "devin"
         assert_eq!(blocking_screen(None, CLAUDE_TRUST), None);
         let half = "  the dialog says: Yes, I trust this folder\n❯ \n";
         assert_eq!(blocking_screen(Some("claude"), half), None);
+        // A tall pane: Claude draws from the top, blank rows below. The whole pane is read.
+        let tall = format!("{CLAUDE_TRUST}{}", "\n".repeat(40));
+        assert_eq!(
+            blocking_screen(Some("claude"), &tall),
+            Some(CLAUDE_TRUST_CAUSE)
+        );
+        // A brief quoting both options is prose: neither stands alone on its line.
+        let quoted = "fix #487: the dialog shows ❯ No, exit / Yes, I trust this folder\nit offers \"Yes, I trust this folder\" and \"No, exit\"\n";
+        assert_eq!(blocking_screen(Some("claude"), quoted), None);
     }
 
     #[test]
