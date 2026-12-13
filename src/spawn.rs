@@ -869,12 +869,12 @@ pub(crate) fn quota_block_reason(
     kind: &str,
     now: DateTime<Utc>,
 ) -> Option<String> {
-    // A rate limit one agent's screen showed is the host's login: every `kind` agent there
-    // waits for it (#297).
+    // Devin's free-model rate limit, read off one agent's screen, is the host's login: every
+    // devin there waits for its reset (#297). Another program's `rate_limit` is its turn's.
     let limited = state
         .agents
         .iter()
-        .filter(|(_, a)| a.host == host && a.kind.as_deref() == Some(kind))
+        .filter(|(_, a)| kind == "devin" && a.host == host && a.kind.as_deref() == Some(kind))
         .filter_map(|(id, _)| state.signals.get(id))
         .filter(|g| g.signal == "rate_limit")
         .map(crate::stuck::recorded_reset)
@@ -4745,6 +4745,15 @@ host = ["rule-a", "rule-b"]
         assert_eq!(quota_block_reason(&s, "h", "codex", now), None);
         let after = now + chrono::Duration::minutes(31);
         assert_eq!(quota_block_reason(&s, "h", "devin", after), None);
+        // Claude's 429 at a turn's end is that turn's, not the login's: claude spawns go on.
+        let mut claude = agent("h");
+        claude.kind = Some("claude".into());
+        s.agents.insert("agent:h/s/c-1".into(), claude);
+        let mut sig = s.signals["agent:h/s/dv-1"].clone();
+        sig.program = "claude".into();
+        sig.detail = None;
+        s.signals.insert("agent:h/s/c-1".into(), sig);
+        assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
     }
 
     #[test]
