@@ -245,7 +245,12 @@ async fn leave(
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Past the exit wait the session may take hours: look every retry, not ten times a second.
+        let pause = match told {
+            true => w.retry,
+            false => Duration::from_millis(100),
+        };
+        tokio::time::sleep(pause).await;
     }
 }
 
