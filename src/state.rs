@@ -2516,14 +2516,9 @@ impl State {
                             && let Some((slug, n)) = crate::review::pr_of(&d.reference, &d.text)
                         {
                             let key = Self::verdict_key(&slug, n);
-                            // A READY from a worker the bound one leads takes the binding: an
-                            // implementer-level lead that relayed its worker's PR first did
-                            // not write it (#516).
-                            let free = self
-                                .pr_implementers
-                                .get(&key)
-                                .is_none_or(|b| self.chain(&e.actor.id).contains(&b.as_str()));
-                            if free && self.implementer_candidate(&slug, n, &e.actor.id) {
+                            if !self.pr_implementers.contains_key(&key)
+                                && self.implementer_candidate(&slug, n, &e.actor.id)
+                            {
                                 self.pr_implementers.insert(key, e.actor.id.clone());
                             }
                         }
@@ -8842,41 +8837,6 @@ mod tests {
     }
 
     #[test]
-    fn a_workers_ready_takes_the_binding_from_the_implementer_level_lead_that_relayed_it() {
-        // #516: the lead's READY came first and bound it; its worker's READY rebinds.
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        let mut s = State::default();
-        s.apply(&role_led(
-            "agent:h/s/ui",
-            Level::Implementer,
-            Some("agent:h/s/root"),
-        ));
-        s.apply(&role_led(
-            "agent:h/s/g",
-            Level::Implementer,
-            Some("agent:h/s/ui"),
-        ));
-        s.apply(&ready_by("agent:h/s/ui", "o/r", 7, sha));
-        assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/ui"));
-        s.apply(&ready_by("agent:h/s/g", "o/r", 7, sha));
-        assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/g"));
-        assert_eq!(s.verdict_refused("agent:h/s/ui", &ready_verdict(sha)), None);
-        assert!(
-            s.verdict_refused("agent:h/s/g", &ready_verdict(sha))
-                .is_some()
-        );
-        // A peer's or the lead's later READY does not take it back.
-        s.apply(&role_led(
-            "agent:h/s/p",
-            Level::Implementer,
-            Some("agent:h/s/root"),
-        ));
-        s.apply(&ready_by("agent:h/s/p", "o/r", 7, sha));
-        s.apply(&ready_by("agent:h/s/ui", "o/r", 7, sha));
-        assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/g"));
-    }
-
-    #[test]
     fn an_implementer_that_spawns_a_helper_still_may_not_approve_its_own_pr() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let mut s = State::default();
@@ -8892,6 +8852,13 @@ mod tests {
             Level::Implementer,
             Some("agent:h/s/x"),
         ));
+        assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/x"));
+        assert!(
+            s.verdict_refused("agent:h/s/x", &ready_verdict(sha))
+                .is_some()
+        );
+        // Nor does its helper's later READY move the binding off it (#516's review).
+        s.apply(&ready_by("agent:h/s/help", "o/r", 7, sha));
         assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/x"));
         assert!(
             s.verdict_refused("agent:h/s/x", &ready_verdict(sha))
