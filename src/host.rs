@@ -2032,19 +2032,35 @@ impl Host {
             let mut made = Vec::new();
             for repo in &job.repos {
                 for t in crate::sweep::linked_trees(repo).await {
-                    if !is_herdr_tree(
-                        &scan::real(&t.to_string_lossy()),
-                        job.not_orphans.as_deref(),
-                        &job.spawn_trees,
-                    ) {
-                        trees.push(t.clone());
-                    }
+                    trees.push(t.clone());
                     made.push((t, repo.clone()));
                 }
             }
+            // Temp roots, canonical: a detached checkout there is disposable (#226).
+            let temp: Vec<PathBuf> = [
+                std::env::temp_dir(),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+            ]
+            .into_iter()
+            .chain(cache.clone())
+            .map(|r| PathBuf::from(scan::real(&r.to_string_lossy())))
+            .collect();
+            let globs = job
+                .target_cfg
+                .as_ref()
+                .map(|c| c.detached_tree_globs.clone())
+                .unwrap_or_default();
+            let trees = crate::sweep::orphan_candidates(
+                &trees,
+                Path::new(&scan::real(&job.scratch.to_string_lossy())),
+                &temp,
+                &globs,
+                job.not_orphans.as_deref(),
+                &job.spawn_trees,
+            );
             let mut rep = crate::sweep::sweep_orphans(
                 &trees,
-                &job.scratch,
                 &job.attr,
                 &job.live,
                 &job.live_names,

@@ -31,9 +31,12 @@ pub type Prober =
     for<'a> fn(&'a Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + 'a>>;
 
 /// Whether `sha` is the head of a merged or closed PR of the repository checked out at the
-/// given tree: GitHub keeps that commit whatever became of its branch. A plain `fn`, like
-/// `Prober`, so a test answers without `gh`.
-pub type PrHead = fn(&Path, &str) -> bool;
+/// given tree: GitHub keeps that commit whatever became of its branch. `Err` when it could not
+/// be asked. A plain `fn`, like `Prober`, so a test answers without `gh`.
+pub type PrHead = for<'a> fn(
+    &'a Path,
+    &'a str,
+) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
 
 pub fn real_probe(p: &Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
     Box::pin(crate::scan::open_in(p))
@@ -264,8 +267,8 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
 
 const LAST: &str = "sweep-last.json";
 
-/// When a sweep is due: disk pressure, or a retire since the last sweep, at most every 30
-/// minutes each; else once a day. The times are kept in a file, so a restarting host does not
+/// When a sweep is due: disk pressure, or a retire whose trees have since had time to go idle,
+/// at most every 30 minutes each; else once a day. The times are kept in a file, so a restarting host does not
 /// sweep on every start.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Schedule {
@@ -325,8 +328,10 @@ impl Schedule {
         dir: &Path,
     ) -> Option<&'static str> {
         let past = |t: Option<i64>, d: Duration| t.is_none_or(|t| now - t >= d.as_secs() as i64);
-        // Every sweep sets `daily`: a retire after it has not been swept yet (#226).
-        let unswept = retired.is_some_and(|r| self.daily.is_none_or(|d| r > d));
+        // A retired agent's trees pass the idle proof `TREE_IDLE` after its retire: one sweep
+        // is due then, unless one already ran since (every sweep sets `daily`; #226).
+        let ripe = retired.map(|r| r + TREE_IDLE.as_secs() as i64);
+        let unswept = ripe.is_some_and(|r| now >= r && self.daily.is_none_or(|d| d < r));
         let why = if disk_pressure && past(self.pressure, PRESSURE_EVERY) {
             self.pressure = Some(now);
             "disk pressure"
@@ -469,6 +474,15 @@ pub async fn judge(
     if !p.holders.is_empty() {
         return Err("in use".into());
     }
+    // A rebase or bisect stopped in it is someone's state, though the tree reads clean.
+    let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
+    if gitdir.is_some_and(|g| {
+        ["rebase-merge", "rebase-apply", "BISECT_LOG"]
+            .iter()
+            .any(|f| g.join(f).exists())
+    }) {
+        return Err("a rebase or bisect in progress".into());
+    }
     if !git(tree, &["status", "--porcelain"])
         .await?
         .trim()
@@ -484,12 +498,10 @@ pub async fn judge(
         // A squash-merged PR's head is on no remote branch once its branch is deleted, but
         // GitHub keeps it under the PR: no work is lost.
         let tip = git(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
-        let t = tree.to_path_buf();
-        let kept = tokio::task::spawn_blocking(move || pr_head(&t, &tip))
-            .await
-            .unwrap_or(false);
-        if !kept {
-            return Err("unpushed".into());
+        match pr_head(tree, &tip).await {
+            Ok(true) => {}
+            Ok(false) => return Err("unpushed".into()),
+            Err(e) => return Err(format!("unpushed; PR lookup failed: {e}")),
         }
     }
     if crate::retire::submodules_pushed(tree, false) == Some(false) {
@@ -508,31 +520,44 @@ async fn remove_tree(tree: &Path) -> Result<(), String> {
         .map(|_| ())
 }
 
-/// `PrHead` asked of GitHub: `gh api repos/<slug>/commits/<sha>/pulls` lists the PRs whose
-/// head is that commit. Any failure — no slug, no `gh`, an error — is no proof.
-pub fn real_pr_head(tree: &Path, sha: &str) -> bool {
-    let Some(slug) = crate::spawn::slug_of(tree) else {
-        return false;
-    };
+/// How long one PR lookup may take: a hung `gh` must not hold the sweep job, and so every
+/// later sweep.
+const GH_LIMIT: Duration = Duration::from_secs(20);
+
+/// `PrHead` asked of GitHub (`AGENT_FLEET_GH` names `gh`): `gh api
+/// repos/<slug>/commits/<sha>/pulls` lists the PRs whose head is that commit.
+pub fn real_pr_head<'a>(
+    tree: &'a Path,
+    sha: &'a str,
+) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    Box::pin(async move { pr_head_with(&gh, tree, sha).await })
+}
+
+/// `real_pr_head` with the `gh` to run. Only a closed PR whose head is `sha` is proof; no
+/// GitHub slug, a `gh` that fails, hangs past `GH_LIMIT` or prints no count is `Err`.
+async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> {
+    let slug = crate::spawn::slug_of(tree).ok_or("no GitHub slug")?;
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
-    std::process::Command::new(gh)
-        .args([
-            "api",
-            &format!("repos/{slug}/commits/{sha}/pulls"),
-            "--jq",
-            &jq,
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u32>()
-                .ok()
-        })
-        .is_some_and(|n| n > 0)
+    let mut c = tokio::process::Command::new(gh);
+    c.args([
+        "api",
+        &format!("repos/{slug}/commits/{sha}/pulls"),
+        "--jq",
+        &jq,
+    ]);
+    let out = crate::kill::limited(c, GH_LIMIT)
+        .await
+        .map_err(|e| format!("gh: {e:#}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .map(|n| n > 0)
+        .map_err(|_| "gh: no count".into())
 }
 
 /// Whether the linked worktree's HEAD is detached: no branch is checked out there.
@@ -621,12 +646,43 @@ pub async fn reap_retired(
     rep
 }
 
-/// Everything no living agent owns: scratchpad trees (`trees`, already listed from the
-/// connected repos) under `scratch`, per-agent cargo targets, and the uv cache.
-#[allow(clippy::too_many_arguments)] // two injected fns, the probe and the PR lookup
-pub async fn sweep_orphans(
+/// Where the orphan sweep looks (#424, #226): any linked tree under Claude's `scratch` root,
+/// and outside it a detached one (no branch to lose) with fleet evidence: under a `temp` root,
+/// where a checkout is disposable, or a directory name one of `globs` matches (the machine's
+/// `[sweep] detached_tree_globs`). Never a tree under herdr's worktree dir `herdr_root` nor a
+/// spawn's (`spawn_trees`): a lead's tree may be detached. Roots and spawn trees canonical.
+pub fn orphan_candidates(
     trees: &[PathBuf],
     scratch: &Path,
+    temp: &[PathBuf],
+    globs: &[String],
+    herdr_root: Option<&str>,
+    spawn_trees: &std::collections::HashSet<String>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for t in trees {
+        let real = crate::scan::real(&t.to_string_lossy());
+        let p = Path::new(&real);
+        if herdr_root.is_some_and(|r| p.starts_with(r)) || spawn_trees.contains(&real) {
+            continue;
+        }
+        let named = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| globs.iter().any(|g| glob_match(g, n)));
+        if p.starts_with(scratch)
+            || (detached(p) && (temp.iter().any(|r| p.starts_with(r)) || named))
+        {
+            out.push(p.to_path_buf());
+        }
+    }
+    out
+}
+
+/// Everything no living agent owns: the `trees` `orphan_candidates` let through, per-agent
+/// cargo targets, and the uv cache.
+pub async fn sweep_orphans(
+    trees: &[PathBuf],
     attr: &Attribution,
     live: &BTreeSet<String>,
     live_names: &BTreeSet<String>,
@@ -635,12 +691,9 @@ pub async fn sweep_orphans(
     pr_head: PrHead,
 ) -> Report {
     let mut rep = Report::default();
-    let scratch = std::fs::canonicalize(scratch).unwrap_or_else(|_| scratch.to_path_buf());
     for tree in trees {
         let tree = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.clone());
-        // Outside the scratch root only a detached tree: an agent's check or gate tree has
-        // no branch, a person's `git worktree add` makes one (#226).
-        if !is_linked(&tree) || !(tree.starts_with(&scratch) || detached(&tree)) {
+        if !is_linked(&tree) {
             continue;
         }
         let s = tree.display().to_string();
@@ -1552,22 +1605,37 @@ mod tests {
     }
 
     #[test]
-    fn a_retire_newer_than_the_last_sweep_starts_one_at_most_every_30_minutes() {
+    fn a_retire_starts_one_sweep_once_its_trees_can_be_idle_at_most_every_30_minutes() {
         let d = tmp("sched-retire");
+        let idle = TREE_IDLE.as_secs() as i64;
         let mut s = Schedule::default();
         assert_eq!(s.due(false, None, 1000, &d), Some("daily"));
-        assert_eq!(s.due(false, Some(900), 1060, &d), None, "swept since");
-        assert_eq!(s.due(false, Some(1050), 1060, &d), Some("retire"));
         assert_eq!(
-            s.due(false, Some(1100), 1200, &d),
+            s.due(false, Some(1050), 1060, &d),
+            None,
+            "its trees are too new"
+        );
+        assert_eq!(s.due(false, Some(1050), 1050 + idle, &d), Some("retire"));
+        assert_eq!(
+            s.due(false, Some(1050), 1110 + idle, &d),
+            None,
+            "that retire is swept"
+        );
+        assert_eq!(
+            s.due(false, Some(1100), 1200 + idle, &d),
             None,
             "inside 30 minutes"
         );
-        assert_eq!(s.due(false, Some(1100), 1060 + 1800, &d), Some("retire"));
         assert_eq!(
-            s.due(false, Some(1100), 1060 + 1860, &d),
+            s.due(false, Some(1100), 1050 + idle + 1800, &d),
+            Some("retire")
+        );
+        let mut swept = Schedule::default();
+        assert_eq!(swept.due(false, None, 5000 + idle, &d), Some("daily"));
+        assert_eq!(
+            swept.due(false, Some(5000), 5060 + idle, &d),
             None,
-            "that retire is swept"
+            "a sweep ran after its trees could be idle"
         );
     }
 
@@ -1592,10 +1660,7 @@ mod tests {
         let (_, clean) = repo_with_tree(&scratch, "clean", true);
         let (_, fresh) = repo_with_tree(&scratch, "fresh", true);
         let (_, livetree) = repo_with_tree(&scratch, "live", true);
-        let (_, outside) = repo_with_tree(&root, "outside", true);
-        // On a branch: outside the scratch root only a detached tree is a candidate.
-        sh(&outside, &["switch", "-q", "-c", "mine"]);
-        for t in [&clean, &livetree, &outside] {
+        for t in [&clean, &livetree] {
             old(t);
         }
         let mut a = Attribution::new();
@@ -1619,15 +1684,9 @@ mod tests {
         ] {
             old(&cache.join(n));
         }
-        let trees = [
-            clean.clone(),
-            fresh.clone(),
-            livetree.clone(),
-            outside.clone(),
-        ];
+        let trees = [clean.clone(), fresh.clone(), livetree.clone()];
         let rep = sweep_orphans(
             &trees,
-            &scratch,
             &a,
             &set(&["agent:h/s/live-1"]),
             &set(&["live-1"]),
@@ -1639,7 +1698,6 @@ mod tests {
         assert!(!clean.exists(), "{rep:?}");
         assert!(fresh.exists(), "too new");
         assert!(livetree.exists(), "live agent's");
-        assert!(outside.exists(), "on a branch outside the scratchpad root");
         assert!(!cache.join("agent-fleet-target-dead-1").exists());
         assert!(cache.join("agent-fleet-target-live-1").exists());
         assert!(
@@ -1652,7 +1710,6 @@ mod tests {
         );
         let rep = sweep_orphans(
             &[clean],
-            &scratch,
             &a,
             &set(&[]),
             &set(&[]),
@@ -1664,12 +1721,20 @@ mod tests {
         assert!(rep.removed.is_empty(), "{rep:?}");
     }
 
-    fn no_pr(_: &Path, _: &str) -> bool {
-        false
+    type Answer<'a> = Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+
+    fn no_pr<'a>(_: &'a Path, _: &'a str) -> Answer<'a> {
+        Box::pin(async { Ok(false) })
     }
 
-    fn a_pr(_: &Path, _: &str) -> bool {
-        true
+    /// A closed PR heads `sha` only when `sha` is the tree's own HEAD: a caller that asks
+    /// about another commit gets no proof.
+    fn a_pr<'a>(tree: &'a Path, sha: &'a str) -> Answer<'a> {
+        Box::pin(async move { Ok(git(tree, &["rev-parse", "HEAD"]).await?.trim() == sha) })
+    }
+
+    fn gh_down<'a>(_: &'a Path, _: &'a str) -> Answer<'a> {
+        Box::pin(async { Err("gh: not logged in".into()) })
     }
 
     #[tokio::test]
@@ -1689,7 +1754,6 @@ mod tests {
         let trees = [gate.clone(), dirty.clone(), local.clone(), marked.clone()];
         let rep = sweep_orphans(
             &trees,
-            &scratch,
             &Attribution::new(),
             &set(&["agent:h/s/live-1"]),
             &set(&["live-1"]),
@@ -1719,10 +1783,13 @@ mod tests {
         let scratch = root.join("claude-1");
         std::fs::create_dir_all(&scratch).unwrap();
         let (_, squashed) = repo_with_tree(&root, "x-1-check", false);
-        old(&squashed);
+        let (_, dirty) = repo_with_tree(&root, "x-2-check", false);
+        std::fs::write(dirty.join("new"), "work").unwrap();
+        for t in [&squashed, &dirty] {
+            old(t);
+        }
         let rep = sweep_orphans(
-            std::slice::from_ref(&squashed),
-            &scratch,
+            &[squashed.clone(), dirty.clone()],
             &Attribution::new(),
             &set(&[]),
             &set(&[]),
@@ -1732,6 +1799,115 @@ mod tests {
         )
         .await;
         assert!(!squashed.exists(), "{rep:?}");
+        assert!(
+            dirty.exists(),
+            "a PR head is no excuse for uncommitted work"
+        );
+        assert_eq!(rep.kept.len(), 1, "{rep:?}");
+        assert_eq!(rep.kept[0].2, "dirty");
+        let (_, local) = repo_with_tree(&root, "x-3-check", false);
+        old(&local);
+        let rep = sweep_orphans(
+            std::slice::from_ref(&local),
+            &Attribution::new(),
+            &set(&[]),
+            &set(&[]),
+            None,
+            idle_probe(),
+            gh_down,
+        )
+        .await;
+        assert!(local.exists());
+        assert_eq!(
+            rep.kept[0].2, "unpushed; PR lookup failed: gh: not logged in",
+            "a failed lookup says so"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pr_head_is_proved_only_by_a_gh_that_answers_a_count() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("ghfake");
+        let (repo, tree) = repo_with_tree(&root, "t", false);
+        sh(
+            &repo,
+            &["remote", "add", "origin", "https://github.com/o/r"],
+        );
+        let gh = |name: &str, body: &str| {
+            let f = root.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            f.to_string_lossy().into_owned()
+        };
+        let sha = "abc";
+        assert_eq!(
+            pr_head_with(&gh("one", "echo 1"), &tree, sha).await,
+            Ok(true)
+        );
+        assert_eq!(
+            pr_head_with(&gh("zero", "echo 0"), &tree, sha).await,
+            Ok(false)
+        );
+        let fail = gh("fail", "echo 1; echo no auth >&2; exit 1");
+        assert_eq!(
+            pr_head_with(&fail, &tree, sha).await,
+            Err("gh: no auth".into())
+        );
+        assert!(
+            pr_head_with(&gh("junk", "echo x"), &tree, sha)
+                .await
+                .is_err()
+        );
+        let missing = root.join("no-such-gh").to_string_lossy().into_owned();
+        assert!(pr_head_with(&missing, &tree, sha).await.is_err());
+        let (_, bare) = repo_with_tree(&tmp("ghfake-noslug"), "t", false);
+        assert_eq!(
+            pr_head_with(&gh("one2", "echo 1"), &bare, sha).await,
+            Err("no GitHub slug".into())
+        );
+    }
+
+    #[test]
+    fn the_sweep_looks_in_scratch_and_at_detached_trees_with_fleet_evidence_only() {
+        let root = tmp("candidates");
+        let (scratch, temp) = (root.join("claude-1"), root.join("tmp"));
+        let (_, in_scratch) = repo_with_tree(&root, "claude-1/x", true);
+        sh(&in_scratch, &["switch", "-q", "-c", "b1"]);
+        let (_, in_temp) = repo_with_tree(&root, "tmp/x-1-code", true);
+        let (_, branch_in_temp) = repo_with_tree(&root, "tmp/mine", true);
+        sh(&branch_in_temp, &["switch", "-q", "-c", "b2"]);
+        let (_, gate) = repo_with_tree(&root, "merge-gate.abc", true);
+        let (_, reference) = repo_with_tree(&root, "w1", true);
+        let (_, lead) = repo_with_tree(&root, "herdr/lead", true);
+        let (_, spawned) = repo_with_tree(&root, "tmp/spawned", true);
+        // Spelled through a symlink: the filter compares canonical paths.
+        std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
+        let spawns =
+            std::collections::HashSet::from([crate::scan::real(&spawned.to_string_lossy())]);
+        let herdr_root = crate::scan::real(&root.join("herdr").to_string_lossy());
+        let got = orphan_candidates(
+            &[
+                in_scratch.clone(),
+                in_temp.clone(),
+                branch_in_temp,
+                gate.clone(),
+                reference,
+                lead,
+                root.join("link/herdr/lead"),
+                spawned,
+            ],
+            &scratch,
+            &[temp],
+            &["merge-gate.*".into()],
+            Some(&herdr_root),
+            &spawns,
+        );
+        assert_eq!(
+            got,
+            vec![in_scratch, in_temp, gate],
+            "a branch outside scratch, a person's detached checkout with no evidence, \
+             herdr's and a spawn's trees all stay out"
+        );
     }
 
     fn retire(agent: &str, ok: Option<bool>) -> crate::state::Retire {
@@ -1832,7 +2008,6 @@ mod tests {
         old(&dead);
         let rep = sweep_orphans(
             std::slice::from_ref(&busy),
-            &scratch,
             &Attribution::new(),
             &set(&[]),
             &set(&[]),
