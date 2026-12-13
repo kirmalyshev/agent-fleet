@@ -1646,13 +1646,16 @@ dialog (`2. Trust all and continue`) and its "1 hook needs review before it can 
 "Approaching rate limits" model-switch picker (`Keep current model`): the fleet never picks a
 model for an agent.
 Claude's dialog is read on the whole pane, since Claude draws it from the top of a tall one,
-and matched by its layout: each option alone on its line, so a brief quoting the words is none.
+and matched by its options: a line starting with a "yes" label (`Yes, I trust this folder`,
+with or without `and its repository`, or `Yes, trust every listed worktree`) and one starting
+with a "no" label (`No, exit`, `No, continue without trusting`), after the cursor and an
+optional `N. `; a brief quoting the labels mid-line is none.
 For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
 remove the hook)`) and ends with the screen. The pane closes and the worktree retires as for
-any failed spawn. The known screens are one list in `src/spawn.rs`; the picker is matched on its own layout (its
+any failed spawn. codex's known screens are one list in `src/spawn.rs`, Claude's dialog is matched by its options (`claude_trust_dialog`); the picker is matched on its own layout (its
 title alone on a line, then a numbered `Keep current model` option), so prose naming it is none.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
@@ -1895,8 +1898,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    READY (under 1 h) at that sha from such a worker is there before its reviewer spawn. A PR
    comment by an owner, member or collaborator whose last line is `REVIEW: <sha or prefix>
    <n> findings` satisfies it, and merge prints `review at <sha8>: <n> findings`. A reviewer gone
-   without one does not block: its spawn failed, its agent was retired, or its task is terminal;
-   merge prints `review missing at <sha8>` with why. Otherwise the merge refuses, naming the
+   without one does not block: its spawn failed, its agent was retired, or its task is terminal,
+   or (a fresh READY with no spawn yet) no host may take its claude reviewer ("no reviewer
+   host", see Reviewer at READY); merge prints `review missing at <sha8>` with why. Otherwise the merge refuses, naming the
    reviewer agent and how long it has run. `--skip-review=<reason>` overrides; the reason is
    printed, carried on `merge.requested`/`merge.done`, and posted on the PR once the merge is
    issued. When the hub itself is unreadable the merge refuses (`cannot read the hub to check

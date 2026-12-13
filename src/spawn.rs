@@ -2564,16 +2564,32 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
         .map(|(_, _, cause)| *cause)
 }
 
-/// Claude Code 2.1's folder-trust dialog (#487): its two options, each alone on a line, the
-/// cursor on either. Anchored to that layout, as the whole pane is read: a brief or prose
-/// quoting the words is no dialog.
+/// Claude Code 2.1's folder-trust dialog (#487), in any of its forms (a folder, a folder in a
+/// repository, a list of worktrees): a "yes" option and a "no" option, each a line of its own
+/// that starts with its label, after the cursor and an optional `N. `. Anchored to that layout,
+/// as the whole pane is read: a brief or prose quoting the labels mid-line is no dialog.
 fn claude_trust_dialog(lines: &[String]) -> bool {
-    let option = |want: &str| {
-        lines
+    const YES: &[&str] = &[
+        "yes, i trust this folder",
+        "yes, trust every listed worktree",
+    ];
+    const NO: &[&str] = &["no, exit", "no, continue without trusting"];
+    let options: Vec<&str> = lines
+        .iter()
+        .map(|l| {
+            let l = l.trim().trim_start_matches(['❯', '>']).trim_start();
+            match l.split_once(". ") {
+                Some((n, rest)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => rest,
+                _ => l,
+            }
+        })
+        .collect();
+    let has = |labels: &[&str]| {
+        options
             .iter()
-            .any(|l| l.trim().trim_start_matches(['❯', '>']).trim() == want)
+            .any(|o| labels.iter().any(|l| o.starts_with(l)))
     };
-    option("yes, i trust this folder") && option("no, exit")
+    has(YES) && has(NO)
 }
 
 /// codex 0.172's pre-limit model-switch picker (#385), a blocking screen too: its title alone on
@@ -6464,6 +6480,29 @@ profile = "devin"
             blocking_screen(Some("claude"), &tall),
             Some(CLAUDE_TRUST_CAUSE)
         );
+        // Its other forms in Claude Code 2.1: a folder in a repository, numbered options, and
+        // the list of worktrees.
+        for (yes, no) in [
+            (
+                "❯ 1. Yes, I trust this folder and its repository",
+                "  2. No, exit",
+            ),
+            (
+                "  Yes, I trust this folder",
+                "❯ No, continue without trusting the repository",
+            ),
+            (
+                "❯ Yes, trust every listed worktree",
+                "  No, exit Claude Code",
+            ),
+        ] {
+            let screen = format!(" Accessing workspace:\n\n {yes}\n {no}\n\n enter to confirm\n");
+            assert_eq!(
+                blocking_screen(Some("claude"), &screen),
+                Some(CLAUDE_TRUST_CAUSE),
+                "{screen}"
+            );
+        }
         // A brief quoting both options is prose: neither stands alone on its line.
         let quoted = "fix #487: the dialog shows ❯ No, exit / Yes, I trust this folder\nit offers \"Yes, I trust this folder\" and \"No, exit\"\n";
         assert_eq!(blocking_screen(Some("claude"), quoted), None);
