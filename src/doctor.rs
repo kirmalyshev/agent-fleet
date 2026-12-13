@@ -715,6 +715,17 @@ fn told(s: &State, id: &str) -> String {
 /// checkout is never included: its processes may be the human's. The host's own `proc.orphaned`
 /// proofs — a reparented tool whose device is gone, a lock whose recorded owner died — count
 /// the same: their `cwd`, when the platform reports one, is the directory to check.
+/// Whether the live process is the one an orphan proof recorded: its start time is the
+/// recorded one (to the second `ps` reports), so a pid reused since the scan is never killed on
+/// that proof (#506). No recorded start claims nothing; an unreadable live start fails closed.
+pub fn same_start(recorded: Option<DateTime<Utc>>, live: Option<DateTime<Utc>>) -> bool {
+    match (recorded, live) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(r), Some(l)) => (r - l).num_seconds().abs() <= 1,
+    }
+}
+
 pub fn killable(
     s: &State,
     now: DateTime<Utc>,
@@ -2907,6 +2918,21 @@ mod tests {
         s.orphans.get_mut("h:55").unwrap().started = Some(now - Duration::minutes(6));
         assert!(findings(&s, now).iter().any(|f| f.kind == "orphan"));
         assert!(killable(&s, now, "h").contains_key(&55));
+    }
+
+    #[test]
+    fn a_pid_reused_since_the_proof_is_not_the_proven_process() {
+        let t = Utc::now();
+        assert!(same_start(
+            Some(t),
+            Some(t + chrono::Duration::milliseconds(800))
+        ));
+        assert!(
+            !same_start(Some(t), Some(t + chrono::Duration::seconds(30))),
+            "reused"
+        );
+        assert!(!same_start(Some(t), None), "unreadable fails closed");
+        assert!(same_start(None, None), "no recorded start, no claim");
     }
 
     #[test]
