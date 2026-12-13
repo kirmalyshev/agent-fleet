@@ -1646,7 +1646,7 @@ dialog (`2. Trust all and continue`) and its "1 hook needs review before it can 
 "Approaching rate limits" model-switch picker (`Keep current model`): the fleet never picks a
 model for an agent.
 A claude agent gets no key (no brief, no Enter, no re-send) until its pane shows Claude's own
-input box: a rule of `─`, a line starting with the prompt glyph right below it, and a rule
+input box: its top edge (a rule of `─`, which may carry the session's `--name` near its end), a line starting with the prompt glyph right below it, and a plain rule
 further down. The host reads the pane before each key, for up to 30 s once herdr calls the
 agent idle or done; any other screen, a dialog or not, fails the spawn with the screen. Its cause
 is Claude's trust dialog when that shows (matched by its shape, best effort: an option line

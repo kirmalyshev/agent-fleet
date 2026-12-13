@@ -2289,16 +2289,21 @@ async fn claude_ready_wait(sock: &Path, pane: &str) -> Result<()> {
     }
 }
 
-/// Claude Code's own input box, ready for a brief: a rule of `─`, a line starting with the
-/// prompt glyph right below it, and a rule further down (the box's bottom edge).
+/// Claude Code's own input box, ready for a brief: its top edge (a rule of `─`, which may carry
+/// the session's `--name` near its end, as `──── coordinator ─`), a line starting with the
+/// prompt glyph right below it, and a plain rule further down (the box's bottom edge).
 pub(crate) fn claude_ready(screen: &str) -> bool {
     let rule = |l: &str| {
         let t = l.trim();
         t.chars().count() >= 10 && t.chars().all(|c| c == '─')
     };
+    let top = |l: &str| {
+        let t = l.trim();
+        t.starts_with(&"─".repeat(10)) && t.ends_with('─')
+    };
     let lines: Vec<&str> = screen.lines().collect();
     (1..lines.len()).any(|i| {
-        rule(lines[i - 1])
+        top(lines[i - 1])
             && lines[i].trim_start().starts_with(['❯', '>'])
             && lines[i + 1..].iter().any(|l| rule(l))
     })
@@ -6641,11 +6646,19 @@ profile = "devin"
     #[test]
     fn claude_is_ready_only_at_its_own_input_box() {
         assert!(claude_ready(READY_BOX));
+        // A session started with `--name` (the root coordinator's) shows it in the top edge,
+        // as Claude Code 2.1.346 draws it.
+        let named = "                     ◐ medium · /effort\n──────────────────────────────────── coordinator ─\n❯ Try \"edit <filepath> to…\"\n────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+        assert!(claude_ready(named));
         // A brief sitting pasted in the box: still the box.
         let pasted = "──────────────\n❯ line one of the brief\n  line two\n──────────────\n";
         assert!(claude_ready(pasted));
         assert!(!claude_ready(CLAUDE_TRUST));
         assert!(!claude_ready(""));
+        // A text line that only contains a rule is no top edge.
+        assert!(!claude_ready(
+            "  Pick one ──────────────\n❯ 1. Yes\n──────────────\n"
+        ));
         // Text framed by rules, but no prompt glyph under the top one: no box.
         assert!(!claude_ready(
             "──────────────\n  Choose a theme\n──────────────\n"
