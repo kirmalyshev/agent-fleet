@@ -1744,7 +1744,8 @@ impl State {
 
     /// Whether `sp` is a reviewer spawn for `<repo>#<pr>`: one a host made (`review::serve`),
     /// its text naming `<repo>#<pr>`; or one a lead or root (by level) asked for with the
-    /// `reviewer` profile in the PR's repo, its text naming `#<pr>` (#516).
+    /// `reviewer` profile in the PR's repo and its host answered ok, its text naming `#<pr>`
+    /// (#516).
     fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64) -> bool {
         let text = self.spawn_text(sp);
         if crate::review::made(sp) {
@@ -1754,6 +1755,7 @@ impl State {
             .match_indices(&format!("#{pr}"))
             .any(|(i, m)| !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
         sp.request.profile == "reviewer"
+            && sp.result.as_ref().is_some_and(|r| r.ok)
             && sp.request.repo.eq_ignore_ascii_case(repo)
             && self.lead_or_root(&sp.by)
             && names
@@ -8905,7 +8907,28 @@ mod tests {
             s.verdict_refused("agent:h/s/v-o", &ready_verdict(sha))
                 .is_some()
         );
-        s.apply(&spawn("agent:h/s/root", "reviewer", "v-7"));
+        let req = spawn("agent:h/s/root", "reviewer", "v-7");
+        let id = req.id.clone();
+        s.apply(&req);
+        // Not before the host answers it ok: a request it refused made no reviewer.
+        assert!(
+            s.verdict_refused("agent:h/s/v-7", &ready_verdict(sha))
+                .is_some()
+        );
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: "agent:h/s/v-7".into(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&id)
+            .into_event(),
+        );
         assert_eq!(
             s.verdict_refused("agent:h/s/v-7", &ready_verdict(sha)),
             None
