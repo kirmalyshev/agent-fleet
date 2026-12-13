@@ -1732,48 +1732,49 @@ impl State {
             })
     }
 
-    /// Whether the spawn's `why` or its task's title names `<repo>#<pr>`.
-    fn spawn_names_pr(&self, sp: &Spawn, repo: &str, pr: u64) -> bool {
+    /// The spawn's `why` and its task's title, lower case.
+    fn spawn_text(&self, sp: &Spawn) -> String {
         let title = self
             .tasks
             .get(&crate::review::task_of(sp))
             .map(|t| t.title.as_str())
             .unwrap_or_default();
-        format!("{}\n{}", sp.request.why, title)
-            .to_ascii_lowercase()
-            .contains(&format!("{}#{pr}", repo.to_ascii_lowercase()))
+        format!("{}\n{}", sp.request.why, title).to_ascii_lowercase()
     }
 
-    /// The newest reviewer spawn a host made `agent` for `<repo>#<pr>` (`review::serve`).
+    /// Whether `sp` is a reviewer spawn for `<repo>#<pr>`: one a host made (`review::serve`),
+    /// its text naming `<repo>#<pr>`; or one a lead or root (by level) asked for with the
+    /// `reviewer` profile in the PR's repo, its text naming `#<pr>` (#516).
+    fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64) -> bool {
+        let text = self.spawn_text(sp);
+        if crate::review::made(sp) {
+            return text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
+        }
+        let names = text
+            .match_indices(&format!("#{pr}"))
+            .any(|(i, m)| !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
+        sp.request.profile == "reviewer"
+            && sp.request.repo.eq_ignore_ascii_case(repo)
+            && self.lead_or_root(&sp.by)
+            && names
+    }
+
+    /// The newest reviewer spawn for `<repo>#<pr>` that made `agent` (`reviews_pr`).
     pub fn reviewer_of(&self, repo: &str, pr: u64, agent: &str) -> Option<&Spawn> {
         self.spawns
             .values()
-            .filter(|sp| {
-                sp.request.agent == agent
-                    && crate::review::made(sp)
-                    && self.spawn_names_pr(sp, repo, pr)
-            })
+            .filter(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr))
             .max_by_key(|sp| sp.since)
     }
 
-    /// The newest reviewer spawn a host made for `<repo>#<pr>` at `sha` (`review::serve`):
-    /// its `why` or its task's title names both (`<repo>#<pr>` and the sha's 8-char prefix).
+    /// The newest reviewer spawn for `<repo>#<pr>` at `sha` (`reviews_pr`): its `why` or its
+    /// task's title also names the sha's 8-char prefix.
     pub fn reviewer_spawn_of(&self, repo: &str, pr: u64, sha: &str) -> Option<&Spawn> {
         let sha8 = &sha[..8.min(sha.len())].to_ascii_lowercase();
         self.spawns
             .values()
             .filter(|sp| {
-                if !crate::review::made(sp) {
-                    return false;
-                }
-                let title = self
-                    .tasks
-                    .get(&crate::review::task_of(sp))
-                    .map(|t| t.title.as_str())
-                    .unwrap_or_default();
-                let text = format!("{}\n{}", sp.request.why, title).to_ascii_lowercase();
-                text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()))
-                    && text.contains(sha8.as_str())
+                self.reviews_pr(sp, repo, pr) && self.spawn_text(sp).contains(sha8.as_str())
             })
             .max_by_key(|sp| sp.since)
     }
@@ -1798,13 +1799,13 @@ impl State {
     }
 
     /// Whether `id` may bind as `<repo>#<pr>`'s implementer: a plain worker — no lead or
-    /// root role, and not the reviewer a host spawned for the PR.
+    /// root role, and not the PR's reviewer (`reviews_pr`).
     fn implementer_candidate(&self, repo: &str, pr: u64, id: &str) -> bool {
         !self.lead_or_root(id) && self.reviewer_of(repo, pr, id).is_none()
     }
 
     /// Why a `review.verdict` written by `writer` does not count for `<repo>#<pr>` at `sha`:
-    /// the writer is the PR's own implementer, or neither the reviewer the host spawned for
+    /// the writer is the PR's own implementer, or neither the reviewer spawned for
     /// it at this sha nor a lead or root (the implementer's chain, or a domain-lead or
     /// root-coordinator anywhere). `None` when it counts. A `CHANGES` is a veto — anyone's
     /// counts — so a refused writer can never lose the right to stop a merge.
@@ -2515,9 +2516,14 @@ impl State {
                             && let Some((slug, n)) = crate::review::pr_of(&d.reference, &d.text)
                         {
                             let key = Self::verdict_key(&slug, n);
-                            if !self.pr_implementers.contains_key(&key)
-                                && self.implementer_candidate(&slug, n, &e.actor.id)
-                            {
+                            // A READY from a worker the bound one leads takes the binding: an
+                            // implementer-level lead that relayed its worker's PR first did
+                            // not write it (#516).
+                            let free = self
+                                .pr_implementers
+                                .get(&key)
+                                .is_none_or(|b| self.chain(&e.actor.id).contains(&b.as_str()));
+                            if free && self.implementer_candidate(&slug, n, &e.actor.id) {
                                 self.pr_implementers.insert(key, e.actor.id.clone());
                             }
                         }
@@ -8824,6 +8830,124 @@ mod tests {
         );
         e.actor.id = agent.into();
         e.into_event()
+    }
+
+    fn ready_verdict(sha: &str) -> ReviewVerdict {
+        ReviewVerdict {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: sha.into(),
+            verdict: crate::event::Verdict::Ready,
+        }
+    }
+
+    #[test]
+    fn a_workers_ready_takes_the_binding_from_the_implementer_level_lead_that_relayed_it() {
+        // #516: the lead's READY came first and bound it; its worker's READY rebinds.
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(&role_led(
+            "agent:h/s/ui",
+            Level::Implementer,
+            Some("agent:h/s/root"),
+        ));
+        s.apply(&role_led(
+            "agent:h/s/g",
+            Level::Implementer,
+            Some("agent:h/s/ui"),
+        ));
+        s.apply(&ready_by("agent:h/s/ui", "o/r", 7, sha));
+        assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/ui"));
+        s.apply(&ready_by("agent:h/s/g", "o/r", 7, sha));
+        assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/g"));
+        assert_eq!(s.verdict_refused("agent:h/s/ui", &ready_verdict(sha)), None);
+        assert!(
+            s.verdict_refused("agent:h/s/g", &ready_verdict(sha))
+                .is_some()
+        );
+        // A peer's or the lead's later READY does not take it back.
+        s.apply(&role_led(
+            "agent:h/s/p",
+            Level::Implementer,
+            Some("agent:h/s/root"),
+        ));
+        s.apply(&ready_by("agent:h/s/p", "o/r", 7, sha));
+        s.apply(&ready_by("agent:h/s/ui", "o/r", 7, sha));
+        assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/g"));
+    }
+
+    #[test]
+    fn an_implementer_that_spawns_a_helper_still_may_not_approve_its_own_pr() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(&role_led(
+            "agent:h/s/x",
+            Level::Implementer,
+            Some("agent:h/s/root"),
+        ));
+        s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+        // The host's role for x's helper names x as its lead.
+        s.apply(&role_led(
+            "agent:h/s/help",
+            Level::Implementer,
+            Some("agent:h/s/x"),
+        ));
+        assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/x"));
+        assert!(
+            s.verdict_refused("agent:h/s/x", &ready_verdict(sha))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_reviewer_a_lead_or_root_spawns_for_the_pr_at_its_sha_counts() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(
+            "agent:h/s/x",
+            Level::Implementer,
+            Some("agent:h/s/root"),
+        ));
+        s.apply(&ready_by("agent:h/s/x", "o/r", 7, sha));
+        let spawn = |by: &str, profile: &str, name: &str| {
+            let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": name, "agent": format!("agent:h/s/{name}"), "host": "h",
+                "session": "s", "repo": "o/r", "branch": name, "profile": profile,
+                "brief": "x", "why": "Review PR #7 at 01234567"
+            }))
+            .unwrap();
+            let mut e = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request)));
+            e.actor.id = by.into();
+            e.into_event()
+        };
+        // The implementer's own reviewer spawn, even once the host names x its lead, or a
+        // root's spawn with another profile, makes no reviewer.
+        s.apply(&spawn("agent:h/s/x", "reviewer", "v-x"));
+        s.apply(&role_led(
+            "agent:h/s/v-x",
+            Level::Implementer,
+            Some("agent:h/s/x"),
+        ));
+        s.apply(&spawn("agent:h/s/root", "opus", "v-o"));
+        assert!(
+            s.verdict_refused("agent:h/s/v-x", &ready_verdict(sha))
+                .is_some()
+        );
+        assert!(
+            s.verdict_refused("agent:h/s/v-o", &ready_verdict(sha))
+                .is_some()
+        );
+        s.apply(&spawn("agent:h/s/root", "reviewer", "v-7"));
+        assert_eq!(
+            s.verdict_refused("agent:h/s/v-7", &ready_verdict(sha)),
+            None
+        );
+        let other = "fedcba9876543210fedcba9876543210fedcba98";
+        assert!(
+            s.verdict_refused("agent:h/s/v-7", &ready_verdict(other))
+                .is_some()
+        );
     }
 
     #[test]
