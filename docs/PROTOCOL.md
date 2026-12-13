@@ -988,7 +988,7 @@ the host re-reads it each minute.
   is read again: HEAD unchanged, `status --porcelain --ignore-submodules=none
   --untracked-files=normal` empty, every checked-out submodule clean, and every submodule git
   dir under the tree's own `modules/` (nested and deinited ones too, which `--force` deletes
-  with the tree) holding no commit that is not on a remote, its stash included. Then `git worktree remove` removes
+  with the tree) holding no commit that is not on a remote, its stash and reflogs included. Then `git worktree remove` removes
   it, with one `--force` only when it has submodules (git refuses any such tree otherwise;
   never two, which would also take a locked tree); a kept tree is a `kept` line with why. A sweep is due daily, under
   disk pressure at most every 30 min, and 6 h after a successful retire on this host (when

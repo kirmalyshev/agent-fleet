@@ -548,8 +548,17 @@ async fn modules_pushed(tree: &Path) -> Result<(), String> {
         }
     }
     for g in gitdirs {
-        // `--all` takes HEAD, every branch, tag and the stash.
-        let n = git(&g, &["rev-list", "--count", "--all", "--not", "--remotes"]).await?;
+        // `--all` takes HEAD, every branch, tag and the stash; `--reflog` a commit only a reflog
+        // still holds (made on a detached HEAD, or reset away), which `--force` deletes too.
+        let ahead = [
+            "rev-list",
+            "--count",
+            "--all",
+            "--reflog",
+            "--not",
+            "--remotes",
+        ];
+        let n = git(&g, &ahead).await?;
         if n.trim() != "0" {
             return Err(format!(
                 "{} commits of submodule {} not on a remote",
@@ -2187,6 +2196,29 @@ mod tests {
         std::fs::write(tree.join("new.txt"), "work").unwrap();
         assert!(remove_tree(&tree, &h).await.is_err());
         assert!(tree.join("new.txt").exists());
+        // A submodule commit only its reflog holds: made on a detached HEAD, then the gitlink's
+        // commit checked out again.
+        let tree = tree_with_submodule(&tmp("sub-reflog"));
+        let h = head(&tree);
+        let s = tree.join("s");
+        sh(&s, &["checkout", "-q", "--detach"]);
+        sh(&s, &["commit", "-q", "--allow-empty", "-m", "reflog only"]);
+        sh(&s, &["checkout", "-q", "HEAD~1"]);
+        let e = remove_tree(&tree, &h).await.unwrap_err();
+        assert!(e.contains("not on a remote"), "{e}");
+        assert!(tree.exists());
+        // An untracked file the submodule's own `status.showUntrackedFiles = no` hides from the
+        // superproject's status: only the per-submodule check sees it.
+        let tree = tree_with_submodule(&tmp("sub-own-hidden"));
+        let h = head(&tree);
+        sh(
+            &tree.join("s"),
+            &["config", "status.showUntrackedFiles", "no"],
+        );
+        std::fs::write(tree.join("s/new.txt"), "work").unwrap();
+        let e = remove_tree(&tree, &h).await.unwrap_err();
+        assert!(e.contains("submodule"), "{e}");
+        assert!(tree.join("s/new.txt").exists());
         // Clean, everything pushed: the walk proves it.
         let tree = tree_with_submodules(&tmp("sub-walk-ok"), &["a", "b"]);
         assert_eq!(modules_pushed(&tree).await, Ok(()));
