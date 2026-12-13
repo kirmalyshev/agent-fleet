@@ -415,6 +415,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                claude_untrusted: Vec::new(),
                 commit: None,
                 behind_since: None,
                 ts: now - Duration::minutes(5),

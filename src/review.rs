@@ -158,7 +158,7 @@ pub fn due(
             )));
             continue;
         };
-        out.push(want(s, id, sp, repos, rv, (&slug, pr, &sha)));
+        out.push(want(s, id, sp, repos, rv, (&slug, pr, &sha), now));
     }
     out.retain(|w| match w {
         Ok(w) => {
@@ -174,6 +174,59 @@ pub fn due(
     out
 }
 
+/// The host a reviewer of `prof` for `repo` goes to: the profile's pinned host, else the
+/// worker's. Claude Code asks "Is this a project you trust?" in a checkout it was never told to
+/// trust, and the fleet never answers (#487): a claude reviewer goes only to a host whose last
+/// `host.health` does not list `repo` in `claude_untrusted`. An unpinned one falls back to the
+/// live host serving `repo` with the freshest report that does not; a pinned one stays pinned.
+fn reviewer_host(
+    s: &State,
+    prof: &crate::spawn::Profile,
+    worker_host: &str,
+    repo: &str,
+    now: DateTime<Utc>,
+) -> Result<String, String> {
+    let asks = |h: &str| {
+        prof.kind == "claude"
+            && s.hosts.get(h).is_some_and(|x| {
+                x.claude_untrusted
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(repo))
+            })
+    };
+    let why = |h: &str| {
+        format!(
+            "Claude Code would ask to trust {repo} on {h}, and the fleet never answers: the operator trusts it once there (start claude in the checkout and accept)"
+        )
+    };
+    if let Some(pin) = &prof.host {
+        return if asks(pin) {
+            Err(why(pin))
+        } else {
+            Ok(pin.clone())
+        };
+    }
+    if !asks(worker_host) {
+        return Ok(worker_host.to_string());
+    }
+    s.hosts
+        .iter()
+        .filter(|(h, x)| {
+            *h != worker_host
+                && now - x.ts <= crate::doctor::HOST_LIVE
+                && x.repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+                && !asks(h)
+        })
+        .max_by_key(|(_, x)| x.ts)
+        .map(|(h, _)| h.clone())
+        .ok_or_else(|| {
+            format!(
+                "{}, or pins the review profile's host; no other live host serving it trusts it",
+                why(worker_host)
+            )
+        })
+}
+
 fn want(
     s: &State,
     worker: &str,
@@ -181,6 +234,7 @@ fn want(
     repos: &BTreeMap<String, Repo>,
     rv: &str,
     (slug, pr, sha): (&str, u64, &str),
+    now: DateTime<Utc>,
 ) -> Result<Want, String> {
     let w = &sp.request;
     let repo = &repos[&w.repo];
@@ -205,7 +259,8 @@ fn want(
     if let Some(why) = name_problem(&name) {
         return Err(format!("reviewer for {slug}#{pr}: {why}"));
     }
-    let host = prof.host.clone().unwrap_or_else(|| w.host.clone());
+    let host = reviewer_host(s, prof, &w.host, &spawn_repo, now)
+        .map_err(|why| format!("reviewer for {slug}#{pr}: {why}"))?;
     let agent = format!("agent:{host}/{}/{name}", w.session);
     let task = format!("task:{}/{name}", task_project(&spawn_repo));
     let lead = s
@@ -504,6 +559,53 @@ mod tests {
         assert_eq!(w.task, "task:r/s-rv12-01234567");
         assert_eq!(w.title, "review o/r#12 at 01234567");
         assert!(w.request.brief.contains(SHA), "{}", w.request.brief);
+    }
+
+    /// `host` reports serving `repos`, Claude Code asking to trust `untrusted` of them.
+    fn health(s: &mut State, host: &str, repos: &[&str], untrusted: &[&str]) {
+        let d = serde_json::from_value(serde_json::json!({
+            "host": host, "disk_free": 1, "disk_total": 1, "agents": 0,
+            "repos": repos, "claude_untrusted": untrusted,
+        }))
+        .unwrap();
+        let actor = format!("host:{host}");
+        apply(s, ActorKind::Host, &actor, Known::HostHealth(Box::new(d)));
+    }
+
+    /// #487: a claude reviewer never goes to a host where Claude Code would ask to trust the
+    /// checkout; it falls back to the live host serving the repo with the freshest report.
+    #[test]
+    fn a_claude_reviewer_goes_only_where_claude_trusts_the_checkout() {
+        let ready = |s: &mut State| tell(s, "READY", "o/r#12", SHA);
+        let mut s = worker("devin");
+        ready(&mut s);
+        health(&mut s, "h", &["o/r"], &["o/r"]);
+        let got = |s: &State, toml: &str| due(s, "h", "s", Utc::now(), &repos(toml, None));
+        // Nowhere to go: said, not spawned on the host that would stall.
+        let e = got(&s, TOML).remove(0).unwrap_err();
+        assert!(e.contains("trust o/r on h"), "{e}");
+        health(&mut s, "old", &["o/r"], &[]);
+        s.hosts.get_mut("old").unwrap().ts -= chrono::Duration::minutes(11);
+        health(&mut s, "asks", &["o/r"], &["O/R"]);
+        health(&mut s, "elsewhere", &["o/other"], &[]);
+        assert!(
+            got(&s, TOML).remove(0).is_err(),
+            "stale, asking, or not serving o/r"
+        );
+        health(&mut s, "h2", &["O/R"], &[]);
+        let w = got(&s, TOML).remove(0).unwrap();
+        assert_eq!(w.request.host, "h2");
+        assert_eq!(w.request.agent, "agent:h2/s/s-rv12-01234567");
+        // A pinned claude profile stays pinned: refused there, not moved.
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"asks\"");
+        let e = got(&s, &pinned).remove(0).unwrap_err();
+        assert!(e.contains("trust o/r on asks"), "{e}");
+        // Another program never sees the dialog: the worker's host as before.
+        let codex = TOML.replace("kind = \"claude\"", "kind = \"codex\"");
+        assert_eq!(got(&s, &codex).remove(0).unwrap().request.host, "h");
+        // Once the operator trusts it on h, the reviewer stays with its worker.
+        health(&mut s, "h", &["o/r"], &[]);
+        assert_eq!(got(&s, TOML).remove(0).unwrap().request.host, "h");
     }
 
     #[test]

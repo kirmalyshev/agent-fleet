@@ -705,6 +705,13 @@
                 "null"
               ]
             },
+            "claude_untrusted": {
+              "description": "Of those, the ones whose checkout Claude Code would ask to trust (\"Is this a project you\ntrust?\") for one of the repository's claude profiles: the fleet never answers it, so no\nclaude reviewer of that repository is placed on this host (#487).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "commit": {
               "description": "The commit the host's binary was built from; absent when built outside a git checkout.",
               "type": [
@@ -3762,6 +3769,13 @@
                 "string",
                 "null"
               ]
+            },
+            "claude_untrusted": {
+              "description": "Of those, the ones Claude Code would ask to trust there (#487).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "commit": {
               "description": "The commit its binary was built from, as its last `host.health` said.",
