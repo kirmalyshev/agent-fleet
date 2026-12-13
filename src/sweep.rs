@@ -457,13 +457,14 @@ fn newest_touch(tree: &Path) -> Option<SystemTime> {
         .max()
 }
 
-/// Whether `tree` may go: `Err(reason)` keeps it. `idle` is the age it must have reached.
+/// Whether `tree` may go: the HEAD it vetted, or `Err(reason)` to keep it. `idle` is the age it
+/// must have reached.
 pub async fn judge(
     tree: &Path,
     probe: Prober,
     idle: Option<Duration>,
     pr_head: PrHead,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if let Some(idle) = idle {
         let touched = newest_touch(tree).ok_or("unproven: no mtime")?;
         if touched.elapsed().unwrap_or_default() < idle {
@@ -490,14 +491,14 @@ pub async fn judge(
     {
         return Err("dirty".into());
     }
-    if git(tree, &["branch", "-r", "--contains", "HEAD"])
+    let tip = git(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    if git(tree, &["branch", "-r", "--contains", &tip])
         .await?
         .trim()
         .is_empty()
     {
         // A squash-merged PR's head is on no remote branch once its branch is deleted, but
         // GitHub keeps it under the PR: no work is lost.
-        let tip = git(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
         match pr_head(tree, &tip).await {
             Ok(true) => {}
             Ok(false) => return Err("unpushed".into()),
@@ -507,17 +508,33 @@ pub async fn judge(
     if crate::retire::submodules_pushed(tree, false) == Some(false) {
         return Err("a submodule with uncommitted or unpushed work".into());
     }
-    Ok(())
+    Ok(tip)
 }
 
-async fn remove_tree(tree: &Path) -> Result<(), String> {
+/// Remove `tree`, whose HEAD `judge` vetted. git refuses any tree with an initialized submodule
+/// unless forced, and forcing also drops uncommitted changes: so right before, the proof is
+/// read again — HEAD still `vetted`, nothing changed even in a submodule a config hides, every
+/// submodule clean with its commits on a remote — and only then one `--force` (never two,
+/// which would also take a locked tree).
+async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
     // Its own repository's checkout: the tree may be a second clone's.
     let main = crate::retire::main_of(tree).ok_or("no main checkout for it")?;
-    // No --force: git itself refuses a tree that gained changes since the proof. Ignored files
-    // (build output) do not stop it; no prune, which would drop other trees' metadata too.
-    git(&main, &["worktree", "remove", &tree.to_string_lossy()])
-        .await
-        .map(|_| ())
+    if git(tree, &["rev-parse", "HEAD"]).await?.trim() != vetted {
+        return Err("HEAD moved since the proof".into());
+    }
+    let status = ["status", "--porcelain", "--ignore-submodules=none"];
+    if !git(tree, &status).await?.trim().is_empty() {
+        return Err("changed since the proof".into());
+    }
+    let t = tree.to_string_lossy();
+    // Ignored files (build output) do not stop it; no prune, which would drop other trees'
+    // metadata too.
+    let args: &[&str] = match crate::retire::submodules_pushed(tree, false) {
+        None => &["worktree", "remove", &t],
+        Some(true) => &["worktree", "remove", "--force", &t],
+        Some(false) => return Err("a submodule with uncommitted or unpushed work".into()),
+    };
+    git(&main, args).await.map(|_| ())
 }
 
 /// How long one PR lookup may take: a hung `gh` must not hold the sweep job, and so every
@@ -578,7 +595,7 @@ async fn reap_tree(
     let bytes = crate::tmpdir::size(tree);
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
-        Ok(()) => remove_tree(tree)
+        Ok(tip) => remove_tree(tree, &tip)
             .await
             .map_err(|e| format!("remove failed: {e}")),
         Err(e) => Err(e),
@@ -1364,6 +1381,46 @@ mod tests {
         (repo, tree)
     }
 
+    /// A detached tree of a repo whose `main` (on `origin/main`) has an initialized submodule
+    /// `s`, itself at a commit on its remote.
+    fn tree_with_submodule(root: &Path) -> PathBuf {
+        let up = root.join("up");
+        std::fs::create_dir_all(&up).unwrap();
+        sh(&up, &["init", "-q", "-b", "main"]);
+        sh(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        let url = up.to_string_lossy();
+        let file = ["-c", "protocol.file.allow=always"];
+        sh(
+            &repo,
+            &[&file[..], &["submodule", "add", "-q", &url, "s"]].concat(),
+        );
+        sh(&repo, &["commit", "-qm", "sub"]);
+        sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let tree = root.join("x-1-gate");
+        sh(
+            &repo,
+            &["worktree", "add", "-q", "--detach", &tree.to_string_lossy()],
+        );
+        sh(
+            &tree,
+            &[&file[..], &["submodule", "update", "-q", "--init"]].concat(),
+        );
+        tree
+    }
+
+    fn head(tree: &Path) -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(tree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
     fn idle_probe() -> Prober {
         |_| Box::pin(async { Ok(Probe::default()) })
     }
@@ -1822,6 +1879,61 @@ mod tests {
             rep.kept[0].2, "unpushed; PR lookup failed: gh: not logged in",
             "a failed lookup says so"
         );
+    }
+
+    #[tokio::test]
+    async fn a_proved_tree_with_clean_pushed_submodules_goes() {
+        let tree = tree_with_submodule(&tmp("sub-clean"));
+        old(&tree);
+        let rep = sweep_orphans(
+            std::slice::from_ref(&tree),
+            &Attribution::new(),
+            &set(&[]),
+            &set(&[]),
+            None,
+            idle_probe(),
+            no_pr,
+        )
+        .await;
+        assert!(
+            !tree.exists(),
+            "git alone refuses any tree with a submodule: {rep:?}"
+        );
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn the_removal_rechecks_and_never_forces_past_submodule_work() {
+        // Untracked work in the submodule.
+        let tree = tree_with_submodule(&tmp("sub-untracked"));
+        let h = head(&tree);
+        std::fs::write(tree.join("s/new.txt"), "work").unwrap();
+        assert!(remove_tree(&tree, &h).await.is_err());
+        assert!(tree.join("s/new.txt").exists());
+        // A commit only the submodule has, on a side branch: its status is clean.
+        let tree = tree_with_submodule(&tmp("sub-side"));
+        let h = head(&tree);
+        let s = tree.join("s");
+        sh(&s, &["checkout", "-qb", "side"]);
+        sh(&s, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        sh(&s, &["checkout", "-q", "-"]);
+        let e = remove_tree(&tree, &h).await.unwrap_err();
+        assert!(e.contains("submodule"), "{e}");
+        assert!(tree.exists());
+        // Hidden by `submodule.s.ignore = all`, still seen.
+        let tree = tree_with_submodule(&tmp("sub-ignored"));
+        let h = head(&tree);
+        sh(&tree, &["config", "submodule.s.ignore", "all"]);
+        std::fs::write(tree.join("s/new.txt"), "work").unwrap();
+        assert!(remove_tree(&tree, &h).await.is_err());
+        assert!(tree.join("s/new.txt").exists());
+        // HEAD moved since the proof.
+        let tree = tree_with_submodule(&tmp("sub-moved"));
+        let h = head(&tree);
+        sh(&tree, &["commit", "-q", "--allow-empty", "-m", "since"]);
+        let e = remove_tree(&tree, &h).await.unwrap_err();
+        assert!(e.contains("HEAD moved"), "{e}");
+        assert!(tree.exists());
     }
 
     #[tokio::test]
