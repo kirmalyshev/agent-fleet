@@ -432,7 +432,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
-                claude_untrusted: Vec::new(),
+                claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
                 ts: at(),

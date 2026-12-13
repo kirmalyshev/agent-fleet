@@ -178,7 +178,8 @@ pub fn due(
 /// worker's. Claude Code asks "Is this a project you trust?" in a checkout it was never told to
 /// trust, and the fleet never answers (#487): a claude reviewer goes only to a host whose last
 /// `host.health` does not list `repo` in `claude_untrusted`. An unpinned one falls back to the
-/// live host serving `repo` with the freshest report that does not; a pinned one stays pinned.
+/// live host serving `repo` with the freshest report that sends the list and does not name it
+/// (an older host sends none: unproven); a pinned one stays pinned.
 fn reviewer_host(
     s: &State,
     prof: &crate::spawn::Profile,
@@ -186,13 +187,13 @@ fn reviewer_host(
     repo: &str,
     now: DateTime<Utc>,
 ) -> Result<String, String> {
+    // Slugs compare exactly: the target host finds its checkout by the request's spelling.
     let asks = |h: &str| {
         prof.kind == "claude"
-            && s.hosts.get(h).is_some_and(|x| {
-                x.claude_untrusted
-                    .iter()
-                    .any(|r| r.eq_ignore_ascii_case(repo))
-            })
+            && s.hosts
+                .get(h)
+                .and_then(|x| x.claude_untrusted.as_ref())
+                .is_some_and(|u| u.iter().any(|r| r == repo))
     };
     let why = |h: &str| {
         format!(
@@ -214,7 +215,8 @@ fn reviewer_host(
         .filter(|(h, x)| {
             *h != worker_host
                 && now - x.ts <= crate::doctor::HOST_LIVE
-                && x.repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+                && x.repos.iter().any(|r| r == repo)
+                && x.claude_untrusted.is_some()
                 && !asks(h)
         })
         .max_by_key(|(_, x)| x.ts)
@@ -586,13 +588,26 @@ mod tests {
         assert!(e.contains("trust o/r on h"), "{e}");
         health(&mut s, "old", &["o/r"], &[]);
         s.hosts.get_mut("old").unwrap().ts -= chrono::Duration::minutes(11);
-        health(&mut s, "asks", &["o/r"], &["O/R"]);
+        health(&mut s, "asks", &["o/r"], &["o/r"]);
         health(&mut s, "elsewhere", &["o/other"], &[]);
+        // Its checkout is keyed `O/R`: a request for `o/r` would find none there.
+        health(&mut s, "spelled", &["O/R"], &[]);
+        // An older binary sends no list: unproven, and it would type the brief into the dialog.
+        let d = serde_json::from_value(serde_json::json!({
+            "host": "older", "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+        }))
+        .unwrap();
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:older",
+            Known::HostHealth(Box::new(d)),
+        );
         assert!(
             got(&s, TOML).remove(0).is_err(),
-            "stale, asking, or not serving o/r"
+            "stale, asking, not serving o/r, spelled otherwise, or older"
         );
-        health(&mut s, "h2", &["O/R"], &[]);
+        health(&mut s, "h2", &["o/r"], &[]);
         let w = got(&s, TOML).remove(0).unwrap();
         assert_eq!(w.request.host, "h2");
         assert_eq!(w.request.agent, "agent:h2/s/s-rv12-01234567");
