@@ -112,7 +112,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; the fold spends the PR's kept `review.verdict` and implementer binding and keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot | | agent, host |
-| | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads this, never the comment. The fold keeps the verdict for the merge only when the writer is the reviewer the host spawned for the PR at that sha or a lead or root (the implementer's chain included); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), folded until `merge.done` — kept with why only while nothing accepted stands, so `merge` can name its writer; a `changes` verdict is a veto and is never refused on writer grounds. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
+| | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads this, never the comment. The fold keeps the verdict for the merge only when the writer is the reviewer spawned for the PR at that sha (by the host, or by a lead or root, by level, with the `reviewer` profile in the PR's repo and a `spawn.result` ok, its why or task title naming `#<pr>` and the sha's 8-char prefix) or a lead or root (the implementer's chain included); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), folded until `merge.done` — kept with why only while nothing accepted stands, so `merge` can name its writer; a `changes` verdict is a veto and is never refused on writer grounds. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report; only `host:<host>` may write or clear it | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — no `why` clears the report; only `host:<host>` may write or clear it. `kill` accepts the proof only while the live process's start time is the recorded `started` (to 1 s) | | host |
 | | `proc.service` | host, pid, unit?, started? — a process a service manager runs, reported only for pids an orphan proof would otherwise hold: a systemd `*.service` cgroup member (a `*.scope` — a login session, a pane — a slice or the root is never one, and whatever the scan's own unit is exempts nothing), or a `launchctl list` job (not `application.*`, not `agent-fleet.*`); service-managed is intentional, never an orphan; no `unit` clears the record; folded only from the host actor it names (`host:<host>`) | | host |
@@ -993,6 +993,25 @@ the host re-reads it each minute.
   never two, which would also take a locked tree); a kept tree is a `kept` line with why. A sweep is due daily, under
   disk pressure at most every 30 min, and 6 h after a successful retire on this host (when
   the retired agent's trees can be idle) unless a sweep ran since, also at most every 30 min.
+- Every filesystem the fleet writes to (#515): beside the host's own disk figure, each scan
+  reads the free space of home, the cache root, the temp dir, `/tmp`, `/var/tmp`, the data
+  dir, the connected checkouts and herdr's worktree dir, once per device. One under the
+  default spawn floor (`min_disk_free_gb`'s default, as the host's own disk check) and at
+  least twice that size is disk pressure (a smaller one, like a RAM `/tmp`, could never clear
+  it): a sweep is due as above, and its report has a `short: <root>: <n> GB free` line per such
+  filesystem. That pressure does not run the repos' `[sweep] clean`, which frees the
+  checkouts' own disk.
+- `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
+  prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
+  `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
+  above; on macOS that root is inside Docker's VM and never short:
+  `docker container prune -f --filter until=24h` (stopped containers made over a day ago),
+  then `docker image prune -af --filter until=24h` (images no container uses, made over a
+  day ago — by their build time, so an old image pulled just now goes too, and a locally built
+  one is gone for good: hence opt-in), 5 min each. What it reclaimed is a `removed` line when
+  more than nothing. It never prunes volumes, networks or the build cache. No `docker`, its
+  daemon down, a remote one or a disk with room says nothing; a failing prune is a `kept` line
+  told once.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g. `["./dev", "clean",
   "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in
@@ -1927,8 +1946,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    who gave it. `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes the
    event and posts the `VERDICT:` comment, which is the human-readable trail only: every agent
    posts under one GitHub account, so a comment's author cannot say whose verdict it is. The
-   fold counts a verdict from the reviewer the host spawned for the PR at that sha or from a
-   lead or root (the implementer's chain included), never from the PR's own implementer — a
+   fold counts a verdict from the reviewer spawned for the PR at that sha (by the host, or by
+   a lead or root with the `reviewer` profile) or from a lead or root (the implementer's chain included), never from the PR's own implementer — a
    refused verdict is kept with why, and `merge` refuses naming its writer, as it does a kept
    `changes`, no verdict at all, or a hub it cannot read. A READY at another sha still counts —
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
