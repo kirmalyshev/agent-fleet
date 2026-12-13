@@ -2181,7 +2181,7 @@ async fn brief_send(
         .context("the agent never went idle or done")?;
     // A blocking startup screen takes keys as answers: the brief must never land on it, so a
     // screen that cannot be read is no go either.
-    if matches!(kind, "codex" | "claude") {
+    if kind == "codex" {
         let screen = screen_text(sock, pane)
             .await
             .context("cannot read the screen before the brief")?;
@@ -2189,8 +2189,17 @@ async fn brief_send(
             bail!("a blocking startup screen holds the agent");
         }
     }
+    // claude gets no key until its own input box shows (#487): not a known dialog's absence,
+    // which a new wording defeats, but the ready prompt's presence. Checked before every key.
+    let claude = kind == "claude";
+    if claude {
+        claude_ready_wait(sock, pane).await?;
+    }
     if prompt(30_000).await.is_ok() {
         return Ok(());
+    }
+    if claude {
+        claude_ready_wait(sock, pane).await?;
     }
     let _ = herdr_call(
         sock,
@@ -2200,6 +2209,9 @@ async fn brief_send(
     .await;
     if wait(&["working", "blocked"], 15_000).await.is_ok() {
         return Ok(());
+    }
+    if claude {
+        claude_ready_wait(sock, pane).await?;
     }
     prompt(30_000)
         .await
@@ -2246,6 +2258,50 @@ async fn screen_text(sock: &Path, pane: &str) -> Result<String> {
         .as_str()
         .map(str::to_string)
         .context("no read.text in herdr's reply")
+}
+
+/// How long claude may take to show its input box once herdr calls it idle or done, and how
+/// often the pane is read meanwhile.
+const CLAUDE_READY_WAIT: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 30_000 });
+const CLAUDE_READY_POLL: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
+
+/// Wait for claude's own input box (`claude_ready`). Anything else, a dialog or not, is not
+/// ready: it fails the spawn with a cause, the trust dialog's when it shows
+/// (`blocking_screen`, a label only), and the caller adds the screen.
+async fn claude_ready_wait(sock: &Path, pane: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + CLAUDE_READY_WAIT;
+    loop {
+        let screen = screen_text(sock, pane)
+            .await
+            .context("cannot read the screen before the brief")?;
+        if claude_ready(&screen) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "{}",
+                blocking_screen(Some("claude"), &screen).unwrap_or(
+                    "claude never showed its input prompt: the operator decides what holds it"
+                )
+            );
+        }
+        tokio::time::sleep(CLAUDE_READY_POLL).await;
+    }
+}
+
+/// Claude Code's own input box, ready for a brief: a rule of `─`, a line starting with the
+/// prompt glyph right below it, and a rule further down (the box's bottom edge).
+pub(crate) fn claude_ready(screen: &str) -> bool {
+    let rule = |l: &str| {
+        let t = l.trim();
+        t.chars().count() >= 10 && t.chars().all(|c| c == '─')
+    };
+    let lines: Vec<&str> = screen.lines().collect();
+    (1..lines.len()).any(|i| {
+        rule(lines[i - 1])
+            && lines[i].trim_start().starts_with(['❯', '>'])
+            && lines[i + 1..].iter().any(|l| rule(l))
+    })
 }
 
 /// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
@@ -5101,7 +5157,9 @@ profile = ["devin", "codex", "agy"]
                         .push((m.clone(), req["params"].clone()));
                     let reply = {
                         let mut sc = f.script.lock().unwrap();
-                        let blank = json!({"result": {"type": "pane_read", "read": {"text": ""}}});
+                        // A ready claude input box: a spawn's screen reads show it unless scripted.
+                        let blank =
+                            json!({"result": {"type": "pane_read", "read": {"text": READY_BOX}}});
                         let q = sc.entry(m.clone()).or_insert_with(|| {
                             vec![if m == "pane.read" || m == "agent.read" {
                                 blank
@@ -6457,6 +6515,9 @@ profile = "devin"
         assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 5);
     }
 
+    /// Claude Code 2.1's input box at rest, as a fresh pane shows it.
+    const READY_BOX: &str = " ▐▛███▜▌   Claude Code v2.1\n\n────────────────────────\n❯ Try \"how do I log an error?\"\n────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+
     /// Claude Code 2.1's folder-trust dialog, as a fresh untrusted folder shows it (#487).
     const CLAUDE_TRUST: &str = "────────\n Accessing workspace:\n\n /work/repo\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n";
 
@@ -6573,6 +6634,73 @@ profile = "devin"
 
     fn pane_read(text: &str) -> Value {
         json!({"result": {"type": "pane_read", "read": {"text": text}}})
+    }
+
+    /// #487: claude is ready only when its own input box shows; a dialog, a blank or any other
+    /// screen is not, whatever its wording.
+    #[test]
+    fn claude_is_ready_only_at_its_own_input_box() {
+        assert!(claude_ready(READY_BOX));
+        // A brief sitting pasted in the box: still the box.
+        let pasted = "──────────────\n❯ line one of the brief\n  line two\n──────────────\n";
+        assert!(claude_ready(pasted));
+        assert!(!claude_ready(CLAUDE_TRUST));
+        assert!(!claude_ready(""));
+        // Text framed by rules, but no prompt glyph under the top one: no box.
+        assert!(!claude_ready(
+            "──────────────\n  Choose a theme\n──────────────\n"
+        ));
+        // A select under a rule, its cursor right below, but no bottom edge: no box.
+        assert!(!claude_ready(
+            "──────────────\n❯ 1. Yes, go ahead\n  2. No\n\n enter to confirm\n"
+        ));
+        assert!(!claude_ready(
+            "  Welcome! Please log in.\n ❯ 1. Claude account\n"
+        ));
+    }
+
+    /// #487: a screen that never shows claude's input box gets no key, whatever it says.
+    #[tokio::test]
+    async fn claude_gets_no_key_until_its_input_box_shows() {
+        let login = "  Select login method:\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account\n";
+        let (calls, r) = program_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
+        let e = r.error.unwrap();
+        assert!(e.starts_with("claude never showed its input prompt"), "{e}");
+        assert!(
+            e.contains("Select login method"),
+            "the screen rides along: {e}"
+        );
+        let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!names.contains(&"agent.prompt"), "{names:?}");
+        assert!(!names.contains(&"agent.send_keys"), "{names:?}");
+        // A slow start: the box shows on a later read, and the brief goes.
+        let (calls, r) = program_spawn(
+            "claude",
+            &[("pane.read", vec![pane_read(""), pane_read(READY_BOX)])],
+        )
+        .await;
+        assert!(r.ok, "{r:?}");
+        assert!(calls.iter().any(|(m, _)| m == "agent.prompt"));
+        // The stall path re-checks: a dialog drawn after the first brief gets no Enter.
+        let (calls, r) = program_spawn(
+            "claude",
+            &[
+                ("agent.prompt", vec![err("agent_prompt_timeout")]),
+                (
+                    "pane.read",
+                    vec![pane_read(READY_BOX), pane_read(CLAUDE_TRUST)],
+                ),
+            ],
+        )
+        .await;
+        assert!(!r.ok);
+        let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            names.iter().filter(|m| **m == "agent.prompt").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(!names.contains(&"agent.send_keys"), "{names:?}");
     }
 
     /// #487: the brief never lands on Claude's folder-trust dialog, whose Enter would answer it.

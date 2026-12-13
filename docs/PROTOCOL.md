@@ -1645,12 +1645,14 @@ dialog (`2. Trust all and continue`) and its "1 hook needs review before it can 
 (`t trust all · enter review`) are the operator's security decision. So is codex's
 "Approaching rate limits" model-switch picker (`Keep current model`): the fleet never picks a
 model for an agent.
-Claude's dialog is read on the whole pane, since Claude draws it from the top of a tall one,
-and matched by its shape, since its labels change with the folder (a folder in a repository, a
-list of worktrees, settings that grant permissions or hooks): an option line starting `Yes, ` and
-one starting `No, ` (after the cursor and an optional `N. `), a line naming trust, and its
-`Accessing workspace:` title or `enter to confirm` footer alone on a line. A brief quoting the
-options lacks the title and footer, so it is none.
+A claude agent gets no key (no brief, no Enter, no re-send) until its pane shows Claude's own
+input box: a rule of `─`, a line starting with the prompt glyph right below it, and a rule
+further down. The host reads the pane before each key, for up to 30 s once herdr calls the
+agent idle or done; any other screen, a dialog or not, fails the spawn with the screen. Its cause
+is Claude's trust dialog when that shows (matched by its shape, best effort: an option line
+starting `Yes, `, one starting `No, `, a line naming trust, and its `Accessing workspace:` title
+or a line starting `enter to confirm`), else `claude never showed its input prompt: the operator
+decides what holds it`. The label names the screen; the input box is the guard.
 For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
