@@ -22,7 +22,8 @@ pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
 /// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
 /// session's, and the next one, under the same name, must never be rung with it (#414).
 pub const NUDGE_KIND: &str = "ROTATE";
-/// The claude sessions that rotated: their leftover snapshot never nudges the next session.
+/// The claude sessions that started a rotation: their leftover snapshot never nudges the next
+/// session, unless the rotation failed (`State.rotate_failed`) and the session stays.
 pub const NUDGED: &str = "claude-rotate-nudged.json";
 /// A handover older than this is a previous rotation's, not this one's.
 const FRESH: Duration = Duration::from_secs(30 * 60);
@@ -293,8 +294,10 @@ async fn swap(sock: &Path, pane: &str, name: &str, start: &[String], w: &Waits) 
     // worked.
     let mut last = String::new();
     let mut probe = Ok(false);
+    // Only before the first try: after a try herdr timed out on, the new session holds the
+    // foreground, and the busy path below names it.
+    shell_back(sock, pane, w.shell).await;
     for _ in 0..START_TRIES {
-        shell_back(sock, pane, w.shell).await;
         match tokio::process::Command::new(&start[0])
             .args(&start[1..])
             .output()
@@ -596,7 +599,10 @@ pub fn due(
     let by_tokens = threshold.and_then(|threshold| {
         let snap = read_context(data_dir, coord)?;
         let fresh = now - snap.read_at <= SNAPSHOT_FRESH;
-        let retired = crate::signal::reported(&data_dir.join(NUDGED), &snap.session);
+        // A session that started a rotation is retired, unless that rotation failed: then it
+        // is still the coordinator, and asked again.
+        let retired = crate::signal::reported(&data_dir.join(NUDGED), &snap.session)
+            && !state.rotate_failed.contains_key(coord);
         (fresh && !retired && snap.tokens >= threshold).then(|| {
             format!(
                 "your context is at {} tokens, past the fleet.toml threshold of {threshold}",
@@ -952,8 +958,17 @@ mod tests {
                         json!({ "agent": { "agent_status": "working" } })
                     }
                     "pane.process_info" => {
+                        // The new session, once started, holds the foreground.
+                        let up = fake
+                            .started
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|f| f.exists());
                         let mut left = fake.winding_down.lock().unwrap();
-                        let fg = if *left > 0 {
+                        let fg = if up {
+                            9
+                        } else if *left > 0 {
                             *left -= 1;
                             7
                         } else {
@@ -1140,6 +1155,24 @@ mod tests {
             .unwrap();
         assert_eq!(starts(d.path()), 1, "started once, at the shell");
         assert_eq!(*fake.winding_down.lock().unwrap(), 0);
+    }
+
+    /// #458: a retry after a start herdr timed out on (#411) finds the new claude in the
+    /// foreground: it must not wait for the shell again, or the new session runs unnamed.
+    #[tokio::test]
+    async fn only_the_first_start_waits_for_the_shell() {
+        let unseen = Pane {
+            unseen: Mutex::new(1),
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig_slow_start(unseen).await;
+        let lock = rotating_path(d.path());
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        let waits = calls.iter().filter(|c| *c == "pane.process_info").count();
+        assert_eq!(waits, 1, "{calls:?}");
     }
 
     #[tokio::test]
@@ -1639,6 +1672,39 @@ mod tests {
         assert!(
             due_at(&log, 53 + 7 * 60).is_none(),
             "a fresh session counts anew"
+        );
+    }
+
+    /// #458: a session that started a rotation which then failed is still the coordinator: its
+    /// snapshot counts against the threshold again, so the host asks again.
+    #[test]
+    fn a_failed_rotation_leaves_the_session_due_by_its_tokens() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        snapshot(d.path(), c, "sess-1", 80.0);
+        retire_session(d.path(), c);
+        let mut s = coordinator_state("h", Some("claude"));
+        assert!(
+            due(&s, "h", d.path(), Some(150_000), Utc::now()).is_none(),
+            "it started a rotation"
+        );
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                Known::RotateFailed(RotateFailed {
+                    agent: c.into(),
+                    reason: "the old session never stayed at rest".into(),
+                }),
+            )
+            .into_event(),
+        );
+        assert!(
+            due(&s, "h", d.path(), Some(150_000), Utc::now()).is_some(),
+            "the rotation failed: the same session is due again"
         );
     }
 

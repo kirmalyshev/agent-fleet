@@ -1084,14 +1084,17 @@ threshold, or (#458) when it was compacted automatically 3 times this incarnatio
 `State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
 rotate`. The fold keeps when it was last sent (`State.rotate_nudged`, cleared on the agent's
-`agent.down`): a coordinator that did not rotate, or whose rotation failed, is asked again after
-its next compaction or 6 h, whichever comes first, and the fresh session a rotation starts counts
+`agent.down`): a coordinator that did not rotate, or whose rotation failed and left it in place,
+is asked again after its next compaction or 6 h, whichever comes first (a rotation that failed
+with the pane at its shell leaves no coordinator to ask: its `BLOCKED` tell carries the start
+command), and the fresh session a rotation starts counts
 anew. No nudge goes while a rotation is in flight (`coordinator-handover.md.rotating` exists). `ROTATE` is never folded into a
 coordinator digest: the tell rings even a busy coordinator at once, under its own id.
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
 `claude-rotate-nudged.json` in the data dir, whose sessions never count against the threshold
-again. A nudge belongs to the session that rotates: it is never
+again unless that rotation failed (`State.rotate_failed`) and the session is still the
+coordinator. A nudge belongs to the session that rotates: it is never
 retransmitted into the fresh session under the same name, and the old session's snapshot, which
 stays until the fresh session's first statusline, never nudges the fresh one. Other unread
 tells carry over.

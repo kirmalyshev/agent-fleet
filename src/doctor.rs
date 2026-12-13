@@ -811,7 +811,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             "rotate",
             id,
             format!(
-                "coordinator rotate failed {} ago: {}; the host asks again after its next compaction or {} h",
+                "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
                 ago(now, f.at),
                 f.reason,
                 crate::rotate::RENUDGE.num_hours()

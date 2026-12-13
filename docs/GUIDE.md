@@ -477,8 +477,8 @@ role to a fresh session in the same herdr pane under the same name. When the mac
 sets `[coordinator] rotate_at_tokens` (off unless set), the host watches the context size the
 claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
 It also tells it after 3 automatic compactions in one session, once its turn is over. A
-coordinator that does not rotate, or whose rotation failed, is told again after its next
-compaction or 6 h; the fresh session a rotation starts counts anew. The coordinator first writes
+coordinator that does not rotate, or whose rotation failed and left it in place, is told again
+after its next compaction or 6 h; the fresh session a rotation starts counts anew. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to
 `coordinator-handover.md` in the config dir; rotate refuses one that is missing, empty or over 30
 minutes old, any caller that does not hold the role, and a coordinator with no herdr name
@@ -497,7 +497,7 @@ a new session of the coordinator comes up), and a `BLOCKED` tell to `coordinator
 hand, with the tail of the pane's screen when the old session did not leave; a dialog still up then
 gets `esc`, so the pane takes prompts again. That tell waits for the next holder of the role.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as
-started once herdr sees an agent in the pane. Each try first waits up to five minutes for the
+started once herdr sees an agent in the pane. The first try waits up to five minutes for the
 pane's shell to be back in its foreground: herdr starts no agent while the old claude still runs
 its exit hooks there. A try that answers `agent_pane_busy` ends the tries:
 rotate waits up to two minutes for herdr to see the agent there, and if it does not, the tell says
