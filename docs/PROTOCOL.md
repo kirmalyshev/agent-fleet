@@ -986,9 +986,11 @@ the host re-reads it each minute.
   squash-merged PR's head is on no branch once the branch is deleted; a lookup that fails
   keeps the tree as `unpushed; PR lookup failed: <why>`). Right before the removal the proof
   is read again: HEAD unchanged, `status --porcelain --ignore-submodules=none
-  --untracked-files=normal` empty, every checked-out submodule clean, and every submodule git
-  dir under the tree's own `modules/` (nested and deinited ones too, which `--force` deletes
-  with the tree) holding no commit that is not on a remote, its stash and reflogs included. Then `git worktree remove` removes
+  --untracked-files=normal` empty, and every repository `--force` would delete with the tree:
+  the git dirs under its own `modules/` (nested and deinited submodules too) and every `.git`
+  at any depth below its root (an embedded `.git/` directory, or a gitfile and the git dir it
+  names). Each holds no commit that is not on a remote (stash and reflogs included), each
+  checked-out one has a clean status with untracked files shown; anything unreadable keeps it. Then `git worktree remove` removes
   it, with one `--force` only when it has submodules (git refuses any such tree otherwise;
   never two, which would also take a locked tree); a kept tree is a `kept` line with why. A sweep is due daily, under
   disk pressure at most every 30 min, and 6 h after a successful retire on this host (when

@@ -516,35 +516,76 @@ pub async fn judge(
     Ok(tip)
 }
 
-/// Every git dir under `tree`'s own `modules/` (its submodules', nested and deinited ones too),
-/// each with no commit on no remote.
+/// Every repository `--force` would delete with `tree` (#519), however it is laid out: the git
+/// dirs under the tree's own `modules/` (submodules, nested and deinited ones too), and every
+/// `.git` at any depth below the tree's root — an embedded `.git/` directory, or a gitfile and
+/// the git dir it names. Each must hold no commit that is not on a remote (reflogs and stash
+/// included), and each checked-out one a clean status with untracked files shown. Anything it
+/// cannot read keeps the tree.
 async fn modules_pushed(tree: &Path) -> Result<(), String> {
+    let unproven = |p: &Path, e: std::io::Error| format!("unproven: {}: {e}", p.display());
     let at = [
         "rev-parse",
         "--path-format=absolute",
         "--git-path",
         "modules",
     ];
-    let root = PathBuf::from(git(tree, &at).await?.trim());
-    let mut dirs = vec![root];
-    let mut gitdirs = Vec::new();
+    let mut gitdirs = BTreeSet::new();
+    let mut dirs = vec![PathBuf::from(git(tree, &at).await?.trim())];
     while let Some(d) = dirs.pop() {
         let rd = match std::fs::read_dir(&d) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            r => r.map_err(|e| format!("unproven: {}: {e}", d.display()))?,
+            r => r.map_err(|e| unproven(&d, e))?,
         };
         if d.join("HEAD").is_file() && d.join("objects").is_dir() {
-            gitdirs.push(d.clone());
+            gitdirs.insert(d.clone());
             // Its own submodules' git dirs nest under its `modules/`.
             dirs.push(d.join("modules"));
             continue;
         }
         // A submodule name with `/` nests plain directories.
         for e in rd {
-            let e = e.map_err(|e| format!("unproven: {}: {e}", d.display()))?;
+            let e = e.map_err(|e| unproven(&d, e))?;
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 dirs.push(e.path());
             }
+        }
+    }
+    // Every checkout below the root: a directory holding a `.git`, file or directory. Symlinks
+    // are not followed; a found `.git/` directory is not entered.
+    let mut checkouts = Vec::new();
+    let mut walk = vec![tree.to_path_buf()];
+    while let Some(d) = walk.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| unproven(&d, e))? {
+            let e = e.map_err(|e| unproven(&d, e))?;
+            let p = e.path();
+            let ft = e.file_type().map_err(|err| unproven(&p, err))?;
+            if e.file_name() == ".git" {
+                if d == tree {
+                    continue; // the tree's own pointer: its HEAD was vetted
+                }
+                checkouts.push(d.clone());
+                if ft.is_dir() {
+                    gitdirs.insert(p);
+                } else if let Some(g) = crate::scan::worktree_gitdir(&d.to_string_lossy()) {
+                    gitdirs.insert(g);
+                } else {
+                    return Err(format!("unproven: {} is no git pointer", p.display()));
+                }
+            } else if ft.is_dir() {
+                walk.push(p);
+            }
+        }
+    }
+    for c in &checkouts {
+        let status = [
+            "status",
+            "--porcelain",
+            "--ignore-submodules=none",
+            "--untracked-files=normal",
+        ];
+        if !git(c, &status).await?.trim().is_empty() {
+            return Err(format!("work in {}", c.display()));
         }
     }
     for g in gitdirs {
@@ -561,7 +602,7 @@ async fn modules_pushed(tree: &Path) -> Result<(), String> {
         let n = git(&g, &ahead).await?;
         if n.trim() != "0" {
             return Err(format!(
-                "{} commits of submodule {} not on a remote",
+                "{} commits of {} not on a remote",
                 n.trim(),
                 g.display()
             ));
@@ -2138,7 +2179,7 @@ mod tests {
         sh(&s, &["commit", "-q", "--allow-empty", "-m", "only here"]);
         sh(&s, &["checkout", "-q", "-"]);
         let e = remove_tree(&tree, &h).await.unwrap_err();
-        assert!(e.contains("submodule"), "{e}");
+        assert!(e.contains("not on a remote"), "{e}");
         assert!(tree.exists());
         // Hidden by `submodule.s.ignore = all`, still seen.
         let tree = tree_with_submodule(&tmp("sub-ignored"));
@@ -2177,7 +2218,10 @@ mod tests {
         sh(&n, &["commit", "-q", "--allow-empty", "-m", "only here"]);
         sh(&n, &["checkout", "-q", "-"]);
         let e = modules_pushed(&tree).await.unwrap_err();
-        assert!(e.contains("not on a remote"), "{e}");
+        assert!(
+            e.contains("not on a remote") || e.contains("work in"),
+            "{e}"
+        );
         // A deinited submodule `b` whose git dir keeps a local commit, beside a clean `a`.
         let tree = tree_with_submodules(&tmp("sub-deinit"), &["a", "b"]);
         let h = head(&tree);
@@ -2217,8 +2261,26 @@ mod tests {
         );
         std::fs::write(tree.join("s/new.txt"), "work").unwrap();
         let e = remove_tree(&tree, &h).await.unwrap_err();
-        assert!(e.contains("submodule"), "{e}");
+        assert!(e.contains("work in"), "{e}");
         assert!(tree.join("s/new.txt").exists());
+        // A gitlink whose repository is embedded (a `.git/` directory in the tree, not under
+        // `modules/`), with a commit only its reflog holds.
+        let root = tmp("sub-embedded");
+        let tree = tree_with_submodule(&root);
+        let e2 = tree.join("e");
+        sh(
+            &tree,
+            &["clone", "-q", &root.join("up-s").to_string_lossy(), "e"],
+        );
+        sh(&tree, &["add", "e"]);
+        sh(&tree, &["commit", "-qm", "embedded"]);
+        let h = head(&tree);
+        sh(&e2, &["checkout", "-q", "--detach"]);
+        sh(&e2, &["commit", "-q", "--allow-empty", "-m", "reflog only"]);
+        sh(&e2, &["checkout", "-q", "HEAD~1"]);
+        let e = remove_tree(&tree, &h).await.unwrap_err();
+        assert!(e.contains("not on a remote"), "{e}");
+        assert!(e2.join(".git").is_dir());
         // Clean, everything pushed: the walk proves it.
         let tree = tree_with_submodules(&tmp("sub-walk-ok"), &["a", "b"]);
         assert_eq!(modules_pushed(&tree).await, Ok(()));
