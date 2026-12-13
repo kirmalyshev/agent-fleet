@@ -803,6 +803,25 @@ mod tests {
             unassigned(&s, "h", "s").is_empty(),
             "down: not handed again"
         );
+        // Back up under the same id: handed again.
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentUp(crate::event::AgentUp {
+                    agent: agent.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(unassigned(&s, "h", "s").len(), 1, "up again: handed again");
     }
 
     #[test]

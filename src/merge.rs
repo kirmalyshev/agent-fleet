@@ -550,10 +550,25 @@ fn review_due(
                 why: "its agent is retired".into(),
             });
         }
-        // Down and not back past `GONE_AFTER` (its pane closed, nobody retired it): nobody is
-        // left to post the review, so it must not hold the merge forever.
+        // A handoff moved the review task to a replacement that is up: it still reviews.
+        let task = state.tasks.get(&crate::review::task_of(sp));
+        if let Some(t) = task
+            && !t.state.is_terminal()
+            && let Some(owner) = t.owner.as_deref()
+            && owner != sp.request.agent
+            && state.agents.contains_key(owner)
+        {
+            return Some(ReviewDue::Waiting {
+                agent: owner.to_string(),
+                since: t.assigned_at.unwrap_or(t.since),
+            });
+        }
+        // Down and not back past `GONE_AFTER` (any `agent.down`: a closed pane nobody retired,
+        // a herdr outage): nobody is left to post the review, so it must not hold the merge
+        // forever. A down older than this spawn belongs to an earlier agent of the name.
         if !state.agents.contains_key(&sp.request.agent)
             && let Some(down) = state.gone.get(&sp.request.agent)
+            && *down >= sp.since
             && now - *down >= crate::state::GONE_AFTER
         {
             return Some(ReviewDue::Gone {
@@ -2181,11 +2196,14 @@ esac
             }),
         );
         let agent = sp.request.agent.clone();
+        let task = crate::review::task_of(&sp);
         let mut state = with_spawn(sp);
+        state.spawns.get_mut("sp").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(1);
         let down = chrono::Utc::now() - crate::state::GONE_AFTER + chrono::Duration::minutes(1);
         state.gone.insert(agent.clone(), down);
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
-        assert!(r.is_err(), "not gone yet: it may come back");
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("is due from agent:h/s/s-rv7-01234567"), "{e}");
         state
             .gone
             .insert(agent, down - chrono::Duration::minutes(2));
@@ -2197,6 +2215,30 @@ esac
             "{said:?}"
         );
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
+        // A handoff moved its task to a replacement that is up: that one still reviews.
+        let (f, mut state) = (Fake::new(), state);
+        let next = "agent:h/s/cx-rv7-01234567";
+        state.agents.insert(
+            next.into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "h", "kind": null, "pane": null, "state": "working",
+                "since": chrono::Utc::now(), "worked": null, "finished": null,
+                "session": "x", "usage": null
+            }))
+            .unwrap(),
+        );
+        state.tasks.insert(
+            task,
+            serde_json::from_value(serde_json::json!({
+                "project": "r", "title": "review", "url": null, "state": "working",
+                "since": chrono::Utc::now(), "owner": next, "lead": null,
+                "blocked_by": [], "handoffs": ["h1"]
+            }))
+            .unwrap(),
+        );
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains(&format!("is due from {next}")), "{e}");
     }
 
     #[tokio::test]
