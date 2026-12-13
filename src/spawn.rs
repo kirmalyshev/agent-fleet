@@ -2571,7 +2571,7 @@ pub(crate) const HOOK_REVIEW_CAUSE: &str = "codex wants a hook reviewed before i
 
 /// Why Claude Code's folder-trust dialog holds an agent (#487): trusting a folder is the
 /// operator's decision, never the fleet's.
-pub(crate) const CLAUDE_TRUST_CAUSE: &str = "claude asks whether to trust this folder: the operator decides (start claude once in the repository's checkout on this host and accept), the fleet never answers";
+pub(crate) const CLAUDE_TRUST_CAUSE: &str = "claude asks whether to trust this folder: the operator decides (start claude once in a worktree of the repository on this host and accept 'Yes, I trust this folder and its repository'), the fleet never answers";
 
 /// Why codex's "Approaching rate limits" model-switch picker holds an agent (#385).
 pub(crate) const SWITCH_PICKER_CAUSE: &str = "codex asks to switch models before its rate limit";
