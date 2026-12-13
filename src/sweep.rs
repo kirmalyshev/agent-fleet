@@ -375,6 +375,8 @@ pub struct Report {
     pub ran: Vec<String>,
     /// Claude Code transcript leftovers the sweep took: folder count and bytes (#443).
     pub transcripts: crate::transcripts::Swept,
+    /// The fleet's filesystems under the floor, `<root>: <n> GB free` (#515); said, not news.
+    pub short: Vec<String>,
 }
 
 impl Report {
@@ -398,6 +400,9 @@ impl Report {
         }
         for r in &self.ran {
             t.push_str(&format!("\nclean {r}"));
+        }
+        for s in &self.short {
+            t.push_str(&format!("\nshort: {s}"));
         }
         if self.transcripts.count > 0 {
             t.push_str(&format!(
@@ -732,6 +737,99 @@ pub async fn sweep_orphans(
     }
     uv_prune(&mut rep).await;
     rep
+}
+
+/// The filesystems among `roots` (deduplicated by device) with less than `floor` bytes free,
+/// as `<root>: <n> GB free`; `fs` gives a path's device and free bytes, `None` when unreadable.
+pub fn short_filesystems(
+    roots: &[PathBuf],
+    floor: u64,
+    fs: impl Fn(&Path) -> Option<(u64, u64)>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for r in roots {
+        let Some((dev, free)) = fs(r) else { continue };
+        if seen.insert(dev) && free < floor {
+            out.push(format!("{}: {:.1} GB free", r.display(), free as f64 / 1e9));
+        }
+    }
+    out
+}
+
+/// `short_filesystems`' `fs` on this machine: the device of `p` and the bytes free on it.
+pub fn real_fs(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(p).ok()?.dev();
+    let s = rustix::fs::statvfs(p).ok()?;
+    Some((dev, s.f_bavail * s.f_frsize))
+}
+
+/// The bytes `docker … prune` says it reclaimed.
+fn docker_reclaimed(out: &str) -> Option<u64> {
+    let v = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Total reclaimed space:"))?
+        .trim();
+    let unit_at = v.find(|c: char| c.is_ascii_alphabetic())?;
+    let n: f64 = v[..unit_at].parse().ok()?;
+    let mult = match &v[unit_at..] {
+        "B" => 1.0,
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => return None,
+    };
+    Some((n * mult).round() as u64)
+}
+
+const DOCKER_LIMIT: Duration = Duration::from_secs(300);
+
+/// Under disk pressure (#515): Docker's stopped containers made over a day ago, then the images
+/// no container uses that are over a day old. Never a volume, never a running container.
+pub async fn docker_prune(rep: &mut Report) {
+    docker_prune_with("docker", rep).await;
+}
+
+/// `docker_prune` with the `docker` to run. No `docker`, or one that does not answer, is no
+/// news; a failing prune is a `ran` line.
+async fn docker_prune_with(docker: &str, rep: &mut Report) {
+    let mut freed = 0;
+    for args in [
+        ["container", "prune", "-f", "--filter", "until=24h"].as_slice(),
+        ["image", "prune", "-af", "--filter", "until=24h"].as_slice(),
+    ] {
+        let mut c = tokio::process::Command::new(docker);
+        c.args(args);
+        let out = match crate::kill::limited(c, DOCKER_LIMIT).await {
+            Ok(o) => o,
+            // Not installed: no docker on this host.
+            Err(e) if freed == 0 && format!("{e:#}").contains("No such file") => return,
+            Err(e) => {
+                rep.ran
+                    .push(format!("docker: {}: {e:#}", args[..2].join(" ")));
+                return;
+            }
+        };
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            // A daemon that is not running is no news either.
+            if freed == 0 && err.contains("Cannot connect to the Docker daemon") {
+                return;
+            }
+            rep.ran.push(format!(
+                "docker: {}: {}",
+                args[..2].join(" "),
+                err.lines().next().unwrap_or("failed")
+            ));
+            return;
+        }
+        freed += docker_reclaimed(&String::from_utf8_lossy(&out.stdout)).unwrap_or(0);
+    }
+    rep.freed += freed;
+    rep.ran
+        .push(format!("docker: freed {:.1} GB", freed as f64 / 1e9));
 }
 
 /// Whether `*` globs `pat` (any run of characters, also none) matches the whole of `name`.
@@ -1822,6 +1920,97 @@ mod tests {
             rep.kept[0].2, "unpushed; PR lookup failed: gh: not logged in",
             "a failed lookup says so"
         );
+    }
+
+    #[tokio::test]
+    async fn a_rebase_or_bisect_stopped_in_a_tree_keeps_it() {
+        let root = tmp("midway");
+        for mark in ["BISECT_LOG", "rebase-merge", "rebase-apply"] {
+            let (_, t) = repo_with_tree(&root, &format!("x-{mark}"), true);
+            let gd = crate::scan::worktree_gitdir(&t.to_string_lossy()).unwrap();
+            if mark == "BISECT_LOG" {
+                std::fs::write(gd.join(mark), "git bisect start\n").unwrap();
+            } else {
+                std::fs::create_dir(gd.join(mark)).unwrap();
+            }
+            old(&t);
+            let rep = sweep_orphans(
+                std::slice::from_ref(&t),
+                &Attribution::new(),
+                &set(&[]),
+                &set(&[]),
+                None,
+                idle_probe(),
+                no_pr,
+            )
+            .await;
+            assert!(t.exists(), "{mark}: {rep:?}");
+            assert_eq!(rep.kept[0].2, "a rebase or bisect in progress", "{mark}");
+        }
+    }
+
+    #[test]
+    fn every_filesystem_the_fleet_writes_to_is_checked_once() {
+        // `/` and `/tmp` share a device; `/home` is its own.
+        let fs = |p: &Path| match p.to_str()? {
+            "/" | "/tmp" => Some((1, 900_000_000)),
+            "/home" => Some((2, 12_000_000_000)),
+            _ => None,
+        };
+        let roots = ["/home", "/tmp", "/", "/gone"].map(PathBuf::from);
+        let floor = 5_000_000_000;
+        assert_eq!(
+            short_filesystems(&roots, floor, fs),
+            vec!["/tmp: 0.9 GB free".to_string()],
+            "one line per short device, named by the first root on it"
+        );
+        assert!(short_filesystems(&roots, 500_000_000, fs).is_empty());
+    }
+
+    #[test]
+    fn docker_reclaimed_sizes_parse() {
+        assert_eq!(
+            docker_reclaimed("Deleted: x\nTotal reclaimed space: 5.514GB\n"),
+            Some(5_514_000_000)
+        );
+        assert_eq!(docker_reclaimed("Total reclaimed space: 0B"), Some(0));
+        assert_eq!(
+            docker_reclaimed("Total reclaimed space: 80.92MB"),
+            Some(80_920_000)
+        );
+        assert_eq!(
+            docker_reclaimed("Total reclaimed space: 12kB"),
+            Some(12_000)
+        );
+        assert_eq!(docker_reclaimed("nothing"), None);
+    }
+
+    #[tokio::test]
+    async fn docker_prunes_stopped_containers_then_unused_images_never_volumes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("docker");
+        let log = root.join("calls");
+        let bin = root.join("docker");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\necho 'Total reclaimed space: 1.5GB'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut rep = Report::default();
+        docker_prune_with(&bin.to_string_lossy(), &mut rep).await;
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "container prune -f --filter until=24h\nimage prune -af --filter until=24h\n"
+        );
+        assert_eq!(rep.freed, 3_000_000_000);
+        assert_eq!(rep.ran, vec!["docker: freed 3.0 GB".to_string()]);
+        let mut none = Report::default();
+        docker_prune_with(&root.join("no-docker").to_string_lossy(), &mut none).await;
+        assert!(none.empty(), "no docker is no news: {none:?}");
     }
 
     #[tokio::test]
