@@ -511,21 +511,75 @@ pub async fn judge(
     Ok(tip)
 }
 
+/// Every git dir under `tree`'s own `modules/` (its submodules', nested and deinited ones too),
+/// each with no commit on no remote.
+async fn modules_pushed(tree: &Path) -> Result<(), String> {
+    let at = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "modules",
+    ];
+    let root = PathBuf::from(git(tree, &at).await?.trim());
+    let mut dirs = vec![root];
+    let mut gitdirs = Vec::new();
+    while let Some(d) = dirs.pop() {
+        let rd = match std::fs::read_dir(&d) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            r => r.map_err(|e| format!("unproven: {}: {e}", d.display()))?,
+        };
+        if d.join("HEAD").is_file() && d.join("objects").is_dir() {
+            gitdirs.push(d.clone());
+            // Its own submodules' git dirs nest under its `modules/`.
+            dirs.push(d.join("modules"));
+            continue;
+        }
+        // A submodule name with `/` nests plain directories.
+        for e in rd {
+            let e = e.map_err(|e| format!("unproven: {}: {e}", d.display()))?;
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(e.path());
+            }
+        }
+    }
+    for g in gitdirs {
+        // `--all` takes HEAD, every branch, tag and the stash.
+        let n = git(&g, &["rev-list", "--count", "--all", "--not", "--remotes"]).await?;
+        if n.trim() != "0" {
+            return Err(format!(
+                "{} commits of submodule {} not on a remote",
+                n.trim(),
+                g.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Remove `tree`, whose HEAD `judge` vetted. git refuses any tree with an initialized submodule
-/// unless forced, and forcing also drops uncommitted changes: so right before, the proof is
-/// read again — HEAD still `vetted`, nothing changed even in a submodule a config hides, every
-/// submodule clean with its commits on a remote — and only then one `--force` (never two,
-/// which would also take a locked tree).
+/// unless forced, and forcing also drops uncommitted changes and the submodules' git dirs: so
+/// right before, the proof is read again — HEAD still `vetted`, nothing changed or untracked
+/// even where a config hides it, every checked-out submodule clean, and every submodule git
+/// dir under the tree's own `modules/` (nested, deinited) with its commits on a remote — and
+/// only then one `--force` (never two, which would also take a locked tree).
 async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
     // Its own repository's checkout: the tree may be a second clone's.
     let main = crate::retire::main_of(tree).ok_or("no main checkout for it")?;
     if git(tree, &["rev-parse", "HEAD"]).await?.trim() != vetted {
         return Err("HEAD moved since the proof".into());
     }
-    let status = ["status", "--porcelain", "--ignore-submodules=none"];
+    let status = [
+        "status",
+        "--porcelain",
+        "--ignore-submodules=none",
+        "--untracked-files=normal",
+    ];
     if !git(tree, &status).await?.trim().is_empty() {
         return Err("changed since the proof".into());
     }
+    // `--force` takes the tree's whole git admin dir, its submodules' git dirs with it: every
+    // one of them, nested or deinited, must hold nothing that is not on a remote.
+    modules_pushed(tree).await?;
     let t = tree.to_string_lossy();
     // Ignored files (build output) do not stop it; no prune, which would drop other trees'
     // metadata too.
@@ -1381,23 +1435,25 @@ mod tests {
         (repo, tree)
     }
 
-    /// A detached tree of a repo whose `main` (on `origin/main`) has an initialized submodule
-    /// `s`, itself at a commit on its remote.
-    fn tree_with_submodule(root: &Path) -> PathBuf {
-        let up = root.join("up");
-        std::fs::create_dir_all(&up).unwrap();
-        sh(&up, &["init", "-q", "-b", "main"]);
-        sh(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+    /// A detached tree of a repo whose `main` (on `origin/main`) has the initialized submodules
+    /// `names`, each at a commit on its remote.
+    fn tree_with_submodules(root: &Path, names: &[&str]) -> PathBuf {
+        let file = ["-c", "protocol.file.allow=always"];
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
-        let url = up.to_string_lossy();
-        let file = ["-c", "protocol.file.allow=always"];
-        sh(
-            &repo,
-            &[&file[..], &["submodule", "add", "-q", &url, "s"]].concat(),
-        );
-        sh(&repo, &["commit", "-qm", "sub"]);
+        for n in names {
+            let up = root.join(format!("up-{n}"));
+            std::fs::create_dir_all(&up).unwrap();
+            sh(&up, &["init", "-q", "-b", "main"]);
+            sh(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+            let url = up.to_string_lossy();
+            sh(
+                &repo,
+                &[&file[..], &["submodule", "add", "-q", &url, n]].concat(),
+            );
+        }
+        sh(&repo, &["commit", "-qm", "subs"]);
         sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         let tree = root.join("x-1-gate");
         sh(
@@ -1409,6 +1465,10 @@ mod tests {
             &[&file[..], &["submodule", "update", "-q", "--init"]].concat(),
         );
         tree
+    }
+
+    fn tree_with_submodule(root: &Path) -> PathBuf {
+        tree_with_submodules(root, &["s"])
     }
 
     fn head(tree: &Path) -> String {
@@ -1934,6 +1994,51 @@ mod tests {
         let e = remove_tree(&tree, &h).await.unwrap_err();
         assert!(e.contains("HEAD moved"), "{e}");
         assert!(tree.exists());
+    }
+
+    #[tokio::test]
+    async fn a_commit_only_a_nested_or_deinited_submodule_holds_keeps_the_tree() {
+        let file = ["-c", "protocol.file.allow=always"];
+        // A nested submodule `s/n` with a commit on a side branch only it has.
+        let root = tmp("sub-nested");
+        let tree = tree_with_submodule(&root);
+        let inner = root.join("up-n");
+        std::fs::create_dir_all(&inner).unwrap();
+        sh(&inner, &["init", "-q", "-b", "main"]);
+        sh(&inner, &["commit", "-q", "--allow-empty", "-m", "n"]);
+        let s = tree.join("s");
+        let url = inner.to_string_lossy();
+        sh(
+            &s,
+            &[&file[..], &["submodule", "add", "-q", &url, "n"]].concat(),
+        );
+        let n = s.join("n");
+        sh(&n, &["checkout", "-qb", "side"]);
+        sh(&n, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        sh(&n, &["checkout", "-q", "-"]);
+        let e = modules_pushed(&tree).await.unwrap_err();
+        assert!(e.contains("not on a remote"), "{e}");
+        // A deinited submodule `b` whose git dir keeps a local commit, beside a clean `a`.
+        let tree = tree_with_submodules(&tmp("sub-deinit"), &["a", "b"]);
+        let h = head(&tree);
+        let b = tree.join("b");
+        sh(&b, &["checkout", "-qb", "side"]);
+        sh(&b, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        sh(&b, &["checkout", "-q", "-"]);
+        sh(&tree, &["submodule", "deinit", "-q", "-f", "b"]);
+        let e = remove_tree(&tree, &h).await.unwrap_err();
+        assert!(e.contains("not on a remote"), "{e}");
+        assert!(tree.exists());
+        // An untracked file hidden by `status.showUntrackedFiles = no`.
+        let tree = tree_with_submodule(&tmp("sub-hidden"));
+        let h = head(&tree);
+        sh(&tree, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(tree.join("new.txt"), "work").unwrap();
+        assert!(remove_tree(&tree, &h).await.is_err());
+        assert!(tree.join("new.txt").exists());
+        // Clean, everything pushed: the walk proves it.
+        let tree = tree_with_submodules(&tmp("sub-walk-ok"), &["a", "b"]);
+        assert_eq!(modules_pushed(&tree).await, Ok(()));
     }
 
     #[tokio::test]
