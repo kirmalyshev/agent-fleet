@@ -2100,9 +2100,11 @@ impl Host {
             let mut trep = crate::sweep::Report::default();
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
-                    // Docker's kept lines are told once, like the caches' (#515).
-                    if why == "disk pressure" {
-                        crate::sweep::docker_prune(&mut trep).await;
+                    // Opt-in, and only for a short Docker disk; its kept lines are told
+                    // once, like the caches' (#515).
+                    if c.docker_prune {
+                        let floor = crate::state::Limits::default().min_disk_free;
+                        crate::sweep::docker_prune(&mut trep, floor).await;
                     }
                     crate::sweep::sweep_target_caches(cache, c, probe, &mut trep).await;
                     // Reviewers' private targets in their Claude scratchpads (#484).

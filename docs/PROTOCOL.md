@@ -995,13 +995,18 @@ the host re-reads it each minute.
   least twice that size is disk pressure (a smaller one, like a RAM `/tmp`, could never clear
   it): a sweep is due as above, and its report has a `short: <root>: <n> GB free` line per such
   filesystem. That pressure does not run the repos' `[sweep] clean`, which frees the
-  checkouts' own disk. A disk-pressure sweep also prunes a local Docker daemon (the current
-  context's endpoint and any `DOCKER_HOST` are `unix://`; a remote one frees nothing here):
+  checkouts' own disk.
+- `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
+  prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
+  `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
+  above; on macOS that root is inside Docker's VM and never short:
   `docker container prune -f --filter until=24h` (stopped containers made over a day ago),
   then `docker image prune -af --filter until=24h` (images no container uses, made over a
-  day ago), 5 min each. What it reclaimed is a `removed` line when more than nothing. It never
-  prunes volumes, networks or the build cache. No `docker`, its daemon down or a remote one
-  says nothing; a failing prune is a `kept` line told once.
+  day ago — by their build time, so an old image pulled just now goes too, and a locally built
+  one is gone for good: hence opt-in), 5 min each. What it reclaimed is a `removed` line when
+  more than nothing. It never prunes volumes, networks or the build cache. No `docker`, its
+  daemon down, a remote one or a disk with room says nothing; a failing prune is a `kept` line
+  told once.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g. `["./dev", "clean",
   "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in

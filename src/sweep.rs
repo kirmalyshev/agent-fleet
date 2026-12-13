@@ -791,10 +791,14 @@ fn docker_reclaimed(out: &str) -> Option<u64> {
 
 const DOCKER_LIMIT: Duration = Duration::from_secs(300);
 
-/// Under disk pressure (#515): Docker's stopped containers made over a day ago, then the images
-/// no container uses that are over a day old. Never a volume, never a running container.
-pub async fn docker_prune(rep: &mut Report) {
-    docker_prune_with("docker", rep).await;
+/// Docker's stopped containers made over a day ago, then the images no container uses that are
+/// over a day old (#515) — only when the filesystem holding Docker's data root is short of
+/// `floor`, and only where the machine's `[sweep] docker_prune` turned it on. Never a volume,
+/// never a running container.
+pub async fn docker_prune(rep: &mut Report, floor: u64) {
+    let host = std::env::var("DOCKER_HOST").ok();
+    let short = |p: &Path| !short_filesystems(&[p.to_path_buf()], floor, real_fs).is_empty();
+    docker_prune_with("docker", host.as_deref(), short, rep).await;
 }
 
 /// `docker` with `args`, 5 min at most; `None` when it is not installed.
@@ -813,15 +817,22 @@ async fn docker_run(docker: &str, args: &[&str]) -> Option<Result<std::process::
     }
 }
 
-/// `docker_prune` with the `docker` to run. Only a local daemon (a `unix://` endpoint, the
-/// current context's and `DOCKER_HOST`'s) is pruned: a remote one frees nothing here. No
-/// `docker`, no daemon or a remote one is no news; what was freed is a `removed` line, a
-/// failing prune a `kept` one.
-async fn docker_prune_with(docker: &str, rep: &mut Report) {
+/// `docker_prune` with the `docker` to run, its `DOCKER_HOST` and whether a path's filesystem
+/// is `short`. Only a local daemon (a `unix://` endpoint, the current context's and
+/// `docker_host`'s) whose data root sits on a short filesystem is pruned: a remote one, or one
+/// on a disk with room, frees nothing that is needed. No `docker`, no daemon, a remote one or
+/// room is no news; what was freed is a `removed` line, a failing prune a `kept` one.
+async fn docker_prune_with(
+    docker: &str,
+    docker_host: Option<&str>,
+    short: impl Fn(&Path) -> bool,
+    rep: &mut Report,
+) {
     let local = |h: &str| h.trim().starts_with("unix://");
-    if std::env::var("DOCKER_HOST").is_ok_and(|h| !h.is_empty() && !local(&h)) {
+    if docker_host.is_some_and(|h| !h.is_empty() && !local(h)) {
         return;
     }
+    let out = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).trim().to_string();
     let endpoint = [
         "context",
         "inspect",
@@ -829,7 +840,12 @@ async fn docker_prune_with(docker: &str, rep: &mut Report) {
         "{{.Endpoints.docker.Host}}",
     ];
     match docker_run(docker, &endpoint).await {
-        Some(Ok(o)) if o.status.success() && local(&String::from_utf8_lossy(&o.stdout)) => {}
+        Some(Ok(o)) if o.status.success() && local(&out(&o)) => {}
+        _ => return,
+    }
+    // On macOS the data root is inside Docker's VM: no such path here, never short.
+    match docker_run(docker, &["info", "--format", "{{.DockerRootDir}}"]).await {
+        Some(Ok(o)) if o.status.success() && short(Path::new(&out(&o))) => {}
         _ => return,
     }
     let mut freed = 0;
@@ -2033,6 +2049,7 @@ mod tests {
             &bin,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = context ]; then echo '{endpoint}'; exit 0; fi\n\
+                 if [ \"$1\" = info ]; then echo /data/docker; exit 0; fi\n\
                  echo \"$@\" >> '{}'\necho '{prune_out}'; echo '{prune_out}' >&2; exit {rc}\n",
                 root.join("calls").display()
             ),
@@ -2042,6 +2059,22 @@ mod tests {
         bin.to_string_lossy().into_owned()
     }
 
+    fn short_data(p: &Path) -> bool {
+        p == Path::new("/data/docker")
+    }
+
+    #[tokio::test]
+    async fn docker_is_left_alone_when_its_disk_has_room_or_docker_host_is_remote() {
+        let root = tmp("docker-room");
+        let ok = "Total reclaimed space: 1.5GB";
+        let bin = fake_docker(&root, "unix:///var/run/docker.sock", ok, 0);
+        let mut rep = Report::default();
+        docker_prune_with(&bin, None, |_| false, &mut rep).await;
+        docker_prune_with(&bin, Some("tcp://build-box:2375"), short_data, &mut rep).await;
+        assert!(rep.empty(), "{rep:?}");
+        assert!(!root.join("calls").exists(), "nothing pruned");
+    }
+
     #[tokio::test]
     async fn docker_prunes_stopped_containers_then_unused_images_never_volumes() {
         let root = tmp("docker");
@@ -2049,6 +2082,8 @@ mod tests {
         let mut rep = Report::default();
         docker_prune_with(
             &fake_docker(&root, "unix:///var/run/docker.sock", ok, 0),
+            None,
+            short_data,
             &mut rep,
         )
         .await;
@@ -2062,7 +2097,13 @@ mod tests {
             vec!["docker stopped containers and unused images (3.0 GB)".to_string()]
         );
         let mut none = Report::default();
-        docker_prune_with(&root.join("no-docker").to_string_lossy(), &mut none).await;
+        docker_prune_with(
+            &root.join("no-docker").to_string_lossy(),
+            None,
+            short_data,
+            &mut none,
+        )
+        .await;
         assert!(none.empty(), "no docker is no news: {none:?}");
     }
 
@@ -2077,7 +2118,13 @@ mod tests {
         for (tag, endpoint, out, rc) in quiet {
             let root = tmp(&format!("docker-{tag}"));
             let mut rep = Report::default();
-            docker_prune_with(&fake_docker(&root, endpoint, out, rc), &mut rep).await;
+            docker_prune_with(
+                &fake_docker(&root, endpoint, out, rc),
+                None,
+                short_data,
+                &mut rep,
+            )
+            .await;
             assert!(rep.empty(), "{tag}: {rep:?}");
             if tag == "remote" {
                 assert!(
@@ -2089,7 +2136,13 @@ mod tests {
         let root = tmp("docker-denied");
         let mut rep = Report::default();
         let denied = "permission denied while trying to connect";
-        docker_prune_with(&fake_docker(&root, unix, denied, 1), &mut rep).await;
+        docker_prune_with(
+            &fake_docker(&root, unix, denied, 1),
+            None,
+            short_data,
+            &mut rep,
+        )
+        .await;
         assert_eq!(
             rep.kept,
             vec![(
