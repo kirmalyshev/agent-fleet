@@ -971,6 +971,17 @@ the host re-reads it each minute.
   kept extra tree is never the only copy of its work: unpushed commits and uncommitted
   changes leave first as two fixed-name patches under `retired-patches`, and the kept line
   names them.
+- Orphan trees (#424, #226): a due sweep removes a linked worktree of a connected repo that
+  sits under the Claude scratch root, or anywhere with a **detached** HEAD (an agent's check
+  or gate tree; a tree on a branch outside the scratch root is never a candidate), unless it is
+  under herdr's worktree dir, a spawn's tree, attributed to or marked for a live agent. It goes
+  only when its root, `.git`, HEAD, index and reflog are untouched for 6 h, nothing has it open,
+  `git status --porcelain` is empty (an untracked file keeps it), its submodules are pushed, and
+  HEAD is on a remote ref or is the head of a merged or closed PR (`gh api
+  repos/<slug>/commits/<sha>/pulls`; a squash-merged PR's head is on no branch once the branch
+  is deleted). `git worktree remove` without `--force` removes it; a kept tree is a `kept` line
+  with why. A sweep is due daily, under disk pressure at most every 30 min, and after a
+  successful retire on this host newer than the last sweep, also at most every 30 min.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g. `["./dev", "clean",
   "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in
