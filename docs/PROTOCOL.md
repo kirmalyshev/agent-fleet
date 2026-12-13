@@ -991,13 +991,17 @@ the host re-reads it each minute.
 - Every filesystem the fleet writes to (#515): beside the host's own disk figure, each scan
   reads the free space of home, the cache root, the temp dir, `/tmp`, `/var/tmp`, the data
   dir, the connected checkouts and herdr's worktree dir, once per device. One under the
-  spawn floor (`min_disk_free`) is disk pressure: a sweep is due as above, and its report has a
-  `short: <root>: <n> GB free` line per such filesystem. A disk-pressure sweep also runs
+  default spawn floor (`min_disk_free_gb`'s default, as the host's own disk check) and at
+  least twice that size is disk pressure (a smaller one, like a RAM `/tmp`, could never clear
+  it): a sweep is due as above, and its report has a `short: <root>: <n> GB free` line per such
+  filesystem. That pressure does not run the repos' `[sweep] clean`, which frees the
+  checkouts' own disk. A disk-pressure sweep also prunes a local Docker daemon (the current
+  context's endpoint and any `DOCKER_HOST` are `unix://`; a remote one frees nothing here):
   `docker container prune -f --filter until=24h` (stopped containers made over a day ago),
-  then `docker image prune -af --filter until=24h` (images no container uses, over a day old),
-  5 min each, and adds what Docker says it reclaimed as a `clean docker: freed <n> GB` line. It
-  never prunes volumes, networks or the build cache. A host without `docker`, or with its
-  daemon down, says nothing; a failing prune is a line with why.
+  then `docker image prune -af --filter until=24h` (images no container uses, made over a
+  day ago), 5 min each. What it reclaimed is a `removed` line when more than nothing. It never
+  prunes volumes, networks or the build cache. No `docker`, its daemon down or a remote one
+  says nothing; a failing prune is a `kept` line told once.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g. `["./dev", "clean",
   "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in

@@ -45,6 +45,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # outside the scratch and temp roots, e.g. ["merge-gate.*",
 #                                # "*-check.*"]; only clean, pushed (or a closed PR's head),
 #                                # 6 h idle trees nothing has open
+#
 #                                # (a checkout's own .agent-fleet/fleet.toml may also set
 #                                # `clean = ["./dev", "clean", "--yes"]`: its own cleanup, read
 #                                # as committed on the default branch and run by the disk sweep

@@ -1866,6 +1866,9 @@ impl Host {
             crate::state::Limits::default().min_disk_free,
             crate::sweep::real_fs,
         );
+        // Only the host's own figure runs the repos' `[sweep] clean`: a short `/` or `/tmp`
+        // is not the checkouts' to free.
+        let home_disk = disk;
         let disk = disk || !short.is_empty();
         let now = Utc::now().timestamp();
         // The newest retire this host answered: its leftovers are swept soon, not next day.
@@ -1894,7 +1897,7 @@ impl Host {
         let clean = why.is_some()
             && !checkouts.is_empty()
             && sw.clean_job.is_none()
-            && sw.schedule.clean_due(disk, now, &self.cfg.data_dir);
+            && sw.schedule.clean_due(home_disk, now, &self.cfg.data_dir);
         if clean && let Some(w) = why {
             let dirs = checkouts.clone();
             let host = self.clone();
@@ -2092,14 +2095,15 @@ impl Host {
             )
             .await;
             rep.short = job.short.clone();
-            if why == "disk pressure" {
-                crate::sweep::docker_prune(&mut rep).await;
-            }
             // What the target-cache sweep keeps is told once, like a retired agent's kept tree:
             // an unchanged line is not repeated every 30 minutes.
             let mut trep = crate::sweep::Report::default();
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
+                    // Docker's kept lines are told once, like the caches' (#515).
+                    if why == "disk pressure" {
+                        crate::sweep::docker_prune(&mut trep).await;
+                    }
                     crate::sweep::sweep_target_caches(cache, c, probe, &mut trep).await;
                     // Reviewers' private targets in their Claude scratchpads (#484).
                     crate::sweep::sweep_scratch_targets(

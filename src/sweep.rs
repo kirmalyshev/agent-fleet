@@ -740,29 +740,34 @@ pub async fn sweep_orphans(
 }
 
 /// The filesystems among `roots` (deduplicated by device) with less than `floor` bytes free,
-/// as `<root>: <n> GB free`; `fs` gives a path's device and free bytes, `None` when unreadable.
+/// as `<root>: <n> GB free`. `fs` gives a path's device, free and total bytes, `None` when
+/// unreadable. One smaller than twice the floor (a RAM `/tmp` on a small machine) is never
+/// short: no sweep could lift it.
 pub fn short_filesystems(
     roots: &[PathBuf],
     floor: u64,
-    fs: impl Fn(&Path) -> Option<(u64, u64)>,
+    fs: impl Fn(&Path) -> Option<(u64, u64, u64)>,
 ) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for r in roots {
-        let Some((dev, free)) = fs(r) else { continue };
-        if seen.insert(dev) && free < floor {
+        let Some((dev, free, total)) = fs(r) else {
+            continue;
+        };
+        if seen.insert(dev) && free < floor && total >= floor.saturating_mul(2) {
             out.push(format!("{}: {:.1} GB free", r.display(), free as f64 / 1e9));
         }
     }
     out
 }
 
-/// `short_filesystems`' `fs` on this machine: the device of `p` and the bytes free on it.
-pub fn real_fs(p: &Path) -> Option<(u64, u64)> {
+/// `short_filesystems`' `fs` on this machine: the device of `p`, and the bytes free and in all
+/// on it.
+pub fn real_fs(p: &Path) -> Option<(u64, u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(p).ok()?.dev();
     let s = rustix::fs::statvfs(p).ok()?;
-    Some((dev, s.f_bavail * s.f_frsize))
+    Some((dev, s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
 }
 
 /// The bytes `docker … prune` says it reclaimed.
@@ -792,44 +797,76 @@ pub async fn docker_prune(rep: &mut Report) {
     docker_prune_with("docker", rep).await;
 }
 
-/// `docker_prune` with the `docker` to run. No `docker`, or one that does not answer, is no
-/// news; a failing prune is a `ran` line.
+/// `docker` with `args`, 5 min at most; `None` when it is not installed.
+async fn docker_run(docker: &str, args: &[&str]) -> Option<Result<std::process::Output, String>> {
+    let mut c = tokio::process::Command::new(docker);
+    c.args(args);
+    match crate::kill::limited(c, DOCKER_LIMIT).await {
+        Ok(o) => Some(Ok(o)),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(e) => Some(Err(format!("{e:#}"))),
+    }
+}
+
+/// `docker_prune` with the `docker` to run. Only a local daemon (a `unix://` endpoint, the
+/// current context's and `DOCKER_HOST`'s) is pruned: a remote one frees nothing here. No
+/// `docker`, no daemon or a remote one is no news; what was freed is a `removed` line, a
+/// failing prune a `kept` one.
 async fn docker_prune_with(docker: &str, rep: &mut Report) {
+    let local = |h: &str| h.trim().starts_with("unix://");
+    if std::env::var("DOCKER_HOST").is_ok_and(|h| !h.is_empty() && !local(&h)) {
+        return;
+    }
+    let endpoint = [
+        "context",
+        "inspect",
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ];
+    match docker_run(docker, &endpoint).await {
+        Some(Ok(o)) if o.status.success() && local(&String::from_utf8_lossy(&o.stdout)) => {}
+        _ => return,
+    }
     let mut freed = 0;
     for args in [
         ["container", "prune", "-f", "--filter", "until=24h"].as_slice(),
         ["image", "prune", "-af", "--filter", "until=24h"].as_slice(),
     ] {
-        let mut c = tokio::process::Command::new(docker);
-        c.args(args);
-        let out = match crate::kill::limited(c, DOCKER_LIMIT).await {
-            Ok(o) => o,
-            // Not installed: no docker on this host.
-            Err(e) if freed == 0 && format!("{e:#}").contains("No such file") => return,
-            Err(e) => {
-                rep.ran
-                    .push(format!("docker: {}: {e:#}", args[..2].join(" ")));
-                return;
+        let why = match docker_run(docker, args).await {
+            None => return,
+            Some(Ok(o)) if o.status.success() => {
+                freed += docker_reclaimed(&String::from_utf8_lossy(&o.stdout)).unwrap_or(0);
+                continue;
             }
+            Some(Ok(o)) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                // A daemon that is not running is no news.
+                if err.contains("Cannot connect to the Docker daemon") {
+                    return;
+                }
+                err.lines().next().unwrap_or("failed").to_string()
+            }
+            Some(Err(e)) => e,
         };
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            // A daemon that is not running is no news either.
-            if freed == 0 && err.contains("Cannot connect to the Docker daemon") {
-                return;
-            }
-            rep.ran.push(format!(
-                "docker: {}: {}",
-                args[..2].join(" "),
-                err.lines().next().unwrap_or("failed")
-            ));
-            return;
-        }
-        freed += docker_reclaimed(&String::from_utf8_lossy(&out.stdout)).unwrap_or(0);
+        rep.kept.push((
+            "docker".into(),
+            0,
+            format!("{} failed: {why}", args[..2].join(" ")),
+        ));
+        break;
     }
-    rep.freed += freed;
-    rep.ran
-        .push(format!("docker: freed {:.1} GB", freed as f64 / 1e9));
+    if freed > 0 {
+        rep.freed += freed;
+        rep.removed.push(format!(
+            "docker stopped containers and unused images ({:.1} GB)",
+            freed as f64 / 1e9
+        ));
+    }
 }
 
 /// Whether `*` globs `pat` (any run of characters, also none) matches the whole of `name`.
@@ -1951,20 +1988,22 @@ mod tests {
 
     #[test]
     fn every_filesystem_the_fleet_writes_to_is_checked_once() {
-        // `/` and `/tmp` share a device; `/home` is its own.
+        // `/` and `/tmp` share a device; `/home` is its own; `/run` is a 4 GB RAM disk.
         let fs = |p: &Path| match p.to_str()? {
-            "/" | "/tmp" => Some((1, 900_000_000)),
-            "/home" => Some((2, 12_000_000_000)),
+            "/" | "/tmp" => Some((1, 900_000_000, 82_000_000_000)),
+            "/home" => Some((2, 12_000_000_000, 122_000_000_000)),
+            "/run" => Some((3, 100_000_000, 4_000_000_000)),
             _ => None,
         };
-        let roots = ["/home", "/tmp", "/", "/gone"].map(PathBuf::from);
+        let roots = ["/home", "/tmp", "/", "/run", "/gone"].map(PathBuf::from);
         let floor = 5_000_000_000;
         assert_eq!(
             short_filesystems(&roots, floor, fs),
             vec!["/tmp: 0.9 GB free".to_string()],
-            "one line per short device, named by the first root on it"
+            "one line per short device, named by the first root on it; never one too small \
+             to ever clear the floor"
         );
-        assert!(short_filesystems(&roots, 500_000_000, fs).is_empty());
+        assert!(short_filesystems(&roots, 50_000_000, fs).is_empty());
     }
 
     #[test]
@@ -1985,32 +2024,80 @@ mod tests {
         assert_eq!(docker_reclaimed("nothing"), None);
     }
 
-    #[tokio::test]
-    async fn docker_prunes_stopped_containers_then_unused_images_never_volumes() {
+    /// A fake `docker` answering the context `endpoint`, each prune with `prune_out` and exit
+    /// `rc`, logging every prune argv to `<root>/calls`.
+    fn fake_docker(root: &Path, endpoint: &str, prune_out: &str, rc: u8) -> String {
         use std::os::unix::fs::PermissionsExt;
-        let root = tmp("docker");
-        let log = root.join("calls");
         let bin = root.join("docker");
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\necho 'Total reclaimed space: 1.5GB'\n",
-                log.display()
+                "#!/bin/sh\nif [ \"$1\" = context ]; then echo '{endpoint}'; exit 0; fi\n\
+                 echo \"$@\" >> '{}'\necho '{prune_out}'; echo '{prune_out}' >&2; exit {rc}\n",
+                root.join("calls").display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn docker_prunes_stopped_containers_then_unused_images_never_volumes() {
+        let root = tmp("docker");
+        let ok = "Total reclaimed space: 1.5GB";
         let mut rep = Report::default();
-        docker_prune_with(&bin.to_string_lossy(), &mut rep).await;
+        docker_prune_with(
+            &fake_docker(&root, "unix:///var/run/docker.sock", ok, 0),
+            &mut rep,
+        )
+        .await;
         assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
+            std::fs::read_to_string(root.join("calls")).unwrap(),
             "container prune -f --filter until=24h\nimage prune -af --filter until=24h\n"
         );
         assert_eq!(rep.freed, 3_000_000_000);
-        assert_eq!(rep.ran, vec!["docker: freed 3.0 GB".to_string()]);
+        assert_eq!(
+            rep.removed,
+            vec!["docker stopped containers and unused images (3.0 GB)".to_string()]
+        );
         let mut none = Report::default();
         docker_prune_with(&root.join("no-docker").to_string_lossy(), &mut none).await;
         assert!(none.empty(), "no docker is no news: {none:?}");
+    }
+
+    #[tokio::test]
+    async fn docker_stays_quiet_unless_it_freed_space_or_failed_and_never_prunes_a_remote() {
+        let unix = "unix:///var/run/docker.sock";
+        let quiet = [
+            ("zero", unix, "Total reclaimed space: 0B", 0),
+            ("down", unix, "Cannot connect to the Docker daemon at x", 1),
+            ("remote", "ssh://build-box", "Total reclaimed space: 9GB", 0),
+        ];
+        for (tag, endpoint, out, rc) in quiet {
+            let root = tmp(&format!("docker-{tag}"));
+            let mut rep = Report::default();
+            docker_prune_with(&fake_docker(&root, endpoint, out, rc), &mut rep).await;
+            assert!(rep.empty(), "{tag}: {rep:?}");
+            if tag == "remote" {
+                assert!(
+                    !root.join("calls").exists(),
+                    "a remote daemon is never pruned"
+                );
+            }
+        }
+        let root = tmp("docker-denied");
+        let mut rep = Report::default();
+        let denied = "permission denied while trying to connect";
+        docker_prune_with(&fake_docker(&root, unix, denied, 1), &mut rep).await;
+        assert_eq!(
+            rep.kept,
+            vec![(
+                "docker".to_string(),
+                0,
+                format!("container prune failed: {denied}")
+            )]
+        );
     }
 
     #[tokio::test]
