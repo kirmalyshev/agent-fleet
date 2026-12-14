@@ -355,10 +355,9 @@ A tell's state, with the only moves the fold makes (any other event leaves it as
 | `sent`, `delivered`, `digested` | a `DEADLETTER` naming it or its digest | `dead-lettered` (`letter`, `at`) |
 
 A `msg.delivered` counts only from the recipient's host and for the current recipient (none while
-its role is vacant). One whose `session` is not the recipient's current `agent.up` (an older one, or the recipient is
-down) is refused; a session changed in place (`/clear`) opens a new `agent.up`. A digest closing
-a digest does not take it. `read`, `dead-lettered` and `dropped`
-are final and kept 24 h.
+its role is vacant). One carrying a `session` that is not the recipient's current `agent.up` (an
+older one, or the recipient is down) is refused; no host writes it yet. A digest closing a digest
+does not take it. `read`, `dead-lettered` and `dropped` are final and kept 24 h.
 
 ## Doorbells
 
@@ -397,12 +396,7 @@ made of tool calls never goes idle, so this is its turn boundary. A doorbell gon
 was taken, and the host then writes `msg.delivered` (`ack: true`). One still there when the agent
 stops working or leaves the pane is taken back (the hook renames a file before reading it, so only
 one of the two gets it) and the agent is rung as usual. A blocked agent waits. A failed ring is retried at most once a
-minute; if `msg.delivered` itself cannot be written, the message stays pending and the event is
-written again, without typing again. An attempt belongs to one recipient and one of its program's
-sessions (herdr's `agent_session`): when the role moves, the session changes or the agent leaves
-its pane, the tell is rung afresh, and a mailbox file taken for the earlier attempt delivers
-nothing. A ring typed and not seen is kept across a host restart (`unseen-rings.json` in the data
-dir), so it is not typed twice. `agent-fleet doctor`
+minute; if `msg.delivered` itself cannot be written, the message stays pending. `agent-fleet doctor`
 raises `undelivered` for an up recipient whose tell has waited 10 minutes.
 
 `agent-fleet broadcast <TYPE> <ref> <text>` tells an audience, with exactly one of `--all`,

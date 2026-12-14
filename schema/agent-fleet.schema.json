@@ -1071,7 +1071,7 @@
               ]
             },
             "session": {
-              "description": "The id of the `agent.up` of the recipient the ring was made to: a report naming an older\none is refused. Absent from older hosts.",
+              "description": "The id of the `agent.up` of the recipient the ring was made to: a report naming an older\none is refused. No host writes it yet: the fold reads it first, so that a rollback from the\nbinary that does still replays the log.",
               "type": [
                 "string",
                 "null"

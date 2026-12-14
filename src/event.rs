@@ -836,7 +836,8 @@ pub struct MsgDelivered {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ack: bool,
     /// The id of the `agent.up` of the recipient the ring was made to: a report naming an older
-    /// one is refused. Absent from older hosts.
+    /// one is refused. No host writes it yet: the fold reads it first, so that a rollback from the
+    /// binary that does still replays the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
