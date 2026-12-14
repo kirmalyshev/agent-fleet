@@ -354,7 +354,7 @@ A tell's state, with the only moves the fold makes (any other event leaves it as
 | `sent`, `delivered`, `digested` | the recipient's `msg.read`, of it or of its digest | `read` (`by`, `at`) |
 | `sent`, `delivered`, `digested` | a `DEADLETTER` naming it or its digest | `dead-lettered` (`letter`, `at`) |
 
-A `msg.delivered` counts only from the recipient's host. `read`, `dead-lettered` and `dropped`
+A `msg.delivered` counts only from the recipient's host and for the current recipient. `read`, `dead-lettered` and `dropped`
 are final and kept 24 h.
 
 ## Doorbells

@@ -61,7 +61,10 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     for (id, to, since, st) in s.outbox(me) {
         let st = match st {
             MailStatus::Sent => "sent".to_string(),
-            MailStatus::Delivered => format!("unread {}", ago(now, s.unread()[id].delivered)),
+            MailStatus::Delivered => s.delivered_at(id).map_or_else(
+                || "unread".to_string(),
+                |at| format!("unread {}", ago(now, at)),
+            ),
             MailStatus::Read => "read".to_string(),
             MailStatus::DeadLettered => "dead-lettered".to_string(),
             MailStatus::Dropped => "dropped".to_string(),
@@ -779,9 +782,14 @@ mod tests {
             at: now,
         }));
         s.mail.insert("01C".into(), read);
+        // A batched tell shows its digest's delivery.
+        let mut batched = crate::tell::Mail::sent(m("agent:h/s/a", 1));
+        assert!(batched.apply(crate::tell::MailEvent::Digest { digest: "01B" }));
+        s.mail.insert("01D".into(), batched);
         let out = outbox(&s, "agent:h/s/lead", now);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 3, "{out}");
+        assert_eq!(lines.len(), 4, "{out}");
+        assert!(out.contains("→ agent:h/s/a  unread 7m"), "{out}");
         assert!(lines[0].starts_with("01A") && lines[0].ends_with("→ agent:h/s/a  sent"));
         assert!(lines[1].ends_with("→ agent:h/s/b  unread 7m"), "{out}");
         assert!(lines[2].ends_with("→ agent:h/s/c  read"), "{out}");

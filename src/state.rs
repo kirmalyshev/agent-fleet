@@ -42,6 +42,7 @@ pub struct State {
     #[serde(default)]
     pub withdrawn: BTreeMap<String, Withdrawn>,
     /// Undelivered doorbells by the id of their `msg.sent`.
+    #[serde(default)]
     pub mail: BTreeMap<String, Mail>,
     /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
     #[serde(default)]
@@ -1048,6 +1049,15 @@ impl State {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The last ring of the tell `id`, or of the digest standing for it.
+    pub fn delivered_at(&self, id: &str) -> Option<DateTime<Utc>> {
+        match self.mail.get(id)?.state() {
+            MailState::Delivered { at, .. } => Some(*at),
+            MailState::Digested { digest } => self.delivered_at(digest),
+            _ => None,
+        }
     }
 
     /// Every tell still on its way (`Mail::queued`), by id.
@@ -2692,15 +2702,18 @@ impl State {
             }
             Known::MsgDelivered(d) => {
                 if let Some(re) = &e.re {
-                    // Only the recipient's host rings: another's `msg.delivered` (the role moved, a
-                    // late one) is refused.
+                    // Only the recipient's host rings it: a `msg.delivered` from another host, or for
+                    // an earlier holder of its role, is refused.
                     let from_host = self
                         .mail
                         .get(re)
                         .and_then(|m| self.recipient(&m.msg.to))
-                        .and_then(agent_host)
-                        .is_none_or(|h| {
-                            e.actor.kind == ActorKind::Host && e.actor.id == format!("host:{h}")
+                        .is_none_or(|to| {
+                            to == d.to
+                                && agent_host(to).is_none_or(|h| {
+                                    e.actor.kind == ActorKind::Host
+                                        && e.actor.id == format!("host:{h}")
+                                })
                         });
                     // Only a ring that asked for an ack leaves the tell unread: one older than the ack
                     // (an upgrade folding its log) never comes back. `attempts: 0` closes a stale

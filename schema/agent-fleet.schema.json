@@ -6171,6 +6171,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/Mail"
           },
+          "default": {},
           "description": "Undelivered doorbells by the id of their `msg.sent`.",
           "type": "object"
         },
@@ -6429,7 +6430,6 @@
         "tasks",
         "blockers",
         "asks",
-        "mail",
         "worktrees",
         "worktree_procs",
         "unknown"
