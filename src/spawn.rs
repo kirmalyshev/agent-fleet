@@ -2828,10 +2828,12 @@ pub fn no_checkout(repo: &str) -> anyhow::Error {
 /// accumulates what was created so the caller can hand it back on failure.
 async fn run_spawn(
     host: &Host,
-    r: &SpawnRequested,
+    sp: &Spawn,
     made: &mut Made,
     state: &State,
+    replacement_state: &State,
 ) -> Result<Done> {
+    let r = &sp.request;
     if r.session != host.cfg.session {
         bail!(
             "this host serves session {:?}, not {:?}",
@@ -2859,7 +2861,15 @@ async fn run_spawn(
         .worktree
         .clone()
         .map(|w| crate::scan::real(&w))
-        .or_else(|| r.in_place.then(|| checkout.to_string_lossy().into_owned()));
+        .or_else(|| {
+            r.in_place
+                .then(|| crate::scan::real(&checkout.to_string_lossy()))
+        });
+    if let Some(wt) = existing.as_deref()
+        && let Some((old, theirs, ours)) = replacement_tree_mismatch(replacement_state, sp, wt)
+    {
+        bail!("{old} is in another tree ({theirs}, not {ours})");
+    }
     let res = match &existing {
         Some(wt) => {
             if !Path::new(wt).is_dir() {
@@ -3344,6 +3354,30 @@ async fn start_and_run(
     }
 }
 
+/// The replaced agent's latest recorded tree before `sp`, when it is not the tree `wt` this
+/// handoff is opening. `wt` is the one canonical spelling the open below uses, so validation
+/// cannot be raced by repointing the request's own spelling after it is read.
+fn replacement_tree_mismatch(
+    state: &State,
+    sp: &Spawn,
+    wt: &str,
+) -> Option<(String, String, String)> {
+    let old = sp.request.replaces.as_deref()?;
+    let prev = state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == old && s.since < sp.since)
+        .max_by_key(|s| s.since)?;
+    let theirs = prev
+        .result
+        .as_ref()
+        .filter(|r| r.ok)
+        .and_then(|r| r.worktree.as_deref())
+        .or(prev.request.worktree.as_deref())?;
+    let (theirs, ours) = (crate::scan::real(theirs), crate::scan::real(wt));
+    (theirs != ours).then(|| (old.to_string(), theirs, ours))
+}
+
 /// Executes one `spawn.requested` and answers it with `spawn.result`.
 /// `_busy` is the caller's guard: it was taken before `spawn.started` was written, so a restart
 /// that begins meanwhile waits for this spawn and never strands its start (#503).
@@ -3351,20 +3385,20 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     let r = &sp.request;
     // Nothing launches on a tree a retire owns, read from the log now, not from `state`, the
     // snapshot this request was taken from (#505). No view of the log launches nothing either.
-    match host.view() {
-        Ok(v) if retire_owns_real(&v.state, r) => {
-            reject(host, id, sp, "a retire owns the tree", state).await;
-            return;
-        }
-        Ok(_) => {}
+    let view = match host.view() {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
             reject(host, id, sp, &format!("no view of the log: {e:#}"), state).await;
             return;
         }
+    };
+    if retire_owns_real(&view.state, r) {
+        reject(host, id, sp, "a retire owns the tree", state).await;
+        return;
     }
     let mut made = Made::default();
-    match run_spawn(host, r, &mut made, state).await {
+    match run_spawn(host, sp, &mut made, state, &view.state).await {
         Ok(done) => {
             let lead = r
                 .lead
@@ -6944,6 +6978,108 @@ profile = "devin"
         assert!(!last.ok && last.error.unwrap().contains("retire"));
     }
 
+    /// A repointed symlink must not turn a replaced agent's tree into the one this handoff opens:
+    /// the replacement is valid only while both names resolve to one checkout.
+    #[tokio::test]
+    async fn a_handoff_replacing_an_agent_in_another_tree_launches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path());
+        let made = dir.path().join("made");
+        let victim = dir.path().join("victim");
+        std::fs::create_dir(&made).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[(
+                "workspace.create",
+                vec![ws_created(victim.to_str().unwrap())],
+            )],
+        )
+        .await;
+        let old = req(Some(link.to_str().unwrap().into()));
+        let old_req = asked(&host, &old);
+        answer_ok(&host, &old_req, &old);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let mut r = req(Some(link.to_str().unwrap().into()));
+        r.name = "dv-8".into();
+        r.agent = "agent:h/s/dv-8".into();
+        r.replaces = Some(old.agent.clone());
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r.clone()),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+
+        assert!(
+            !stub.calls().contains(&"workspace.create".to_string()),
+            "{:?}",
+            stub.calls()
+        );
+        let got = results(&host)
+            .into_iter()
+            .find(|r| r.agent == "agent:h/s/dv-8")
+            .unwrap();
+        assert!(!got.ok, "{got:?}");
+        assert!(
+            got.error.unwrap().contains("another tree"),
+            "the refusal says why"
+        );
+    }
+
+    /// The positive half of the replacement check: an older log may answer with the request's
+    /// symlink spelling verbatim, and the same tree still hands off through it.
+    #[tokio::test]
+    async fn a_handoff_through_the_replaced_agents_own_symlink_spelling_opens_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path());
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("workspace.create", vec![ws_created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let old = req(Some(link.to_str().unwrap().into()));
+        let old_req = asked(&host, &old);
+        let old_ok = host
+            .presence(Known::SpawnResult(SpawnResult {
+                agent: old.agent.clone(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: old.worktree.clone(),
+                error: None,
+            }))
+            .re(&old_req)
+            .into_event();
+        host.replica.lock().unwrap().append(&old_ok).unwrap();
+
+        let mut r = req(Some(link.to_str().unwrap().into()));
+        r.name = "dv-8".into();
+        r.agent = "agent:h/s/dv-8".into();
+        r.replaces = Some(old.agent.clone());
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+
+        assert!(
+            stub.calls().contains(&"workspace.create".to_string()),
+            "{:?}",
+            stub.calls()
+        );
+        let got = results(&host)
+            .into_iter()
+            .find(|r| r.agent == "agent:h/s/dv-8")
+            .unwrap();
+        assert!(got.ok, "{got:?}");
+    }
+
     /// #505 review (a665b82c, 2): the retire keys its claim by the canonical path, so a request
     /// that names the tree through a symlink is refused too.
     #[tokio::test]
@@ -7093,9 +7229,18 @@ profile = "devin"
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
         assert!(!calls.contains(&"worktree.create".to_string()));
+        let real = crate::scan::real(co.to_str().unwrap());
+        let create = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "workspace.create")
+            .map(|(_, params)| params.clone())
+            .unwrap();
+        assert_eq!(create["cwd"], real, "the checkout opens by one spelling");
         let res = result(&host).unwrap();
         assert!(res.ok, "{:?}", res.error);
-        let real = crate::scan::real(co.to_str().unwrap());
         assert_eq!(res.worktree.as_deref(), Some(real.as_str()));
     }
 
@@ -8592,8 +8737,9 @@ profile = "devin"
         execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let got = stub.calls.lock().unwrap().clone();
         let create = got.iter().find(|(m, _)| m == "workspace.create");
+        let real = crate::scan::real(inherited.to_str().unwrap());
         assert!(
-            create.is_some_and(|(_, params)| params["cwd"] == inherited.to_str().unwrap()),
+            create.is_some_and(|(_, params)| params["cwd"] == real),
             "the inherited checkout, not the host checkout {co:?}: {got:?}"
         );
         assert!(result(&host).unwrap().ok);
