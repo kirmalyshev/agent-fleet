@@ -42,7 +42,7 @@ pub struct State {
     #[serde(default)]
     pub withdrawn: BTreeMap<String, Withdrawn>,
     /// Undelivered doorbells by the id of their `msg.sent`.
-    #[serde(default)]
+    /// Required: an older hub's `/state` must fail to parse, not read as an empty inbox.
     pub mail: BTreeMap<String, Mail>,
     /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
     #[serde(default)]

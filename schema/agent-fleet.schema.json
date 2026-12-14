@@ -6171,8 +6171,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/Mail"
           },
-          "default": {},
-          "description": "Undelivered doorbells by the id of their `msg.sent`.",
+          "description": "Undelivered doorbells by the id of their `msg.sent`.\nRequired: an older hub's `/state` must fail to parse, not read as an empty inbox.",
           "type": "object"
         },
         "merges": {
@@ -6430,6 +6429,7 @@
         "tasks",
         "blockers",
         "asks",
+        "mail",
         "worktrees",
         "worktree_procs",
         "unknown"
