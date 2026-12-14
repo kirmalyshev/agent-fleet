@@ -234,15 +234,15 @@ pub(crate) fn is_terminal(procs: &Procs, p: &Proc) -> bool {
 ///
 /// An orphan is a process whose cwd was deleted together with its worktree: the cwd is in no
 /// worktree that exists, it lies in a directory that holds linked worktrees, and the worktree
-/// directory it names is gone from disk (`exists`). Orphan groups never mix with a live
-/// worktree's processes. A process in a deleted subdirectory of a live worktree belongs to that
-/// worktree; it is not an orphan. A process a service manager owns is the manager's, never a
+/// directory it names is gone from disk (`exists`; an error is unknown, never gone). Orphan
+/// groups never mix with a live worktree's processes. A process in a deleted subdirectory
+/// of a live worktree belongs to that worktree; it is not an orphan. A process a service manager owns is the manager's, never a
 /// worktree's: it joins no group at all.
 pub fn by_worktree(
     procs: &Procs,
     exclude: &HashSet<u32>,
     worktrees: &[(String, bool)],
-    exists: impl Fn(&str) -> bool,
+    exists: impl Fn(&str) -> Option<bool>,
 ) -> BTreeMap<String, Group> {
     let inside = |cwd: &str, dir: &str| cwd == dir || cwd.starts_with(&format!("{dir}/"));
     let homes: BTreeSet<&str> = worktrees
@@ -279,7 +279,7 @@ pub fn by_worktree(
         // The worktree's own directory, one level under its home.
         let rest = &cwd[home.len() + 1..];
         let root = format!("{home}/{}", rest.split('/').next().unwrap_or(rest));
-        if exists(&root) || worktrees.iter().any(|(w, _)| inside(w, &root)) {
+        if exists(&root) != Some(false) || worktrees.iter().any(|(w, _)| inside(w, &root)) {
             continue;
         }
         let g = out.entry(root).or_default();
@@ -2160,6 +2160,15 @@ pub const ORPHAN_MIN: chrono::Duration = STRAY_LEADER_MIN;
 /// the repository's own worktree sweep does (`--proc-age-min 10`) before it is proved (#366).
 pub const UNHELD_MIN: chrono::Duration = chrono::Duration::minutes(10);
 
+/// Whether the same process attempt used no CPU between the two samples. A pid alone never
+/// carries evidence across an exec or reuse: the start instant is the attempt's identity.
+fn idle_same_attempt(before: &Procs, pid: u32, p: &Proc) -> bool {
+    before
+        .0
+        .get(&pid)
+        .is_some_and(|b| b.started.is_some() && b.started == p.started && b.cpu_ms == p.cpu_ms)
+}
+
 /// Where a leftover may prove an orphan, and where it may not. `retired` — linked worktrees
 /// on disk no up agent is assigned — and `gone` — recorded worktrees no longer on disk — are
 /// graves; `live` is every other known worktree (a live agent's, a main checkout, one no
@@ -2212,7 +2221,7 @@ pub fn worktree_orphans(
         } else {
             continue;
         };
-        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let idle = idle_same_attempt(before, pid, p);
         let old = p.started.is_some_and(|s| now - s >= min);
         if idle || old {
             out.insert(pid, why);
@@ -2261,7 +2270,7 @@ fn strays_in(
         {
             continue;
         }
-        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let idle = idle_same_attempt(before, pid, p);
         let old = p.started.is_some_and(|s| now - s >= min);
         if (idle_proves && idle) || old {
             out.insert(pid, why);
@@ -2899,7 +2908,7 @@ pub fn attributed_strays(
         if !attrib.known.contains(&owner) || up.contains(&owner) {
             continue;
         }
-        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let idle = idle_same_attempt(before, pid, p);
         let old = p.started.is_some_and(|s| now - s >= min);
         if idle || old {
             out.insert(
@@ -4040,7 +4049,7 @@ mod tests {
             ("/w/a".to_string(), true),
             ("/w/app/live".to_string(), true),
         ];
-        let g = by_worktree(&procs, &exclude, &wts, |_| false);
+        let g = by_worktree(&procs, &exclude, &wts, |_| Some(false));
         assert_eq!(
             g["/w/a"],
             Group {
@@ -4061,6 +4070,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_worktree_root_is_not_proof_it_is_gone() {
+        let procs = Procs(HashMap::from([(5, proc(0, 0, "/w/gone/x", true))]));
+        let wts = vec![("/w/a".to_string(), true)]; // makes /w a worktree home
+        let g = by_worktree(&procs, &HashSet::new(), &wts, |_| None);
+        assert!(
+            !g.contains_key("/w/gone"),
+            "a stat error is unknown, never evidence the worktree is gone"
+        );
+    }
+
+    #[test]
     fn a_deleted_subdirectory_of_a_live_checkout_is_not_an_orphan() {
         let mut herdr = proc(0, 0, "/r", false);
         herdr.name = "herdr".into();
@@ -4076,7 +4096,9 @@ mod tests {
             ("/home/p/app".to_string(), false),
             ("/home/p/app-wt".to_string(), true), // makes /home/p a worktree home
         ];
-        let g = by_worktree(&procs, &HashSet::new(), &wts, |d| d == "/home/p/still-here");
+        let g = by_worktree(&procs, &HashSet::new(), &wts, |d| {
+            Some(d == "/home/p/still-here")
+        });
         assert_eq!(
             g["/home/p/app"],
             Group {
@@ -4467,6 +4489,100 @@ mod tests {
     }
 
     #[test]
+    fn idle_evidence_dies_with_the_process_attempt_it_measured() {
+        let now = Utc::now();
+        let young = now - chrono::Duration::seconds(2);
+        let previous = now - chrono::Duration::seconds(30);
+        let fixture = |cwd: &str| {
+            let mut p = proc(1, 0, cwd, false);
+            p.pgid = Some(40);
+            p.started = Some(young);
+            p
+        };
+        let stale_before = |p: &Proc| {
+            let mut b = p.clone();
+            b.started = Some(previous);
+            Procs(HashMap::from([(40, b)]))
+        };
+
+        let p = fixture("/wt/gone/x");
+        let t = Procs(HashMap::from([(40, p.clone())]));
+        let retired = Vec::new();
+        let gone = vec!["/wt/gone".to_string()];
+        let in_deleted = HashSet::new();
+        let live = Vec::new();
+        let graves = Graves {
+            retired: &retired,
+            gone: &gone,
+            in_deleted: &in_deleted,
+            live: &live,
+        };
+        assert!(
+            worktree_orphans(
+                &t,
+                &stale_before(&p),
+                &graves,
+                &HashSet::new(),
+                now,
+                ORPHAN_MIN
+            )
+            .is_empty(),
+            "the earlier sample named another process attempt"
+        );
+        let same = Procs(HashMap::from([(40, p.clone())]));
+        assert_eq!(
+            worktree_orphans(&t, &same, &graves, &HashSet::new(), now, ORPHAN_MIN),
+            HashMap::from([(40, "worktree gone")]),
+            "the same attempt's unchanged cpu is idle evidence"
+        );
+
+        let p = fixture("/w/live/x");
+        let t = Procs(HashMap::from([(40, p.clone())]));
+        let trees = vec!["/w/live".to_string()];
+        assert!(
+            live_strays(
+                &t,
+                &stale_before(&p),
+                &trees,
+                &HashSet::new(),
+                now,
+                ORPHAN_MIN
+            )
+            .is_empty(),
+            "a live-tree stray likewise needs the same attempt's idle evidence"
+        );
+        let same = Procs(HashMap::from([(40, p.clone())]));
+        assert_eq!(
+            live_strays(&t, &same, &trees, &HashSet::new(), now, ORPHAN_MIN),
+            HashMap::from([(40, LIVE_WHY)])
+        );
+    }
+
+    #[test]
+    fn idle_evidence_needs_a_known_process_start() {
+        let now = Utc::now();
+        let mut p = proc(1, 0, "/wt/gone/x", false);
+        p.pgid = Some(40);
+        p.started = None;
+        let t = Procs(HashMap::from([(40, p.clone())]));
+        let before = Procs(HashMap::from([(40, p)]));
+        let retired = Vec::new();
+        let gone = vec!["/wt/gone".to_string()];
+        let in_deleted = HashSet::new();
+        let live = Vec::new();
+        let graves = Graves {
+            retired: &retired,
+            gone: &gone,
+            in_deleted: &in_deleted,
+            live: &live,
+        };
+        assert!(
+            worktree_orphans(&t, &before, &graves, &HashSet::new(), now, ORPHAN_MIN).is_empty(),
+            "two unknown starts are no proof of one process attempt"
+        );
+    }
+
+    #[test]
     fn unheld_strays_proves_a_reparented_stray_in_an_unheld_worktree() {
         let now = Utc::now();
         let at = |ppid: u32, pgid: u32, cwd: &str| {
@@ -4754,6 +4870,64 @@ mod tests {
         let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
         assert_eq!(
             found,
+            HashMap::from([(30, "its agent r-1 gone".to_string())])
+        );
+    }
+
+    #[test]
+    fn attributed_idle_evidence_dies_with_the_process_attempt_it_measured() {
+        let now = Utc::now();
+        let mut p = reparented(30, now);
+        p.started = Some(now - chrono::Duration::seconds(2));
+        p.cwd = Some("/repo/main".into());
+        let t = Procs(HashMap::from([(30, p.clone())]));
+        let mut old = p.clone();
+        old.started = Some(now - chrono::Duration::seconds(30));
+        let before = Procs(HashMap::from([(30, old)]));
+        let marks = HashMap::from([(
+            30,
+            Some(Marks {
+                agent: None,
+                pane: Some(("s".into(), "w:1".into())),
+            }),
+        )]);
+        let attrib = attrib_of(
+            Vec::new(),
+            vec![(
+                "s",
+                "w:1",
+                "agent:h/s/r-1",
+                now - chrono::Duration::hours(3),
+                None,
+            )],
+            Vec::new(),
+            vec![("/repo/main", "agent:h/s/r-1")],
+            marks,
+        );
+        assert!(
+            attributed_strays(
+                &t,
+                &before,
+                &attrib,
+                &HashSet::new(),
+                &HashSet::new(),
+                now,
+                ORPHAN_MIN
+            )
+            .is_empty(),
+            "a reused pid must not inherit the prior process's idle evidence"
+        );
+        let same = Procs(HashMap::from([(30, p)]));
+        assert_eq!(
+            attributed_strays(
+                &t,
+                &same,
+                &attrib,
+                &HashSet::new(),
+                &HashSet::new(),
+                now,
+                ORPHAN_MIN
+            ),
             HashMap::from([(30, "its agent r-1 gone".to_string())])
         );
     }
@@ -6294,7 +6468,7 @@ mod tests {
             (6, srv),
         ]));
         let wts = vec![("/w/a".to_string(), true)]; // makes /w a worktree home
-        let g = by_worktree(&procs, &HashSet::new(), &wts, |_| false);
+        let g = by_worktree(&procs, &HashSet::new(), &wts, |_| Some(false));
         assert_eq!(
             g["/w/gone"].pids,
             vec![5],

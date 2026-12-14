@@ -135,7 +135,14 @@ fn leftovers(
         {
             continue;
         }
-        if fleet.contains(&pid) || procs.under_any(pid, &fleet) || mine.contains(&pid) {
+        if p.zombie {
+            continue;
+        }
+        if p.service.is_some()
+            || fleet.contains(&pid)
+            || procs.under_any(pid, &fleet)
+            || mine.contains(&pid)
+        {
             guarded.insert(p.name.clone());
         } else {
             stop.push(crate::scan::Leftover {
@@ -642,6 +649,25 @@ mod tests {
             blocked(false, false, None, &none, 0, &guarded[1..2]).unwrap(),
             "cargo runs in it (an agent's or yours)"
         );
+    }
+
+    #[test]
+    fn leftovers_never_stop_a_service_or_a_zombie() {
+        let mut service = proc(1, "fileserver", "/w/done/srv");
+        service.service = Some("files.service".into());
+        let mut zombie = proc(1, "old-worker", "/w/done");
+        zombie.zombie = true;
+        let procs = Procs(std::collections::HashMap::from([
+            (1, proc(0, "init", "/")),
+            (10, service),
+            (11, zombie),
+        ]));
+        let (stop, guarded) = leftovers(&procs, "/w/done", &HashSet::new());
+        assert!(
+            stop.is_empty(),
+            "service-owned and dead processes are not leftovers"
+        );
+        assert_eq!(guarded, ["fileserver"]);
     }
 
     #[tokio::test]

@@ -3647,7 +3647,9 @@ impl Host {
                 }
             }
         }
-        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| Path::new(d).exists());
+        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
+            Path::new(d).try_exists().ok()
+        });
         // Agent programs outside every herdr pane tree: every agent runs in herdr. Managed =
         // any ancestor is `herdr`; the host's own tree (its `devin auth status` refresh) is
         // out, and so is a program's own infrastructure — an `app-server`/`daemon`
