@@ -1356,6 +1356,7 @@ fn handoff_tell_result(
     r: &SpawnRequested,
     lead: &str,
     untransferred: &[String],
+    tasks_known: bool,
 ) -> Option<MsgSent> {
     let old = r.replaces.as_deref()?;
     let old = old.rsplit('/').next().unwrap_or(old);
@@ -1364,7 +1365,11 @@ fn handoff_tell_result(
         Some(rest) => format!(", profile {rest}"),
         None => format!(": {}", r.why),
     };
-    let what = if untransferred.is_empty() {
+    let what = if !tasks_known {
+        format!(
+            "Its task list could not be read, so no task was moved. {old} was left running; move or release its tasks before closing it."
+        )
+    } else if untransferred.is_empty() {
         format!("It took over {old}'s work and tasks; send it what was {old}'s.")
     } else {
         format!(
@@ -3290,14 +3295,15 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 .await;
             }
             // A handoff moves what the old agent still owns now, not at the request.
-            let tasks: Vec<(String, Option<String>)> = match (&r.replaces, host.view()) {
-                (None, _) => spawn_task(r).into_iter().map(|t| (t, None)).collect(),
-                (Some(_), Ok(v)) => handoff_attempts(&v.state, r),
-                (Some(_), Err(e)) => {
-                    eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
-                    Vec::new()
-                }
-            };
+            let (tasks, tasks_known): (Vec<(String, Option<String>)>, bool) =
+                match (&r.replaces, host.view()) {
+                    (None, _) => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
+                    (Some(_), Ok(v)) => (handoff_attempts(&v.state, r), true),
+                    (Some(_), Err(e)) => {
+                        eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
+                        (Vec::new(), false)
+                    }
+                };
             let mut untransferred = Vec::new();
             for (task, attempt) in &tasks {
                 if let Err(err) = assign_task(host, sp, task, attempt.as_deref()).await {
@@ -3319,12 +3325,12 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
             )
             .await;
             if let Some(old) = &r.replaces {
-                if untransferred.is_empty() {
+                if tasks_known && untransferred.is_empty() {
                     close_replaced(host, old).await;
                 }
                 if let Some(m) = lead
                     .as_deref()
-                    .and_then(|l| handoff_tell_result(r, l, &untransferred))
+                    .and_then(|l| handoff_tell_result(r, l, &untransferred, tasks_known))
                 {
                     host.publish(host.presence(Known::MsgSent(m))).await;
                 }
@@ -5993,7 +5999,7 @@ profile = "devin"
         assert_eq!(handoff_moves(&s, &r), ["task:r/7"], "finished");
         r.issue = None;
         assert!(handoff_moves(&s, &req(None)).is_empty(), "no handoff");
-        let m = handoff_tell_result(&r, "agent:h/s/me", &[]).unwrap();
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true).unwrap();
         assert_eq!(
             (m.to.as_str(), m.kind.as_str()),
             ("agent:h/s/me", "HANDOFF")
@@ -6002,14 +6008,14 @@ profile = "devin"
         assert!(m.text.contains("3 compactions"), "{}", m.text);
         // #477: a real handoff's why starts with the old name again: said once.
         r.why = "handoff: dv-7 → claude (3 compactions)".into();
-        let m = handoff_tell_result(&r, "agent:h/s/me", &[]).unwrap();
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true).unwrap();
         assert!(
             m.text
                 .starts_with("dv-7 → dv-7-2, profile claude (3 compactions). "),
             "{}",
             m.text
         );
-        assert!(handoff_tell_result(&req(None), "agent:h/s/me", &[]).is_none());
+        assert!(handoff_tell_result(&req(None), "agent:h/s/me", &[], true).is_none());
     }
 
     #[test]
@@ -7825,6 +7831,68 @@ profile = "devin"
             .expect("the lead is told");
         assert!(
             tell.text.contains("did not transfer") && tell.text.contains(task),
+            "{}",
+            tell.text
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handoff_whose_task_view_cannot_be_read_leaves_the_replaced_agent_up_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let wt = dir.path().join("existing");
+        std::fs::create_dir(&wt).unwrap();
+        let stub = Arc::new(Stub::default());
+        stub.script.lock().unwrap().extend([
+            (
+                "workspace.create".to_string(),
+                vec![ws_created(wt.to_str().unwrap())],
+            ),
+            (
+                "agent.get".to_string(),
+                vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+            ),
+        ]);
+        let sock = dir.path().join("herdr.sock");
+        tokio::spawn(stub.clone().serve(UnixListener::bind(&sock).unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(
+            crate::hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "t".into(),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), sock, false),
+            Client::new(&base, "t".into(), dir.path().join("spool.jsonl")),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        rusqlite::Connection::open(dir.path().join("replica.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE events")
+            .unwrap();
+        let old = "agent:h/s/dv-7";
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+
+        let calls = stub.calls();
+        assert!(
+            !calls.contains(&"pane.close".into()) && !calls.contains(&"workspace.close".into()),
+            "an unreadable task list is not an empty one: {calls:?}"
+        );
+        let events = host.client.all_events().await.unwrap();
+        let tell = events
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "HANDOFF" => Some(m.clone()),
+                _ => None,
+            })
+            .expect("the lead is told");
+        assert!(
+            tell.text.contains("could not be read") && !tell.text.contains("took over"),
             "{}",
             tell.text
         );

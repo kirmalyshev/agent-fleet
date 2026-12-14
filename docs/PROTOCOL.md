@@ -266,9 +266,9 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   that attempt as stale, the host re-reads the hub and retries once against the authoritative
   attempt if the task is still the replaced agent's open work (or an orphan whose last owner is
   the replaced agent). A task that still cannot move is named in the lead's `HANDOFF` tell
-  (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`; the replaced agent's pane and
-  workspace are closed only when every task moved, so review tells and FIX requests go to the
-  right agent.
+  (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host cannot read the
+  task list, no task moves and the tell says so. The replaced agent's pane and workspace are
+  closed only when every task moved, so review tells and FIX requests go to the right agent.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it

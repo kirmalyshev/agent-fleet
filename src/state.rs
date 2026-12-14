@@ -9030,6 +9030,18 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_release_does_not_free_an_owned_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let assigned = assign_ev(a, a).into_event();
+        let foreign = task_ev(b, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let s = State::fold(&[assigned, foreign]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
     fn a_foreign_state_change_does_not_close_an_orphaned_task() {
         let (a, b) = ("agent:h/s/a", "agent:h/s/b");
         let assigned = assign_ev(a, a).into_event();
