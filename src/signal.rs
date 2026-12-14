@@ -710,22 +710,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_subagent_hook_takes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths {
-            dir: dir.path().to_path_buf(),
-        };
-        let input = r#"{"hook_event_name":"PostToolUse","agent_id":"sub1"}"#;
-        assert!(
-            unread_hook(&paths, None, None, "p", "h", input, |k| {
-                (k == "CLAUDECODE").then(|| "1".into())
-            })
-            .await
-            .is_none()
-        );
-    }
-
-    #[tokio::test]
     async fn a_hook_outside_claude_code_never_asks_herdr() {
         // A devin wires `hook unread` too (#583): it must cost no herdr call per tool (#593).
         let dir = tempfile::tempdir().unwrap();
@@ -752,6 +736,14 @@ mod tests {
                 .is_none()
         );
         assert!(asked().await.is_err(), "a devin's tool call asked herdr");
+        // A Claude Code subagent (its input has `agent_id`) never takes the pane agent's tells.
+        let sub = r#"{"hook_event_name":"PostToolUse","agent_id":"sub1"}"#;
+        assert!(
+            unread_hook(&paths, None, None, "p", "h", sub, env(true))
+                .await
+                .is_none()
+        );
+        assert!(asked().await.is_err(), "a subagent's tool call asked herdr");
         // Under Claude Code it does ask: the seam reaches herdr.
         let (_, got) = tokio::join!(
             unread_hook(&paths, None, None, "p", "h", "{}", env(true)),
