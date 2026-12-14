@@ -465,6 +465,32 @@ mod tests {
     }
 
     #[test]
+    fn a_re_up_keeps_the_kind_and_the_usage() {
+        let up = |kind, session| Move::Up {
+            host: "h",
+            kind,
+            pane: None,
+            state: AgentState::Idle,
+            session,
+            at: t(0),
+        };
+        let a = after(None, up(Some("claude"), "A"));
+        let usage = Usage {
+            rss_kb: None,
+            cpu_pct: None,
+            procs: None,
+            cwd: Some("/w".into()),
+            ts: t(1),
+        };
+        let a = after(a.as_ref(), Move::Usage { usage });
+        let Some(Presence::Up(a)) = after(a.as_ref(), up(None, "B")) else {
+            panic!("up");
+        };
+        assert_eq!(a.kind.as_deref(), Some("claude"));
+        assert_eq!(a.usage.and_then(|u| u.cwd).as_deref(), Some("/w"));
+    }
+
+    #[test]
     fn an_older_hubs_left_pane_reads_back_as_it_was() {
         // Before #513 a hub could hold a `left_pane` key with no `gone`, or a later time in it.
         let wire = serde_json::json!({

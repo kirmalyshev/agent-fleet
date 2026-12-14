@@ -4766,6 +4766,44 @@ mod tests {
         assert_eq!(finished(&s), Some(done.ts), "a re-up keeps it");
         s.apply(&at(4, up_a(AgentState::Working)));
         assert_eq!(finished(&s), None);
+        s.apply(&now(5, AgentState::Done));
+        s.apply(&now(6, AgentState::Working));
+        assert_eq!(finished(&s), None, "new work by a state report too");
+    }
+
+    #[test]
+    fn a_working_re_up_clears_the_signals_and_asks() {
+        let mut s = State::default();
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Idle)).into_event());
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AgentSignal(AgentSignal {
+                    agent: "agent:h/s/a".into(),
+                    program: "claude".into(),
+                    signal: "permission".into(),
+                    detail: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::MsgSent(MsgSent {
+                    to: "agent:h/s/lead".into(),
+                    kind: "BLOCKED".into(),
+                    reference: "agent:h/s/a".into(),
+                    text: "stuck".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.signals.is_empty() && !s.waiting.is_empty());
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Working)).into_event());
+        assert!(s.signals.is_empty() && s.waiting.is_empty());
     }
 
     #[test]
