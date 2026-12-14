@@ -422,7 +422,8 @@ pub fn due(
 /// The host a reviewer of `prof` goes to: the worker's, where its tree is (#569). A profile
 /// pinned to another host cannot review there. Claude Code asks "Is this a project you trust?"
 /// in a checkout it was never told to trust, and the fleet never answers (#487): a claude
-/// reviewer goes only where the worker host's last `host.health` does not list `repo` in
+/// reviewer goes only where the worker host's last `host.health` does not list `repo` — the
+/// repository whose checkout it opens, which may be a submodule rather than the worker's — in
 /// `claude_untrusted`.
 pub(crate) fn reviewer_host(
     s: &State,
@@ -450,9 +451,9 @@ pub(crate) fn reviewer_host(
 }
 
 /// The checkout inside `tree` of the submodule whose repository is `slug`, when `tree` is a
-/// checkout of `parent`. Only an initialized git repository whose top level is that path counts:
+/// checkout of `parent`. Only an initialized gitlink checkout whose top level is that path counts:
 /// an unregistered directory inside the parent would otherwise answer as the parent repository.
-/// Paths escaping the worker's tree are never borrowed.
+/// Paths escaping the worker's tree are never borrowed; the canonical path is the one borrowed.
 pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option<String> {
     let out = std::process::Command::new("git")
         .args([
@@ -504,6 +505,7 @@ pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option
                 "-C",
                 tree,
                 "config",
+                "--local",
                 "--get",
                 &format!("submodule.{name}.url"),
             ])
@@ -516,19 +518,44 @@ pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option
         if !initialized {
             continue;
         }
-        let rel = Path::new(&rel);
-        if rel.is_absolute()
-            || rel
+        let rel_path = Path::new(&rel);
+        if rel_path.is_absolute()
+            || rel_path
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
             continue;
         }
-        let candidate = root.join(rel);
+        let candidate = root.join(rel_path);
         let Ok(real) = std::fs::canonicalize(&candidate) else {
             continue;
         };
         if real == real_root || !real.starts_with(&real_root) {
+            continue;
+        }
+        // The parent's index must register the path as a gitlink too: `.gitmodules` and a
+        // nested repository alone can be written around any submodule, so they prove nothing.
+        let gitlink = std::process::Command::new("git")
+            .args([
+                "-C",
+                tree,
+                "ls-files",
+                "-s",
+                "--",
+                &format!(":(top,literal){rel}"),
+            ])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .is_ok_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|l| l.starts_with("160000 "))
+            });
+        if !gitlink {
             continue;
         }
         let top = std::process::Command::new("git")
@@ -548,7 +575,7 @@ pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option
                 && std::fs::canonicalize(String::from_utf8_lossy(&top.stdout).trim())
                     .is_ok_and(|top| top == real)
         }) {
-            return Some(candidate.to_string_lossy().into_owned());
+            return Some(real.to_string_lossy().into_owned());
         }
     }
     None
@@ -603,8 +630,7 @@ fn want(
             ))
         })?
     };
-    let host =
-        reviewer_host(s, (&prof.kind, prof.host.as_deref()), &w.host, &spawn_repo).map_err(skip)?;
+    let host = reviewer_host(s, (&prof.kind, prof.host.as_deref()), &w.host, slug).map_err(skip)?;
     let agent = format!("agent:{host}/{}/{name}", w.session);
     let task = format!("task:{}/{name}", task_project(&spawn_repo));
     let mut vals = repo.cfg.vars.clone();
@@ -1191,6 +1217,15 @@ mod tests {
             ],
         );
         sh(&sub, &["init", "-q", "-b", "main"]);
+        sh(
+            &tree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,0123456789012345678901234567890123456789,src/platform",
+            ],
+        );
 
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
@@ -1210,10 +1245,16 @@ mod tests {
             "the submodule checkout holding the PR commit"
         );
         assert_eq!(w.title, "review o/sub#12 at 01234567");
+
+        // The trust check is for the submodule repository the reviewer opens, not the parent
+        // repository whose fleet.toml spawns it.
+        health(&mut s, "h", &["o/super", "o/sub"], &["o/sub"]);
+        let e = due(&s, "h", "s", &rr).remove(0).unwrap_err();
+        assert!(e.why.contains("trust o/sub on h"), "{e:?}");
     }
 
-    /// The resolver never follows a submodule path out of the worker's tree, and a directory
-    /// that is only inside the parent's repository is not a checkout of the submodule.
+    /// The resolver never follows a submodule path out of the worker's tree, and even a nested
+    /// repository inside the parent is no checkout until the parent's index registers its gitlink.
     #[test]
     fn a_submodule_checkout_stays_inside_the_tree_and_is_its_own_repository() {
         let d = tempfile::tempdir().unwrap();
@@ -1224,6 +1265,7 @@ mod tests {
             sh(x, &["init", "-q", "-b", "main"]);
         }
         std::fs::create_dir_all(tree.join("src/plain")).unwrap();
+        sh(&tree.join("src/plain"), &["init", "-q", "-b", "main"]);
         std::fs::write(
             tree.join(".gitmodules"),
             "[submodule \"root\"]\n\tpath = .\n\turl = https://github.com/o/sub.git\n[submodule \"out\"]\n\tpath = ../outside\n\turl = https://github.com/o/sub.git\n[submodule \"plain\"]\n\tpath = src/plain\n\turl = https://github.com/o/sub.git\n",
@@ -1266,6 +1308,36 @@ mod tests {
                 "a symlink out of the worker's tree is not borrowed"
             );
         }
+    }
+
+    /// `.gitmodules` and a gitlink alone do not initialize the checkout: without the tree's own
+    /// `submodule.<name>.url` (`git submodule init` ran), the nested repository is not borrowed.
+    #[test]
+    fn a_submodule_checkout_never_initialized_is_not_borrowed() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("tree");
+        let sub = tree.join("src/platform");
+        std::fs::create_dir_all(&sub).unwrap();
+        sh(&tree, &["init", "-q", "-b", "main"]);
+        sh(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            tree.join(".gitmodules"),
+            "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
+        )
+        .unwrap();
+        sh(
+            &tree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,0123456789012345678901234567890123456789,src/platform",
+            ],
+        );
+        assert_eq!(
+            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub"),
+            None
+        );
     }
 
     /// #610: a skip of a due review names its PR, so `serve` asks GitHub whether it is still

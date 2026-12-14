@@ -1865,7 +1865,7 @@ checkout. It starts nothing, and the host logs why and tells the worker's lead `
 the PR is in another repository than the worker's and the worker's tree has no such initialized
 submodule checkout of it, when the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), when the review
 profile is pinned to another host, or when the review profile is claude and the worker host's
-last `host.health` lists the repository in `claude_untrusted` (the fleet never answers Claude's
+last `host.health` lists the repository whose checkout it opens in `claude_untrusted` (the fleet never answers Claude's
 trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
 it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
 missing ("no reviewer host") at once when it runs where it can prove that refusal (see Merging). The worker's host also logs and tells the lead `BLOCKED`

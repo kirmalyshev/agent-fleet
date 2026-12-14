@@ -533,7 +533,7 @@ fn reviewer_candidate(
             reviewer.and_then(|p| p.host.as_deref()),
         ),
         worker_host,
-        worker_repo,
+        repo,
     ) {
         Ok(host) => ReviewDue::Waiting {
             agent: format!("agent:{host}/{session}/{name}"),
@@ -2876,6 +2876,15 @@ esac
             ],
         );
         sh(&sub, &["init", "-q", "-b", "main"]);
+        sh(
+            &tree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,0123456789012345678901234567890123456789,src/platform",
+            ],
+        );
 
         let mut state = worker_ready(H);
         for sp in state.spawns.values_mut() {
@@ -2902,6 +2911,14 @@ esac
                 Some(ReviewDue::Waiting { .. })
             ),
             "the submodule checkout holds the PR commit, so the host can spawn the reviewer"
+        );
+        state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/sub".into()]);
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "the checkout opened is the submodule's, so its trust decides here too"
         );
     }
 
@@ -2946,8 +2963,9 @@ esac
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(
-            said.iter()
-                .any(|l| l.contains("review missing") && l.contains("tree is of o/super")),
+            said.iter().any(|l| l.contains("review missing")
+                && l.contains("tree is of o/super")
+                && l.contains("no submodule checkout")),
             "{said:?}"
         );
     }
