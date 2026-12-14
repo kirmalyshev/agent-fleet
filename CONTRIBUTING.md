@@ -60,6 +60,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/main.rs` | The CLI. |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
+| `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |

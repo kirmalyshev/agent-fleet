@@ -6,6 +6,9 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::proof::{self, ProofWrite};
+pub use crate::proof::{Kept, Orphan, ProcProof, Service};
+
 use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
     MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, RetireRequested,
@@ -151,15 +154,11 @@ pub struct State {
     /// Agent programs outside herdr on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
-    /// Processes each host proved orphaned, keyed `<host>:<pid>`.
+    /// Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The
+    /// record is one explicit state machine: scan proof (killable or report-only), keep or
+    /// service claim, or an `Unproved` tombstone that refuses a late event of its attempt.
     #[serde(default)]
-    pub orphans: BTreeMap<String, Orphan>,
-    /// Processes an agent declared kept on purpose, keyed `<host>:<pid>`.
-    #[serde(default)]
-    pub kept: BTreeMap<String, Kept>,
-    /// Processes a service manager owns on each host, keyed `<host>:<pid>`.
-    #[serde(default)]
-    pub services: BTreeMap<String, Service>,
+    proofs: BTreeMap<String, ProcProof>,
     /// Detached groups `run --detach` started, keyed `<host>:<leader pid>` — the group id.
     #[serde(default)]
     pub detached: BTreeMap<String, Detached>,
@@ -640,62 +639,6 @@ pub struct Signal {
     pub detail: Option<String>,
     /// The program that reported it.
     pub program: String,
-    pub since: DateTime<Utc>,
-}
-
-/// A process the host's scan proved an orphan: reparented to init or a dead group leader,
-/// its device gone, its lock's recorded owner dead, its worktree retired, gone or unheld,
-/// or a stray in a live agent's worktree (reported only — the fleet never proves that one
-/// killable).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Orphan {
-    pub host: String,
-    pub pid: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    pub why: String,
-    /// First proved.
-    pub since: DateTime<Utc>,
-    /// The proved process's start time: a keep answers only the process it named.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started: Option<DateTime<Utc>>,
-}
-
-/// A process a service manager runs: a member of a systemd `*.service` cgroup or a
-/// launchd job, or a descendant of one. Intentional, never an orphan.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Service {
-    pub host: String,
-    pub pid: u32,
-    /// The unit or label that owns it.
-    pub unit: String,
-    /// The process's start time: `service_of` matches on it so a reused pid is not
-    /// covered.
-    pub started: Option<DateTime<Utc>>,
-    /// First reported.
-    pub since: DateTime<Utc>,
-}
-
-/// A `proc.kept` fold: the declaration, who wrote it (`by` is the envelope actor — the
-/// owning agent or its lead), and when it was written.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Kept {
-    pub host: String,
-    pub pid: u32,
-    /// The agent the process belongs to; its retire ends the keep.
-    pub agent: String,
-    /// Who declared it (the event's actor id).
-    pub by: String,
-    pub why: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<DateTime<Utc>>,
-    /// The process's start time: `keep_of` matches on it so a reused pid is not covered.
-    pub started: DateTime<Utc>,
-    /// Where the process ran when declared: a descendant inside this tree, started at or
-    /// after the kept process, is covered by the same keep.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    /// When declared.
     pub since: DateTime<Utc>,
 }
 
@@ -1877,6 +1820,179 @@ impl State {
                 ))
     }
 
+    /// Every process-attempt proof record. The map itself stays inside the reducer so the
+    /// transition table is the only production writer.
+    pub fn proof_records(&self) -> impl Iterator<Item = &ProcProof> {
+        self.proofs.values()
+    }
+
+    /// The proof record of one `<host>:<pid>` process attempt.
+    pub fn proof(&self, host: &str, pid: u32) -> Option<&ProcProof> {
+        self.proofs.get(&format!("{host}:{pid}"))
+    }
+
+    /// The scan proof record of `<host>:<pid>`, whether killable or report-only.
+    pub fn orphan(&self, host: &str, pid: u32) -> Option<&Orphan> {
+        self.proof(host, pid).and_then(ProcProof::orphan)
+    }
+
+    /// The keep record of `<host>:<pid>`, when that is the proof state.
+    pub fn keep(&self, host: &str, pid: u32) -> Option<&Kept> {
+        self.proof(host, pid).and_then(ProcProof::kept)
+    }
+
+    /// The service record of `<host>:<pid>`, when that is the proof state.
+    pub fn service(&self, host: &str, pid: u32) -> Option<&Service> {
+        self.proof(host, pid).and_then(ProcProof::service)
+    }
+
+    /// Test fixtures may place a scan proof directly; production writes use `write_proof`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_orphan(&mut self, orphan: Orphan) {
+        let host = orphan.host.clone();
+        let pid = orphan.pid;
+        let at = orphan.since;
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host,
+                pid,
+                at,
+                state: crate::proof::ProofState::Orphan(orphan),
+            },
+        );
+    }
+
+    /// Test fixtures may place a report-only scan proof directly.
+    #[cfg(test)]
+    pub(crate) fn insert_test_report_only_orphan(&mut self, orphan: Orphan) {
+        let host = orphan.host.clone();
+        let pid = orphan.pid;
+        let at = orphan.since;
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host,
+                pid,
+                at,
+                state: crate::proof::ProofState::ReportOnly(orphan),
+            },
+        );
+    }
+
+    /// Test fixtures may place a keep directly; production writes use `write_proof`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_keep(&mut self, keep: Kept) {
+        let host = keep.host.clone();
+        let pid = keep.pid;
+        let at = keep.since;
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host,
+                pid,
+                at,
+                state: crate::proof::ProofState::Kept(keep),
+            },
+        );
+    }
+
+    /// Test fixtures may place a service directly; production writes use `write_proof`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_service(&mut self, service: Service) {
+        let host = service.host.clone();
+        let pid = service.pid;
+        let at = service.since;
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host,
+                pid,
+                at,
+                state: crate::proof::ProofState::Service(service),
+            },
+        );
+    }
+
+    /// Remove a proof in a test fixture.
+    #[cfg(test)]
+    pub(crate) fn remove_test_proof(&mut self, host: &str, pid: u32) {
+        self.proofs.remove(&format!("{host}:{pid}"));
+    }
+
+    /// Make a scan-proof fixture report-only, as a `LIVE_WHY` scan write does.
+    #[cfg(test)]
+    pub(crate) fn make_test_orphan_report_only(&mut self, host: &str, pid: u32) {
+        if let Some(p) = self.proofs.get_mut(&format!("{host}:{pid}"))
+            && let crate::proof::ProofState::Orphan(o) = std::mem::replace(
+                &mut p.state,
+                crate::proof::ProofState::Unproved { last_started: None },
+            )
+        {
+            p.state = crate::proof::ProofState::ReportOnly(o);
+        }
+    }
+
+    /// Mutable scan-proof access for test fixtures.
+    #[cfg(test)]
+    pub(crate) fn test_orphan_mut(&mut self, host: &str, pid: u32) -> Option<&mut Orphan> {
+        self.proofs
+            .get_mut(&format!("{host}:{pid}"))
+            .and_then(ProcProof::orphan_mut)
+    }
+
+    /// Mutable keep access for test fixtures.
+    #[cfg(test)]
+    pub(crate) fn test_keep_mut(&mut self, host: &str, pid: u32) -> Option<&mut Kept> {
+        self.proofs
+            .get_mut(&format!("{host}:{pid}"))
+            .and_then(ProcProof::kept_mut)
+    }
+
+    /// Every scan proof record, whether killable or report-only. Check the containing
+    /// `ProcProof` before treating one as kill permission.
+    pub fn orphans(&self) -> impl Iterator<Item = &Orphan> {
+        self.proofs.values().filter_map(ProcProof::orphan)
+    }
+
+    /// Every scan proof and whether it is report-only, for views that print the distinction.
+    pub fn orphan_proofs(&self) -> impl Iterator<Item = (&ProcProof, &Orphan)> {
+        self.proofs
+            .values()
+            .filter_map(|p| p.orphan().map(|o| (p, o)))
+    }
+
+    /// Every live-declared keep record, active or lapsed; `keep_live` decides the clock half.
+    pub fn kepts(&self) -> impl Iterator<Item = &Kept> {
+        self.proofs.values().filter_map(ProcProof::kept)
+    }
+
+    /// Every service-ownership record.
+    pub fn services(&self) -> impl Iterator<Item = &Service> {
+        self.proofs.values().filter_map(ProcProof::service)
+    }
+
+    /// Write one process proof through the one transition table. A refused write changes
+    /// nothing, which is how the event fold refuses events it cannot prove current.
+    fn write_proof(&mut self, host: &str, pid: u32, input: ProofWrite) {
+        let key = format!("{host}:{pid}");
+        if let Some(next) = proof::write(host, pid, self.proofs.get(&key), input) {
+            self.proofs.insert(key, next);
+        }
+    }
+
+    /// End the keep covering this pid when its clock or owner no longer holds it, so a scan
+    /// proof of the same attempt may fold again.
+    fn end_lapsed_keep_for_proof(&mut self, host: &str, pid: u32, ts: DateTime<Utc>) {
+        let lapsed = self
+            .proof(host, pid)
+            .and_then(ProcProof::kept)
+            .is_some_and(|k| !self.keep_live(k, ts));
+        if lapsed {
+            self.write_proof(host, pid, ProofWrite::EndKeep { at: ts });
+        }
+    }
+
     /// The live keep covering `pid` on `host`, only while `started` still matches the
     /// process it named (pid reuse ends it; `None` fails closed) and the keep itself
     /// holds (`keep_live`).
@@ -1887,8 +2003,8 @@ impl State {
         started: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Option<&Kept> {
-        self.kept
-            .get(&format!("{host}:{pid}"))
+        self.proof(host, pid)
+            .and_then(ProcProof::kept)
             .filter(|k| Some(k.started) == started && self.keep_live(k, now))
     }
 
@@ -1930,7 +2046,7 @@ impl State {
         let (Some(cwd), Some(started)) = (cwd, started) else {
             return None;
         };
-        self.kept.values().find(|k| {
+        self.kepts().find(|k| {
             k.host == host
                 && k.pid != pid
                 && self.keep_live(k, now)
@@ -1946,9 +2062,9 @@ impl State {
     /// process: `started` is the process's own start and `None` fails closed, as in
     /// `keep_of`.
     pub fn service_of(&self, host: &str, pid: u32, started: Option<DateTime<Utc>>) -> Option<&str> {
-        self.services
-            .get(&format!("{host}:{pid}"))
-            .filter(|s| s.started.is_some() && s.started == started)
+        self.proof(host, pid)
+            .and_then(ProcProof::service)
+            .filter(|s| Some(s.started) == started)
             .map(|s| s.unit.as_str())
     }
 
@@ -2834,47 +2950,54 @@ impl State {
                 }
             }
             Known::ProcessOrphaned(d) => {
-                let key = format!("{}:{}", d.host, d.pid);
-                match &d.why {
-                    Some(why) => {
-                        self.orphans.insert(
-                            key,
-                            Orphan {
-                                host: d.host.clone(),
-                                pid: d.pid,
-                                cwd: d.cwd.clone(),
-                                why: why.clone(),
-                                since: d.since.unwrap_or(ts),
-                                started: d.started,
-                            },
-                        );
-                    }
-                    None => {
-                        self.orphans.remove(&key);
-                    }
+                if d.why.is_some() {
+                    self.end_lapsed_keep_for_proof(&d.host, d.pid, ts);
                 }
+                self.write_proof(
+                    &d.host,
+                    d.pid,
+                    ProofWrite::Scan {
+                        started: d.started,
+                        cwd: d.cwd.clone(),
+                        why: d.why.clone(),
+                        since: d.since,
+                        at: ts,
+                    },
+                );
             }
             // Only its own host may report or clear a service's ownership.
             Known::ProcessService(d)
                 if e.actor.kind != crate::event::ActorKind::Host
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::ProcessService(d) => {
-                let key = format!("{}:{}", d.host, d.pid);
-                match &d.unit {
-                    Some(unit) => {
-                        let s = self.services.entry(key).or_insert(Service {
+                let record = match (&d.unit, d.started) {
+                    (Some(unit), Some(started)) => {
+                        let since = self
+                            .proof(&d.host, d.pid)
+                            .and_then(ProcProof::service)
+                            .filter(|s| s.started == started)
+                            .map_or(ts, |s| s.since);
+                        Some(Service {
                             host: d.host.clone(),
                             pid: d.pid,
                             unit: unit.clone(),
-                            started: d.started,
-                            since: ts,
-                        });
-                        s.unit = unit.clone();
-                        s.started = d.started;
+                            started,
+                            since,
+                        })
                     }
-                    None => {
-                        self.services.remove(&key);
-                    }
+                    (Some(_), None) => None,
+                    (None, _) => None,
+                };
+                if d.unit.is_none() || record.is_some() {
+                    self.write_proof(
+                        &d.host,
+                        d.pid,
+                        ProofWrite::Service {
+                            record,
+                            clear_started: d.started,
+                            at: ts,
+                        },
+                    );
                 }
             }
             // A keep is written by an agent. One of the pid's own host folds as before. One from
@@ -2887,18 +3010,22 @@ impl State {
                     || (agent_host(&e.actor.id) != Some(d.host.as_str())
                         && !self.may_keep_from_afar(&e.actor.id, &d.agent)) => {}
             Known::ProcessKept(d) => {
-                self.kept.insert(
-                    format!("{}:{}", d.host, d.pid),
-                    Kept {
-                        host: d.host.clone(),
-                        pid: d.pid,
-                        agent: d.agent.clone(),
-                        by: e.actor.id.clone(),
-                        why: d.why.clone(),
-                        until: d.until,
-                        started: d.started,
-                        cwd: d.cwd.clone(),
-                        since: ts,
+                self.write_proof(
+                    &d.host,
+                    d.pid,
+                    ProofWrite::Keep {
+                        record: Kept {
+                            host: d.host.clone(),
+                            pid: d.pid,
+                            agent: d.agent.clone(),
+                            by: e.actor.id.clone(),
+                            why: d.why.clone(),
+                            until: d.until,
+                            started: d.started,
+                            cwd: d.cwd.clone(),
+                            since: ts,
+                        },
+                        at: ts,
                     },
                 );
             }
@@ -3074,7 +3201,19 @@ impl State {
                 };
                 if answered && d.ok {
                     self.release_tasks_of(&d.agent);
-                    self.kept.retain(|_, k| k.agent != d.agent);
+                    let keys: Vec<String> = self
+                        .proofs
+                        .iter()
+                        .filter_map(|(key, p)| {
+                            p.kept().filter(|k| k.agent == d.agent).map(|_| key.clone())
+                        })
+                        .collect();
+                    for key in keys {
+                        if let Some(p) = self.proofs.get(&key) {
+                            let (host, pid) = (p.host.clone(), p.pid);
+                            self.write_proof(&host, pid, ProofWrite::EndKeep { at: ts });
+                        }
+                    }
                 }
             }
             Known::TreesRequested(d) => {
@@ -3242,7 +3381,14 @@ impl State {
         self.gone.retain(|_, at| e.ts - *at <= MSG_EXPIRE);
         self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
         self.detached.retain(|_, d| e.ts - d.since <= DETACHED_KEPT);
-        self.kept.retain(|_, k| k.until.is_none_or(|u| u > e.ts));
+        let expired: Vec<(String, u32)> = self
+            .kepts()
+            .filter(|k| k.until.is_some_and(|u| u <= e.ts))
+            .map(|k| (k.host.clone(), k.pid))
+            .collect();
+        for (host, pid) in expired {
+            self.write_proof(&host, pid, ProofWrite::EndKeep { at: e.ts });
+        }
         // The reducer has no clock: a spawn is pruned once a later event's `ts` is more than
         // SPAWN_KEPT past its answer (or its request, when it was never answered) — but never
         // while its agent is still up, so cap counting cannot lose sight of it.
@@ -3960,10 +4106,13 @@ mod tests {
         s.apply(&keep(42, "agent:h/s/a", "agent:h/s/a", None));
         s.apply(&keep(43, "agent:h/s/a", "agent:h/s/lead", None));
         assert_eq!(
-            (&s.kept["h:42"].agent, &s.kept["h:42"].by),
+            (
+                &s.keep("h", 42).unwrap().agent,
+                &s.keep("h", 42).unwrap().by
+            ),
             (&"agent:h/s/a".to_string(), &"agent:h/s/a".to_string())
         );
-        assert_eq!(s.kept["h:43"].by, "agent:h/s/lead");
+        assert_eq!(s.keep("h", 43).unwrap().by, "agent:h/s/lead");
         // an agent of the same instance whose pane is on another host keeps a pid here: a job
         // it started over ssh (#328), for itself, or as the root coordinator for another agent
         let up = |s: &mut State, id: &str| {
@@ -4002,13 +4151,13 @@ mod tests {
         );
         s.apply(&keep(44, "agent:x/s/a", "agent:x/s/a", None));
         s.apply(&keep(45, "agent:x/s/b", "agent:x/s/root", None));
-        assert_eq!(s.kept["h:44"].agent, "agent:x/s/a");
-        assert_eq!(s.kept["h:45"].by, "agent:x/s/root");
+        assert_eq!(s.keep("h", 44).unwrap().agent, "agent:x/s/a");
+        assert_eq!(s.keep("h", 45).unwrap().by, "agent:x/s/root");
         // but a foreign actor with no standing over the owner, or for an owner not up, folds
         // nothing: a host's token must not silence another host's processes
         s.apply(&keep(49, "agent:x/s/b", "agent:x/s/peer", None));
         s.apply(&keep(50, "agent:x/s/ghost", "agent:x/s/ghost", None));
-        assert!(!s.kept.contains_key("h:49") && !s.kept.contains_key("h:50"));
+        assert!(!s.keep("h", 49).is_some() && !s.keep("h", 50).is_some());
         for id in [
             "agent:x/s/a",
             "agent:x/s/b",
@@ -4033,7 +4182,7 @@ mod tests {
             )
             .into_event(),
         );
-        assert!(!s.kept.contains_key("h:46"));
+        assert!(!s.keep("h", 46).is_some());
         // a re-keep replaces
         s.apply(&keep(
             42,
@@ -4041,7 +4190,10 @@ mod tests {
             "agent:h/s/a",
             Some(t0 + chrono::Duration::hours(2)),
         ));
-        assert_eq!(s.kept["h:42"].until, Some(t0 + chrono::Duration::hours(2)));
+        assert_eq!(
+            s.keep("h", 42).unwrap().until,
+            Some(t0 + chrono::Duration::hours(2))
+        );
         // an expired keep is pruned by the next event
         s.apply(&keep(
             47,
@@ -4049,7 +4201,7 @@ mod tests {
             "agent:h/s/a",
             Some(t0 - chrono::Duration::minutes(1)),
         ));
-        assert!(!s.kept.contains_key("h:47"), "already past its until");
+        assert!(!s.keep("h", 47).is_some(), "already past its until");
         // the owner's retire ends its keeps
         let req = ev(
             ActorKind::Agent,
@@ -4076,14 +4228,14 @@ mod tests {
             .re(re)
             .into_event(),
         );
-        let mut left: Vec<&String> = s.kept.keys().collect();
+        let mut left: Vec<String> = s.kepts().map(|k| format!("{}:{}", k.host, k.pid)).collect();
         left.sort();
         assert_eq!(
             left,
             ["h:44", "h:45"],
             "retire ended 42 and 43, not others' keeps"
         );
-        s.kept.clear();
+        s.proofs.retain(|_, p| p.kept().is_none());
         // a refused or failed retire ends nothing
         s.apply(&keep(48, "agent:h/s/b", "agent:h/s/b", None));
         let req = ev(
@@ -4111,13 +4263,16 @@ mod tests {
             .re(re)
             .into_event(),
         );
-        assert!(s.kept.contains_key("h:48"));
+        assert!(s.keep("h", 48).is_some());
         // a keep for a pid no worktree owns folds the same: a domain-lead declares a review
         // server for a named agent; the watch skips it while it holds — an `until`-less
         // keep lasts while the owner is up
         s.apply(&keep(49, "agent:h/s/impl", "agent:h/s/dl", None));
         assert_eq!(
-            (&s.kept["h:49"].agent, &s.kept["h:49"].by),
+            (
+                &s.keep("h", 49).unwrap().agent,
+                &s.keep("h", 49).unwrap().by
+            ),
             (&"agent:h/s/impl".to_string(), &"agent:h/s/dl".to_string())
         );
         s.agents.insert(
@@ -4166,10 +4321,10 @@ mod tests {
             .into_event(),
         );
         assert!(
-            !s.kept.contains_key("h:49"),
+            !s.keep("h", 49).is_some(),
             "the named owner's retire ends it"
         );
-        assert!(s.kept.contains_key("h:48"));
+        assert!(s.keep("h", 48).is_some());
     }
 
     #[test]
@@ -4190,20 +4345,17 @@ mod tests {
                 usage: None,
             },
         );
-        s.kept.insert(
-            "h:42".into(),
-            Kept {
-                host: "h".into(),
-                pid: 42,
-                agent: "agent:h/s/a".into(),
-                by: "agent:h/s/a".into(),
-                why: "review server".into(),
-                until: None,
-                started: t0,
-                cwd: None,
-                since: t0,
-            },
-        );
+        s.insert_test_keep(Kept {
+            host: "h".into(),
+            pid: 42,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: None,
+            started: t0,
+            cwd: None,
+            since: t0,
+        });
         let now = t0 + chrono::Duration::minutes(10);
         assert!(s.keep_of("h", 42, Some(t0), now).is_some());
         assert!(
@@ -4216,7 +4368,7 @@ mod tests {
             "an unreadable start cannot prove the same process"
         );
         assert!(s.keep_of("h", 99, Some(t0), now).is_none());
-        s.kept.get_mut("h:42").unwrap().until = Some(now - chrono::Duration::minutes(1));
+        s.test_keep_mut("h", 42).unwrap().until = Some(now - chrono::Duration::minutes(1));
         assert!(s.keep_of("h", 42, Some(t0), now).is_none(), "past until");
         assert!(
             s.keep_of("h", 42, Some(t0), now - chrono::Duration::minutes(2))
@@ -4224,7 +4376,7 @@ mod tests {
         );
         // with no `until` set the keep lapses while its owner is down, and holds again
         // when the owner comes back
-        s.kept.get_mut("h:42").unwrap().until = None;
+        s.test_keep_mut("h", 42).unwrap().until = None;
         s.agents.remove("agent:h/s/a");
         assert!(
             s.keep_of("h", 42, Some(t0), now).is_none(),
@@ -4251,20 +4403,17 @@ mod tests {
                 usage: None,
             },
         );
-        s.kept.insert(
-            "h:60".into(),
-            Kept {
-                host: "h".into(),
-                pid: 60,
-                agent: "agent:h/s/a".into(),
-                by: "agent:h/s/a".into(),
-                why: "review server".into(),
-                until: None,
-                started: t0,
-                cwd: Some("/repo".into()),
-                since: t0,
-            },
-        );
+        s.insert_test_keep(Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: None,
+            started: t0,
+            cwd: Some("/repo".into()),
+            since: t0,
+        });
         let desc = |k: &Kept| k.pid == 60;
         // the kept pid itself
         assert!(
@@ -4655,7 +4804,7 @@ mod tests {
                 cwd: Some("/w".into()),
                 why: Some("parent gone".into()),
                 since: None,
-                started: None,
+                started: Some(Utc::now()),
             })
         };
         let unmanaged = |host: &str| {
@@ -4670,10 +4819,27 @@ mod tests {
         s.apply(&from("host:h", orphan("g")).into_event());
         s.apply(&from("host:h", unmanaged("g")).into_event());
         s.apply(&from("agent:g/s/a", orphan("g")).into_event());
-        assert!(s.orphans.is_empty() && s.unmanaged.is_empty());
+        assert!(s.orphans().next().is_none() && s.unmanaged.is_empty());
         s.apply(&from("host:g", orphan("g")).into_event());
         s.apply(&from("host:g", unmanaged("g")).into_event());
-        assert!(s.orphans.contains_key("g:7") && s.unmanaged.contains_key("g:8"));
+        assert!(s.orphan("g", 7).is_some() && s.unmanaged.contains_key("g:8"));
+        let clear = |host: &str| {
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: host.into(),
+                pid: 7,
+                cwd: None,
+                why: None,
+                since: None,
+                started: None,
+            })
+        };
+        s.apply(&from("host:h", clear("g")).into_event());
+        assert!(
+            s.orphan("g", 7).is_some(),
+            "another host's clear folds nothing"
+        );
+        s.apply(&from("host:g", clear("g")).into_event());
+        assert!(s.orphan("g", 7).is_none(), "its own host clears it");
     }
 
     #[test]
@@ -4779,6 +4945,29 @@ mod tests {
     }
 
     #[test]
+    fn an_orphan_proof_without_the_processs_start_is_refused() {
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid: 42,
+                    cwd: Some("/w".into()),
+                    why: Some("worktree gone".into()),
+                    since: None,
+                    started: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(
+            s.orphans().next().is_none(),
+            "no process start, no proof: a reused pid must never inherit it"
+        );
+    }
+
+    #[test]
     fn an_orphan_proof_folds_and_clears() {
         let mut s = State::default();
         let t0 = Utc::now();
@@ -4795,10 +4984,10 @@ mod tests {
         )
         .into_event();
         s.apply(&seen);
-        let o = &s.orphans["h:27634"];
+        let o = &s.orphan("h", 27634).unwrap();
         assert_eq!(o.why, "sim lock owner dead");
         assert_eq!(o.since, seen.ts);
-        assert_eq!(o.started, Some(t0));
+        assert_eq!(o.started, t0);
         let clear = ev(
             ActorKind::Host,
             Known::ProcessOrphaned(ProcessOrphaned {
@@ -4812,7 +5001,123 @@ mod tests {
         )
         .into_event();
         s.apply(&clear);
-        assert!(s.orphans.is_empty());
+        assert!(s.orphans().next().is_none());
+    }
+
+    #[test]
+    fn process_proof_events_fold_as_one_attempt_state_machine() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        let scan = |started, why: Option<&str>, ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid: 42,
+                    cwd: Some("/w".into()),
+                    why: why.map(str::to_string),
+                    since: None,
+                    started,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        let keep = |started, ts| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid: 42,
+                    agent: "agent:h/s/a".into(),
+                    why: "review server".into(),
+                    until: None,
+                    started,
+                    cwd: None,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/a".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Working,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&scan(Some(at(0)), Some("worktree gone"), at(1)));
+        assert!(s.orphan("h", 42).is_some());
+        s.apply(&keep(at(0), at(2)));
+        assert!(
+            s.keep("h", 42).is_some(),
+            "a same-attempt keep claims the proof"
+        );
+        s.apply(&scan(Some(at(0)), Some("worktree gone"), at(3)));
+        assert!(
+            s.keep("h", 42).is_some(),
+            "a scan proof does not undo the live claim for that process"
+        );
+        s.apply(&scan(Some(at(4)), Some("worktree gone"), at(5)));
+        assert_eq!(
+            s.orphan("h", 42).map(|o| o.started),
+            Some(at(4)),
+            "the reused pid is a new process attempt, not the claimed one"
+        );
+        s.apply(&scan(Some(at(3)), Some("parent gone"), at(6)));
+        assert_eq!(
+            s.orphan("h", 42).map(|o| o.started),
+            Some(at(4)),
+            "a late proof of the older attempt is refused"
+        );
+        s.apply(&scan(Some(at(4)), None, at(7)));
+        assert!(
+            matches!(
+                s.proof("h", 42).map(|p| &p.state),
+                Some(crate::proof::ProofState::Unproved { .. })
+            ),
+            "the scan clear ends the proof state"
+        );
+        s.apply(&scan(Some(at(3)), Some("parent gone"), at(8)));
+        assert!(
+            s.orphan("h", 42).is_none(),
+            "the tombstone refuses the ended attempt's late proof"
+        );
+    }
+
+    #[test]
+    fn a_live_worktree_scan_proof_folds_report_only_not_killable() {
+        let mut s = State::default();
+        let started = Utc::now();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid: 42,
+                    cwd: Some("/w".into()),
+                    why: Some(crate::scan::LIVE_WHY.into()),
+                    since: None,
+                    started: Some(started),
+                }),
+            )
+            .into_event(),
+        );
+        let proof = s.proof("h", 42).unwrap();
+        assert!(proof.report_only());
+        assert_eq!(
+            crate::proof::may_kill(Some(proof), Some(started)),
+            Err(crate::proof::KillRefusal::ReportOnly)
+        );
     }
 
     #[test]
@@ -4838,7 +5143,7 @@ mod tests {
             Some("x.service"),
             Some(t0),
         ));
-        assert_eq!(s.services["h:100"].unit, "x.service");
+        assert_eq!(s.service("h", 100).unwrap().unit, "x.service");
         // Only the host it names may report or clear: an agent, or another host, folds
         // nothing — a token must not spare a pid another host would prove an orphan.
         s.apply(&report(
@@ -4854,8 +5159,8 @@ mod tests {
         let mut own_other = report(ActorKind::Host, "other", 102, Some("z.service"), Some(t0));
         own_other.actor.id = "host:other".into();
         s.apply(&own_other);
-        assert!(!s.services.contains_key("h:101"));
-        assert_eq!(s.services["other:102"].unit, "z.service");
+        assert!(!s.service("h", 101).is_some());
+        assert_eq!(s.service("other", 102).unwrap().unit, "z.service");
         // The record names the process it saw: a reused pid is no service's own.
         assert_eq!(s.service_of("h", 100, Some(t0)), Some("x.service"));
         assert_eq!(
@@ -4863,15 +5168,45 @@ mod tests {
             None
         );
         assert_eq!(s.service_of("h", 100, None), None);
+        // A service report that cannot name the process attempt folds nothing: it must
+        // never erase the orphan proof already standing for the pid.
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid: 103,
+                    cwd: Some("/w".into()),
+                    why: Some("worktree gone".into()),
+                    since: None,
+                    started: Some(t0),
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&report(
+            ActorKind::Host,
+            "h",
+            103,
+            Some("mystery.service"),
+            None,
+        ));
+        assert!(
+            s.service("h", 103).is_none()
+                && s.proof("h", 103)
+                    .and_then(ProcProof::killable_orphan)
+                    .is_some(),
+            "no start, no service claim over a killable proof"
+        );
         // A re-report renames the unit, keeping the first `since`; none clears.
         let rename = report(ActorKind::Host, "h", 100, Some("x2.service"), Some(t0));
-        let since = s.services["h:100"].since;
+        let since = s.service("h", 100).unwrap().since;
         s.apply(&rename);
-        assert_eq!(s.services["h:100"].unit, "x2.service");
-        assert_eq!(s.services["h:100"].since, since);
+        assert_eq!(s.service("h", 100).unwrap().unit, "x2.service");
+        assert_eq!(s.service("h", 100).unwrap().since, since);
         s.apply(&report(ActorKind::Host, "h", 100, None, None));
-        assert!(!s.services.contains_key("h:100"));
-        assert!(s.services.contains_key("other:102"));
+        assert!(!s.service("h", 100).is_some());
+        assert!(s.service("other", 102).is_some());
     }
 
     #[test]

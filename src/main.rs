@@ -14,6 +14,7 @@ mod idle;
 mod kill;
 mod merge;
 mod orphanpr;
+mod proof;
 mod prs;
 mod queued;
 mod quota;
@@ -2509,21 +2510,26 @@ async fn main() -> Result<()> {
             // The scan is minutes old: the pid must still be the process the proof recorded (its
             // start time, every platform), and on Linux still in the directory doctor named.
             let live = scan::Procs::read();
-            let recorded = |pid: u32| {
-                state
-                    .as_ref()
-                    .and_then(|s| s.orphans.get(&format!("{host}:{pid}")))
-                    .and_then(|o| o.started)
-            };
             let still_orphaned = |pid: u32| {
                 let started = live.0.get(&pid).and_then(|p| p.started);
-                orphans.get(&pid).is_some_and(|dir| {
+                orphans.get(&pid).is_some_and(|proof| {
                     let here = !cfg!(target_os = "linux")
-                        || std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| {
-                            let c = c.to_string_lossy();
-                            std::path::Path::new(c.trim_end_matches(" (deleted)")).starts_with(dir)
+                        || proof.dir.as_deref().is_some_and(|dir| {
+                            std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| {
+                                let c = c.to_string_lossy();
+                                std::path::Path::new(c.trim_end_matches(" (deleted)"))
+                                    .starts_with(dir)
+                            })
                         });
-                    doctor::same_start(recorded(pid), started) && here
+                    // A `proc.orphaned` record is kill permission only for its own process
+                    // attempt. A worktree group's pid list carries no start time (Linux emits
+                    // it only as cwd-backed group evidence), so that legacy proof keeps the
+                    // cwd re-check above and no start check of its own.
+                    let attempt = proof
+                        .scan_proof
+                        .as_ref()
+                        .is_none_or(|p| crate::proof::may_kill(Some(p), started).is_ok());
+                    attempt && here
                 })
             };
             // A hung report is only a claim: any process that can read the host's token file can

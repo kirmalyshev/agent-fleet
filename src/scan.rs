@@ -4755,10 +4755,8 @@ mod tests {
         let t5 = Procs(HashMap::from([(41, svc)]));
         assert!(!own(&t5, "agent:h/s/b-1", &[]), "a service manager's own");
         // A session no live process holds has ended: its host ends the record.
-        let mut st = crate::state::State {
-            job_sessions: sessions.clone(),
-            ..Default::default()
-        };
+        let mut st = crate::state::State::default();
+        st.job_sessions = sessions.clone();
         st.job_sessions.insert(
             "h:600".into(),
             crate::state::JobSession {

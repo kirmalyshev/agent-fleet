@@ -4020,8 +4020,14 @@ impl Host {
         // A service manager's own process is intentional however it reparents: it
         // carries no orphan proof, and `proc.service` names its unit for the views.
         let serviced = scan::spare_services(&procs, &mut proved);
-        // A zombie has exited: nothing to prove orphaned or to kill.
-        proved.retain(|p, _| procs.0.get(p).is_none_or(|x| !x.zombie));
+        // A zombie has exited: nothing to prove orphaned or to kill. No live start, no
+        // proof: the scan cannot name the process attempt a later kill would have to match.
+        proved.retain(|p, _| {
+            procs
+                .0
+                .get(p)
+                .is_some_and(|x| !x.zombie && x.started.is_some())
+        });
         let now = chrono::Utc::now();
         // What a live keep covers is no orphan — the kept pid, or a descendant inside its
         // declared cwd tree that started at or after it: it carries no proof, so the
@@ -4053,9 +4059,10 @@ impl Host {
             let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());
             let started = procs.0.get(&pid).and_then(|p| p.started);
             seen_strays.insert(pid);
-            let key = format!("{}:{pid}", self.cfg.host);
-            let known = state.orphans.get(&key);
-            if known.is_none_or(|o| o.why != why.as_str() || o.cwd != cwd || o.started != started) {
+            let known = state.orphan(&self.cfg.host, pid);
+            if known
+                .is_none_or(|o| o.why != why.as_str() || o.cwd != cwd || Some(o.started) != started)
+            {
                 self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
                     host: self.cfg.host.clone(),
                     pid,
@@ -4067,7 +4074,7 @@ impl Host {
                 .await;
             }
         }
-        for o in state.orphans.values() {
+        for o in state.orphans() {
             if o.host == self.cfg.host && !seen_strays.contains(&o.pid) {
                 self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
                     host: self.cfg.host.clone(),
@@ -4075,20 +4082,21 @@ impl Host {
                     cwd: None,
                     why: None,
                     since: None,
-                    started: None,
+                    started: Some(o.started),
                 })))
                 .await;
             }
         }
         let mut seen_services = HashSet::new();
         for (&pid, unit) in &serviced {
-            seen_services.insert(pid);
-            let key = format!("{}:{pid}", self.cfg.host);
             let started = procs.0.get(&pid).and_then(|p| p.started);
+            if started.is_none() {
+                continue;
+            }
+            seen_services.insert(pid);
             if state
-                .services
-                .get(&key)
-                .is_none_or(|s| s.unit != *unit || s.started != started)
+                .service(&self.cfg.host, pid)
+                .is_none_or(|s| s.unit != *unit || Some(s.started) != started)
             {
                 self.publish(self.presence(Known::ProcessService(ProcessService {
                     host: self.cfg.host.clone(),
@@ -4099,13 +4107,13 @@ impl Host {
                 .await;
             }
         }
-        for s in state.services.values() {
+        for s in state.services() {
             if s.host == self.cfg.host && !seen_services.contains(&s.pid) {
                 self.publish(self.presence(Known::ProcessService(ProcessService {
                     host: self.cfg.host.clone(),
                     pid: s.pid,
                     unit: None,
-                    started: None,
+                    started: Some(s.started),
                 })))
                 .await;
             }
@@ -4172,10 +4180,11 @@ impl Host {
             // lapsed only by its owner going down — the owner may return — is no
             // license to kill what it covered.
             if !crate::hog::orphan_group(&hog, &proved)
-                || hog
-                    .pids
-                    .iter()
-                    .any(|pid| state.kept.contains_key(&format!("{}:{pid}", self.cfg.host)))
+                || hog.pids.iter().any(|pid| {
+                    state
+                        .kepts()
+                        .any(|k| k.host == self.cfg.host && k.pid == *pid)
+                })
             {
                 continue;
             }

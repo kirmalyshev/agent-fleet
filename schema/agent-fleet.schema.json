@@ -4278,14 +4278,12 @@
               "type": "string"
             },
             "started": {
-              "description": "The proved process's start time: a keep answers only the process it named.",
+              "description": "The proved process's start time: the attempt id. It is mandatory because without it a\nreused pid cannot be told from the process the proof named.",
               "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             },
             "why": {
+              "description": "Why the scan proved it. This is evidence, never the killability test: killability is\nthe variant of [`ProofState`] the record sits in.",
               "type": "string"
             }
           },
@@ -4293,7 +4291,36 @@
             "host",
             "pid",
             "why",
-            "since"
+            "since",
+            "started"
+          ],
+          "type": "object"
+        },
+        "ProcProof": {
+          "description": "One process attempt's proof state. `Unproved` is stored too: its `last_started` and the\nrecord's `at` are what refuse a late proof or clear of the attempt that just ended.",
+          "properties": {
+            "at": {
+              "description": "The newest event time the state machine accepted for this record.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/$defs/ProofState"
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "at",
+            "state"
           ],
           "type": "object"
         },
@@ -4464,6 +4491,101 @@
             "ts"
           ],
           "type": "object"
+        },
+        "ProofState": {
+          "description": "The state, with each state's data on that state. `Orphan` is killable proof;\n`ReportOnly` is the same scan visibility for a stray in a live tree and never permits a\nkill. `Kept` and `Service` are live claims that win over a scan proof of the same process.",
+          "oneOf": [
+            {
+              "properties": {
+                "data": {
+                  "properties": {
+                    "last_started": {
+                      "description": "The attempt that ended, when it was known.",
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "unproved",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Orphan"
+                },
+                "kind": {
+                  "const": "orphan",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Orphan"
+                },
+                "kind": {
+                  "const": "report_only",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Kept"
+                },
+                "kind": {
+                  "const": "kept",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Service"
+                },
+                "kind": {
+                  "const": "service",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Queued": {
           "description": "A `spawn.queued` not yet answered by `spawn.unqueued`.",
@@ -4958,12 +5080,9 @@
               "type": "string"
             },
             "started": {
-              "description": "The process's start time: `service_of` matches on it so a reused pid is not\ncovered.",
+              "description": "The process's start time: the record dies with the process it named.",
               "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             },
             "unit": {
               "description": "The unit or label that owns it.",
@@ -4974,6 +5093,7 @@
             "host",
             "pid",
             "unit",
+            "started",
             "since"
           ],
           "type": "object"
@@ -6125,14 +6245,6 @@
           "description": "The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the\ngroup's record clears, so a job that left its group and hides its environment is still\nits agent's; dropped on that agent's `agent.down`.",
           "type": "object"
         },
-        "kept": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Kept"
-          },
-          "default": {},
-          "description": "Processes an agent declared kept on purpose, keyed `<host>:<pid>`.",
-          "type": "object"
-        },
         "last": {
           "description": "Id of the last event folded in.",
           "type": [
@@ -6181,20 +6293,20 @@
           "description": "Undelivered doorbells by the id of their `msg.sent`.",
           "type": "object"
         },
-        "orphans": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Orphan"
-          },
-          "default": {},
-          "description": "Processes each host proved orphaned, keyed `<host>:<pid>`.",
-          "type": "object"
-        },
         "pr_implementers": {
           "additionalProperties": {
             "type": "string"
           },
           "default": {},
           "description": "The agent whose READY tell named each `<owner/repo>#<pr>`, kept until the PR's\n`merge.done`: durable proof of the implementer for the verdict fold — reports are\noverwritten by the next tell, `recent_tells` ages out and finished spawns prune.",
+          "type": "object"
+        },
+        "proofs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ProcProof"
+          },
+          "default": {},
+          "description": "Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The\nrecord is one explicit state machine: scan proof (killable or report-only), keep or\nservice claim, or an `Unproved` tombstone that refuses a late event of its attempt.",
           "type": "object"
         },
         "queued": {
@@ -6294,14 +6406,6 @@
           "default": {},
           "description": "to it) this incarnation. Gone when the agent goes down.",
           "title": "458: when the host last nudged each up agent to rotate (a `msg.sent` of kind `ROTATE`",
-          "type": "object"
-        },
-        "services": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Service"
-          },
-          "default": {},
-          "description": "Processes a service manager owns on each host, keyed `<host>:<pid>`.",
           "type": "object"
         },
         "signals": {
