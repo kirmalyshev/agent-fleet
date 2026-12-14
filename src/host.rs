@@ -125,16 +125,78 @@ const RETIRE_STUCK: chrono::Duration = chrono::Duration::minutes(10);
 fn orphaned_retires(
     state: &State,
     host: &str,
-    live: &HashSet<String>,
+    live: &HashSet<(String, DateTime<Utc>)>,
     now: DateTime<Utc>,
 ) -> Vec<(String, DateTime<Utc>)> {
     let prefix = format!("{host}:");
     state
         .retiring
         .iter()
-        .filter(|(k, r)| r.by == host && now - r.at >= RETIRE_STUCK && !live.contains(*k))
+        .filter(|(k, r)| {
+            r.by == host && now - r.at >= RETIRE_STUCK && !live.contains(&((*k).clone(), r.at))
+        })
         .filter_map(|(k, r)| k.strip_prefix(&prefix).map(|p| (p.to_string(), r.at)))
         .collect()
+}
+
+/// Whether something came alive on tree `t` since a retire judged it dead: an owner (`os`, or
+/// the `marked` agent) is up, or a spawn naming `t` has its agent up, claims it or boots in it
+/// (`live_claim`). The tree is not judged again: a clock a stale-claim resolution restarted, or
+/// an extra dead by decree (`reap_extras`), is not refused (#505 review D).
+fn came_alive(
+    state: &State,
+    host: &str,
+    t: &str,
+    os: &[String],
+    marked: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    let up = |a: &str| state.agents.contains_key(a);
+    os.iter().map(String::as_str).chain(marked).any(up)
+        || state
+            .spawns
+            .values()
+            .filter(|s| s.request.host == host)
+            .filter(|s| {
+                [
+                    s.request.worktree.as_deref(),
+                    s.result.as_ref().and_then(|r| r.worktree.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|w| scan::real(w) == t)
+            })
+            .any(|s| up(&s.request.agent) || live_claim(state, &s.request.agent, now))
+}
+
+/// A retire this process runs, keyed by its tree and attempt (`retiring_live`): the entry goes
+/// when this is dropped, on every return and on a panic, and never takes another attempt's
+/// (#505 review E).
+struct LiveRetire<'a> {
+    set: &'a Mutex<HashSet<(String, DateTime<Utc>)>>,
+    key: (String, DateTime<Utc>),
+}
+
+impl<'a> LiveRetire<'a> {
+    fn new(
+        set: &'a Mutex<HashSet<(String, DateTime<Utc>)>>,
+        key: String,
+        at: DateTime<Utc>,
+    ) -> Self {
+        set.lock().unwrap().insert((key.clone(), at));
+        Self {
+            set,
+            key: (key, at),
+        }
+    }
+}
+
+impl Drop for LiveRetire<'_> {
+    fn drop(&mut self) {
+        // A poisoned lock still holds the set: the entry goes either way.
+        let mut set = self.set.lock().unwrap_or_else(|p| p.into_inner());
+        set.remove(&self.key);
+    }
 }
 
 fn agent_state(v: &Value) -> AgentState {
@@ -292,8 +354,9 @@ pub(crate) struct Host {
     pub(crate) replica: Mutex<Store>,
     /// `view()`'s latest snapshot; swapped only when the log grew.
     view: Mutex<Arc<View>>,
-    /// The retires this process runs now, by `<host>:<path>`: one not here is nobody's.
-    retiring_live: Mutex<HashSet<String>>,
+    /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
+    /// nobody's (`LiveRetire`).
+    retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
     /// herdr pane id → the agent in it.
     panes: Mutex<HashMap<String, Local>>,
     /// herdr pane id → the name herdr last gave its agent. herdr forgets it when the agent
@@ -2769,78 +2832,17 @@ impl Host {
         // Nothing below runs unless this retire owns the tree: the claim is published and the
         // fold of the log says it is this attempt's. The probes above ran on a snapshot; the
         // claim is what stops a spawn from landing during the retire.
-        let key = crate::state::worktree_key(&self.cfg.host, t);
         let attempt = cx.now;
-        self.retiring_live.lock().unwrap().insert(key.clone());
-        let wrote = self
-            .publish(self.presence(Known::WorktreeRetiring(WorktreeRetiring {
-                host: self.cfg.host.clone(),
-                path: t.to_string(),
-                by: self.cfg.host.clone(),
-                at: attempt,
-                agent: claim.marked.clone(),
-            })))
-            .await;
-        let mine = |s: &State| {
-            s.retiring
-                .get(&key)
-                .is_some_and(|r| r.by == self.cfg.host && r.at == attempt)
-        };
-        let owned_now = wrote && self.view().is_ok_and(|v| mine(&v.state));
-        if !owned_now {
-            if wrote && self.view().is_ok_and(|v| mine(&v.state)) {
-                self.end_retire(t, attempt, false).await;
+        let live = match self
+            .claim_tree(t, attempt, claim.marked.as_deref(), &claim.os, claim.after)
+            .await
+        {
+            Ok(live) => live,
+            Err(why) => {
+                keep(rep, Some(ahead), why.into());
+                return;
             }
-            self.retiring_live.lock().unwrap().remove(&key);
-            keep(rep, Some(ahead), "its retire claim was not taken".into());
-            return;
-        }
-        // A stale spawn record of an agent that is gone stops claiming the path: written now,
-        // from the log as it is after the claim. A spawn still in flight keeps the tree.
-        let stale = match self.view() {
-            Ok(v) => stale_claims(
-                &v.state,
-                &self.cfg.host,
-                t,
-                claim.marked.as_deref(),
-                claim.after,
-                cx.now,
-                Some(attempt),
-            ),
-            Err(_) => Vec::new(),
         };
-        for (id, agent) in stale {
-            self.publish(
-                self.presence(Known::SpawnResult(SpawnResult {
-                    agent,
-                    ok: false,
-                    pane: None,
-                    worktree: None,
-                    error: Some("the agent is gone; its stale claim is resolved".into()),
-                }))
-                .re(&id),
-            )
-            .await;
-        }
-        let clear = self.view().is_ok_and(|v| {
-            mine(&v.state)
-                && claims_on(&v.state, &self.cfg.host, t, claim.marked.as_deref()).is_empty()
-                && crate::tree::may_retire(
-                    &crate::tree::tree_of(&v.state, &claim.os, cx.now),
-                    cx.now,
-                    chrono::Duration::from_std(claim.after).unwrap_or(chrono::Duration::MAX),
-                )
-        });
-        if !clear {
-            self.end_retire(t, attempt, false).await;
-            self.retiring_live.lock().unwrap().remove(&key);
-            keep(
-                rep,
-                Some(ahead),
-                "a spawn claims it, or its owner is not dead".into(),
-            );
-            return;
-        }
         let outcome = crate::retire::guarded_panes(
             &plan,
             t,
@@ -2867,19 +2869,13 @@ impl Host {
                 reason: format!("{e:#}"),
             },
         };
-        // The end goes through the table; one it does not list is no end: the tree stays.
-        let ending = crate::tree::end(&retiring, &ended);
-        self.end_retire(
-            t,
-            attempt,
-            matches!(ending, Ok(crate::tree::Tree::Retired { .. })),
-        )
-        .await;
-        self.retiring_live.lock().unwrap().remove(&key);
-        if let Err(why) = ending {
-            keep(rep, Some(ahead), format!("its retire did not end: {why}"));
-            return;
-        }
+        // The end goes through the table: `Retiring` lists both ends, so it is never refused.
+        let done = matches!(
+            crate::tree::end(&retiring, &ended),
+            Ok(crate::tree::Tree::Retired { .. })
+        );
+        self.end_retire(t, attempt, done).await;
+        drop(live);
         match outcome {
             Ok((
                 o @ (crate::retire::Outcome::Retired | crate::retire::Outcome::Stashed(_)),
@@ -2914,6 +2910,86 @@ impl Host {
             Ok((crate::retire::Outcome::Kept | crate::retire::Outcome::Gone, _)) => {}
             Err(e) => keep(rep, Some(ahead), format!("{e:#}")),
         }
+    }
+
+    /// Takes tree `t` for retire attempt `attempt` (#505): publishes the claim, checks the fold
+    /// of the log gives it to this attempt, resolves the stale spawn claims on it, and checks
+    /// nothing came alive meanwhile. `Ok` holds the tree live here until dropped; `Err` says
+    /// why not, after ending the claim if one was written.
+    async fn claim_tree(
+        &self,
+        t: &str,
+        attempt: DateTime<Utc>,
+        marked: Option<&str>,
+        os: &[String],
+        after: Duration,
+    ) -> Result<LiveRetire<'_>, &'static str> {
+        let key = crate::state::worktree_key(&self.cfg.host, t);
+        let live = LiveRetire::new(&self.retiring_live, key.clone(), attempt);
+        let wrote = self
+            .publish(self.presence(Known::WorktreeRetiring(WorktreeRetiring {
+                host: self.cfg.host.clone(),
+                path: t.to_string(),
+                by: self.cfg.host.clone(),
+                at: attempt,
+                agent: marked.map(str::to_string),
+            })))
+            .await;
+        let mine = |s: &State| {
+            s.retiring
+                .get(&key)
+                .is_some_and(|r| r.by == self.cfg.host && r.at == attempt)
+        };
+        let view = |what: &str| {
+            self.view()
+                .inspect_err(|e| eprintln!("agent-fleet host: retire of {t}: {what}: {e:#}"))
+        };
+        if !(wrote && view("its claim is unread").is_ok_and(|v| mine(&v.state))) {
+            // An end names its attempt: one that is not current changes nothing.
+            if wrote {
+                self.end_retire(t, attempt, false).await;
+            }
+            return Err("its retire claim was not taken");
+        }
+        // A stale spawn record of an agent that is gone stops claiming the path: written now,
+        // from the log as it is after the claim. A spawn still in flight keeps the tree.
+        let stale = view("its stale claims are unread").map_or_else(
+            |_| Vec::new(),
+            |v| {
+                stale_claims(
+                    &v.state,
+                    &self.cfg.host,
+                    t,
+                    marked,
+                    after,
+                    attempt,
+                    Some(attempt),
+                )
+            },
+        );
+        for (id, agent) in stale {
+            self.publish(
+                self.presence(Known::SpawnResult(SpawnResult {
+                    agent,
+                    ok: false,
+                    pane: None,
+                    worktree: None,
+                    error: Some("the agent is gone; its stale claim is resolved".into()),
+                }))
+                .re(&id),
+            )
+            .await;
+        }
+        let clear = view("its claims are unread").is_ok_and(|v| {
+            mine(&v.state)
+                && claims_on(&v.state, &self.cfg.host, t, marked).is_empty()
+                && !came_alive(&v.state, &self.cfg.host, t, os, marked, attempt)
+        });
+        if !clear {
+            self.end_retire(t, attempt, false).await;
+            return Err("a spawn claims it, or its owner is not dead");
+        }
+        Ok(live)
     }
 
     /// Writes the end of this process's retire of `t` (attempt `at`), trying a few times: a
@@ -5896,13 +5972,42 @@ pub(crate) mod tests {
         let _ = now;
     }
 
+    /// #505 review E: a live retire's entry goes with its guard, on a return or a panic, and
+    /// never takes another attempt's entry for the same tree.
+    #[test]
+    fn a_live_retire_leaves_with_its_guard_and_only_its_own_entry() {
+        let set: Mutex<HashSet<(String, DateTime<Utc>)>> = Mutex::default();
+        let (a, b) = (t_retire(), t_retire() + chrono::Duration::minutes(1));
+        let first = LiveRetire::new(&set, "h:/w/a".into(), a);
+        let second = LiveRetire::new(&set, "h:/w/a".into(), b);
+        drop(second);
+        assert_eq!(
+            *set.lock().unwrap(),
+            HashSet::from([("h:/w/a".to_string(), a)]),
+            "the second attempt took only its own entry"
+        );
+        drop(first);
+        assert!(set.lock().unwrap().is_empty());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _live = LiveRetire::new(&set, "h:/w/a".into(), a);
+            panic!("in guarded_panes");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            set.lock().unwrap().is_empty(),
+            "a panic does not leave it live"
+        );
+    }
+
     #[test]
     fn a_retire_nothing_runs_is_ended_by_its_host_once_old_enough() {
         let (s, _) = stale_state(vec![retiring()]);
         let key = crate::state::worktree_key("h", "/w/a");
-        let live: HashSet<String> = HashSet::new();
+        let live: HashSet<(String, DateTime<Utc>)> = HashSet::new();
         let at = t_retire();
-        let found = |host: &str, live: &HashSet<String>, now| orphaned_retires(&s, host, live, now);
+        let found = |host: &str, live: &HashSet<(String, DateTime<Utc>)>, now| {
+            orphaned_retires(&s, host, live, now)
+        };
         assert_eq!(
             found("h", &live, at + chrono::Duration::minutes(30)),
             [("/w/a".to_string(), at)],
@@ -5912,11 +6017,21 @@ pub(crate) mod tests {
         assert!(
             found(
                 "h",
-                &HashSet::from([key]),
+                &HashSet::from([(key.clone(), at)]),
                 at + chrono::Duration::minutes(30)
             )
             .is_empty(),
             "a retire this process runs is left alone"
+        );
+        assert_eq!(
+            found(
+                "h",
+                &HashSet::from([(key, at + chrono::Duration::minutes(1))]),
+                at + chrono::Duration::minutes(30)
+            )
+            .len(),
+            1,
+            "another attempt of the same tree being live does not shield this one"
         );
         assert!(found("other", &live, at + chrono::Duration::minutes(30)).is_empty());
         let (s, _) = stale_state(vec![retiring(), retire_ended(false)]);
@@ -9608,6 +9723,156 @@ pub(crate) mod tests {
     /// removed; a lead's, an in-place spawn's, a stranger's-shell and a live owner's stay.
     /// An unended retire is ended by the scan itself, not only by a due sweep: a sweep that
     /// never runs must not leave the tree `Retiring` for good (#505 review, B).
+    /// Appends `body` by `actor` to the host's replica; returns the event's id.
+    fn put(host: &Host, actor: Actor, body: Known) -> String {
+        put_at(host, actor, body, Utc::now())
+    }
+
+    fn put_at(host: &Host, actor: Actor, body: Known, ts: DateTime<Utc>) -> String {
+        let mut ev = Envelope::new(actor, "p", body).into_event();
+        ev.ts = ts;
+        let id = ev.id.clone();
+        host.replica.lock().unwrap().append(&ev).unwrap();
+        id
+    }
+
+    /// A spawn request of `agent:h/s/b` naming tree `/w/b`, made at `ts`, unanswered; returns
+    /// its id.
+    fn spawn_b(host: &Host, ts: DateTime<Utc>) -> String {
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": "b", "agent": "agent:h/s/b", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": "/w/b"
+        }))
+        .unwrap();
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/b".into(),
+        };
+        put_at(host, actor, Known::SpawnRequested(Box::new(req)), ts)
+    }
+
+    /// The host's replica's events of one kind.
+    fn logged<T>(host: &Host, pick: impl Fn(&Event) -> Option<T>) -> Vec<T> {
+        host.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(pick)
+            .collect()
+    }
+
+    fn retire_ends(host: &Host) -> Vec<WorktreeRetireEnded> {
+        logged(host, |e| match &e.body {
+            Body::Known(Known::WorktreeRetireEnded(d)) => Some(d.clone()),
+            _ => None,
+        })
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// #505 review T1, D: a retire takes a dead tree. Its claim is written, the stale spawn claim
+    /// on the tree is resolved failed, no end is written while it runs, and the tree is live
+    /// here until the guard is dropped. The resolution restarts the owner's dead clock; the
+    /// claim does not judge the tree again, so that does not refuse it.
+    #[tokio::test]
+    async fn a_retire_claims_a_dead_tree_and_resolves_its_stale_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let attempt = Utc::now();
+        let id = spawn_b(&host, attempt - chrono::Duration::hours(3));
+        let os = ["agent:h/s/b".to_string()];
+        let live = host
+            .claim_tree("/w/b", attempt, None, &os, HOUR)
+            .await
+            .expect("the tree is taken");
+        let claims = logged(&host, |e| match &e.body {
+            Body::Known(Known::WorktreeRetiring(d)) => Some(d.at),
+            _ => None,
+        });
+        assert_eq!(claims, [attempt], "one claim, of this attempt");
+        let resolved = logged(&host, |e| match &e.body {
+            Body::Known(Known::SpawnResult(r)) => Some((e.re.clone(), r.ok)),
+            _ => None,
+        });
+        assert_eq!(resolved, [(Some(id), false)], "the stale claim is resolved");
+        assert!(retire_ends(&host).is_empty(), "no end while it runs");
+        let key = (crate::state::worktree_key("h", "/w/b"), attempt);
+        assert!(host.retiring_live.lock().unwrap().contains(&key));
+        drop(live);
+        assert!(host.retiring_live.lock().unwrap().is_empty());
+    }
+
+    /// #505 review T1: a spawn still in flight on the tree refuses the retire after its claim:
+    /// the claim is ended, not done, and nothing stays live.
+    #[tokio::test]
+    async fn a_retire_ends_its_claim_when_a_spawn_claims_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let attempt = Utc::now();
+        spawn_b(&host, attempt - chrono::Duration::minutes(1));
+        let os = ["agent:h/s/b".to_string()];
+        let got = host.claim_tree("/w/b", attempt, None, &os, HOUR).await;
+        assert!(got.is_err_and(|why| why.contains("a spawn claims it")));
+        let ends = retire_ends(&host);
+        assert_eq!(ends.len(), 1);
+        assert!(ends[0].at == attempt && !ends[0].done);
+        let v = host.view().unwrap();
+        assert!(
+            !v.state
+                .retiring
+                .contains_key(&crate::state::worktree_key("h", "/w/b"))
+        );
+        assert!(host.retiring_live.lock().unwrap().is_empty());
+    }
+
+    /// #505 review T1: a tree another attempt holds is not taken, and that attempt keeps it.
+    #[tokio::test]
+    async fn a_retire_does_not_take_a_tree_another_attempt_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let first = Utc::now();
+        let host_actor = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let claim = |at| {
+            Known::WorktreeRetiring(WorktreeRetiring {
+                host: "h".into(),
+                path: "/w/b".into(),
+                by: "h".into(),
+                at,
+                agent: None,
+            })
+        };
+        put(&host, host_actor, claim(first));
+        let attempt = first + chrono::Duration::minutes(1);
+        let got = host.claim_tree("/w/b", attempt, None, &[], HOUR).await;
+        assert!(got.is_err_and(|why| why.contains("not taken")));
+        let v = host.view().unwrap();
+        let key = crate::state::worktree_key("h", "/w/b");
+        assert_eq!(v.state.retiring.get(&key).map(|r| r.at), Some(first));
+        assert!(host.retiring_live.lock().unwrap().is_empty());
+    }
+
+    /// #505 review D: an extra `reap_extras` decreed dead, whose owner nothing records, is
+    /// taken; an owner that is up refuses the claim.
+    #[tokio::test]
+    async fn a_retire_claim_asks_only_whether_something_came_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let now = Utc::now();
+        let extra = ["agent:h/s/c".to_string()];
+        let live = host.claim_tree("/w/c", now, None, &extra, HOUR).await;
+        assert!(live.is_ok(), "an unrecorded owner is not alive");
+        drop(live);
+        let up = ["agent:h/s/a".to_string()];
+        assert!(host.view().unwrap().state.agents.contains_key(&up[0]));
+        let got = host.claim_tree("/w/a", now, None, &up, HOUR).await;
+        assert!(got.is_err_and(|why| why.contains("not dead")));
+    }
+
     #[tokio::test]
     async fn the_scan_ends_an_unended_retire_without_a_sweep() {
         let dir = tempfile::tempdir().unwrap();

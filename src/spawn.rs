@@ -3184,13 +3184,18 @@ async fn start_and_run(
 pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Busy<'_>) {
     let r = &sp.request;
     // Nothing launches on a tree a retire owns, read from the log now, not from `state`, the
-    // snapshot this request was taken from (#505).
-    if host
-        .view()
-        .map_or(true, |v| crate::state::retire_owns(&v.state.retiring, r))
-    {
-        reject(host, id, sp, "a retire owns the tree", state).await;
-        return;
+    // snapshot this request was taken from (#505). No view of the log launches nothing either.
+    match host.view() {
+        Ok(v) if retire_owns_real(&v.state, r) => {
+            reject(host, id, sp, "a retire owns the tree", state).await;
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
+            reject(host, id, sp, &format!("no view of the log: {e:#}"), state).await;
+            return;
+        }
     }
     let mut made = Made::default();
     match run_spawn(host, r, &mut made, state).await {
@@ -3232,6 +3237,13 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 .re(id),
             )
             .await;
+            // A retire that claimed the tree while this spawn ran makes the fold refuse its
+            // success (#505): undone and answered failed, and the old agent stays.
+            if refused_for_a_retire(host, id, r) {
+                undo(host, r, &made).await;
+                reject(host, id, sp, "a retire owns the tree", state).await;
+                return;
+            }
             if let Some(old) = &r.replaces {
                 close_replaced(host, old).await;
                 if let Some(m) = lead.as_deref().and_then(|l| handoff_tell(r, l)) {
@@ -3242,6 +3254,35 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
         Err(err) => {
             undo(host, r, &made).await;
             reject(host, id, sp, &tail(&format!("{err:#}")), state).await;
+        }
+    }
+}
+
+/// `retire_owns` with the request's tree canonical, as a retire keys its claim: a path through
+/// a symlink names the same tree.
+fn retire_owns_real(state: &State, r: &SpawnRequested) -> bool {
+    let real = SpawnRequested {
+        worktree: r.worktree.as_deref().map(crate::scan::real),
+        ..r.clone()
+    };
+    crate::state::retire_owns(&state.retiring, &real)
+}
+
+/// Whether the fold refused spawn `id`'s success because a retire owns its tree: a retire owns
+/// it and the success is not on record. No view: not known refused, the success stands.
+fn refused_for_a_retire(host: &Host, id: &str, r: &SpawnRequested) -> bool {
+    match host.view() {
+        Ok(v) => {
+            retire_owns_real(&v.state, r)
+                && !v
+                    .state
+                    .spawns
+                    .get(id)
+                    .is_some_and(|s| s.result.as_ref().is_some_and(|x| x.ok))
+        }
+        Err(e) => {
+            eprintln!("agent-fleet host: spawn {id}: its success is not checked: {e:#}");
+            false
         }
     }
 }
@@ -5289,7 +5330,11 @@ profile = ["devin", "codex", "agy"]
     struct Stub {
         calls: Mutex<Vec<(String, Value)>>,
         script: Mutex<BTreeMap<String, Vec<Value>>>,
+        /// Runs on each call's method before the reply: a test's way to change the log mid-spawn.
+        on_call: OnCall,
     }
+
+    type OnCall = Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>;
 
     impl Stub {
         async fn serve(self: Arc<Self>, l: UnixListener) {
@@ -5306,6 +5351,9 @@ profile = ["devin", "codex", "agy"]
                         .lock()
                         .unwrap()
                         .push((m.clone(), req["params"].clone()));
+                    if let Some(f) = f.on_call.lock().unwrap().as_ref() {
+                        f(&m);
+                    }
                     let reply = {
                         let mut sc = f.script.lock().unwrap();
                         // A ready claude input box: a spawn's screen reads show it unless scripted.
@@ -6251,6 +6299,118 @@ profile = "devin"
         assert!(result(&host).unwrap().ok);
     }
 
+    /// The claim a retire of `wt` on host `h` writes, keyed as the retire keys it: canonical.
+    fn retire_claim(host: &Host, wt: &Path) {
+        let claim = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: crate::scan::real(wt.to_str().unwrap()),
+            by: "h".into(),
+            at: chrono::Utc::now(),
+            agent: None,
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&claim.into_event())
+            .unwrap();
+    }
+
+    fn results(h: &Host) -> Vec<SpawnResult> {
+        h.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::SpawnResult(r)) => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #505 review A: a retire that claims the tree while the spawn runs makes the fold refuse
+    /// its success. The spawn is then undone and answered failed, and the old agent of the
+    /// handoff is not closed.
+    #[tokio::test]
+    async fn a_retire_claim_during_the_spawn_undoes_it_and_keeps_the_old_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("workspace.create", vec![ws_created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let (h, w) = (host.clone(), wt.clone());
+        *stub.on_call.lock().unwrap() = Some(Box::new(move |m| {
+            if m == "agent.start" {
+                retire_claim(&h, &w);
+            }
+        }));
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some("agent:h/s/dv-6".into());
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let calls = stub.calls();
+        assert!(calls.contains(&"agent.start".to_string()), "{calls:?}");
+        assert!(
+            calls.contains(&"pane.close".to_string()),
+            "undone: {calls:?}"
+        );
+        assert!(
+            !calls.contains(&"agent.get".to_string()),
+            "the old agent is not closed: {calls:?}"
+        );
+        let last = results(&host).pop().unwrap();
+        assert!(!last.ok && last.error.unwrap().contains("retire"));
+    }
+
+    /// #505 review (a665b82c, 2): the retire keys its claim by the canonical path, so a request
+    /// that names the tree through a symlink is refused too.
+    #[tokio::test]
+    async fn a_spawn_through_a_symlink_to_a_tree_a_retire_owns_launches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        retire_claim(&host, &wt);
+        let r = req(Some(link.to_str().unwrap().into()));
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        let got = result(&host).unwrap();
+        assert!(!got.ok && got.error.unwrap().contains("retire"));
+    }
+
+    /// #505 review C, T9: with no view of the log the spawn launches nothing, and its answer
+    /// says so rather than blaming a retire.
+    #[tokio::test]
+    async fn a_spawn_with_no_view_of_the_log_launches_nothing_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        rusqlite::Connection::open(dir.path().join("replica.db"))
+            .unwrap()
+            .execute("DROP TABLE events", [])
+            .unwrap();
+        assert!(host.view().is_err());
+        let r = req(Some(wt.to_str().unwrap().into()));
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let line = spool
+            .lines()
+            .find(|l| l.contains("spawn.result"))
+            .expect("the answer is spooled");
+        assert!(line.contains("no view of the log"), "{line}");
+        assert!(!line.contains("a retire owns"), "{line}");
+    }
+
     #[tokio::test]
     async fn a_spawn_on_a_tree_a_retire_owns_launches_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -6262,18 +6422,7 @@ profile = "devin"
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
         )
         .await;
-        let retire = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
-            host: "h".into(),
-            path: wt.to_str().unwrap().into(),
-            by: "h".into(),
-            at: chrono::Utc::now(),
-            agent: None,
-        }));
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&retire.into_event())
-            .unwrap();
+        retire_claim(&host, &wt);
         let r = req(Some(wt.to_str().unwrap().into()));
         execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
