@@ -257,17 +257,16 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
     }
     let spawn = crate::spawn::find_spawn(s, agent);
     let since = spawn.map(|sp| sp.since);
-    s.retires.values().any(|r| {
-        r.request.agent == agent
-            && r.result.as_ref().is_some_and(|x| x.ok)
-            && since.is_none_or(|t| r.since >= t)
-    }) || (spawn.is_some_and(|sp| sp.result.is_some())
-        && s.agents.away_since(agent).is_some()
-        && crate::tree::may_retire(
-            &crate::tree::tree_of(s, &[agent.to_string()], now),
-            now,
-            DOWN_FOR,
-        ))
+    s.retires
+        .values()
+        .any(|r| r.request.agent == agent && r.removed() && since.is_none_or(|t| r.since >= t))
+        || (spawn.is_some_and(|sp| sp.result.is_some())
+            && s.agents.away_since(agent).is_some()
+            && crate::tree::may_retire(
+                &crate::tree::tree_of(s, &[agent.to_string()], now),
+                now,
+                DOWN_FOR,
+            ))
 }
 
 const LAST: &str = "sweep-last.json";
@@ -2102,6 +2101,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/x-1".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -2154,6 +2154,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/x-1".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -2191,6 +2192,7 @@ mod tests {
             s.agents.insert(
                 a.into(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,
@@ -3087,22 +3089,24 @@ mod tests {
     }
 
     fn retire(agent: &str, ok: Option<bool>) -> crate::state::Retire {
-        crate::state::Retire {
-            request: crate::event::RetireRequested {
+        use crate::event::RetireOutcome;
+        let r = crate::state::Retire::requested(
+            crate::event::RetireRequested {
                 agent: agent.into(),
                 host: "h".into(),
                 decide: None,
                 rule: None,
                 replace_lead: None,
             },
-            by: "agent:h/s/lead".into(),
-            project: "default".into(),
-            result: ok.map(|ok| crate::event::RetireResult {
-                agent: agent.into(),
-                ok,
-                text: String::new(),
-            }),
-            since: chrono::Utc::now(),
+            "agent:h/s/lead".into(),
+            "default".into(),
+            chrono::Utc::now(),
+            None,
+        );
+        match ok {
+            None => r,
+            Some(true) => r.answered(RetireOutcome::Retired),
+            Some(false) => r.answered(RetireOutcome::Refused),
         }
     }
 
@@ -3132,6 +3136,7 @@ mod tests {
         up.agents.insert(
             a.into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -3934,6 +3939,7 @@ mod tests {
         s.agents.insert(
             a.into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
