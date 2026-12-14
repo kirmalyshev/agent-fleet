@@ -3153,7 +3153,13 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>)
             ));
         }
     };
-    if fresh.owner_of(task) == Some(sp.request.agent.as_str()) {
+    // Taken over already, or finished since the view: either way nothing is left to move.
+    if fresh.owner_of(task) == Some(sp.request.agent.as_str())
+        || fresh
+            .tasks
+            .get(task)
+            .is_some_and(|t| t.state().is_terminal())
+    {
         return Ok(());
     }
     if !handoff_transferable(&fresh, &sp.request, task, &host.actor().id) {
@@ -8120,6 +8126,88 @@ profile = "devin"
             tell.text.contains("did not transfer") && tell.text.contains(task),
             "{}",
             tell.text
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_the_old_agent_finished_during_the_handoff_does_not_keep_it_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let wt = dir.path().join("existing");
+        std::fs::create_dir(&wt).unwrap();
+        let stub = Arc::new(Stub::default());
+        stub.script.lock().unwrap().extend([
+            (
+                "workspace.create".to_string(),
+                vec![ws_created(wt.to_str().unwrap())],
+            ),
+            (
+                "agent.get".to_string(),
+                vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+            ),
+        ]);
+        let sock = dir.path().join("herdr.sock");
+        tokio::spawn(stub.clone().serve(UnixListener::bind(&sock).unwrap()));
+        let old = "agent:h/s/dv-7";
+        let task = "task:r/7";
+        let by = Actor {
+            kind: ActorKind::Agent,
+            id: old.into(),
+        };
+        let owned = Envelope::new(
+            by.clone(),
+            "r",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: old.into(),
+                lead: None,
+            }),
+        )
+        .task(task)
+        .into_event();
+        let done = Envelope::new(
+            by,
+            "r",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task(task)
+        .re(&owned.id)
+        .into_event();
+        // The hub has the finish; the host's view still shows the task owned.
+        let hub_store = Store::open(&dir.path().join("hub.db")).unwrap();
+        hub_store.append(&owned).unwrap();
+        hub_store.append(&done).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(crate::hub::Hub::new(hub_store).unwrap(), "t".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), sock, false),
+            Client::new(&base, "t".into(), dir.path().join("spool.jsonl")),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        host.replica.lock().unwrap().append(&owned).unwrap();
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+
+        let events = host.client.all_events().await.unwrap();
+        let tell = events
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "HANDOFF" => Some(m.clone()),
+                _ => None,
+            })
+            .expect("the lead is told");
+        assert!(!tell.text.contains("did not transfer"), "{}", tell.text);
+        assert!(
+            stub.calls().contains(&"pane.close".into()),
+            "nothing is left to move, so the old agent closes: {:?}",
+            stub.calls()
         );
     }
 
