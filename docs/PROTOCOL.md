@@ -34,7 +34,7 @@ Three rules carry the design:
   herdr's push events, reports machine load, memory and disk health, keeps a full local replica
   of the log, and delivers doorbells to its agents.
 - **CLI** (`agent-fleet …`): what agents use. Ordinary writes go to a local spool when the hub is down
-  and replay later. Exclusive writes refuse instead.
+  and replay later. Exclusive writes refuse instead; the task-ownership writes are exclusive.
 
 The hub is never on a hot path: local locks, builds and merges do not depend on it. Hub down
 means degraded visibility, not stopped work.
@@ -89,9 +89,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | task | `task.created` | title, url? | task | agent, host |
-| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over | agent, host |
-| | `task.unassigned` | reason? | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
-| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
+| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, required once that assignment is a logged event | agent, host |
+| | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
+| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive** | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
@@ -373,7 +373,9 @@ when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (
 until?, started, cwd?, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`,
 `tasks` (`phase` — queued; owned with owner/assignment/assigned_at/sub-state; orphaned with
 last owner/assignment/sub-state; or finished with outcome/by plus the assignment and last owner
-it had, when it had them — plus since, lead, expect?, blocked_by, handoffs), open `blockers`
+it had, when it had them — plus since, lead, expect?, blocked_by, handoffs; each task also carries
+the flat `state`, `owner` and `assigned_at` compatibility view readers before `phase` needed),
+open `blockers`
 and `asks` (with their context link) keyed by their raising event id, undelivered `msgs` keyed
 by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and the ring count,
 kept until read or handed to the coordinator), `digested` ones (relayed tells a coordinator

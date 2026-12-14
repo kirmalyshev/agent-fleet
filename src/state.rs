@@ -581,7 +581,44 @@ pub enum TaskPhase {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+fn task_compatibility_schema(schema: &mut schemars::Schema) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let Some(serde_json::Value::Object(properties)) = object.get_mut("properties") else {
+        return;
+    };
+    let mut state = schemars::schema_for!(TaskState).to_value();
+    if let Some(object) = state.as_object_mut() {
+        object.remove("$schema");
+        object.insert(
+            "description".to_string(),
+            "Compatibility view of `phase` for readers before the task phase.".into(),
+        );
+    }
+    properties.insert("state".to_string(), state);
+    properties.insert(
+        "owner".to_string(),
+        serde_json::json!({
+            "type": ["string", "null"],
+            "description": "Compatibility view of the current owner, or the owner a finished task had."
+        }),
+    );
+    properties.insert(
+        "assigned_at".to_string(),
+        serde_json::json!({
+            "format": "date-time",
+            "type": ["string", "null"],
+            "description": "Compatibility view of when the current owner's `task.assigned` was written."
+        }),
+    );
+    if let Some(serde_json::Value::Array(required)) = object.get_mut("required") {
+        required.push("state".into());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, JsonSchema)]
+#[schemars(transform = task_compatibility_schema)]
 pub struct Task {
     pub project: String,
     pub title: String,
@@ -595,6 +632,35 @@ pub struct Task {
     pub blocked_by: BTreeSet<String>,
     /// Ids of `handoff` events, oldest first.
     pub handoffs: Vec<String>,
+}
+
+/// `/state` keeps the flat fields readers before `TaskPhase` needed. `phase` is authoritative
+/// for new readers; the flat fields are a compatibility view of it, so host agents and CLIs can
+/// still upgrade independently of the hub.
+impl Serialize for Task {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut out = serializer.serialize_map(None)?;
+        out.serialize_entry("project", &self.project)?;
+        out.serialize_entry("title", &self.title)?;
+        out.serialize_entry("url", &self.url)?;
+        out.serialize_entry("phase", &self.phase)?;
+        out.serialize_entry("since", &self.since)?;
+        out.serialize_entry("owner", &self.owner_or_finisher())?;
+        out.serialize_entry("lead", &self.lead)?;
+        out.serialize_entry("assigned_at", &self.assigned_at())?;
+        if let Some(expect) = &self.expect {
+            out.serialize_entry("expect", expect)?;
+        }
+        out.serialize_entry("blocked_by", &self.blocked_by)?;
+        out.serialize_entry("handoffs", &self.handoffs)?;
+        out.serialize_entry("state", &self.state())?;
+        out.end()
+    }
 }
 
 const LEGACY_ASSIGNMENT: &str = "legacy-assignment";
@@ -744,6 +810,17 @@ impl Task {
             TaskPhase::Owned { owner, .. } => Some(owner),
             TaskPhase::Finished { last_owner, .. } => last_owner.as_deref(),
             _ => None,
+        }
+    }
+
+    /// The owner now, or the owner it was last released or finished from: the exemption the
+    /// one-implementer-one-PR rule gives work already bound to this agent.
+    pub(crate) fn owner_or_last_owner(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { owner, .. } => Some(owner),
+            TaskPhase::Orphaned { last_owner, .. } => Some(last_owner),
+            TaskPhase::Finished { last_owner, .. } => last_owner.as_deref(),
+            TaskPhase::Queued => None,
         }
     }
 
@@ -1800,7 +1877,7 @@ impl State {
             .roles
             .get(agent)
             .is_some_and(|r| r.level == crate::event::Level::Implementer);
-        let owns = self.tasks.get(task).and_then(|t| t.owner_or_finisher()) == Some(agent);
+        let owns = self.tasks.get(task).and_then(|t| t.owner_or_last_owner()) == Some(agent);
         let lead = self.chain(agent).contains(&by)
             || self
                 .roles
@@ -1863,6 +1940,15 @@ impl State {
     /// The one task-ownership transition table. `Ok` is the next phase (often unchanged);
     /// `Err` is a move the table does not list, and the fold leaves the task exactly as it was.
     fn next_task(&self, current: &TaskPhase, mv: TaskMove<'_>) -> Result<TaskPhase, String> {
+        self.next_task_mode(current, mv, false)
+    }
+
+    fn next_task_mode(
+        &self,
+        current: &TaskPhase,
+        mv: TaskMove<'_>,
+        strict_attempts: bool,
+    ) -> Result<TaskPhase, String> {
         if let TaskMove::OwnerEnded(agent) = mv {
             return Ok(match current {
                 TaskPhase::Owned {
@@ -1910,9 +1996,17 @@ impl State {
                 match current {
                     TaskPhase::Queued => Ok(owned(OpenTaskState::Working)),
                     TaskPhase::Orphaned {
-                        assignment, sub, ..
+                        assignment,
+                        sub,
+                        last_owner,
                     } => {
-                        if e.re.as_deref().is_some_and(|re| re != assignment) {
+                        if strict_attempts
+                            && assignment != LEGACY_ASSIGNMENT
+                            && self.takes_over(&d.agent, last_owner, actor)
+                            && e.re.is_none()
+                        {
+                            Err("the takeover must name the current assignment".into())
+                        } else if e.re.as_deref().is_some_and(|re| re != assignment) {
                             Err("the claim names an older assignment".into())
                         } else {
                             Ok(owned(*sub))
@@ -1938,6 +2032,11 @@ impl State {
                                 "{} is already assigned to {owner}",
                                 e.task.as_deref().unwrap_or("task")
                             ))
+                        } else if strict_attempts
+                            && assignment != LEGACY_ASSIGNMENT
+                            && e.re.is_none()
+                        {
+                            Err("the takeover must name the current assignment".into())
                         } else if e.re.as_deref().is_some_and(|re| re != assignment) {
                             Err("the takeover names an older assignment".into())
                         } else {
@@ -2054,7 +2153,11 @@ impl State {
     /// The task move this event would make, or why it is refused. A task that does not exist
     /// starts only at its assignment; a state, release, dependency or handoff write about one
     /// is no sighting.
-    fn checked_task_move(&self, e: &Event) -> Option<Result<TaskPhase, String>> {
+    fn checked_task_move_mode(
+        &self,
+        e: &Event,
+        strict_attempts: bool,
+    ) -> Option<Result<TaskPhase, String>> {
         if !matches!(
             e.body,
             Body::Known(
@@ -2074,13 +2177,18 @@ impl State {
         }
         let queued = TaskPhase::Queued;
         let current = self.tasks.get(id).map(|t| &t.phase).unwrap_or(&queued);
-        Some(self.next_task(current, TaskMove::Event(e)))
+        Some(self.next_task_mode(current, TaskMove::Event(e), strict_attempts))
+    }
+
+    fn checked_task_move(&self, e: &Event) -> Option<Result<TaskPhase, String>> {
+        self.checked_task_move_mode(e, false)
     }
 
     /// Why the sequencer refuses this task event, when it does. The fold uses the same table and
-    /// drops the same move instead of re-deciding it differently.
+    /// drops the same move instead of re-deciding it differently; only sequencing is stricter
+    /// about new takeovers that omit the attempt, so a pre-attempt log still folds as written.
     pub fn refuses_task_event(&self, e: &Event) -> Option<String> {
-        self.checked_task_move(e)?.err()
+        self.checked_task_move_mode(e, true)?.err()
     }
 
     /// The leads above `id`, nearest first, following declared roles; a cycle ends the walk.
@@ -8263,6 +8371,40 @@ mod tests {
     }
 
     #[test]
+    fn a_task_serializes_the_legacy_fields_old_readers_need() {
+        #[derive(serde::Deserialize)]
+        struct LegacyTask {
+            state: TaskState,
+            owner: Option<String>,
+        }
+
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let s = State::fold(&[assigned]);
+        let json = serde_json::to_value(&s.tasks["task:p/1"]).unwrap();
+        assert_eq!(json["state"], "working");
+        assert_eq!(json["owner"], a);
+        assert!(json["assigned_at"].is_string());
+        assert_eq!(json["phase"]["kind"], "owned");
+        assert!(json.get("expect").is_none(), "an unset expect stays absent");
+        let legacy: LegacyTask = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.state, TaskState::Working);
+        assert_eq!(legacy.owner.as_deref(), Some(a));
+
+        let schema = schemars::schema_for!(Task).to_value();
+        for field in ["state", "owner", "assigned_at"] {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "schema is missing compatibility field {field}"
+            );
+        }
+        assert!(
+            schema["properties"]["state"].get("enum").is_some(),
+            "the compatibility state schema must not reference a definition Task does not have"
+        );
+    }
+
+    #[test]
     fn a_finished_task_does_not_reopen_or_move_between_terminals_on_a_state_event() {
         let a = "agent:h/s/a";
         let assigned = assign_ev(a, a).into_event();
@@ -8344,6 +8486,43 @@ mod tests {
             serde_json::from_value(legacy("completed", "agent:h/s/a".into())).unwrap();
         assert_eq!(finished.state(), TaskState::Completed);
         assert_eq!(finished.owner_or_finisher(), Some("agent:h/s/a"));
+    }
+
+    #[test]
+    fn a_pre_attempt_takeover_without_re_is_still_accepted() {
+        let old = "agent:h/s/a";
+        let new = "agent:h/s/a-2";
+        let spawn = handoff_req_ev(new, old);
+        let mut s = State::fold(&[spawn]);
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "project": "p",
+            "title": "t",
+            "url": null,
+            "state": "working",
+            "since": "2025-01-02T03:04:05Z",
+            "owner": old,
+            "lead": null,
+            "assigned_at": "2025-01-02T03:04:05Z",
+            "blocked_by": [],
+            "handoffs": []
+        }))
+        .unwrap();
+        s.tasks.insert("task:p/1".into(), task);
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: new.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .into_event();
+        assert_eq!(s.refuses_task_event(&takeover), None);
     }
 
     #[test]

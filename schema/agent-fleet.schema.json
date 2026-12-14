@@ -5388,6 +5388,14 @@
         },
         "Task": {
           "properties": {
+            "assigned_at": {
+              "description": "Compatibility view of when the current owner's `task.assigned` was written.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "blocked_by": {
               "items": {
                 "type": "string"
@@ -5419,6 +5427,13 @@
                 "null"
               ]
             },
+            "owner": {
+              "description": "Compatibility view of the current owner, or the owner a finished task had.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "phase": {
               "$ref": "#/$defs/TaskPhase"
             },
@@ -5427,6 +5442,19 @@
             },
             "since": {
               "format": "date-time",
+              "type": "string"
+            },
+            "state": {
+              "description": "Compatibility view of `phase` for readers before the task phase.",
+              "enum": [
+                "submitted",
+                "working",
+                "input-required",
+                "completed",
+                "failed",
+                "canceled"
+              ],
+              "title": "TaskState",
               "type": "string"
             },
             "title": {
@@ -5445,7 +5473,8 @@
             "phase",
             "since",
             "blocked_by",
-            "handoffs"
+            "handoffs",
+            "state"
           ],
           "type": "object"
         },

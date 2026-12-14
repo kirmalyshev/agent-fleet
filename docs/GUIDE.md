@@ -133,8 +133,9 @@ agent-fleet ui                         # the same board in the browser, live
 ```
 
 `tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
-ordinary writes go to a local spool and replay later; `task add` refuses instead, because only the
-hub can decide who owns a task. Reads fall back to the host's replica.
+ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
+`done` and `rm`) refuse instead, because only the hub can decide who owns a task and which assignment
+attempt a state write names. Reads fall back to the host's replica.
 
 To try it without touching a fleet you already run, give it its own data directory and port:
 

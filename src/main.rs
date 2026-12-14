@@ -1157,10 +1157,22 @@ impl Ctx {
         let ownership_write = matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_));
         let mut e = Envelope::new(self.me().await?, self.project_of(&task), body).task(&task);
         if ownership_write {
-            let s = self.state().await?;
+            // Ownership writes are decided against the hub's present, never against a replica
+            // that may predate a reclaim: a spooled `done` whose attempt no longer fits would be
+            // rejected later, after the agent had already been told it was queued.
+            let client = self.client()?;
+            let s = client.state().await.map_err(|err| {
+                anyhow::anyhow!(
+                    "could not read the hub's current state ({err:#}); the ownership write is refused, not spooled"
+                )
+            })?;
             if let Some(attempt) = s.tasks.get(&task).and_then(|t| t.attempt()) {
                 e = e.re(attempt);
             }
+            let (ty, id) = (e.body.type_name(), e.id.clone());
+            client.write_unspooled(&e).await?;
+            println!("{ty} {id}");
+            return Ok(id);
         }
         self.write(e).await
     }
@@ -4822,6 +4834,73 @@ mod tests {
         );
         assert!(s.blockers.is_empty());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_ownership_write_is_refused_not_spooled_from_a_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("replica.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let owner = "agent:h/s/a";
+        let seed = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        seed.write_exclusive(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: owner.into(),
+                },
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: owner.into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/1"),
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            owner.into(),
+            "--project".into(),
+            "p".into(),
+            "task".into(),
+            "done".into(),
+            "task:p/1".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data.clone() },
+        };
+        let err = ctx
+            .task_event(
+                "task:p/1",
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not spooled"), "{err:#}");
+        assert!(!data.join("spool.jsonl").exists());
     }
 
     #[test]

@@ -1473,8 +1473,16 @@ mod tests {
         events.push(serde_json::from_value(assign(a, a, "task:p/6")).unwrap());
         let folded = crate::state::State::fold(&events);
         assert!(!folded.tasks.contains_key("task:p/6"));
-        // The one-PR rule itself does not bind a task it already owns.
+        // The one-PR rule itself does not bind a task it already owns, nor one it owned last.
         assert!(h.state.refuses_assignment(a, "task:p/2", a).is_none());
+        let release = ev(
+            ActorKind::Agent,
+            a,
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Some("task:p/2"),
+        );
+        post(&mut h, release).unwrap();
+        post(&mut h, assign(a, a, "task:p/2")).unwrap();
         // b has not delivered; a domain-lead that sent a READY is not bound.
         post(&mut h, assign(b, b, "task:p/7")).unwrap();
         // b has no lead, so no chain: after its READY the root coordinator may still assign it.
@@ -1644,7 +1652,9 @@ mod tests {
     #[test]
     fn a_handoffs_host_moves_the_replaced_agents_task_to_the_new_agent() {
         let mut h = hub();
-        h.submit(&assign("agent:h/s/a")).unwrap();
+        let first = assign("agent:h/s/a");
+        let first_id = first["id"].as_str().unwrap().to_string();
+        h.submit(&first).unwrap();
         let spawn = |agent: &str, replaces: &str| {
             let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
                 "name": "x", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
@@ -1690,8 +1700,16 @@ mod tests {
                 "{actor} → {to}"
             );
         }
-        h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2"))
-            .unwrap();
+        assert!(
+            matches!(
+                h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2")),
+                Err(Reject::Conflict(ref m)) if m.contains("takeover must name")
+            ),
+            "a new takeover without its assignment attempt is refused"
+        );
+        let mut takeover = by("host:h", ActorKind::Host, "agent:h/s/a-2");
+        takeover["re"] = first_id.into();
+        h.submit(&takeover).unwrap();
         assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a-2"));
         // The replaced agent's down leaves the task with the new one.
         let down = Envelope::new(
