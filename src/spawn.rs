@@ -6763,7 +6763,7 @@ profile = "devin"
         let wt = dir.path().join("wt");
         std::fs::create_dir(&wt).unwrap();
         let (host, _stub) = run(dir.path(), &[]).await;
-        let r = req(Some(wt.to_str().unwrap().into()));
+        let r = req(Some(crate::scan::real(wt.to_str().unwrap())));
         assert_eq!(success_refused(&host, "unrecorded"), Some(false));
         let landed = asked(&host, &r);
         answer_ok(&host, &landed, &r);
@@ -6802,7 +6802,7 @@ profile = "devin"
                 retire_claim(&h, &w);
             }
         }));
-        let mut r = req(Some(wt.to_str().unwrap().into()));
+        let mut r = req(Some(crate::scan::real(wt.to_str().unwrap())));
         r.replaces = Some("agent:h/s/dv-6".into());
         let id = asked(&host, &r);
         execute(&host, &id, &spawn_of(r), &State::default(), busy(&host)).await;
