@@ -956,11 +956,28 @@ impl std::fmt::Display for OverLimits {
 
 impl std::error::Error for OverLimits {}
 
+/// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
+pub const SPAWN_DISK: u64 = 5_000_000_000;
+
 fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
-    state
-        .hosts
-        .get(host)
-        .map_or_else(Vec::new, |h| h.pressure(&cfg.limits()))
+    let Some(h) = state.hosts.get(host) else {
+        return Vec::new();
+    };
+    let limits = cfg.limits();
+    let mut out = h.pressure(&limits);
+    // A spawn that would take the host under its floor is refused like one already under it.
+    if h.disk_total > 0
+        && h.disk_free >= limits.min_disk_free
+        && h.disk_free < limits.min_disk_free.saturating_add(SPAWN_DISK)
+    {
+        out.push(format!(
+            "disk free {:.1} GB: a spawn's tree and build ({:.1} GB) would take it under the {:.1} GB floor",
+            h.disk_free as f64 / 1e9,
+            SPAWN_DISK as f64 / 1e9,
+            limits.min_disk_free as f64 / 1e9
+        ));
+    }
+    out
 }
 
 /// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
@@ -1021,7 +1038,7 @@ fn choose_host(
         if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
             continue;
         }
-        let pressure = h.pressure(&cfg.limits());
+        let pressure = host_pressure(cfg, state, &host);
         if !pressure.is_empty() {
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
             continue;
@@ -1866,7 +1883,7 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
 /// uncommitted changes. Err carries the reason — the changes and how to decide, or the script's
 /// own words: a refusal is a finding, not a retry. `agent` names the closed agent in that text.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_retire(
+pub(crate) async fn run_retire<'a>(
     checkout: &Path,
     worktree: &str,
     retire: &str,
@@ -1876,6 +1893,7 @@ pub(crate) async fn run_retire(
     extra: &[PathBuf],
     reviewer: bool,
     transcripts: &[PathBuf],
+    protect: Option<Box<crate::scan::Protect<'a>>>,
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
     let cmd = format!("agent-fleet retire {}", short(agent));
@@ -1890,6 +1908,7 @@ pub(crate) async fn run_retire(
         merged: &crate::retire::none_merged,
         reviewer,
         transcripts,
+        protect,
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
@@ -1911,7 +1930,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
     match cfg.retire_script() {
         Some(r) => {
             // No view, no proof: the caches, extra trees and claude leftovers stay (doctor
-            // names them once the view is back).
+            // names them once the view is back), and no process stop is proved safe.
             let view = host.view().ok();
             let (cache, extra, reviewer) = match &view {
                 Some(v) => (
@@ -1930,13 +1949,16 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                 ),
                 None => (Vec::new(), Vec::new(), false),
             };
-            let transcripts = view.map_or_else(Vec::new, |v| {
+            let transcripts = view.as_ref().map_or_else(Vec::new, |v| {
                 crate::transcripts::for_agent_here(
                     &cfg,
                     find_spawn(&v.state, agent).map(|s| s.request.profile.as_str()),
                     worktree,
                 )
             });
+            let protect = view
+                .as_ref()
+                .map(|v| crate::retire::protect_for(&v.state, &host.cfg.host, None));
             run_retire(
                 &checkout,
                 worktree,
@@ -1947,6 +1969,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                 &extra,
                 reviewer,
                 &transcripts,
+                protect,
             )
             .await
         }
@@ -4905,6 +4928,36 @@ host = [\"laptop\", \"backup\"]",
             "{e}"
         );
 
+        // Above the floor, but a spawn's own tree and build would take it under (#577).
+        s.hosts.insert("backup".into(), host(1.0, 8, 7_000_000_000));
+        let e = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("disk free 7.0 GB: a spawn's tree and build (5.0 GB) would take it under the 5.0 GB floor"),
+            "{e}"
+        );
+
+        // A reroute holds an alternate to the same line: one a spawn would take under its
+        // floor is skipped, and the refusal says why.
+        s.hosts
+            .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+        s.hosts
+            .insert("backup".into(), host(1.0, 8, 10_000_000_000));
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(
+            d.host, "backup",
+            "exactly floor + a spawn's build is enough"
+        );
+
         // Both limits are fleet.toml settings.
         let c = cfg(&format!(
             "max_load_per_core = 4.0
@@ -6361,6 +6414,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -6385,6 +6439,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            None,
         )
         .await
         .unwrap_err()
@@ -6400,6 +6455,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            None,
         )
         .await
         .unwrap_err()
@@ -6763,7 +6819,7 @@ profile = "devin"
         let wt = dir.path().join("wt");
         std::fs::create_dir(&wt).unwrap();
         let (host, _stub) = run(dir.path(), &[]).await;
-        let r = req(Some(crate::scan::real(wt.to_str().unwrap())));
+        let r = req(Some(wt.to_str().unwrap().into()));
         assert_eq!(success_refused(&host, "unrecorded"), Some(false));
         let landed = asked(&host, &r);
         answer_ok(&host, &landed, &r);
@@ -6802,7 +6858,7 @@ profile = "devin"
                 retire_claim(&h, &w);
             }
         }));
-        let mut r = req(Some(crate::scan::real(wt.to_str().unwrap())));
+        let mut r = req(Some(wt.to_str().unwrap().into()));
         r.replaces = Some("agent:h/s/dv-6".into());
         let id = asked(&host, &r);
         execute(&host, &id, &spawn_of(r), &State::default(), busy(&host)).await;
