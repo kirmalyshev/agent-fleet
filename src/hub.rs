@@ -1759,6 +1759,7 @@ mod tests {
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,
                 context: None,
+                cause: None,
             }),
         )
         .task("task:p/1");
@@ -1901,6 +1902,7 @@ mod tests {
                 options: vec![],
                 recommendation: None,
                 context: None,
+                cause: None,
             }),
         )
         .task("task:p/1");
@@ -1933,6 +1935,7 @@ mod tests {
                         options: vec![],
                         recommendation: None,
                         context: None,
+                        cause: None,
                     }),
                 )
                 .task("task:p/1"),

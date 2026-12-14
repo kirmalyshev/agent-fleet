@@ -3630,6 +3630,7 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
     let fleet = each.fold(first, |mut f, c| {
         f.chain_min = f.chain_min.min(c.chain_min);
         f.ask_min = f.ask_min.min(c.ask_min);
+        f.escalate_min = f.escalate_min.min(c.escalate_min);
         if c.digest_time() < f.digest_time() {
             f.digest_at = c.digest_at.clone();
         }
@@ -3673,6 +3674,44 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
             group: None,
         })))
         .await;
+    } // #567: a stall only a person can clear raises one ask and rings the root at once.
+    for step in crate::slow::escalations(state, &host.cfg.host, now, &fleet) {
+        match step {
+            crate::slow::Step::Raise {
+                to,
+                cause,
+                question,
+                action,
+            } => {
+                let ask = host.presence(Known::AskRaised(crate::event::AskRaised {
+                    question: question.clone(),
+                    options: Vec::new(),
+                    recommendation: Some(action.clone()),
+                    context: None,
+                    cause: Some(cause),
+                }));
+                let id = ask.id.clone();
+                if !host.publish(ask).await {
+                    continue;
+                }
+                host.publish(host.presence(Known::MsgSent(MsgSent {
+                    to,
+                    kind: "DECISION".into(),
+                    reference: id,
+                    text: format!("{question}. The one action: {action}"),
+                    closes: Vec::new(),
+                    group: None,
+                })))
+                .await;
+            }
+            crate::slow::Step::Withdraw { ask, reason } => {
+                host.publish(
+                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn { reason }))
+                        .re(ask),
+                )
+                .await;
+            }
+        }
     }
 }
 
