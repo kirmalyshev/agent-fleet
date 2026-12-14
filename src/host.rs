@@ -3452,6 +3452,18 @@ impl Host {
         }
     }
 
+    /// The `since` a scan proof keeps on republish: only the same process attempt's first
+    /// proof. A reused pid's proof starts its own evidence window.
+    fn orphan_since(
+        known: Option<&crate::state::Orphan>,
+        started: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> chrono::DateTime<chrono::Utc> {
+        known
+            .filter(|o| Some(o.started) == started)
+            .map_or(now, |o| o.since)
+    }
+
     async fn scan_once(
         self: &Arc<Self>,
         prev: &mut HashMap<String, (u64, Instant)>,
@@ -4086,7 +4098,7 @@ impl Host {
                     pid,
                     cwd,
                     why: Some(why.clone()),
-                    since: Some(known.map_or(now, |o| o.since)),
+                    since: Some(Self::orphan_since(known, started, now)),
                     started,
                 })))
                 .await;
@@ -5555,6 +5567,29 @@ fn agent_tree_roots() -> Vec<PathBuf> {
 pub(crate) mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn an_orphan_since_belongs_to_its_process_attempt() {
+        let t0 = "2026-01-01T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let first = crate::state::Orphan {
+            host: "h".into(),
+            pid: 42,
+            cwd: None,
+            why: "worktree gone".into(),
+            since: t0,
+            started: t0,
+        };
+        let now = t0 + chrono::Duration::minutes(10);
+        assert_eq!(Host::orphan_since(Some(&first), Some(t0), now), t0);
+        assert_eq!(
+            Host::orphan_since(Some(&first), Some(t0 + chrono::Duration::minutes(1)), now),
+            now,
+            "a reused pid starts a new evidence window"
+        );
+        assert_eq!(Host::orphan_since(Some(&first), None, now), now);
+    }
 
     #[test]
     fn path_gains_missing_system_dirs_at_the_end() {

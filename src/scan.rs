@@ -1913,9 +1913,9 @@ pub async fn stop_identified_guarded(
         return Err("no processes named".into());
     }
     let read = || async {
-        tokio::task::spawn_blocking(Procs::read)
+        table_wait()
             .await
-            .map_err(|e| format!("process table: {e}"))
+            .ok_or_else(|| "processes unknown: no cwd readable".to_string())
     };
     // Identity is pid + start time; a zombie has already exited and no start time proves nothing.
     let same = |procs: &Procs, l: &Leftover| {
@@ -3090,21 +3090,25 @@ pub async fn stop_group_guarded(
     grace: std::time::Duration,
     protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) -> Result<String, String> {
-    let leader_is = || {
-        Procs::read()
-            .0
-            .get(&pgid)
-            .is_some_and(|p| p.started == Some(started))
+    let read = || async {
+        table_wait()
+            .await
+            .ok_or_else(|| "processes unknown: no cwd readable".to_string())
     };
-    if !leader_is() {
+    // The members standing at signal time, identity-pinned: while a member of a process
+    // group lives the group exists and no new group can take its id, so a surviving member
+    // — not the leader, which a TERM may take first — is what proves the group below. The
+    // table is cwd-aware too: a descendant keep's cover cannot be judged without one.
+    let first = read().await?;
+    if !first
+        .0
+        .get(&pgid)
+        .is_some_and(|p| p.started == Some(started))
+    {
         return Err(format!(
             "group {pgid}: its leader is gone or the pid was reused"
         ));
     }
-    // The members standing at signal time, identity-pinned: while a member of a process
-    // group lives the group exists and no new group can take its id, so a surviving member
-    // — not the leader, which a TERM may take first — is what proves the group below.
-    let first = Procs::read();
     let members: Vec<(u32, DateTime<Utc>)> = first
         .0
         .iter()
@@ -3122,7 +3126,7 @@ pub async fn stop_group_guarded(
     let mut how = "TERM";
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let now = Procs::read();
+        let now = read().await?;
         if !now.0.values().any(|p| p.pgid == Some(pgid) && !p.zombie) {
             break;
         }
@@ -3382,6 +3386,20 @@ mod tests {
             !keep_covers(&s, &t, "h", 61, now),
             "a reused keep pid covers nothing"
         );
+    }
+
+    #[test]
+    fn a_failed_cwd_read_makes_no_process_table() {
+        assert!(with_cwds(procs(&[(60, 1, 60, "server")]), || None).is_none());
+        assert!(
+            with_cwds(procs(&[(60, 1, 60, "server")]), || Some(String::new())).is_none(),
+            "an empty lsof answer is a failed read, not proof every cwd is unknown"
+        );
+        let filled = with_cwds(procs(&[(60, 1, 60, "server")]), || {
+            Some("p60\nn/repo\n".into())
+        })
+        .unwrap();
+        assert_eq!(filled.0[&60].cwd.as_deref(), Some("/repo"));
     }
 
     #[test]

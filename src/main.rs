@@ -2508,7 +2508,7 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map_or_else(Default::default, |s| doctor::killable(s, now, &host));
             // The scan is minutes old: the pid must still be the process the proof recorded (its
-            // start time, every platform), and on Linux still in the directory doctor named.
+            // start time, every platform), and a cwd-backed proof's directory must still contain it.
             // A descendant keep's cover needs the live cwd too, which macOS only has through
             // the lsof-backed table. If the table or this pid's cwd cannot be read while a
             // cwd-declared keep stands, fail closed: the keep may cover this pid and the
@@ -2548,9 +2548,7 @@ async fn main() -> Result<()> {
                         });
                     let cwd =
                         cwd_of_live(pid).map(|c| c.trim_end_matches(" (deleted)").to_string());
-                    let here = proof.dir.as_deref().is_some_and(|dir| {
-                        cwd.as_deref().is_some_and(|cwd| scan::inside(cwd, dir))
-                    });
+                    let here = doctor::proof_cwd_matches(proof, cwd.as_deref());
                     // A `proc.orphaned` record is kill permission only for its own process
                     // attempt. A worktree group's pid list carries no start time, so its
                     // legacy proof is bounded by the scan's process-table read time instead:

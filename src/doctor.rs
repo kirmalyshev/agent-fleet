@@ -716,8 +716,8 @@ fn told(s: &State, id: &str) -> String {
 /// What proves one pid killable at scan time. `Worktree` group records are the legacy
 /// cwd-backed proof and carry no process start; a `proc.orphaned` record is the explicit
 /// proof state and is re-checked against the live attempt by `proof::may_kill` before a
-/// signal. `dir` is absent when the platform gave no cwd: Linux fails its re-check closed
-/// rather than treating `/` as proof.
+/// signal. `dir` is absent when the proof recorded no cwd: only the legacy proof fails its
+/// cwd re-check closed there rather than treating `/` as proof.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Killable {
     pub dir: Option<String>,
@@ -725,6 +725,27 @@ pub struct Killable {
     /// The legacy worktree-group evidence's conservative process-table read time. It carries
     /// no start time, so a live process started after it cannot be proved the scan's process.
     pub evidence_at: Option<DateTime<Utc>>,
+}
+
+/// Whether the live cwd still satisfies a killable proof's cwd evidence. A legacy
+/// worktree-group proof is cwd-backed and its directory is mandatory; an explicit scan
+/// proof recorded without one is not cwd-backed, so its process-attempt identity alone is
+/// the permission `may_kill` re-checks.
+pub fn proof_cwd_matches(proof: &Killable, cwd: Option<&str>) -> bool {
+    if let Some(o) = proof
+        .scan_proof
+        .as_ref()
+        .and_then(crate::state::ProcProof::killable_orphan)
+    {
+        return o
+            .cwd
+            .as_deref()
+            .is_none_or(|dir| cwd.is_some_and(|cwd| crate::scan::inside(cwd, dir)));
+    }
+    proof
+        .dir
+        .as_deref()
+        .is_some_and(|dir| cwd.is_some_and(|cwd| crate::scan::inside(cwd, dir)))
 }
 
 /// Whether the legacy cwd-backed worktree-group proof may act on a pid whose `<host>:<pid>`
@@ -2695,6 +2716,50 @@ mod tests {
         assert!(
             killable(&s, now, "h").is_empty(),
             "legacy evidence from before read_at existed fails closed"
+        );
+    }
+
+    #[test]
+    fn a_cwdless_scan_proof_is_not_cwd_backed_but_a_group_proof_is() {
+        let at = Utc::now();
+        let orphan = crate::state::ProcProof {
+            host: "h".into(),
+            pid: 42,
+            at,
+            state: crate::proof::ProofState::Orphan(crate::proof::Orphan {
+                host: "h".into(),
+                pid: 42,
+                cwd: None,
+                why: "device gone".into(),
+                since: at,
+                started: at,
+            }),
+        };
+        let scan = Killable {
+            dir: None,
+            scan_proof: Some(orphan),
+            evidence_at: None,
+        };
+        assert!(proof_cwd_matches(&scan, None));
+        let merged = Killable {
+            dir: Some("/w/gone".into()),
+            scan_proof: scan.scan_proof.clone(),
+            evidence_at: Some(at),
+        };
+        assert!(
+            proof_cwd_matches(&merged, Some("/elsewhere")),
+            "the explicit proof's missing cwd, not the legacy group's directory, is its evidence"
+        );
+        let legacy = Killable {
+            dir: Some("/w/gone".into()),
+            scan_proof: None,
+            evidence_at: Some(at),
+        };
+        assert!(proof_cwd_matches(&legacy, Some("/w/gone/server")));
+        assert!(!proof_cwd_matches(&legacy, Some("/elsewhere")));
+        assert!(
+            !proof_cwd_matches(&legacy, None),
+            "cwd-backed legacy proof cannot act where the live cwd is unreadable"
         );
     }
 

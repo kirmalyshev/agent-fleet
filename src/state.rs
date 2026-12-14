@@ -1813,10 +1813,11 @@ impl State {
                 .is_some_and(|r| r.level == Level::RootCoordinator)
     }
 
-    /// Whether `actor`, an agent of another host than the pid's, may keep it for `owner`.
-    fn may_keep_from_afar(&self, actor: &str, owner: &str) -> bool {
+    /// Whether `actor` may keep a process for `owner`, wherever either pane is.
+    fn may_keep(&self, actor: &str, owner: &str) -> bool {
         use crate::event::Level;
-        self.agents.contains_key(owner)
+        self.agents.contains_key(actor)
+            && self.agents.contains_key(owner)
             && (actor == owner
                 || self.chain(owner).contains(&actor)
                 || matches!(
@@ -3089,16 +3090,14 @@ impl State {
                     },
                 );
             }
-            // A keep is written by an agent. One of the pid's own host folds as before. One from
-            // another host (a job its agent started there over ssh, #328) folds only with the
-            // standing `keep_owner` asks, checked here because a host's token must not silence
-            // another host's processes: the owner is up, and the writer is the owner, in the
-            // owner's lead chain, or a domain-lead or the root-coordinator.
+            // A keep is written by an agent. Wherever the writer's pane is, the fold checks
+            // the standing `keep_owner` asks because a host's token must not silence processes
+            // in another agent's name: keeper and owner are up, and the writer is the owner, in
+            // the owner's lead chain, or a domain-lead or the root-coordinator.
             Known::ProcessKept(d)
                 if e.actor.kind != crate::event::ActorKind::Agent
                     || d.until.is_some_and(|until| until <= ts)
-                    || (agent_host(&e.actor.id) != Some(d.host.as_str())
-                        && !self.may_keep_from_afar(&e.actor.id, &d.agent)) => {}
+                    || !self.may_keep(&e.actor.id, &d.agent) => {}
             Known::ProcessKept(d) => {
                 self.write_proof(
                     &d.host,
@@ -4188,6 +4187,50 @@ mod tests {
     }
 
     #[test]
+    fn a_same_host_keep_needs_a_known_up_owner_and_standing_writer() {
+        let t0 = Utc::now();
+        let keep = |pid: u32, agent: &str, by: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: by.into(),
+                },
+                "p",
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid,
+                    agent: agent.into(),
+                    why: "review server".into(),
+                    until: None,
+                    started: t0,
+                    cwd: None,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
+        s.apply(&up_ev("agent:h/s/b"));
+        s.apply(&keep(42, "agent:h/s/a", "agent:h/s/b"));
+        assert!(
+            s.keep("h", 42).is_none(),
+            "the same host is no license to keep in another agent's name"
+        );
+        s.apply(&keep(43, "agent:h/s/ghost", "agent:h/s/a"));
+        assert!(
+            s.keep("h", 43).is_none(),
+            "the owner must be an agent the hub knows up"
+        );
+        s.apply(&keep(44, "agent:h/s/a", "agent:h/s/ghost"));
+        assert!(
+            s.keep("h", 44).is_none(),
+            "the keeper must be an agent the hub knows up"
+        );
+        s.apply(&keep(45, "agent:h/s/a", "agent:h/s/a"));
+        assert!(s.keep("h", 45).is_some());
+    }
+
+    #[test]
     fn a_keep_folds_ends_at_the_owners_retire_and_expires() {
         let t0 = Utc::now();
         let keep = |pid: u32, agent: &str, by: &str, until| {
@@ -4210,6 +4253,35 @@ mod tests {
             .into_event()
         };
         let mut s = State::default();
+        for id in [
+            "agent:h/s/a",
+            "agent:h/s/lead",
+            "agent:h/s/b",
+            "agent:h/s/impl",
+            "agent:h/s/dl",
+        ] {
+            s.apply(&up_ev(id));
+        }
+        s.roles.insert(
+            "agent:h/s/a".into(),
+            Role {
+                level: crate::event::Level::Implementer,
+                lead: Some("agent:h/s/lead".into()),
+                domain: None,
+                by: "agent:h/s/a".into(),
+                since: t0,
+            },
+        );
+        s.roles.insert(
+            "agent:h/s/dl".into(),
+            Role {
+                level: crate::event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/dl".into(),
+                since: t0,
+            },
+        );
         // an agent keeps a pid for itself, a lead for its reportee
         s.apply(&keep(42, "agent:h/s/a", "agent:h/s/a", None));
         s.apply(&keep(43, "agent:h/s/a", "agent:h/s/lead", None));
@@ -5230,6 +5302,7 @@ mod tests {
         let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let at = |min| t0 + chrono::Duration::minutes(min);
         let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
         let mut keep = ev(
             ActorKind::Agent,
             Known::ProcessKept(ProcessKept {
@@ -5261,6 +5334,48 @@ mod tests {
         assert!(
             s.service("h", 42).is_some(),
             "a keep whose deadline passed ends before the service claim folds"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_keep_does_not_block_the_same_attempts_scan_proof() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
+        let mut keep = ev(
+            ActorKind::Agent,
+            Known::ProcessKept(ProcessKept {
+                host: "h".into(),
+                pid: 42,
+                agent: "agent:h/s/a".into(),
+                why: "review server".into(),
+                until: Some(at(2)),
+                started: at(0),
+                cwd: None,
+            }),
+        )
+        .into_event();
+        keep.ts = at(1);
+        s.apply(&keep);
+        assert!(s.keep("h", 42).is_some());
+        let mut scan = ev(
+            ActorKind::Host,
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: "h".into(),
+                pid: 42,
+                cwd: Some("/w".into()),
+                why: Some("worktree gone".into()),
+                since: None,
+                started: Some(at(0)),
+            }),
+        )
+        .into_event();
+        scan.ts = at(3);
+        s.apply(&scan);
+        assert!(
+            s.orphan("h", 42).is_some(),
+            "a keep whose deadline passed ends before the same attempt's scan proof folds"
         );
     }
 
@@ -5299,6 +5414,7 @@ mod tests {
             e
         };
         let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
         s.apply(&keep(at(0), at(1)));
         s.apply(&unkept(at(1), at(2)));
         assert!(
@@ -5413,6 +5529,7 @@ mod tests {
         let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let at = |min| t0 + chrono::Duration::minutes(min);
         let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
         let mut keep = ev(
             ActorKind::Agent,
             Known::ProcessKept(ProcessKept {
