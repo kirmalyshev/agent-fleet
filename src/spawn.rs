@@ -2841,6 +2841,7 @@ async fn run_spawn(
     let existing = r
         .worktree
         .clone()
+        .map(|w| crate::scan::real(&w))
         .or_else(|| r.in_place.then(|| checkout.to_string_lossy().into_owned()));
     let res = match &existing {
         Some(wt) => {
@@ -6754,7 +6755,7 @@ profile = "devin"
             agent: r.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
-            worktree: r.worktree.clone(),
+            worktree: r.worktree.as_deref().map(crate::scan::real),
             error: None,
         }));
         host.replica
@@ -6771,8 +6772,10 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path().join("wt");
         std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
         let (host, _stub) = run(dir.path(), &[]).await;
-        let r = req(Some(wt.to_str().unwrap().into()));
+        let r = req(Some(link.to_str().unwrap().into()));
         assert_eq!(success_refused(&host, "unrecorded"), Some(false));
         let landed = asked(&host, &r);
         answer_ok(&host, &landed, &r);
@@ -6800,6 +6803,8 @@ profile = "devin"
         let co = checkout(dir.path());
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
         let (host, stub) = run(
             dir.path(),
             &[("workspace.create", vec![ws_created(wt.to_str().unwrap())])],
@@ -6811,7 +6816,7 @@ profile = "devin"
                 retire_claim(&h, &w);
             }
         }));
-        let mut r = req(Some(wt.to_str().unwrap().into()));
+        let mut r = req(Some(link.to_str().unwrap().into()));
         r.replaces = Some("agent:h/s/dv-6".into());
         let id = asked(&host, &r);
         execute(&host, &id, &spawn_of(r), &State::default(), busy(&host)).await;

@@ -453,6 +453,23 @@ pub fn retire_owns(retiring: &BTreeMap<String, RetiringTree>, r: &SpawnRequested
     }
 }
 
+/// Whether a retire owns the tree an ok answer is for: by the request's spelling or the answer's.
+/// A handoff request may spell its tree through a symlink; the host answers with the canonical
+/// spelling a retire's claim keys by.
+fn retire_owns_landed(
+    retiring: &BTreeMap<String, RetiringTree>,
+    r: &SpawnRequested,
+    landed: Option<&str>,
+) -> bool {
+    if let Some(requested) = r.worktree.as_deref() {
+        return [Some(requested), landed]
+            .into_iter()
+            .flatten()
+            .any(|w| retiring.contains_key(&worktree_key(&r.host, w)));
+    }
+    retire_owns(retiring, r)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RetiringTree {
     pub by: String,
@@ -5281,7 +5298,7 @@ impl State {
             && spawn_next(self.spawn_phase(id), step).is_some()
             && let Some(s) = self.spawns.get_mut(id)
             // A retire owns the tree this spawn claims: a success for it is refused (#505).
-            && !(d.ok && retire_owns(&self.retiring, &s.request))
+            && !(d.ok && retire_owns_landed(&self.retiring, &s.request, d.worktree.as_deref()))
         {
             if d.ok {
                 self.spawned.insert(s.request.agent.clone());
@@ -15877,6 +15894,45 @@ mod tests {
             "an early failure is taken while the retire runs"
         );
     }
+
+    #[test]
+    fn a_success_is_the_tree_its_result_reports_not_the_requests_spelling() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": "/linked/wt"
+        }))
+        .unwrap();
+        let request = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req))).into_event();
+        let id = request.id.clone();
+        let retiring = ev(
+            ActorKind::Host,
+            Known::WorktreeRetiring(crate::event::WorktreeRetiring {
+                host: "h".into(),
+                path: "/real/wt".into(),
+                by: "h".into(),
+                at: Utc::now(),
+                agent: None,
+            }),
+        )
+        .into_event();
+        let result = spawn_answer(
+            "h",
+            &id,
+            SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: true,
+                pane: Some("p".into()),
+                worktree: Some("/real/wt".into()),
+                error: None,
+            },
+        );
+        let folded = State::fold(&[request, retiring, result]);
+        assert!(
+            folded.spawns[&id].result.is_none(),
+            "the retire owns the tree the success reports"
+        );
+    }
+
     fn retire_ev(
         host: &str,
         by: &str,
