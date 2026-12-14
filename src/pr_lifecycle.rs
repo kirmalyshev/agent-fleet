@@ -810,8 +810,11 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                             (current_sha, current_at, current_at_head),
                             open.ready.as_ref(),
                         );
-                        // A second verdict at the same sha does not unlearn that it was the head.
-                        at_head |= current_at_head && same_sha(&sha, current_sha);
+                        // A second verdict at the same sha does not unlearn that it was the head,
+                        // unless a READY has moved the head since.
+                        at_head |= current_at_head
+                            && same_sha(&sha, current_sha)
+                            && open.ready.as_ref().is_none_or(|r| r.at <= current_at);
                         replace
                     }
                 };
@@ -1141,6 +1144,44 @@ mod tests {
             s = next("o/r#7", &s, &verdict(OTHER, Ready, 6, false));
             assert_eq!(kept(&s), OTHER);
         }
+    }
+
+    /// The writer that could not see the head (`at_head` false): what it may and may not move.
+    #[test]
+    fn a_verdict_without_the_live_head_moves_only_what_it_may() {
+        use crate::event::Verdict::{Changes, Ready};
+        let verdict = |sha: &str, verdict, seconds, at_head| PrEvent::Verdict {
+            sha: sha.into(),
+            verdict,
+            by: "agent:h/s/lead".into(),
+            refused: None,
+            at: at(seconds),
+            at_head,
+        };
+        let kept = |s: &PrLifecycle| {
+            let PrLifecycle::Open(open) = s else {
+                panic!("open")
+            };
+            let (sha, _, _) = open.verdict.accepted().expect("a verdict");
+            (
+                sha.to_string(),
+                matches!(open.verdict, VerdictState::Changes { .. }),
+            )
+        };
+        let apply = |s: PrLifecycle, e: PrEvent| next("o/r#7", &s, &e);
+        // No READY at all: the veto at the live head stands against another sha.
+        let mut s = apply(PrLifecycle::default(), verdict(SHA, Changes, 1, true));
+        s = apply(s, verdict(OTHER, Ready, 2, false));
+        assert_eq!(kept(&s), (SHA.to_string(), true));
+        // The same sha still replaces, and keeps what was known about the head.
+        s = apply(s, verdict(SHA, Ready, 3, false));
+        s = apply(s, verdict(OTHER, Ready, 4, false));
+        assert_eq!(kept(&s), (SHA.to_string(), false));
+        // A READY moved the head: a second verdict at the old sha does not claim it again.
+        s = apply(s, ready("agent:h/s/dv", OTHER, 5, true));
+        s = apply(s, verdict(SHA, Ready, 6, false));
+        s = apply(s, verdict(OTHER, Ready, 7, false));
+        assert_eq!(kept(&s), (OTHER.to_string(), false));
     }
 
     #[test]

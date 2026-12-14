@@ -14689,6 +14689,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_verdict_events_at_head_reaches_the_fold() {
+        let (old, new) = (
+            "0123456789abcdef0123456789abcdef01234567",
+            "ffffffffffffffffffffffffffffffffffffffff",
+        );
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        s.apply(&role(lead, Level::DomainLead));
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, old));
+        s.apply(&verdict_by(lead, crate::event::Verdict::Ready, old));
+        let mut e = verdict_by(lead, crate::event::Verdict::Ready, new);
+        let crate::event::Body::Known(Known::ReviewVerdict(d)) = &mut e.body else {
+            panic!("not a verdict")
+        };
+        d.at_head = true;
+        s.apply(&e);
+        assert!(matches!(
+            s.verdict_of("o/r", 7),
+            Some(crate::pr_lifecycle::VerdictState::Ready { sha, .. }) if sha == new
+        ));
+    }
+
     /// The canonical verdict flattened for assertions that predate the lifecycle enum.
     #[derive(Debug)]
     struct KeptVerdict {

@@ -1412,8 +1412,9 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// The PR's head sha on GitHub right now.
-pub async fn head_sha(gh_bin: &str, repo: &str, pr: u64) -> Result<String> {
+/// Whether `sha` is the PR's head on GitHub right now. A failed, hung or empty lookup is `false`
+/// with a warning: it must never keep a verdict, above all a veto, from being written.
+pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> bool {
     let n = pr.to_string();
     let args = [
         "pr",
@@ -1426,7 +1427,20 @@ pub async fn head_sha(gh_bin: &str, repo: &str, pr: u64) -> Result<String> {
         "-q",
         ".headRefOid",
     ];
-    Ok(gh(gh_bin, &args, &[]).await?.trim().to_string())
+    let head =
+        tokio::time::timeout(std::time::Duration::from_secs(15), gh(gh_bin, &args, &[])).await;
+    let why = match head {
+        Ok(Ok(head)) if head.trim().is_empty() => "gh answered no head sha".to_string(),
+        Ok(Ok(head)) if head.trim().eq_ignore_ascii_case(sha) => return true,
+        Ok(Ok(head)) => {
+            eprintln!("{sha} is not the live head ({})", head.trim());
+            return false;
+        }
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => "gh pr view timed out".to_string(),
+    };
+    eprintln!("the live head is unknown, so a kept verdict at another sha may win: {why}");
+    false
 }
 
 /// Post the `VERDICT:` trail comment `agent-fleet verdict` leaves on the PR. It proves nothing —
@@ -2420,6 +2434,23 @@ esac
             "{calls}"
         );
         assert!(!calls.contains("--admin"), "{calls}");
+    }
+
+    #[tokio::test]
+    async fn only_the_live_head_is_the_live_head() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let answers = gh("ok", "echo abc123");
+        assert!(is_live_head(&answers, "o/r", 7, "ABC123").await);
+        assert!(!is_live_head(&answers, "o/r", 7, "def456").await);
+        assert!(!is_live_head(&gh("empty", "true"), "o/r", 7, "").await);
+        assert!(!is_live_head(&gh("fails", "exit 1"), "o/r", 7, "abc123").await);
     }
 
     #[tokio::test]

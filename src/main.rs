@@ -4199,27 +4199,30 @@ async fn main() -> Result<()> {
             let me = ctx.pane_pinned_me().await?;
             let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
             // Only this side can see the live head; the fold ranks verdicts by it (#627).
-            let at_head = merge::head_sha(&gh, &repo, pr)
-                .await
-                .map(|head| head.eq_ignore_ascii_case(sha))
-                .unwrap_or_else(|e| {
-                    eprintln!(
-                        "the live head is unknown, so a kept verdict at another sha may win: {e:#}"
-                    );
-                    false
-                });
-            ctx.write(Envelope::new(
-                me.clone(),
-                &ctx.cli.project,
-                Known::ReviewVerdict(event::ReviewVerdict {
-                    repo: repo.clone(),
-                    pr,
-                    sha: sha.clone(),
-                    verdict: v,
-                    at_head,
-                }),
-            ))
-            .await?;
+            let at_head = merge::is_live_head(&gh, &repo, pr, sha).await;
+            let event = |at_head| {
+                Envelope::new(
+                    me.clone(),
+                    &ctx.cli.project,
+                    Known::ReviewVerdict(event::ReviewVerdict {
+                        repo: repo.clone(),
+                        pr,
+                        sha: sha.clone(),
+                        verdict: v,
+                        at_head,
+                    }),
+                )
+            };
+            if let Err(e) = ctx.write(event(at_head)).await {
+                let old_hub = e
+                    .downcast_ref::<client::Refused>()
+                    .is_some_and(|r| r.message.contains("at_head"));
+                if !old_hub {
+                    return Err(e);
+                }
+                eprintln!("the hub is older than this binary, upgrade it; writing without at_head");
+                ctx.write(event(false)).await?;
+            }
             // The fold judges the writer, so a verdict is only a verdict when the fold keeps
             // it — a refused one's comment is never posted, and a kept refused record names
             // its reason.
