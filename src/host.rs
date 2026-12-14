@@ -1885,7 +1885,14 @@ impl Host {
         // Only the host's own figure runs the repos' `[sweep] clean`: a short `/` or `/tmp`
         // is not the checkouts' to free.
         let home_disk = disk;
-        let disk = disk || !short.is_empty();
+        // The floor pass runs while a spawn would be refused for disk (#577): under the floor
+        // plus one spawn's tree and build.
+        let floor_short = crate::sweep::short_filesystems(
+            &fleet_roots,
+            crate::sweep::floor_line(),
+            crate::sweep::real_fs,
+        );
+        let disk = disk || !short.is_empty() || !floor_short.is_empty();
         let now = Utc::now().timestamp();
         // The newest retire this host answered: its leftovers are swept soon, not next day.
         let retired = state
@@ -1989,16 +1996,7 @@ impl Host {
                     .flat_map(|(_, ts)| ts.iter().map(|t| crate::transcripts::encode(t))),
             )
             .collect();
-        let mut retired_tmp: Vec<PathBuf> = state
-            .spawns
-            .values()
-            .filter(|s| s.request.host == self.cfg.host)
-            .map(|s| s.request.agent.as_str())
-            .filter(|a| crate::sweep::retired(state, a))
-            .filter_map(crate::tmpdir::dir)
-            .collect();
-        retired_tmp.sort();
-        retired_tmp.dedup();
+        let retired_tmp = crate::sweep::retired_tmp_dirs(state, &self.cfg.host);
         let job = SweepJob {
             attr: sw.attr.clone(),
             told: sw.told.clone(),
@@ -2017,6 +2015,7 @@ impl Host {
             transcript_roots,
             transcript_claimed,
             short,
+            floor_short,
             retired_tmp,
             asked,
             free_before: crate::sweep::free_by_fs(&fleet_roots, crate::sweep::real_fs),
@@ -2174,7 +2173,7 @@ impl Host {
             }
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
             // grace waited for, until the disk is back above it.
-            let floor = !job.short.is_empty();
+            let floor = !job.floor_short.is_empty();
             if floor {
                 let base = crate::tmpdir::base();
                 let cands = crate::sweep::floor_candidates(
@@ -2185,8 +2184,26 @@ impl Host {
                 );
                 let fs = |p: &Path| crate::sweep::real_fs(p).map(|(_, f, _)| f);
                 let stop = |pids: Vec<u32>| crate::sweep::stop_leaked(pids);
-                let min = crate::state::Limits::default().min_disk_free;
-                crate::sweep::relieve(cands, min, fs, probe, stop, &mut trep).await;
+                // A retired agent's dir goes only if it is still retired now: the job's
+                // snapshot may be minutes old, and a respawn of the same id reuses the dir.
+                let host = self.cfg.host.clone();
+                let still_retired = |p: &Path| {
+                    self.view().is_ok_and(|v| {
+                        crate::sweep::retired_tmp_dirs(&v.state, &host)
+                            .iter()
+                            .any(|d| d == p)
+                    })
+                };
+                crate::sweep::relieve(
+                    cands,
+                    crate::sweep::floor_line(),
+                    fs,
+                    probe,
+                    stop,
+                    still_retired,
+                    &mut trep,
+                )
+                .await;
             }
             let mut fresh = Vec::new();
             rep.freed += trep.freed;
@@ -2199,12 +2216,17 @@ impl Host {
             if let Ok(c) = &job.target_cfg {
                 match c.dead_tree_after() {
                     Ok(after) => {
-                        // Under the floor a dead agent's pushed, clean tree waits no grace.
-                        let after = if floor { Duration::ZERO } else { after };
+                        // Under the floor a dead agent's pushed, clean tree waits only long
+                        // enough for a requested respawn to land.
+                        let after = if floor {
+                            crate::sweep::FLOOR_DOWN
+                        } else {
+                            after
+                        };
                         // Each dead agent's trees are its lead's to hear about (#456); the
                         // coordinator's share (no lead) joins the host-wide report.
                         let mut by_lead = BTreeMap::new();
-                        self.retire_dead(&mut by_lead, &made, after).await;
+                        self.retire_dead(&mut by_lead, &made, after, floor).await;
                         let (own, leads) = split_dead(by_lead, &job.told);
                         fresh.extend(own.told);
                         rep.freed += own.report.freed;
@@ -2261,14 +2283,20 @@ impl Host {
             // an ask's answer; the tell says each kept line once (#226: a sweep every few hours
             // must not repeat them).
             // Still under the floor with nothing regenerable left (#577): one decision card,
-            // said once per set of leftovers, never a question per path.
+            // never a question per path; once a day per short filesystem.
             if floor {
-                let min = crate::state::Limits::default().min_disk_free;
-                let still = crate::sweep::short_filesystems(&job.roots, min, crate::sweep::real_fs);
+                let still = crate::sweep::short_filesystems(
+                    &job.roots,
+                    crate::sweep::floor_line(),
+                    crate::sweep::real_fs,
+                );
                 if let Some(card) = crate::sweep::floor_card(&still, &rep.kept) {
-                    let mut paths: Vec<&str> = rep.kept.iter().map(|(p, ..)| p.as_str()).collect();
-                    paths.sort();
-                    let key = format!("floor card {}", paths.join(" "));
+                    let roots: Vec<&str> = still
+                        .iter()
+                        .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
+                        .collect();
+                    let day = Utc::now().format("%Y-%m-%d");
+                    let key = format!("floor card {day} {}", roots.join(" "));
                     if !job.told.contains(&key)
                         && self
                             .tell(crate::event::COORDINATOR.into(), "BLOCKED", card)
@@ -2802,6 +2830,7 @@ impl Host {
         reps: &mut BTreeMap<String, crate::sweep::Report>,
         made: &[(PathBuf, String)],
         after: Duration,
+        floor: bool,
     ) {
         let state = match self.view() {
             Ok(v) => v.state.clone(),
@@ -2907,8 +2936,7 @@ impl Host {
                 born,
                 siblings: true,
                 stash_kept: false,
-                // `[sweep] dead_tree_after` is at least 1h: zero is the floor's.
-                floor: after.is_zero(),
+                floor,
             };
             // Its lines are its owner's lead's (#456): the first owner a spawn record names.
             let lead = claim
@@ -5467,6 +5495,8 @@ struct SweepJob {
     transcript_claimed: HashSet<String>,
     /// The fleet's filesystems under the floor when the sweep was claimed (#515).
     short: Vec<String>,
+    /// The fleet's filesystems under `sweep::floor_line` (#577): the floor pass runs.
+    floor_short: Vec<String>,
     /// The scratch dirs of this host's retired agents: the floor pass takes them (#577).
     retired_tmp: Vec<PathBuf>,
     /// herdr's worktree dir: no tree under it is an orphan (#226).
@@ -9268,7 +9298,7 @@ pub(crate) mod tests {
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
         let mut by_lead = BTreeMap::new();
-        host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600))
+        host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600), false)
             .await;
         // #456: the dead agent's tree is its lead's to hear about (its spawn's writer here).
         let ret = |r: &crate::sweep::Report| {

@@ -4609,6 +4609,25 @@ host = [\"laptop\", \"backup\"]",
             "{e}"
         );
 
+        // A reroute holds an alternate to the same line: one a spawn would take under its
+        // floor is skipped, and the refusal says why.
+        s.hosts
+            .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("backup skipped: disk free 7.0 GB: a spawn's tree"),
+            "{e}"
+        );
+        s.hosts
+            .insert("backup".into(), host(1.0, 8, 10_000_000_000));
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(
+            d.host, "backup",
+            "exactly floor + a spawn's build is enough"
+        );
+
         // Both limits are fleet.toml settings.
         let c = cfg(&format!(
             "max_load_per_core = 4.0

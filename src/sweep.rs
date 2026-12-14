@@ -1632,6 +1632,34 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
     Ok(())
 }
 
+/// How long a dead agent's tree waits under the floor (#577): long enough for a requested
+/// respawn to land and reset `dead_for`.
+pub const FLOOR_DOWN: Duration = Duration::from_secs(10 * 60);
+
+/// The free bytes the floor pass restores (#577): the default floor plus one spawn's tree and
+/// build, the line under which a spawn is refused. ponytail: the default floor, not the
+/// machine's `min_disk_free_gb`; read that here when a host sets it higher.
+pub fn floor_line() -> u64 {
+    crate::state::Limits::default()
+        .min_disk_free
+        .saturating_add(crate::spawn::SPAWN_DISK)
+}
+
+/// The scratch dirs of `host`'s agents that are gone for good (#577).
+pub fn retired_tmp_dirs(s: &State, host: &str) -> Vec<PathBuf> {
+    let mut d: Vec<PathBuf> = s
+        .spawns
+        .values()
+        .filter(|sp| sp.request.host == host)
+        .map(|sp| sp.request.agent.as_str())
+        .filter(|a| retired(s, a))
+        .filter_map(crate::tmpdir::dir)
+        .collect();
+    d.sort();
+    d.dedup();
+    d
+}
+
 /// What the floor pass (#577) deletes without a person, in the order it takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Regen {
@@ -1652,8 +1680,8 @@ pub struct Regenerable {
 
 /// The floor pass's candidates (#577): build output under `cache` (a cargo target, a
 /// `*-target` dir), cargo targets anywhere under the agents' scratch `base`, every child of
-/// each of `build` (ccache, DerivedData: wholly regenerable), and the `retired` agents'
-/// scratch dirs. Never a dot-name: `.<name>.agent-fleet-removing` is a removal in flight.
+/// each of `build` (ccache, DerivedData; files there stay), and the `retired` agents'
+/// scratch dirs. A dot-name only when it is a removal that failed half way.
 pub fn floor_candidates(
     cache: Option<&Path>,
     base: Option<&Path>,
@@ -1672,31 +1700,39 @@ pub fn floor_candidates(
             .flatten()
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                // A dot-name is no candidate, except a removal that failed half way: it was
+                // proven unused when moved aside, and is tried again.
+                !n.starts_with('.') || n.ends_with(".agent-fleet-removing")
+            })
             .map(|e| e.path())
             .collect()
     };
     let mut out: Vec<PathBuf> = Vec::new();
     if let Some(c) = cache {
         out.extend(dirs(c).into_iter().filter(|d| {
-            d.file_name()
-                .is_some_and(|n| glob_match("*-target*", &n.to_string_lossy()))
-                || std::fs::read_to_string(d.join("CACHEDIR.TAG"))
-                    .is_ok_and(|t| t.lines().any(|l| l.trim_end() == CARGO_TAG))
+            d.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                glob_match("*-target*", &n) || n.ends_with(".agent-fleet-removing")
+            }) || std::fs::read_to_string(d.join("CACHEDIR.TAG"))
+                .is_ok_and(|t| t.lines().any(|l| l.trim_end() == CARGO_TAG))
         }));
     }
     // Each agent's dir, `<base>/<session>/<name>`, is walked as a scratch root of its own.
+    // From each child of an agent's dir: `claude-<uid>/s/<id>/scratchpad` is then three down,
+    // under `SCRATCH_MIN_DEPTH`, so a scratchpad itself is never taken.
     for agent in base.into_iter().flat_map(dirs).flat_map(|s| dirs(&s)) {
         if !retired.contains(&agent) {
-            cargo_targets(&agent, 0, &mut out);
+            for c in dirs(&agent) {
+                cargo_targets(&c, 0, &mut out);
+            }
         }
     }
+    // A cache's child dirs only: its files (`ccache.conf`) are a person's settings.
     for b in build {
-        if b.file_name().is_some_and(|n| n == "DerivedData") {
-            out.extend(dirs(b));
-        } else if b.is_dir() {
-            out.push(b.clone());
-        }
+        out.extend(dirs(b));
     }
     let mut c: Vec<Regenerable> = out
         .into_iter()
@@ -1736,56 +1772,107 @@ pub fn build_caches() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Stops the processes a retired agent leaked (#577), never one `kill`'s own guard protects
-/// (an agent, a pane, a multiplexer, a fleet daemon) nor this one: TERM, then KILL 2 s on.
+/// Stops the processes a retired agent leaked (#577): only one no agent is above, never one
+/// `kill`'s own guard protects (an agent, a pane, a multiplexer, a fleet daemon) nor this one:
+/// TERM, then KILL 2 s on.
 pub fn stop_leaked(pids: Vec<u32>) {
-    let Ok(t) = crate::kill::table() else {
-        return;
-    };
-    let me = std::process::id();
+    match crate::kill::table() {
+        Ok(t) => stop_leaked_in(
+            &t,
+            pids,
+            std::process::id(),
+            // SAFETY: kill only sends a signal. ponytail: a pid recycled within 2 s is hit.
+            |p, sig| unsafe {
+                libc::kill(p as i32, sig);
+            },
+            // ponytail: blocks one runtime worker 2 s, once per held retired dir.
+            || std::thread::sleep(Duration::from_secs(2)),
+        ),
+        Err(e) => {
+            eprintln!("agent-fleet host: disk floor: leaked pids {pids:?} not stopped: {e:#}")
+        }
+    }
+}
+
+fn stop_leaked_in(
+    t: &crate::kill::Table,
+    pids: Vec<u32>,
+    me: u32,
+    mut signal: impl FnMut(u32, i32),
+    pause: impl Fn(),
+) {
     let ok: Vec<u32> = pids
         .into_iter()
-        .filter(|&p| p != me && crate::kill::never_killable(&t, p).is_none())
+        .filter(|&p| match crate::kill::never_killable(t, p) {
+            _ if p == me => false,
+            // A live agent's process, or a person's, is never stopped here.
+            None if crate::kill::command_of(t, p).is_some() => {
+                eprintln!("agent-fleet host: disk floor: pid {p} not stopped: an agent's");
+                false
+            }
+            Some(why) => {
+                eprintln!("agent-fleet host: disk floor: pid {p} not stopped: {why}");
+                false
+            }
+            None => true,
+        })
         .collect();
+    if ok.is_empty() {
+        return;
+    }
     for sig in [libc::SIGTERM, libc::SIGKILL] {
         for &p in &ok {
             eprintln!("agent-fleet host: disk floor: signal {sig} to leaked pid {p}");
-            // SAFETY: kill only sends a signal. ponytail: a pid recycled within 2 s is hit.
-            unsafe { libc::kill(p as i32, sig) };
+            signal(p, sig);
         }
-        if ok.is_empty() {
-            break;
+        if sig == libc::SIGTERM {
+            pause();
         }
-        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
 /// The floor pass (#577): while the filesystem under a candidate has less than `floor` bytes
 /// free (`free`, `None` unreadable: skipped), delete it, in `cands`' order, when nothing has it
-/// open: no age, grace or person waited for. A retired agent's dir that something holds has
-/// those holders stopped (`stop`) and is tried once more. What stays lands in `rep.kept`.
+/// open: no age, grace or person waited for. A retired agent's dir goes only while
+/// `still_retired` says so; one that something holds has those holders stopped (`stop`) and is
+/// tried once more. What stays lands in `rep.kept`.
 pub async fn relieve(
     mut cands: Vec<Regenerable>,
     floor: u64,
     free: impl Fn(&Path) -> Option<u64>,
     probe: Prober,
     stop: impl Fn(Vec<u32>),
+    still_retired: impl Fn(&Path) -> bool,
     rep: &mut Report,
 ) {
     cands.sort();
     for c in cands {
-        if free(&c.path).is_none_or(|f| f >= floor) {
+        let path = c.path.display().to_string();
+        if c.class == Regen::Retired && !still_retired(&c.path) {
             continue;
         }
-        let mut got = crate::cache::remove_unused_with(&c.path, probe).await;
-        if c.class == Regen::Retired
-            && matches!(got, Ok(None))
-            && let Ok(p) = probe(&c.path).await
-        {
-            stop(p.holders);
-            got = crate::cache::remove_unused_with(&c.path, probe).await;
+        match free(&c.path) {
+            Some(f) if f >= floor => continue,
+            Some(_) => {}
+            None => {
+                rep.kept
+                    .push((path, 0, "unproven: free space unreadable".into()));
+                continue;
+            }
         }
-        let path = c.path.display().to_string();
+        let mut got = crate::cache::remove_unused_with(&c.path, probe).await;
+        let mut held = Vec::new();
+        if c.class == Regen::Retired && matches!(got, Ok(None)) {
+            match probe(&c.path).await {
+                Ok(p) => {
+                    held = p.holders.clone();
+                    stop(p.holders);
+                    got = crate::cache::remove_unused_with(&c.path, probe).await;
+                }
+                Err(e) => got = Err(e),
+            }
+        }
+        let bytes = || crate::tmpdir::size(&c.path);
         match got {
             Ok(Some(f)) => {
                 eprintln!(
@@ -1796,8 +1883,13 @@ pub async fn relieve(
                 rep.removed
                     .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
             }
-            Ok(None) => rep.kept.push((path, 0, "in use".into())),
-            Err(e) => rep.kept.push((path, 0, format!("unproven: {e}"))),
+            Ok(None) if held.is_empty() => rep.kept.push((path, bytes(), "in use".into())),
+            Ok(None) => rep.kept.push((
+                path,
+                bytes(),
+                format!("in use; leaked pids {held:?} not stopped (host log says why)"),
+            )),
+            Err(e) => rep.kept.push((path, bytes(), format!("unproven: {e}"))),
         }
     }
 }
@@ -1808,6 +1900,14 @@ pub async fn relieve(
 pub fn floor_card(short: &[String], kept: &[(String, u64, String)]) -> Option<String> {
     if short.is_empty() {
         return None;
+    }
+    if kept.is_empty() {
+        return Some(format!(
+            "DECIDE disk floor: still short after every regenerable thing was removed ({}), \
+             and nothing the fleet tracks is left: the space is used outside the fleet \
+             (Docker, a person's own files). Raise ONE ask to free it there.",
+            short.join("; ")
+        ));
     }
     let mut k: Vec<_> = kept.iter().collect();
     k.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -3973,6 +4073,7 @@ mod tests {
         cargo(&cache.join("agent-fleet-target"));
         cargo(&cache.join("agent-fleet-target-o-1"));
         mb(&cache.join("ios-target"));
+        cargo(&cache.join("build"));
         std::fs::create_dir_all(cache.join("pip")).unwrap();
         let base = root.join("tmp");
         let live = base.join("sess/live");
@@ -3983,7 +4084,8 @@ mod tests {
         let dead = base.join("sess/dead");
         mb(&dead.join("proof"));
         let ccache = root.join("ccache");
-        mb(&ccache);
+        mb(&ccache.join("0"));
+        std::fs::write(ccache.join("ccache.conf"), "max_size = 50G\n").unwrap();
         let dd = root.join("DerivedData/App-abc");
         mb(&dd);
         let leaked = std::process::Command::new("sleep")
@@ -4024,6 +4126,7 @@ mod tests {
                 }
                 stopped.lock().unwrap().extend(pids);
             },
+            |p: &Path| p == dead,
             &mut rep,
         )
         .await;
@@ -4044,19 +4147,28 @@ mod tests {
             cache.join("agent-fleet-target"),
             cache.join("agent-fleet-target-o-1"),
             cache.join("ios-target"),
+            cache.join("build"),
             live.join("claude-1/s/id/scratchpad/target"),
             dead.clone(),
-            ccache.clone(),
+            ccache.join("0"),
             dd.clone(),
         ] {
             assert!(!d.exists(), "{} should be gone: {rep:?}", d.display());
         }
         assert!(live.join("blob").exists(), "a live agent's scratch stays");
+        assert!(
+            ccache.join("ccache.conf").exists(),
+            "a person's settings stay"
+        );
         assert!(held.exists(), "a target a live process holds stays");
         assert!(cache.join("pip").exists(), "not build output");
         assert_eq!(rep.kept.len(), 1, "{rep:?}");
         assert!(rep.kept[0].2.contains("in use"), "{rep:?}");
-        assert_eq!(rep.removed.len(), 7, "{rep:?}");
+        assert!(
+            rep.kept[0].1 >= 1_000_000,
+            "a kept line carries its size: {rep:?}"
+        );
+        assert_eq!(rep.removed.len(), 8, "{rep:?}");
     }
 
     #[test]
@@ -4067,6 +4179,8 @@ mod tests {
             std::fs::create_dir_all(cache.join(n)).unwrap();
         }
         ancient(&cache.join("b-target"));
+        std::fs::create_dir_all(cache.join(".x-target.agent-fleet-removing")).unwrap();
+        std::fs::create_dir_all(cache.join(".hidden-target")).unwrap();
         let dead = root.join("dead");
         std::fs::create_dir_all(&dead).unwrap();
         ancient(&dead);
@@ -4075,7 +4189,12 @@ mod tests {
         let order: Vec<_> = c.iter().map(|r| r.path.clone()).collect();
         assert_eq!(
             order,
-            vec![cache.join("b-target"), cache.join("a-target"), dead]
+            vec![
+                cache.join("b-target"),
+                cache.join("a-target"),
+                cache.join(".x-target.agent-fleet-removing"),
+                dead
+            ]
         );
     }
 
@@ -4094,11 +4213,133 @@ mod tests {
             ),
         ];
         assert_eq!(floor_card(&[], &kept), None);
+        let none = floor_card(&["/home: 1.2 GB free".into()], &[]).unwrap();
+        assert!(none.contains("used outside the fleet"), "{none}");
         let c = floor_card(&["/home: 1.2 GB free".into()], &kept).unwrap();
         assert!(c.starts_with("DECIDE disk floor"), "{c}");
         assert!(c.contains("/home: 1.2 GB free"), "{c}");
         let b = c.find("/w/b (3.0 GB)").unwrap();
         let a = c.find("/w/a (1.0 GB): 2 commits on no remote").unwrap();
         assert!(b < a, "{c}");
+    }
+
+    /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
+    /// the dir, so one no longer retired stays.
+    #[tokio::test]
+    async fn a_dir_no_longer_retired_stays() {
+        let root = tmp("t577r");
+        let d = root.join("sess/again");
+        std::fs::create_dir_all(&d).unwrap();
+        let cands = floor_candidates(None, None, std::slice::from_ref(&d), &[]);
+        let mut rep = Report::default();
+        relieve(
+            cands,
+            u64::MAX,
+            |_| Some(0),
+            idle_probe(),
+            |_| {},
+            |_| false,
+            &mut rep,
+        )
+        .await;
+        assert!(d.exists(), "{rep:?}");
+        assert!(rep.removed.is_empty(), "{rep:?}");
+    }
+
+    /// #577: the floor pass stops once the disk has room, whatever order it was handed:
+    /// build output first, so a retired agent's dir and its processes are left alone.
+    #[tokio::test]
+    async fn the_floor_pass_stops_once_there_is_room() {
+        let root = tmp("t577s");
+        let t = root.join("cache/x-target");
+        std::fs::create_dir_all(&t).unwrap();
+        std::fs::write(t.join("blob"), vec![0u8; 1_000_000]).unwrap();
+        let dead = root.join("dead");
+        std::fs::create_dir_all(&dead).unwrap();
+        let mut cands = floor_candidates(
+            Some(&root.join("cache")),
+            None,
+            std::slice::from_ref(&dead),
+            &[],
+        );
+        cands.reverse();
+        let free = |_: &Path| Some(if t.exists() { 0 } else { 10 });
+        let stopped = std::sync::Mutex::new(0);
+        let mut rep = Report::default();
+        relieve(
+            cands,
+            10,
+            free,
+            idle_probe(),
+            |_| *stopped.lock().unwrap() += 1,
+            |_| true,
+            &mut rep,
+        )
+        .await;
+        assert!(!t.exists() && dead.exists(), "{rep:?}");
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        assert_eq!(*stopped.lock().unwrap(), 0);
+        // An unreadable filesystem is said, not skipped.
+        let mut rep = Report::default();
+        let c = floor_candidates(None, None, std::slice::from_ref(&dead), &[]);
+        relieve(c, 10, |_| None, idle_probe(), |_| {}, |_| true, &mut rep).await;
+        assert!(rep.kept[0].2.contains("free space unreadable"), "{rep:?}");
+    }
+
+    #[test]
+    fn only_a_leaked_process_no_agent_or_mux_is_above_is_stopped() {
+        // 1 init; 50 herdr, 51 its pane shell, 52 claude in it, 53 cargo under the agent;
+        // 60 a leaked tmux server and 61 a leaked test, reparented to init; 70 is the host.
+        let t = crate::kill::parse_ps(
+            "1 0 init\n50 1 herdr\n51 50 zsh\n52 51 claude\n53 52 cargo\n60 1 tmux\n61 1 sleep\n70 1 agent-fleet\n",
+        );
+        let mut sent = Vec::new();
+        let paused = std::cell::Cell::new(0);
+        stop_leaked_in(
+            &t,
+            vec![50, 51, 52, 53, 60, 61, 70],
+            70,
+            |p, s| sent.push((p, s)),
+            || paused.set(paused.get() + 1),
+        );
+        assert_eq!(
+            sent,
+            vec![
+                (60, libc::SIGTERM),
+                (61, libc::SIGTERM),
+                (60, libc::SIGKILL),
+                (61, libc::SIGKILL)
+            ]
+        );
+        assert_eq!(paused.get(), 1);
+    }
+
+    /// #577: under the floor a dead agent's tree waits `FLOOR_DOWN`, long enough for a
+    /// requested respawn to land, and its unique work still keeps it.
+    #[test]
+    fn under_the_floor_a_dead_tree_waits_minutes_and_unique_work_keeps_it() {
+        let procs = procs_of(&[]);
+        let none = BTreeSet::new();
+        let d = |down: u64, ahead: u64| Dead {
+            down: Some(Duration::from_secs(down * 60)),
+            branch: Some("feat"),
+            tip: "t1",
+            prs: &[],
+            ahead,
+            holders: &[],
+            shell_panes: &none,
+            unseen: 0,
+        };
+        assert!(dead_tree(&d(15, 0), &procs, FLOOR_DOWN).is_ok());
+        assert!(
+            dead_tree(&d(2, 0), &procs, FLOOR_DOWN)
+                .unwrap_err()
+                .contains("down only")
+        );
+        assert!(
+            dead_tree(&d(15, 1), &procs, FLOOR_DOWN)
+                .unwrap_err()
+                .contains("no remote")
+        );
     }
 }
