@@ -37,6 +37,7 @@ mod tell;
 mod tick;
 mod tmpdir;
 mod transcripts;
+mod tree;
 mod tui;
 mod ui;
 mod update;
