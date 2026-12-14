@@ -4026,6 +4026,11 @@ mod tests {
             !same_attempt(&with(Some(later), false), 42, Some(t0)),
             "reused pid"
         );
+        let earlier = t0 - chrono::Duration::seconds(1);
+        assert!(
+            !same_attempt(&with(Some(earlier), false), 42, Some(t0)),
+            "another start"
+        );
         assert!(!same_attempt(&with(Some(t0), true), 42, Some(t0)), "zombie");
         assert!(
             !same_attempt(&with(None, false), 42, Some(t0)),

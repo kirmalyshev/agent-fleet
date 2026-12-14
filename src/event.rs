@@ -966,8 +966,8 @@ pub struct ProcessService {
 }
 
 /// An agent's declaration that a process on `host` it runs on purpose is not an orphan:
-/// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid
-/// is reused (`started` no longer matches), the owning `agent` retires, or — with no `until`
+/// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the
+/// process exits (`proc.unkept`), the owning `agent` retires, or — with no `until`
 /// set — the owning agent stays down past a restart's length. A descendant inside the
 /// declared `cwd` tree, started at or after the kept process, shares the cover. Written by the owning agent or its lead — or,
 /// for a process no worktree owns, by the agent named in `--for` itself, a domain-lead or
@@ -982,7 +982,7 @@ pub struct ProcessKept {
     pub agent: String,
     /// Why it runs on purpose, e.g. `"serving the review build"`.
     pub why: String,
-    /// When the keep lapses on its own; absent means until retire or pid reuse.
+    /// When the keep lapses on its own; absent means until retire or the process exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: the keep dies with the process it named.
@@ -993,8 +993,8 @@ pub struct ProcessKept {
     pub cwd: Option<String>,
 }
 
-/// The host's scan ends a keep because the process attempt it names is gone, a zombie, or
-/// its pid was reused. Only the keep's own host writes it; a start that does not name the
+/// The host's scan ends a keep because the process attempt it names is gone or a zombie;
+/// another start on the pid is no end (a stepped clock moves a Linux start). Only the keep's own host writes it; a start that does not name the
 /// standing keep's attempt folds nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

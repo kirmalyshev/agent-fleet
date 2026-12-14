@@ -4127,7 +4127,8 @@ impl Host {
         for (&pid, unit) in &serviced {
             let started = procs.0.get(&pid).and_then(|p| p.started);
             seen_services.insert(pid);
-            if started.is_none() {
+            // A standing keep refuses a service report of its pid: it would be refused again.
+            if started.is_none() || state.keep(&self.cfg.host, pid).is_some() {
                 continue;
             }
             if state

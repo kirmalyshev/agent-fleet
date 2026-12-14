@@ -273,9 +273,10 @@ pub fn write(
         return None;
     }
     let same = same_attempt_started(current, attempted);
-    // A keep is an agent's write, stamped on another clock than the host's scan: it is never
-    // stale against one, and the record's newest accepted time never goes back.
-    let keep = matches!(input, ProofWrite::Keep { .. });
+    // A keep and its end (an agent's write, a retire on another host) are stamped on other
+    // clocks than the host's scan: never stale against one. They never grant a kill, and the
+    // record's newest accepted time never goes back.
+    let keep = matches!(input, ProofWrite::Keep { .. } | ProofWrite::EndKeep { .. });
     if same && !keep && current.is_some_and(|c| at < c.at) {
         return None;
     }
@@ -326,7 +327,8 @@ pub fn write(
         // A clear of this or a newer attempt leaves a tombstone even with no record yet: a
         // proof it superseded, folded late, must not create kill permission.
         ProofWrite::Scan { why: None, .. } => match current.map(|c| &c.state) {
-            Some(ProofState::Kept(_) | ProofState::Service(_)) => None,
+            Some(ProofState::Kept(_)) => None,
+            Some(ProofState::Service(_)) if same => None,
             _ if attempted.is_none() => None,
             _ => Some(unproved(host, pid, attempted, at)),
         },
@@ -596,7 +598,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(matches!(ended.state, ProofState::Unproved { .. }));
+        assert_eq!(
+            ended.state,
+            ProofState::Unproved {
+                last_started: Some(t)
+            },
+            "the tombstone remembers the ended keep's attempt"
+        );
 
         let orphan = write_one(None, scan(Some(t), Some("worktree gone"), at(1))).unwrap();
         let service = write_one(Some(&orphan), service(t, at(2))).unwrap();
@@ -614,7 +622,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(matches!(cleared.state, ProofState::Unproved { .. }));
+        assert_eq!(
+            cleared.state,
+            ProofState::Unproved {
+                last_started: Some(t)
+            },
+            "the tombstone remembers the ended service's attempt"
+        );
     }
 
     #[test]
@@ -771,7 +785,9 @@ mod tests {
                 Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
             ],
             [Refused, Refused, Refused, Kept, Refused, Refused, Refused],
-            [Orphan, ReportOnly, Refused, Kept, Service, Refused, Refused],
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
         ];
         for (expected, started) in [(same, t), (newer, at(1))] {
             for (row, (sname, state)) in states.iter().enumerate() {
@@ -820,6 +836,17 @@ mod tests {
             "the record's newest accepted time never goes back"
         );
         assert_eq!(may_kill(Some(&kept), Some(at(10))), Err(KillRefusal::Kept));
+        let retired = write_one(
+            Some(&kept),
+            ProofWrite::EndKeep {
+                started: None,
+                at: at(29),
+            },
+        );
+        assert!(
+            retired.is_some_and(|r| r.kept().is_none()),
+            "a retire stamped on a clock behind the host's still ends the keep"
+        );
     }
 
     #[test]

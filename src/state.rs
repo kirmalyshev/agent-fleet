@@ -2088,7 +2088,7 @@ impl State {
     }
 
     /// The live keep covering `pid` on `host`, only while `started` still matches the
-    /// process it named (pid reuse ends it; `None` fails closed) and the keep itself
+    /// process it named (another start is not covered; `None` fails closed) and the keep itself
     /// holds (`keep_live`).
     pub fn keep_of(
         &self,
@@ -3116,7 +3116,7 @@ impl State {
                 }
             }
             // Only its own host may end a keep from the process table: it proves the attempt
-            // the keep named is gone, a zombie, or no longer the process holding that pid.
+            // the keep named is gone or a zombie.
             Known::ProcessUnkept(d)
                 if e.actor.kind != crate::event::ActorKind::Host
                     || e.actor.id != format!("host:{}", d.host) => {}

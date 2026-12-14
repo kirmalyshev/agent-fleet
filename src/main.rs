@@ -255,7 +255,7 @@ enum Cmd {
     },
     /// Declare a process on this host intentional: it — and a descendant inside the
     /// declared working tree that started at or after it — gets no ORPHAN verdict or kill
-    /// suggestion while the keep holds — until `--until` passes, the pid is reused, the
+    /// suggestion while the keep holds — until `--until` passes, the process exits, the
     /// owning agent retires, or, with no `--until` set, the owner stays down past a
     /// restart's length. Only the agent
     /// whose assigned worktree it runs in, or its
