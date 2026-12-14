@@ -338,12 +338,24 @@ first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (agent, by, why,
 until?, started, cwd?, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`,
 `tasks` (state + since, owner, lead, assigned_at?, expect?,
-blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, undelivered
-`msgs` keyed by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and
-the ring count, kept until read or handed to the coordinator), `digested` ones (relayed tells a
-coordinator digest represents, until it is read or handed over), `escalated` (tells handed back to
+blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, every
+tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated` (tells handed back to
 their sender as `UNREAD`, while queued), `gone` (when each agent not up
-went down, 24 h), `read` ones (kept 24 h after the read), the id of the `last` event folded, and the `unknown` count.
+went down, 24 h), the id of the `last` event folded, and the `unknown` count.
+
+A tell's state, with the only moves the fold makes (any other event leaves it as it is):
+
+| From | Event | To |
+|---|---|---|
+| `sent` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`at`, `rings` 1) |
+| `sent` | any other `msg.delivered` | `dropped` |
+| `delivered` | `msg.delivered` with `ack` | `delivered` (`rings` + 1) |
+| `sent`, `delivered` | a `TELL-DIGEST` naming it | `digested` (`digest`) |
+| `sent`, `delivered`, `digested` | the recipient's `msg.read`, of it or of its digest | `read` (`by`, `at`) |
+| `sent`, `delivered`, `digested` | a `DEADLETTER` naming it or its digest | `dead-lettered` (`letter`, `at`) |
+
+A `msg.delivered` counts only from the recipient's host. `read`, `dead-lettered` and `dropped`
+are final and kept 24 h.
 
 ## Doorbells
 
@@ -382,7 +394,12 @@ made of tool calls never goes idle, so this is its turn boundary. A doorbell gon
 was taken, and the host then writes `msg.delivered` (`ack: true`). One still there when the agent
 stops working or leaves the pane is taken back (the hook renames a file before reading it, so only
 one of the two gets it) and the agent is rung as usual. A blocked agent waits. A failed ring is retried at most once a
-minute; if `msg.delivered` itself cannot be written, the message stays pending. `agent-fleet doctor`
+minute; if `msg.delivered` itself cannot be written, the message stays pending and the event is
+written again, without typing again. An attempt belongs to one recipient and one of its program's
+sessions (herdr's `agent_session`): when the role moves, the session changes or the agent leaves
+its pane, the tell is rung afresh, and a mailbox file taken for the earlier attempt delivers
+nothing. A ring typed and not seen is kept across a host restart (`unseen-rings.json` in the data
+dir), so it is not typed twice. `agent-fleet doctor`
 raises `undelivered` for an up recipient whose tell has waited 10 minutes.
 
 `agent-fleet broadcast <TYPE> <ref> <text>` tells an audience, with exactly one of `--all`,

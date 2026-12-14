@@ -61,8 +61,10 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     for (id, to, since, st) in s.outbox(me) {
         let st = match st {
             MailStatus::Sent => "sent".to_string(),
-            MailStatus::Delivered => format!("unread {}", ago(now, s.unread[id].delivered)),
+            MailStatus::Delivered => format!("unread {}", ago(now, s.unread()[id].delivered)),
             MailStatus::Read => "read".to_string(),
+            MailStatus::DeadLettered => "dead-lettered".to_string(),
+            MailStatus::Dropped => "dropped".to_string(),
         };
         let _ = writeln!(out, "{id}  {:>7}  → {to}  {st}", ago(now, since));
     }
@@ -541,8 +543,8 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
             a.question
         );
     }
-    let _ = writeln!(out, "\n== undelivered doorbells ({})", s.msgs.len());
-    for (id, m) in &s.msgs {
+    let _ = writeln!(out, "\n== undelivered doorbells ({})", s.msgs().len());
+    for (id, m) in &s.msgs() {
         let _ = writeln!(
             out,
             "{id}  {:>7}  {} → {}  {} {}",
@@ -554,17 +556,17 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
         );
     }
     let dead = s
-        .msgs
+        .msgs()
         .values()
-        .chain(s.unread.values().map(|u| &u.msg))
+        .chain(s.unread().values().map(|u| &u.msg))
         .filter(|m| m.kind == crate::state::DEADLETTER)
         .count();
     let _ = writeln!(
         out,
         "\n== unread doorbells ({}, {dead} dead letters for the coordinator)",
-        s.unread.len()
+        s.unread().len()
     );
-    for (id, u) in &s.unread {
+    for (id, u) in &s.unread() {
         let _ = writeln!(
             out,
             "{id}  unread {:>7}  {} → {}  {} {}  (rung {}x)",
@@ -746,7 +748,7 @@ mod tests {
 
     #[test]
     fn read_keeps_the_original_sender_and_time_and_sent_shows_unread_age() {
-        use crate::state::{Msg, Read, Unread};
+        use crate::state::Msg;
         let now: DateTime<Utc> = "2026-11-19T22:00:00Z".parse().unwrap();
         let m = |to: &str, h| Msg {
             from: "agent:h/s/lead".into(),
@@ -761,25 +763,22 @@ mod tests {
             "2026-11-19 19:00:00Z  [agent-fleet lead→a] ASK x#1: which? (event 01A)"
         );
         let mut s = State::default();
-        s.msgs.insert("01A".into(), m("agent:h/s/a", 3));
-        s.unread.insert(
+        s.mail
+            .insert("01A".into(), crate::tell::Mail::sent(m("agent:h/s/a", 3)));
+        s.mail.insert(
             "01B".into(),
-            Unread {
-                msg: m("agent:h/s/b", 2),
-                delivered: now - chrono::Duration::minutes(7),
-                rings: 1,
-            },
+            crate::tell::Mail::delivered(
+                m("agent:h/s/b", 2),
+                now - chrono::Duration::minutes(7),
+                1,
+            ),
         );
-        s.read.insert(
-            "01C".into(),
-            Read {
-                from: "agent:h/s/lead".into(),
-                to: "agent:h/s/c".into(),
-                by: "agent:h/s/c".into(),
-                since: now - chrono::Duration::hours(1),
-                at: now,
-            },
-        );
+        let mut read = crate::tell::Mail::sent(m("agent:h/s/c", 1));
+        assert!(read.apply(crate::tell::MailEvent::Read {
+            by: "agent:h/s/c",
+            at: now,
+        }));
+        s.mail.insert("01C".into(), read);
         let out = outbox(&s, "agent:h/s/lead", now);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 3, "{out}");
@@ -1288,16 +1287,16 @@ mod tests {
             },
         );
         for m in [3, 7] {
-            s.msgs.insert(
+            s.mail.insert(
                 format!("m{m}"),
-                Msg {
+                crate::tell::Mail::sent(Msg {
                     from: "agent:h/s/c".into(),
                     to: id.into(),
                     kind: "OK".into(),
                     reference: "r".into(),
                     text: "t".into(),
                     since: now - chrono::Duration::minutes(m),
-                },
+                }),
             );
         }
         assert_eq!(s.pending_for(id).0, 2);

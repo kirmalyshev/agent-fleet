@@ -1,6 +1,7 @@
 //! `agent-fleet host`: one per machine and herdr session. Presence from herdr, disk health, a local replica of the log,
 //! and doorbell delivery into herdr agents.
 
+use crate::tell::{Delivery, Key, Mail, Move, next_delivery};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,7 +20,7 @@ use tokio::sync::Notify;
 use crate::client::{Client, Refused, Sent};
 use crate::event::*;
 use crate::scan;
-use crate::state::{Msg, State};
+use crate::state::State;
 use crate::store::{Store, UnknownCursor};
 
 /// herdr socket protocol this build understands.
@@ -241,6 +242,8 @@ pub(crate) struct Host {
     /// inventory, though the hub has that agent down by then.
     at_shell_due: Mutex<HashSet<String>>,
     next_epoch: AtomicU64,
+    /// Agents that left their pane since the delivery loop's last pass.
+    lost: Mutex<HashSet<String>>,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
     /// Fires after an `agent.state` is recorded.
@@ -1061,6 +1064,7 @@ impl Host {
             sessions,
             at_shell_due: Mutex::default(),
             next_epoch: AtomicU64::new(1),
+            lost: Default::default(),
             wake: Notify::new(),
             seen: Notify::new(),
             started: Instant::now(),
@@ -1575,6 +1579,7 @@ impl Host {
             gone.filter(|l| !panes.values().any(|o| o.agent == l.agent))
         };
         if let Some(l) = gone {
+            self.lost.lock().unwrap().insert(l.agent.clone());
             // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
             // once that is 24 h old. Only a real close retires; a pane its agent merely left, or a
             // herdr listing gap, leaves a live shell in the tree.
@@ -3029,6 +3034,7 @@ impl Host {
             .filter(|a| a.starts_with(&prefix) && !live.contains(a))
             .collect();
         for agent in down {
+            self.lost.lock().unwrap().insert(agent.clone());
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 session: self.session_of(&agent),
                 agent,
@@ -4432,23 +4438,11 @@ impl Host {
     /// proves nothing. The exception is a busy claude agent, which queues the input: that ring is
     /// logged on submission.
     async fn delivery_loop(self: Arc<Self>) {
-        let mut tried: HashMap<String, Instant> = HashMap::new();
-        let mut attempts: HashMap<String, u32> = HashMap::new();
-        let mut waiting: HashSet<String> = HashSet::new();
-        // Queued rings typed once whose text was not seen: never typed a second time.
-        let mut typed: HashSet<String> = HashSet::new();
-        // Retransmits typed, by the ring count they answer: one typing per backoff cycle, even when
-        // its `msg.delivered` fails to write (the next pass writes it, never types again).
-        let mut retyped: HashMap<String, u32> = HashMap::new();
-        // Doorbells left in a pane's mailbox, with when; and those `hook mail` took, by the ring
-        // count they answer, so a lagging view never posts or rings them again.
-        let mut posted: HashMap<String, (PathBuf, chrono::DateTime<chrono::Utc>)> = HashMap::new();
-        let mut mailed: HashMap<String, Option<u32>> = HashMap::new();
+        // Where each tell's ring is (`tell::Delivery`), and the counters beside it.
+        let mut rings: HashMap<String, Ring> = load_unseen(&self.cfg.data_dir);
+        let mut saved = Vec::new();
         let mut digest_cfg_warned = false;
-        // Relayed tells already written into a coordinator digest whose fold the replica has not
-        // caught up with yet: never write a second, overlapping digest for them.
-        let mut digesting: HashSet<String> = HashSet::new();
-        // `posted` starts empty: a doorbell a previous run left would never be taken back, and
+        // No mail survives from a previous run (`Mailed` is not persisted): a doorbell a previous run left would never be taken back, and
         // could reach the pane's next agent or one already read. Pending tells are posted anew.
         let root = self.paths().mail_root();
         if let Err(err) = std::fs::remove_dir_all(&root)
@@ -4512,9 +4506,25 @@ impl Host {
                 }
             }
             let dead: HashSet<&String> = dead.iter().map(|(id, _)| id).collect();
-            let (pending, unread) = (&view.state.msgs, &view.state.unread);
-            let live = |id: &String| pending.contains_key(id) || unread.contains_key(id);
-            digesting.retain(|id| live(id));
+            let (pending, unread) = (view.state.msgs(), view.state.unread());
+            let live = |id: &String| view.state.mail.get(id).is_some_and(Mail::queued);
+            let lost = std::mem::take(&mut *self.lost.lock().unwrap());
+            rings.retain(|id, r| {
+                // An agent that left its pane takes the attempts on it with it.
+                let gone = r.state.key().is_some_and(|k| lost.contains(&k.to));
+                if (!live(id) || gone)
+                    && let Delivery::Mailed { file, .. } = &r.state
+                    && let Err(err) = std::fs::remove_file(file)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("agent-fleet host: {id}: mailbox: {err}");
+                }
+                if gone {
+                    *r = Ring::default();
+                }
+                live(id)
+            });
+            save_unseen(&self.cfg.data_dir, &rings, &mut saved);
             // Relayed tells to the coordinator are one digest per window, never one ring each.
             // A pass that just dead-lettered one waits for the fold rather than closing it into
             // a digest too, and a digest already written but not yet folded is never duplicated.
@@ -4540,7 +4550,10 @@ impl Host {
                 chrono::Duration::seconds(digest_sec as i64),
             );
             if digest_plan.held.iter().any(|id| dead.contains(id))
-                || digest_plan.held.iter().any(|id| digesting.contains(id))
+                || digest_plan
+                    .held
+                    .iter()
+                    .any(|id| rings.get(id).is_some_and(|r| r.state == Delivery::Handed))
             {
                 digest_plan.digest = None;
             }
@@ -4548,7 +4561,9 @@ impl Host {
                 let mut e = self.presence(Known::MsgSent(digest));
                 e.id = dead_letter_id(&ids);
                 if self.publish(e).await {
-                    digesting.extend(ids.iter().cloned());
+                    for id in &ids {
+                        rings.entry(id.clone()).or_default().apply(id, Move::Hand);
+                    }
                     eprintln!(
                         "agent-fleet host: {} relayed tells batched for the coordinator in one digest",
                         ids.len()
@@ -4556,22 +4571,6 @@ impl Host {
                     self.wake.notify_one();
                 }
             }
-            tried.retain(|id, _| live(id));
-            attempts.retain(|id, _| live(id));
-            waiting.retain(live);
-            typed.retain(live);
-            retyped.retain(|id, _| unread.contains_key(id));
-            posted.retain(|id, (file, _)| {
-                live(id) || {
-                    if let Err(err) = std::fs::remove_file(&*file)
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        eprintln!("agent-fleet host: {id}: mailbox: {err}");
-                    }
-                    false
-                }
-            });
-            mailed.retain(|id, _| live(id));
             // Delivered and not read (`msg.read`) once its backoff is up: rung again, like a first
             // ring, except that its old ring on the screen proves nothing. An expired one rests.
             let due = unread
@@ -4587,8 +4586,8 @@ impl Host {
                             .recipient(&u.msg.to)
                             .is_none_or(|to| !view.state.stopped_on_account(to))
                 })
-                .map(|(id, u)| (id, &u.msg, Some(u.rings)));
-            for (id, msg, cycle) in pending.iter().map(|(id, m)| (id, m, None)).chain(due) {
+                .map(|(id, u)| (id, u.msg, Some(u.rings)));
+            for (id, msg, cycle) in pending.iter().map(|(id, m)| (id, *m, None)).chain(due) {
                 let again = cycle.is_some();
                 if dead.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
                     continue;
@@ -4613,26 +4612,52 @@ impl Host {
                         .find(|(_, l)| l.agent == to)
                         .map(|(p, l)| (p.clone(), l.state, l.working))
                 };
-                if mailed.get(id) == Some(&cycle) {
-                    continue;
-                }
+                let key = Key {
+                    to: to.to_string(),
+                    session: self
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get(to)
+                        .map(|s| s.id.clone())
+                        .unwrap_or_default(),
+                };
+                let ring = rings.entry(id.clone()).or_default();
                 // A busy agent that cannot take typed input finds its doorbell in its pane's
                 // mailbox, which `hook mail` hands it at its next tool call: taken (gone from
                 // there) is the delivery. Not taken while the agent is working in that pane, it
                 // is taken back and rung as usual.
-                // A retransmit already typed this backoff step is never posted too.
-                let typed_now = cycle.is_some() && retyped.get(id) == cycle.as_ref();
                 let mailbox = target
                     .as_ref()
                     .filter(|(_, state, _)| {
-                        !typed_now
-                            && *state == AgentState::Working
+                        *state == AgentState::Working
                             && !crate::state::queues_input(
                                 view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
                             )
                     })
                     .map(|(pane, ..)| self.paths().mailbox(pane, short(to)).join(id));
-                if let Some((file, at)) = posted.get(id).cloned() {
+                // A doorbell mailed to an older attempt is withdrawn: whoever took it, it was
+                // not this recipient.
+                if let Delivery::Mailed {
+                    key: k,
+                    cycle: c,
+                    file,
+                    ..
+                } = &ring.state
+                    && (*k != key || *c != cycle)
+                    && let Err(err) = std::fs::remove_file(file)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("agent-fleet host: {id}: mailbox: {err}");
+                }
+                ring.apply(
+                    id,
+                    Move::Aim {
+                        key: key.clone(),
+                        cycle,
+                    },
+                );
+                if let Delivery::Mailed { file, at, .. } = ring.state.clone() {
                     let waits = mailbox.as_ref() == Some(&file);
                     // Only NotFound is a take: any other error (an unreadable dir) proves nothing.
                     let res = if waits {
@@ -4647,45 +4672,63 @@ impl Host {
                         eprintln!("agent-fleet host: {id}: mailbox: {err}; will retry");
                         false
                     });
-                    if !taken && !waits && file.exists() {
-                        continue;
-                    }
                     if taken {
                         let delivered = MsgDelivered {
                             to: to.to_string(),
                             observed: AgentState::Working,
                             rung: Some(at),
-                            attempts: attempts.get(id).copied(),
+                            attempts: Some(ring.attempts),
                             ack: true,
                         };
-                        if self
-                            .publish(self.presence(Known::MsgDelivered(delivered)).re(id))
-                            .await
-                        {
-                            posted.remove(id);
-                            mailed.insert(id.clone(), cycle);
-                            let how = if again { "retransmitted" } else { "delivered" };
-                            eprintln!("agent-fleet host: {how} {id} to {} at a tool call", msg.to);
-                        } else {
-                            eprintln!(
-                                "agent-fleet host: {id} taken by {} but msg.delivered was not written; will retry",
-                                msg.to
-                            );
+                        let how = format!("{} to {} at a tool call", how(cycle), msg.to);
+                        self.deliver(ring, id, key, cycle, delivered, &how).await;
+                        continue;
+                    }
+                    if waits || file.exists() {
+                        continue;
+                    }
+                    ring.apply(id, Move::TakeBack);
+                }
+                match &ring.state {
+                    Delivery::Handed => continue,
+                    // Said already, and the fold does not show it yet: write it again only after
+                    // `RETRY_AFTER` (a lost or refused write); never type it again.
+                    Delivery::Delivered { written, .. } => {
+                        if written.is_none_or(|t| t.elapsed() >= RETRY_AFTER) {
+                            let how = format!("{} to {}", how(cycle), msg.to);
+                            self.write_ring(ring, id, &how).await;
                         }
                         continue;
                     }
-                    if waits {
+                    // Typed once and not seen: acknowledged if it shows, never typed again.
+                    Delivery::Unseen { .. } => {
+                        let Some((pane, ..)) = &target else {
+                            continue;
+                        };
+                        let shown = crate::stuck::screen_of(&self, pane).await;
+                        if shown.as_deref().is_some_and(|t| has_id(t, id)) {
+                            self.ack_seen(ring, id, key, cycle, &msg.to).await;
+                        }
                         continue;
                     }
-                    posted.remove(id);
+                    _ => {}
                 }
                 if let Some(file) = mailbox {
                     let text =
                         doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
                     match post_mail(&file, &text) {
                         Ok(()) => {
-                            posted.insert(id.clone(), (file, chrono::Utc::now()));
-                            *attempts.entry(id.clone()).or_default() += 1;
+                            let at = chrono::Utc::now();
+                            ring.apply(
+                                id,
+                                Move::Post {
+                                    key,
+                                    cycle,
+                                    file,
+                                    at,
+                                },
+                            );
+                            ring.attempts += 1;
                             bump(&self.n.rings);
                             eprintln!(
                                 "agent-fleet host: {id} to {}: working, left in its mailbox for its next tool call",
@@ -4706,24 +4749,15 @@ impl Host {
                         view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
                     );
                 if !queue && !matches!(state, AgentState::Idle | AgentState::Done) {
-                    if waiting.insert(id.clone()) {
+                    if ring.apply(id, Move::Block) {
                         eprintln!("agent-fleet host: {id} waits: {} is {state:?}", msg.to);
                     }
                     continue;
                 }
-                if tried.get(id).is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                if ring.tried.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
                     continue;
                 }
-                tried.insert(id.clone(), Instant::now());
-                // Typed once as a queued ring and not seen, the agent since idle: still never a
-                // second typing. Acknowledge it if it shows, else leave it pending.
-                if !queue && !again && typed.contains(id) {
-                    let shown = crate::stuck::screen_of(&self, &pane).await;
-                    if shown.as_deref().is_some_and(|t| has_id(t, id)) {
-                        self.ack_seen(id, to, msg, attempts.get(id).copied()).await;
-                    }
-                    continue;
-                }
+                ring.tried = Some(Instant::now());
                 // A queued ring types into a pane that may have turned blocked since the snapshot,
                 // and herdr's state lags a dialog: read the screen, and never ring over one.
                 if queue {
@@ -4738,7 +4772,7 @@ impl Host {
                     }
                     let shown = crate::stuck::screen_of(&self, &pane).await;
                     if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
-                        if waiting.insert(id.clone()) {
+                        if ring.apply(id, Move::Block) {
                             eprintln!(
                                 "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
                                 msg.to
@@ -4747,33 +4781,11 @@ impl Host {
                         continue;
                     }
                     // Already on the screen (a retry after a missed check, or a lost
-                    // `msg.delivered`): acknowledge, never type it twice. Typed once and still
-                    // not seen: wait for it, do not type again.
-                    if !again {
-                        if shown.as_deref().is_some_and(|t| has_id(t, id)) {
-                            self.ack_seen(id, to, msg, attempts.get(id).copied()).await;
-                            continue;
-                        }
-                        if typed.contains(id) {
-                            continue;
-                        }
+                    // `msg.delivered`): acknowledge, never type it twice.
+                    if !again && shown.as_deref().is_some_and(|t| has_id(t, id)) {
+                        self.ack_seen(ring, id, key, cycle, &msg.to).await;
+                        continue;
                     }
-                }
-                if cycle.is_some() && retyped.get(id) == cycle.as_ref() {
-                    let delivered = MsgDelivered {
-                        to: to.to_string(),
-                        observed: state,
-                        rung: None,
-                        attempts: attempts.get(id).copied(),
-                        ack: true,
-                    };
-                    if self
-                        .publish(self.presence(Known::MsgDelivered(delivered)).re(id))
-                        .await
-                    {
-                        eprintln!("agent-fleet host: retransmitted {id} to {}", msg.to);
-                    }
-                    continue;
                 }
                 let devin =
                     view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
@@ -4784,9 +4796,8 @@ impl Host {
                 } else {
                     json!({ "target": pane, "text": text, "wait": { "until": ["working"], "timeout_ms": 20000 } })
                 };
-                let attempt = attempts.entry(id.clone()).or_default();
-                *attempt += 1;
-                let attempt = *attempt;
+                ring.attempts += 1;
+                let attempt = ring.attempts;
                 bump(&self.n.rings);
                 let rung = chrono::Utc::now();
                 match herdr_call(&self.cfg.herdr_socket, "agent.prompt", params).await {
@@ -4797,7 +4808,8 @@ impl Host {
                             && !again
                             && self.queued_visible(&pane, id).await != Some(true) =>
                     {
-                        typed.insert(id.clone());
+                        ring.apply(id, Move::Unsee { key, cycle });
+                        save_unseen(&self.cfg.data_dir, &rings, &mut saved);
                         bump(&self.n.ring_failures);
                         eprintln!(
                             "agent-fleet host: ALERT {id} to {}: typed into a busy pane, not seen in its input after {}s (or its screen was unreadable); left pending, not typed again",
@@ -4812,13 +4824,6 @@ impl Host {
                             || self.saw_working(&pane, before).await
                             || (devin && self.queued_visible(&pane, id).await == Some(true)) =>
                     {
-                        if queue {
-                            // Typed: if `msg.delivered` fails to write, never type it again.
-                            typed.insert(id.clone());
-                        }
-                        if let Some(r) = cycle {
-                            retyped.insert(id.clone(), r);
-                        }
                         // herdr's `working` after a ring may be only the typing's redraw: a
                         // wedged codex pane flips back to `done` with no turn (#349). Recorded as
                         // seen; still acked, so it stays unread and is retransmitted.
@@ -4844,18 +4849,8 @@ impl Host {
                             attempts: Some(attempt),
                             ack: true,
                         };
-                        if self
-                            .publish(self.presence(Known::MsgDelivered(delivered)).re(id))
-                            .await
-                        {
-                            let how = if again { "retransmitted" } else { "delivered" };
-                            eprintln!("agent-fleet host: {how} {id} to {}", msg.to);
-                        } else {
-                            eprintln!(
-                                "agent-fleet host: {id} reached {} but msg.delivered was not written; will retry",
-                                msg.to
-                            );
-                        }
+                        let how = format!("{} to {}", how(cycle), msg.to);
+                        self.deliver(ring, id, key, cycle, delivered, &how).await;
                     }
                     Ok(_) => {
                         bump(&self.n.ring_failures);
@@ -4872,28 +4867,57 @@ impl Host {
         }
     }
 
-    /// After a queued ring: whether the doorbell's event id shows on the agent's screen (its
-    /// input or queue area) `QUEUE_CHECK` later. Whitespace is dropped: the screen wraps lines.
-    /// `msg.delivered` for a doorbell already on the agent's screen: acknowledged, not retyped.
-    async fn ack_seen(&self, id: &str, to: &str, msg: &Msg, attempts: Option<u32>) {
-        let delivered = MsgDelivered {
-            to: to.to_string(),
-            observed: AgentState::Working,
-            rung: None,
-            attempts: Some(attempts.unwrap_or(1)),
-            ack: true,
+    /// The ring of `id` reached its recipient: owe the `msg.delivered` and write it.
+    async fn deliver(
+        &self,
+        ring: &mut Ring,
+        id: &str,
+        key: Key,
+        cycle: Option<u32>,
+        delivered: MsgDelivered,
+        how: &str,
+    ) {
+        let delivered = Move::Deliver {
+            key,
+            cycle,
+            ring: delivered,
         };
-        if self
-            .publish(self.presence(Known::MsgDelivered(delivered)).re(id))
-            .await
-        {
+        if ring.apply(id, delivered) {
+            self.write_ring(ring, id, how).await;
+        }
+    }
+
+    /// Writes the `msg.delivered` a `Delivery::Delivered` owes.
+    async fn write_ring(&self, ring: &mut Ring, id: &str, how: &str) {
+        let Delivery::Delivered { ring: owed, .. } = &ring.state else {
+            return;
+        };
+        let owed = Known::MsgDelivered(owed.clone());
+        if self.publish(self.presence(owed).re(id)).await {
+            ring.apply(id, Move::Written(Instant::now()));
+            eprintln!("agent-fleet host: {how}: {id}");
+        } else {
             eprintln!(
-                "agent-fleet host: delivered {id} to {} (seen queued)",
-                msg.to
+                "agent-fleet host: {id}: {how} but msg.delivered was not written; will retry"
             );
         }
     }
 
+    /// A doorbell already on the agent's screen: acknowledged, not retyped.
+    async fn ack_seen(&self, ring: &mut Ring, id: &str, key: Key, cycle: Option<u32>, to: &str) {
+        let delivered = MsgDelivered {
+            to: key.to.clone(),
+            observed: AgentState::Working,
+            rung: None,
+            attempts: Some(ring.attempts.max(1)),
+            ack: true,
+        };
+        let how = format!("delivered to {to} (seen queued)");
+        self.deliver(ring, id, key, cycle, delivered, &how).await;
+    }
+
+    /// After a queued ring: whether the doorbell's event id shows on the agent's screen (its
+    /// input or queue area) `QUEUE_CHECK` later. Whitespace is dropped: the screen wraps lines.
     /// This host's data dir.
     fn paths(&self) -> crate::client::Paths {
         crate::client::Paths {
@@ -4906,6 +4930,98 @@ impl Host {
         crate::stuck::screen_of(self, pane)
             .await
             .map(|t| has_id(&t, id))
+    }
+}
+
+/// One tell's ring on this host: the state, written by `apply` alone, and its counters.
+#[derive(Default)]
+struct Ring {
+    state: Delivery,
+    /// Ring attempts so far, for `msg.delivered.attempts`.
+    attempts: u32,
+    /// The last typing tried: one per `RETRY_AFTER`.
+    tried: Option<Instant>,
+}
+
+impl Ring {
+    /// Moves, or changes nothing: a move `tell::next_delivery` does not list is refused.
+    fn apply(&mut self, id: &str, event: Move) -> bool {
+        let next = next_delivery(&self.state, &event);
+        if let Some(state) = next {
+            self.state = state;
+            return true;
+        }
+        // `Aim` at the attempt under way, and a second `Block`, are no-ops by design.
+        if !matches!(event, Move::Aim { .. } | Move::Block) {
+            eprintln!(
+                "agent-fleet host: {id}: refused {event:?} in {:?}",
+                self.state
+            );
+        }
+        false
+    }
+}
+
+fn how(cycle: Option<u32>) -> &'static str {
+    if cycle.is_some() {
+        "retransmitted"
+    } else {
+        "delivered"
+    }
+}
+
+/// `Delivery::Unseen` entries on disk, the one state a restart must not forget: the tell is in a
+/// pane's input, and typing it again would show it twice.
+const UNSEEN: &str = "unseen-rings.json";
+
+fn load_unseen(dir: &Path) -> HashMap<String, Ring> {
+    let text = match std::fs::read_to_string(dir.join(UNSEEN)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            eprintln!("agent-fleet host: {UNSEEN}: {e}");
+            return HashMap::new();
+        }
+    };
+    let saved: HashMap<String, (Key, Option<u32>)> =
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            eprintln!("agent-fleet host: {UNSEEN}: {e}");
+            HashMap::new()
+        });
+    saved
+        .into_iter()
+        .map(|(id, (key, cycle))| {
+            let ring = Ring {
+                state: Delivery::Unseen { key, cycle },
+                ..Ring::default()
+            };
+            (id, ring)
+        })
+        .collect()
+}
+
+/// Writes it when it differs from `saved`, the last bytes written.
+fn save_unseen(dir: &Path, rings: &HashMap<String, Ring>, saved: &mut Vec<u8>) {
+    let unseen: BTreeMap<&String, (&Key, Option<u32>)> = rings
+        .iter()
+        .filter_map(|(id, r)| match &r.state {
+            Delivery::Unseen { key, cycle } => Some((id, (key, *cycle))),
+            _ => None,
+        })
+        .collect();
+    let written = serde_json::to_vec(&unseen)
+        .map_err(std::io::Error::from)
+        .and_then(|t| {
+            if t != *saved {
+                let tmp = dir.join(format!(".{UNSEEN}.tmp"));
+                std::fs::write(&tmp, &t)?;
+                std::fs::rename(&tmp, dir.join(UNSEEN))?;
+                *saved = t;
+            }
+            Ok(())
+        });
+    if let Err(e) = written {
+        eprintln!("agent-fleet host: {UNSEEN}: {e}");
     }
 }
 
@@ -6249,6 +6365,82 @@ pub(crate) mod tests {
         (host, fake)
     }
 
+    /// #504: a tell typed once into an agent that then restarts is rung to the new one.
+    #[tokio::test]
+    async fn an_unseen_ring_is_typed_again_to_a_restarted_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        host.agent_down("w:1", "agent left the pane").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        fake.set("idle").await;
+        host.agent_up("w:1", &info).await;
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+    }
+
+    /// #504: a host restart does not type an unseen ring a second time.
+    #[tokio::test]
+    async fn an_unseen_ring_is_not_typed_again_after_a_host_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        first.abort();
+        let _ = first.await;
+        fake.set("idle").await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+    }
+
+    /// #504: the old coordinator's hook took the doorbell; the new holder never saw it.
+    #[tokio::test]
+    async fn a_mailbox_take_by_the_old_role_holder_is_not_a_delivery_to_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
+        let other = json!({ "name": "b", "agent": "devin", "agent_status": "working" });
+        host.agent_up("w:2", &other).await;
+        for e in [
+            coordinator_role("agent:h/s/a").into_event(),
+            relay_to_coordinator("ASK", "hi", chrono::Utc::now()),
+        ] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| has_mail(dir.path())).await);
+        let mailbox = crate::client::Paths {
+            dir: dir.path().into(),
+        }
+        .mailbox("w:1", "a");
+        assert!(take_mail(&mailbox).is_some(), "a's hook takes it");
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role("agent:h/s/b").into_event())
+            .unwrap();
+        host.wake.notify_one();
+        let to_b = crate::client::Paths {
+            dir: dir.path().into(),
+        }
+        .mailbox("w:2", "b");
+        assert!(
+            until(|| std::fs::read_dir(&to_b).is_ok_and(|d| d.count() > 0)).await,
+            "posted to the new holder"
+        );
+        assert_eq!(delivered_count(&host), 0);
+    }
+
     fn delivered_count(host: &Host) -> usize {
         types(host).iter().filter(|t| *t == "msg.delivered").count()
     }
@@ -6518,7 +6710,7 @@ pub(crate) mod tests {
         );
         let view = host.view().unwrap();
         assert!(
-            view.state.msgs.values().all(|m| m.kind == "DEADLETTER"),
+            view.state.msgs().values().all(|m| m.kind == "DEADLETTER"),
             "the original is closed"
         );
         // A replay of the same hand-over is the same event: the hub keeps one.
@@ -6611,7 +6803,7 @@ pub(crate) mod tests {
         assert_eq!(got, vec![AgentState::Done]);
         assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 1);
         // Still an acked delivery: unread, retransmitted on the usual backoff.
-        assert_eq!(host.view().unwrap().state.unread.len(), 1);
+        assert_eq!(host.view().unwrap().state.unread().len(), 1);
         let dir = tempfile::tempdir().unwrap();
         let (host, got) = ring_codex(dir.path(), true).await;
         assert_eq!(got, vec![AgentState::Working]);
@@ -7035,7 +7227,7 @@ pub(crate) mod tests {
             .view()
             .unwrap()
             .state
-            .msgs
+            .msgs()
             .keys()
             .next()
             .unwrap()
@@ -7129,9 +7321,8 @@ pub(crate) mod tests {
         let letter = dead_letter_id(&[msg.id.clone(), crate::state::UNREAD.into()]);
         let back: Vec<&crate::state::Msg> = v
             .state
-            .msgs
-            .iter()
-            .chain(v.state.unread.iter().map(|(id, u)| (id, &u.msg)))
+            .queued()
+            .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| m.kind == crate::state::UNREAD)
             .map(|(id, m)| {
                 assert_eq!(id, &letter, "a stable id");
@@ -7141,7 +7332,7 @@ pub(crate) mod tests {
         assert_eq!(back.len(), 1, "once");
         assert_eq!(back[0].to, "agent:h/s/lead");
         assert!(
-            v.state.msgs.contains_key(&msg.id) || v.state.unread.contains_key(&msg.id),
+            v.state.msgs().contains_key(&msg.id) || v.state.unread().contains_key(&msg.id),
             "the tell stays queued"
         );
     }

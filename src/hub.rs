@@ -1776,7 +1776,8 @@ mod tests {
 
         h.answer(&ask, "b", false).unwrap();
         assert!(h.state.asks.is_empty());
-        let (mid, m) = h.state.msgs.iter().next().expect("a doorbell is queued");
+        let msgs = h.state.msgs();
+        let (mid, m) = msgs.iter().next().expect("a doorbell is queued");
         assert_eq!(
             (m.to.as_str(), m.kind.as_str(), m.text.as_str()),
             (lead, "ANSWER", "b")
@@ -1816,7 +1817,8 @@ mod tests {
         let a = &h.state.answers[&ask];
         assert!(a.approve);
         assert_eq!(a.approves.as_deref(), Some("which one?"));
-        let m = h.state.msgs.values().next().unwrap();
+        let msgs = h.state.msgs();
+        let m = msgs.values().next().unwrap();
         assert_eq!(m.kind, "APPROVED");
     }
 
@@ -1828,7 +1830,7 @@ mod tests {
             h.answer(&ask, "a", false),
             Err(Reject::Forbidden(_))
         ));
-        assert!(h.state.msgs.is_empty() && h.state.answers.is_empty());
+        assert!(h.state.msgs().is_empty() && h.state.answers.is_empty());
 
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::ImplementationLead);
         assert!(matches!(
