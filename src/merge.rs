@@ -524,7 +524,7 @@ fn reviewer_candidate(
     let checkout_repo =
         if !worker_repo.eq_ignore_ascii_case(repo) && cfg.profiles.contains_key(reviewer_profile) {
             match (writer_pr, target_pr, target_worker) {
-                (Some(_), Some(at), _) => at,
+                (Some(at), Some(_), _) => at,
                 (Some(at), None, false) => at,
                 _ => worker_repo,
             }
@@ -2995,6 +2995,47 @@ host = \"h2\"
             ),
             "o/super is trusted on h2 even though o/r is not"
         );
+    }
+
+    /// GitHub slugs compare case-insensitively, but a host finds its checkout by the spelling
+    /// the writer puts in the request. The gate must predict with that same spelling, or it
+    /// waits forever for a spawn the writer refuses as unconnected on the pin.
+    #[test]
+    fn a_cross_repository_checkout_keeps_the_writer_s_spelling() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        for (host, repos) in [("h", vec!["O/R"]), ("h2", vec!["o/r"])] {
+            state.hosts.insert(
+                host.into(),
+                serde_json::from_value(json!({
+                    "disk_free": 1, "disk_total": 1, "agents": 0, "repos": repos,
+                    "claude_untrusted": [], "ts": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+host = \"h2\"
+",
+        )
+        .unwrap();
+        match review_due(&state, "o/r", 7, &cfg, Utc::now()) {
+            Some(ReviewDue::Gone { why, .. }) => {
+                assert!(why.contains("h2 does not connect O/R"), "{why}")
+            }
+            got => panic!("{got:?}"),
+        }
     }
 
     /// #616: the worker's host writes the reviewer spawn even when the reviewer will run on the
