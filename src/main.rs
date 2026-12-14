@@ -157,8 +157,9 @@ enum Cmd {
     /// runs. A dirty clone or one not on `main` refuses.
     SelfUpdate,
     /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
-    /// its own and no pressure threshold, and prints its report: the space freed on each
-    /// filesystem, what it removed, and what it kept and why.
+    /// its own, past its timers and pressure triggers (stale target caches go even with room;
+    /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
+    /// on each filesystem, what it removed, and what it kept and why.
     Sweep {
         /// Only this host.
         #[arg(long)]

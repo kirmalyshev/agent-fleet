@@ -47,7 +47,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # 6 h idle trees nothing has open
 # every = "3h"                   # how often the regular disk sweep runs (<n>d or <n>h, >= 1h);
 #                                # every removal is proved, so more often only costs walks and
-#                                # GitHub lookups. `agent-fleet sweep` runs one now
+#                                # GitHub lookups (a kept line is told once). `agent-fleet
+#                                # sweep` runs one now, stale caches going even with room
 # docker_prune = false           # true: when the disk under Docker's data root is short,
 #                                # prune stopped containers and unused images over a day old
 #                                # (never volumes); machine-wide, local builds are lost

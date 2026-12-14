@@ -393,6 +393,29 @@ impl Report {
             && self.transcripts.count == 0
     }
 
+    /// This report for a tell: each `kept` line only once per path and reason (`told` holds
+    /// the keys already said), so a sweep every few hours does not repeat an unchanged one;
+    /// removals and the rest stay. Also returns the keys of the kept lines it says.
+    pub fn untold(&self, told: &HashSet<String>) -> (Report, Vec<String>) {
+        let key = |p: &str, w: &str| format!("kept {p} {w}");
+        let kept: Vec<_> = self
+            .kept
+            .iter()
+            .filter(|(p, _, w)| !told.contains(&key(p, w)))
+            .cloned()
+            .collect();
+        let fresh = kept.iter().map(|(p, _, w)| key(p, w)).collect();
+        let r = Report {
+            freed: self.freed,
+            removed: self.removed.clone(),
+            kept,
+            ran: self.ran.clone(),
+            transcripts: self.transcripts.clone(),
+            short: self.short.clone(),
+        };
+        (r, fresh)
+    }
+
     pub fn text(&self, why: &str) -> String {
         let mut t = format!(
             "disk sweep ({why}): freed {:.1} GB",
@@ -2135,6 +2158,32 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_tell_repeats_no_kept_line_but_says_every_removal() {
+        let mut rep = Report::default();
+        rep.removed.push("/t/a (1.0 GB)".into());
+        rep.kept.push(("/t/b".into(), 5, "dirty".into()));
+        rep.kept.push(("/t/c".into(), 5, "in use".into()));
+        let (tell, fresh) = rep.untold(&HashSet::new());
+        assert_eq!(tell.kept.len(), 2);
+        let told: HashSet<String> = fresh.into_iter().collect();
+        let mut again = Report::default();
+        again.kept.push(("/t/b".into(), 5, "dirty".into()));
+        again.kept.push(("/t/c".into(), 5, "held by pid 7".into()));
+        let (tell, fresh) = again.untold(&told);
+        assert_eq!(
+            tell.kept,
+            [("/t/c".to_string(), 5, "held by pid 7".to_string())],
+            "a new reason is news"
+        );
+        assert_eq!(fresh.len(), 1);
+        let (tell, _) = rep.untold(&told);
+        assert!(
+            !tell.empty() && tell.kept.is_empty(),
+            "the removal is still said"
+        );
     }
 
     #[test]

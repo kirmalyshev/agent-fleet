@@ -124,7 +124,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal; a signal of an agent that is not up is dropped | | agent, host |
 | update | `update.requested` | host? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
-| sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs and no pressure threshold or timer; written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
+| sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, first answer per host | re = the request | host |
 | rotate | `rotate.failed` | agent, reason — `agent-fleet coordinator rotate` could not hand the root coordinator `agent` to a fresh session, or its old session is still in the pane past the exit wait while the swap waits on (#458); folded only from `agent` itself, into `State.rotate_failed`, which stands (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent |
 
@@ -1000,11 +1000,14 @@ the host re-reads it each minute.
   keeps a day), under disk pressure at most every 30 min, and 6 h after a successful retire on
   this host (when the retired agent's trees can be idle) unless a sweep ran since, also at most
   every 30 min. A `sweep.requested` for this host or every host (`agent-fleet sweep`), unanswered
-  and at most an hour old, runs one at once, past every timer and threshold, once the running
-  sweep is done; its `sweep.result` is the report with one `free on <root>: <before> GB →
+  and at most an hour old, runs one at once, past every timer and pressure trigger, once the
+  running sweep is done; its stale target caches go however much room the disk has (their age
+  and in-use proofs stand), while Docker prune and the repos' `[sweep] clean` keep their own
+  free-space gates; its `sweep.result` is the report with one `free on <root>: <before> GB →
   <after> GB (+<gain>)` line per filesystem the fleet writes to. Every removal is proved either
   way; the interval's cost is the walks and one GitHub lookup per proved detached tree no remote
-  branch holds.
+  branch holds. The coordinator's INFO tell says each `kept` line once per path and reason (the
+  report in `sweep-last.json` and an ask's answer keep them all).
 - Every filesystem the fleet writes to (#515): beside the host's own disk figure, each scan
   reads the free space of home, the cache root, the temp dir, `/tmp`, `/var/tmp`, the data
   dir, the connected checkouts and herdr's worktree dir, once per device. One under the

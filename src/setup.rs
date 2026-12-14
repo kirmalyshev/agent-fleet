@@ -393,6 +393,15 @@ impl SweepConfig {
         Self::age_of("dead_tree_after", &self.dead_tree_after)
     }
 
+    /// The settings an asked sweep (`agent-fleet sweep`, #226) uses: stale target caches go
+    /// however much room the disk has; their age and in-use proofs stand.
+    pub fn asked(&self) -> Self {
+        Self {
+            target_cache_free_gb: f64::INFINITY,
+            ..self.clone()
+        }
+    }
+
     /// The regular disk sweep's interval.
     pub fn every(&self) -> Result<std::time::Duration> {
         Self::age_of("every", &self.every)
@@ -1098,6 +1107,16 @@ digest_sec = 0
         assert_eq!(d.max_age().unwrap().as_secs(), 2 * 86_400);
         assert_eq!(d.dead_tree_after().unwrap().as_secs(), 6 * 3_600);
         assert_eq!(d.every().unwrap().as_secs(), 3 * 3_600);
+        let asked = d.asked();
+        assert!(
+            asked.short_on_disk(u64::MAX, u64::MAX),
+            "an ask takes caches with room to spare"
+        );
+        assert_eq!(
+            asked.max_age().unwrap(),
+            d.max_age().unwrap(),
+            "the age proof stands"
+        );
         let put = |t: &str| std::fs::write(dir.path().join("fleet.toml"), t).unwrap();
         put(
             "[sweep]\ntarget_cache_free_gb = 30\ntarget_cache_max_age = \"12h\"\ntarget_cache_globs = [\"x-*\"]\n",
