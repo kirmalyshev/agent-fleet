@@ -1404,8 +1404,7 @@ mod tests {
         for sp in s.spawns.values_mut() {
             sp.request.repo = "o/super".into();
         }
-        let toml = format!("{TOML}");
-        let mut r = repos(&toml, None);
+        let mut r = repos(TOML, None);
         let repo = r.remove("o/r").unwrap();
         r.insert("o/super".into(), repo);
         let got = due(&s, "h", "s", &r);
