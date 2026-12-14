@@ -3205,6 +3205,35 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 .clone()
                 .filter(|l| is_agent_id(l))
                 .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
+            let result = || {
+                host.presence(Known::SpawnResult(SpawnResult {
+                    agent: r.agent.clone(),
+                    ok: true,
+                    pane: Some(done.pane.clone()),
+                    worktree: Some(done.worktree.clone()),
+                    error: None,
+                }))
+                .re(id)
+            };
+            // The success counts once the fold has it. A retire that claimed the tree while this
+            // spawn ran refuses it (#505): it is sent again once that retire has ended, else the
+            // spawn is undone and answered failed, and the old agent, its tasks and the role stay.
+            host.publish(result()).await;
+            if success_refused(host, id) == Some(true)
+                && host.view().is_ok_and(|v| !retire_owns_real(&v.state, r))
+            {
+                host.publish(result()).await;
+            }
+            let landed = match success_refused(host, id) {
+                Some(false) => true,
+                Some(true) => {
+                    undo(host, r, &made).await;
+                    reject(host, id, sp, "a retire owns the tree", state).await;
+                    return;
+                }
+                // Unverified: the new agent gets its work, the old one is not closed.
+                None => false,
+            };
             if let Some(level) = r.level {
                 host.publish(host.presence(Known::AgentRole(AgentRole {
                     agent: r.agent.clone(),
@@ -3226,25 +3255,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
             for task in &tasks {
                 assign_task(host, sp, task).await;
             }
-            host.publish(
-                host.presence(Known::SpawnResult(SpawnResult {
-                    agent: r.agent.clone(),
-                    ok: true,
-                    pane: Some(done.pane),
-                    worktree: Some(done.worktree),
-                    error: None,
-                }))
-                .re(id),
-            )
-            .await;
-            // A retire that claimed the tree while this spawn ran makes the fold refuse its
-            // success (#505): undone and answered failed, and the old agent stays.
-            if refused_for_a_retire(host, id, r) {
-                undo(host, r, &made).await;
-                reject(host, id, sp, "a retire owns the tree", state).await;
-                return;
-            }
-            if let Some(old) = &r.replaces {
+            if landed && let Some(old) = &r.replaces {
                 close_replaced(host, old).await;
                 if let Some(m) = lead.as_deref().and_then(|l| handoff_tell(r, l)) {
                     host.publish(host.presence(Known::MsgSent(m))).await;
@@ -3268,21 +3279,19 @@ fn retire_owns_real(state: &State, r: &SpawnRequested) -> bool {
     crate::state::retire_owns(&state.retiring, &real)
 }
 
-/// Whether the fold refused spawn `id`'s success because a retire owns its tree: a retire owns
-/// it and the success is not on record. No view: not known refused, the success stands.
-fn refused_for_a_retire(host: &Host, id: &str, r: &SpawnRequested) -> bool {
+/// Whether the fold has spawn `id` but not its success: refused, as a retire that owns the tree
+/// refuses it. A request the log does not hold has nothing to refuse. No view: unknown.
+fn success_refused(host: &Host, id: &str) -> Option<bool> {
     match host.view() {
-        Ok(v) => {
-            retire_owns_real(&v.state, r)
-                && !v
-                    .state
-                    .spawns
-                    .get(id)
-                    .is_some_and(|s| s.result.as_ref().is_some_and(|x| x.ok))
-        }
+        Ok(v) => Some(
+            v.state
+                .spawns
+                .get(id)
+                .is_some_and(|s| !s.result.as_ref().is_some_and(|x| x.ok)),
+        ),
         Err(e) => {
-            eprintln!("agent-fleet host: spawn {id}: its success is not checked: {e:#}");
-            false
+            eprintln!("agent-fleet host: spawn {id}: its success is unverified, no view: {e:#}");
+            None
         }
     }
 }
@@ -6329,6 +6338,60 @@ profile = "devin"
             .collect()
     }
 
+    /// Appends spawn request `r` to the host's replica; returns its id.
+    fn asked(host: &Host, r: &SpawnRequested) -> String {
+        let agent = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/me".into(),
+        };
+        let e = Envelope::new(agent, "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let id = e.id.clone();
+        host.replica.lock().unwrap().append(&e).unwrap();
+        id
+    }
+
+    fn answer_ok(host: &Host, id: &str, r: &SpawnRequested) {
+        let ok = host.presence(Known::SpawnResult(SpawnResult {
+            agent: r.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: r.worktree.clone(),
+            error: None,
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&ok.re(id).into_event())
+            .unwrap();
+    }
+
+    /// #505 review: a success counts as refused only when the log holds the request and not
+    /// the success: a retire's claim before the answer refuses it, one after does not.
+    #[tokio::test]
+    async fn a_success_is_refused_only_when_the_log_has_the_request_and_not_the_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let r = req(Some(wt.to_str().unwrap().into()));
+        assert_eq!(success_refused(&host, "unrecorded"), Some(false));
+        let landed = asked(&host, &r);
+        answer_ok(&host, &landed, &r);
+        retire_claim(&host, &wt);
+        assert_eq!(
+            success_refused(&host, &landed),
+            Some(false),
+            "it landed first"
+        );
+        let late = asked(&host, &r);
+        answer_ok(&host, &late, &r);
+        assert_eq!(
+            success_refused(&host, &late),
+            Some(true),
+            "the claim came first"
+        );
+    }
+
     /// #505 review A: a retire that claims the tree while the spawn runs makes the fold refuse
     /// its success. The spawn is then undone and answered failed, and the old agent of the
     /// handoff is not closed.
@@ -6351,7 +6414,8 @@ profile = "devin"
         }));
         let mut r = req(Some(wt.to_str().unwrap().into()));
         r.replaces = Some("agent:h/s/dv-6".into());
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let id = asked(&host, &r);
+        execute(&host, &id, &spawn_of(r), &State::default(), busy(&host)).await;
         let calls = stub.calls();
         assert!(calls.contains(&"agent.start".to_string()), "{calls:?}");
         assert!(

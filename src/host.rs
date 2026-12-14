@@ -117,6 +117,8 @@ fn stale_claims(
 }
 
 /// How long a retire this host started may stay unended before a pass writes its end for it.
+// ponytail: keyed by host name, so a second host process on the machine may end a retire that
+// runs longer than this; store the session on the claim if one tree's retire ever nears it.
 const RETIRE_STUCK: chrono::Duration = chrono::Duration::minutes(10);
 
 /// The retires `host` started that no running task owns any more: a restart cut them off, or
@@ -183,7 +185,9 @@ impl<'a> LiveRetire<'a> {
         key: String,
         at: DateTime<Utc>,
     ) -> Self {
-        set.lock().unwrap().insert((key.clone(), at));
+        set.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((key.clone(), at));
         Self {
             set,
             key: (key, at),
@@ -2905,7 +2909,9 @@ impl Host {
         // Nothing below runs unless this retire owns the tree: the claim is published and the
         // fold of the log says it is this attempt's. The probes above ran on a snapshot; the
         // claim is what stops a spawn from landing during the retire.
-        let attempt = cx.now;
+        // The attempt is when the claim is made, not when the pass began: a tree reached late in
+        // a long pass would otherwise be claimed already old enough to recover (#505 review).
+        let attempt = Utc::now();
         let live = match self
             .claim_tree(t, attempt, claim.marked.as_deref(), &claim.os, claim.after)
             .await
@@ -3106,7 +3112,11 @@ impl Host {
 
     /// Ends every retire this host started that nothing runs (`orphaned_retires`).
     async fn recover_retires(&self, state: &State, now: DateTime<Utc>) {
-        let live = self.retiring_live.lock().unwrap().clone();
+        let live = self
+            .retiring_live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         for (path, at) in orphaned_retires(state, &self.cfg.host, &live, now) {
             self.end_retire(&path, at, false).await;
         }
@@ -9852,10 +9862,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
-    /// removed; a lead's, an in-place spawn's, a stranger's-shell and a live owner's stay.
-    /// An unended retire is ended by the scan itself, not only by a due sweep: a sweep that
-    /// never runs must not leave the tree `Retiring` for good (#505 review, B).
     /// Appends `body` by `actor` to the host's replica; returns the event's id.
     fn put(host: &Host, actor: Actor, body: Known) -> String {
         put_at(host, actor, body, Utc::now())
@@ -9989,6 +9995,64 @@ pub(crate) mod tests {
         assert!(host.retiring_live.lock().unwrap().is_empty());
     }
 
+    /// A spawn request of `agent` on host `h` naming `worktree`, if any; returns its id.
+    fn spawn_of_agent(host: &Host, agent: &str, worktree: Option<&str>) -> String {
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": "n", "agent": agent, "host": "h", "session": "s", "repo": "r",
+            "branch": "n", "profile": "p", "brief": "x", "why": "t", "worktree": worktree
+        }))
+        .unwrap();
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: agent.into(),
+        };
+        put(host, actor, Known::SpawnRequested(Box::new(req)))
+    }
+
+    /// #505 review: a fresh spawn of the agent that marked the tree names no worktree, and only
+    /// `claims_on` sees it: it refuses the retire.
+    #[tokio::test]
+    async fn a_retire_is_refused_by_a_spawn_of_the_agent_that_marked_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        spawn_of_agent(&host, "agent:h/s/m", None);
+        let got = host
+            .claim_tree("/w/m", Utc::now(), Some("agent:h/s/m"), &[], HOUR)
+            .await;
+        assert!(got.is_err_and(|why| why.contains("a spawn claims it")));
+    }
+
+    /// #505 review: a spawn answered into the tree whose agent is not up yet is booting there;
+    /// only its result names the tree, and it refuses the retire.
+    #[tokio::test]
+    async fn a_retire_is_refused_by_a_spawn_booting_into_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let id = spawn_of_agent(&host, "agent:h/s/d", None);
+        let ok = Known::SpawnResult(SpawnResult {
+            agent: "agent:h/s/d".into(),
+            ok: true,
+            pane: Some("w:9".into()),
+            worktree: Some("/w/d".into()),
+            error: None,
+        });
+        let ev = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            ok,
+        )
+        .re(&id)
+        .into_event();
+        host.replica.lock().unwrap().append(&ev).unwrap();
+        let v = host.view().unwrap();
+        assert!(v.state.spawns[&id].result.as_ref().is_some_and(|r| r.ok));
+        let got = host.claim_tree("/w/d", Utc::now(), None, &[], HOUR).await;
+        assert!(got.is_err_and(|why| why.contains("not dead")));
+    }
+
     /// #505 review D: an extra `reap_extras` decreed dead, whose owner nothing records, is
     /// taken; an owner that is up refuses the claim.
     #[tokio::test]
@@ -10006,6 +10070,8 @@ pub(crate) mod tests {
         assert!(got.is_err_and(|why| why.contains("not dead")));
     }
 
+    /// An unended retire is ended by the scan itself, not only by a due sweep: a sweep that
+    /// never runs must not leave the tree `Retiring` for good (#505 review, B).
     #[tokio::test]
     async fn the_scan_ends_an_unended_retire_without_a_sweep() {
         let dir = tempfile::tempdir().unwrap();
@@ -10059,6 +10125,8 @@ pub(crate) mod tests {
         );
     }
 
+    /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
+    /// removed; a lead's, an in-place spawn's, a stranger's-shell and a live owner's stay.
     #[tokio::test]
     async fn the_sweep_retires_only_a_proved_dead_agents_tree() {
         let dir = tempfile::tempdir().unwrap();
