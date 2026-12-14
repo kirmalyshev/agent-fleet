@@ -363,6 +363,10 @@ file) or to `~/.claude/settings.json`:
 }
 ```
 
+Keep each command exactly as written in both files. Claude Code runs a hook that two settings
+files spell the same way once, but one spelled differently (a full path) twice: two `hook unread`s
+show each tell twice.
+
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
   kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`) and a
   `herdr pane send-text|send-keys|run` or `herdr agent prompt|send-keys` into another agent's
