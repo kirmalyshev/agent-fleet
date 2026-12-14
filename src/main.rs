@@ -2471,20 +2471,9 @@ async fn main() -> Result<()> {
                     add_deps(&ctx, &client, &me, &project, &task, &known, after).await?;
                     return Ok(());
                 }
-                let mut assigned = Envelope::new(
-                    me.clone(),
-                    &project,
-                    Known::TaskAssigned(TaskAssigned {
-                        expect: None,
-                        agent: agent.clone(),
-                        lead: lead.clone(),
-                    }),
-                );
-                if let Some(terminal) = known.tasks.get(&task).and_then(|t| t.terminal()) {
-                    assigned = assigned.re(terminal);
-                }
+                let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
                 let id = assigned.id.clone();
-                client.write_exclusive(&assigned.task(&task)).await?;
+                client.write_exclusive(&assigned).await?;
                 println!("task.assigned {id}: {task} → {agent}");
                 add_deps(&ctx, &client, &me, &project, &task, &known, after).await?;
             }
@@ -4239,9 +4228,62 @@ fn write_script(path: &std::path::Path, body: &str) {
     assert!(ok, "write {}", path.display());
 }
 
+/// The `task.assigned` that `task add` writes. A reclaim of a finished task names the terminal
+/// state it reopens: the hub refuses one that does not.
+fn claim_of(
+    known: &State,
+    me: Actor,
+    project: &str,
+    task: &str,
+    agent: &str,
+    lead: Option<String>,
+) -> Envelope<Known> {
+    let assigned = Envelope::new(
+        me,
+        project,
+        Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: agent.to_string(),
+            lead,
+        }),
+    )
+    .task(task);
+    match known.tasks.get(task).and_then(|t| t.terminal()) {
+        Some(terminal) => assigned.re(terminal),
+        None => assigned,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_add_reclaims_a_finished_task_by_naming_its_terminal_state() {
+        let a = "agent:h/s/a";
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: a.into(),
+        };
+        let first = claim_of(&State::default(), me.clone(), "p", "task:p/1", a, None);
+        assert!(first.re.is_none(), "a first claim names nothing");
+        let first = first.into_event();
+        let done = Envelope::new(
+            me.clone(),
+            "p",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let done_id = done.id.clone();
+        let known = State::fold(&[first, done]);
+        let again = claim_of(&known, me, "p", "task:p/1", a, None);
+        assert_eq!(again.re.as_deref(), Some(done_id.as_str()));
+        assert_eq!(known.refuses_task_event(&again.into_event()), None);
+    }
 
     /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
     /// acks it, so it is read and never rung again; one left unacked is due for a retransmit.
