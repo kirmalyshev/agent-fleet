@@ -509,6 +509,8 @@ to `coordinator-handover.md`, a session- and attempt-tagged `rotate.failed` even
 to `coordinator` says why and how to restart by
 hand, with the tail of the pane's screen when the old session did not leave; a dialog still up then
 gets `esc`, so the pane takes prompts again. That tell waits for the next holder of the role.
+A failure before the attempt enters the rotation file has no attempt for `rotate.failed`; it is
+still reported as a `BLOCKED` tell rather than only in the log.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as
 started once herdr sees an agent in the pane. The first try waits up to five minutes for the
 pane's shell to be back in its foreground: herdr starts no agent while the old claude still runs

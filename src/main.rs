@@ -1428,6 +1428,114 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
     Ok(())
 }
 
+/// What the detached finish child proved before its rotation attempt may start.
+#[derive(Debug)]
+struct RotationStart {
+    state: State,
+    session: String,
+    handover: String,
+    attempt: u32,
+}
+
+/// The checks and the first state-write of the detached finish child. Everything here happens
+/// before the attempt exists in the rotation file, so a failure has no `rotate.failed` shape:
+/// the caller reports it as a tell instead.
+async fn rotation_start(
+    ctx: &Ctx,
+    me: &Actor,
+    dir: &std::path::Path,
+    pane: &str,
+    sock: &std::path::Path,
+) -> Result<RotationStart> {
+    let state = ctx.state().await?;
+    rotate::refuse_unless_coordinator(&state, &me.id)?;
+    let Some(session) = state.session_of(&me.id) else {
+        bail!("{} is not up in the fleet state; not rotating", me.id);
+    };
+    let handover = rotate::read_handover(dir, std::time::SystemTime::now())?;
+    let at_shell = rotate::pane_at_shell(sock, pane).await;
+    rotate::recover_dead_rotation(dir, at_shell).await?;
+    let current = rotate::read_rotation(dir).await?;
+    if let rotate::Rotation::Rotating {
+        pid,
+        pid_started,
+        started,
+        ..
+    } = &current
+        && rotate::rotation_holder_alive(*pid, *pid_started, *started)
+    {
+        bail!(
+            "rotation attempt {} is already in flight",
+            current.last_attempt()
+        );
+    }
+    let attempt = current.last_attempt() + 1;
+    let pid = std::process::id();
+    let start = rotate::RotationEvent::Start {
+        session: session.clone(),
+        attempt,
+        agent: me.id.clone(),
+        pid,
+        pid_started: rotate::process_started(pid),
+        started: Utc::now(),
+        handover: handover.clone(),
+        pane: pane.to_string(),
+    };
+    if let Err(e) = rotate::update_rotation(dir, &start).await {
+        bail!("the rotation state refused this attempt: {e:#}");
+    }
+    Ok(RotationStart {
+        state,
+        session,
+        handover,
+        attempt,
+    })
+}
+
+/// The parent tells the coordinator that a failure comes back as a tell. Before `Start` there
+/// is no attempt to put on `rotate.failed`, so the failure itself is the tell.
+async fn report_rotation_start_failure(
+    ctx: &Ctx,
+    me: &Actor,
+    log_path: &std::path::Path,
+    err: &anyhow::Error,
+) {
+    let reason = format!("{err:#}");
+    eprintln!("agent-fleet: rotate: {reason}");
+    let text = format!(
+        "coordinator rotate failed before a new attempt started: {reason}. If no rotation is in flight, write a fresh handover and run `agent-fleet coordinator rotate` again; log: {}",
+        log_path.display()
+    );
+    let body = Known::MsgSent(MsgSent {
+        to: COORDINATOR.into(),
+        kind: "BLOCKED".into(),
+        reference: "coordinator-rotate".into(),
+        text,
+        closes: Vec::new(),
+        group: None,
+    });
+    if let Err(w) = ctx
+        .write(Envelope::new(me.clone(), &ctx.cli.project, body))
+        .await
+    {
+        eprintln!("agent-fleet: rotate: tell the pre-start failure: {w:#}");
+    }
+}
+
+async fn rotation_start_or_report(
+    ctx: &Ctx,
+    me: &Actor,
+    dir: &std::path::Path,
+    pane: &str,
+    sock: &std::path::Path,
+) -> Result<RotationStart> {
+    let started = rotation_start(ctx, me, dir, pane, sock).await;
+    if let Err(e) = &started {
+        report_rotation_start_failure(ctx, me, &dir.join("coordinator-rotate.log"), e).await;
+    }
+    started
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let matches = Cli::command().get_matches();
@@ -1598,43 +1706,12 @@ async fn main() -> Result<()> {
             let me = ctx.me().await?;
             if let Some(pane) = finish {
                 eprintln!("{now}: rotating {} in {pane}", me.id);
-                let state = ctx.state().await?;
-                rotate::refuse_unless_coordinator(&state, &me.id)?;
-                let Some(session) = state.session_of(&me.id) else {
-                    bail!("{} is not up in the fleet state; not rotating", me.id);
-                };
-                let handover = rotate::read_handover(&dir, std::time::SystemTime::now())?;
-                let at_shell = rotate::pane_at_shell(&sock, pane).await;
-                rotate::recover_dead_rotation(&dir, at_shell).await?;
-                let current = rotate::read_rotation(&dir).await?;
-                if let rotate::Rotation::Rotating {
-                    pid,
-                    pid_started,
-                    started,
-                    ..
-                } = &current
-                    && rotate::rotation_holder_alive(*pid, *pid_started, *started)
-                {
-                    bail!(
-                        "rotation attempt {} is already in flight",
-                        current.last_attempt()
-                    );
-                }
-                let attempt = current.last_attempt() + 1;
-                let pid = std::process::id();
-                let start = rotate::RotationEvent::Start {
-                    session: session.clone(),
+                let RotationStart {
+                    state,
+                    session,
+                    handover,
                     attempt,
-                    agent: me.id.clone(),
-                    pid,
-                    pid_started: rotate::process_started(pid),
-                    started: Utc::now(),
-                    handover: handover.clone(),
-                    pane: pane.clone(),
-                };
-                if let Err(e) = rotate::update_rotation(&dir, &start).await {
-                    bail!("the rotation state refused this attempt: {e:#}");
-                }
+                } = rotation_start_or_report(&ctx, &me, &dir, pane, &sock).await?;
                 let started = Known::RotateStarted(event::RotateStarted {
                     agent: me.id.clone(),
                     session: session.clone(),
@@ -4397,6 +4474,85 @@ mod tests {
         assert!(now - u.delivered >= host::retransmit_after(u.rings));
         // Another agent's read acks nothing of b's.
         assert!(read_acks(&s, &agent("agent:h/s/c"), "p", now).is_empty());
+    }
+
+    /// A detached finish child can fail before its attempt enters the rotation file (here:
+    /// the role is gone). The parent already promised a tell, so that failure is reported
+    /// instead of living only in the rotation log.
+    #[tokio::test]
+    async fn a_rotation_that_cannot_start_reports_before_the_finish_child_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let seed = Client::new(&base, "tok".into(), data.join("spool"));
+        let c = "agent:h/s/coordinator";
+        seed.write(&Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        ))
+        .await
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "agent-fleet",
+            "--hub",
+            &base,
+            "--token-file",
+            token.to_str().unwrap(),
+            "--as",
+            c,
+            "--project",
+            "p",
+            "coordinator",
+            "rotate",
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: c.into(),
+        };
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let err =
+            rotation_start_or_report(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("root-coordinator"), "{err:#}");
+        let s = seed.state().await.unwrap();
+        assert!(
+            s.msgs.values().any(|m| {
+                m.to == COORDINATOR
+                    && m.kind == "BLOCKED"
+                    && m.reference == "coordinator-rotate"
+                    && m.text.contains("before a new attempt started")
+                    && m.text.contains("root-coordinator")
+            }),
+            "the pre-start failure is a BLOCKED tell: {:?}",
+            s.msgs.values().collect::<Vec<_>>()
+        );
+        server.abort();
     }
 
     /// #414: the session that runs `coordinator rotate` acks its own ROTATE nudge, so the host

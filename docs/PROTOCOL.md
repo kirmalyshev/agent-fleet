@@ -1177,7 +1177,9 @@ incarnation as the rotation's success; an earlier re-up of the old session is no
 the pane is busy but no new incarnation proves itself, the host waits at most 10 minutes from the
 file's last step write before recovering the dead child anyway. The
 finish process's step writes are best effort while the irreversible swap runs, and its finish write
-replays any proved step chain they lost rather than skipping the table. The swap steps are
+replays any proved step chain they lost rather than skipping the table. A failure before that
+first `Start` write has no attempt to carry on `rotate.failed`; the finish child reports it as a
+`BLOCKED` tell to `coordinator` instead of leaving it only in the rotation log. The swap steps are
 `WaitingRest`, `ExitSent`, `Stalled`, `OldGone` and `Starting`, with no backward or skipped move.
 The host's re-nudge gate is this file: no nudge while it is `Rotating`; a `Nudged` entry for the
 current session holds for 6 h unless a later compaction arrives; a `Failed` entry for that
