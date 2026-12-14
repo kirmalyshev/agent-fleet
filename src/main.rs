@@ -3410,6 +3410,7 @@ async fn main() -> Result<()> {
                     options: options.clone(),
                     recommendation: recommendation.clone(),
                     context: context.clone(),
+                    cause: None,
                 };
                 ctx.task_event(task, Known::AskRaised(body)).await?;
             }
