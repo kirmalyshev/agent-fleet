@@ -349,13 +349,15 @@ A tell's state, with the only moves the fold makes (any other event leaves it as
 |---|---|---|
 | `sent` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`at`, `rings` 1) |
 | `sent` | any other `msg.delivered` | `dropped` |
-| `delivered` | `msg.delivered` with `ack` | `delivered` (`rings` + 1) |
+| `delivered` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`rings` + 1) |
 | `sent`, `delivered` | a `TELL-DIGEST` naming it | `digested` (`digest`) |
 | `sent`, `delivered`, `digested` | the recipient's `msg.read`, of it or of its digest | `read` (`by`, `at`) |
 | `sent`, `delivered`, `digested` | a `DEADLETTER` naming it or its digest | `dead-lettered` (`letter`, `at`) |
 
 A `msg.delivered` counts only from the recipient's host and for the current recipient (none while
-its role is vacant). One whose `session` names an older `agent.up` of the recipient is refused. `read`, `dead-lettered` and `dropped`
+its role is vacant). One whose `session` is not the recipient's current `agent.up` (an older one, or the recipient is
+down) is refused; a session changed in place (`/clear`) opens a new `agent.up`. A digest closing
+a digest does not take it. `read`, `dead-lettered` and `dropped`
 are final and kept 24 h.
 
 ## Doorbells

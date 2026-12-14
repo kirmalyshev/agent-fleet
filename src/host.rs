@@ -1232,6 +1232,7 @@ impl Host {
     /// Each herdr pane the fleet knows: its agent and the pane's shell pid. A pane herdr cannot
     /// describe is skipped.
     pub(crate) async fn pane_shells(&self) -> Result<Vec<(String, u32)>> {
+        let asked = Instant::now();
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         let Some(agents) = list["agents"].as_array() else {
             bail!("agent.list answered without agents");
@@ -1249,7 +1250,9 @@ impl Host {
                 continue;
             };
             // A session changes inside a running agent (`/clear`): keep the latest.
-            self.note_session(&agent, pane, a);
+            if self.note_session(&agent, pane, a, asked) {
+                self.born_again(pane, a).await;
+            }
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
                 Ok(info) => info,
@@ -1280,14 +1283,20 @@ impl Host {
 
     /// Records the agent in `pane` and publishes `agent.up`. Returns the generation to watch.
     pub(crate) async fn agent_up(&self, pane: &str, info: &Value) -> u64 {
-        self.agent_listed(pane, info, None).await
+        self.agent_listed(pane, info, None, Instant::now()).await
     }
 
     /// As `agent_up`, for a re-listing checked against `hub`, the hub's own state: the same
     /// program this host still holds and the hub has up in this pane is seen again in its
     /// session (`agent.seen`), not born again (#455). Without the hub's word it is a birth, so
     /// an agent the hub lost (a replaced log, a refused `agent.up`) comes back.
-    async fn agent_listed(&self, pane: &str, info: &Value, hub: Option<&State>) -> u64 {
+    async fn agent_listed(
+        &self,
+        pane: &str,
+        info: &Value,
+        hub: Option<&State>,
+        asked: Instant,
+    ) -> u64 {
         let named = info["name"].as_str().filter(|n| !n.is_empty());
         let kept = match named {
             Some(_) => None,
@@ -1326,7 +1335,7 @@ impl Host {
                 eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
             }
         }
-        self.note_session(&agent, pane, info);
+        let changed = self.note_session(&agent, pane, info, asked);
         let state = agent_state(&info["agent_status"]);
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
         let held = {
@@ -1345,7 +1354,7 @@ impl Host {
         };
         let kind = info["agent"].as_str().map(str::to_string);
         // A pane this host let go (its `agent.down` may still be in flight) is a birth.
-        let session = hub.filter(|_| held).and_then(|hub| {
+        let session = hub.filter(|_| held && !changed).and_then(|hub| {
             hub.agents
                 .get(&agent)
                 .filter(|a| a.pane.as_deref() == Some(pane) && !a.session.is_empty())
@@ -1394,15 +1403,43 @@ impl Host {
     }
 
     /// Records the session of the agent `info` describes in `pane`, unless it is a pane-id stub.
-    fn note_session(&self, agent: &str, pane: &str, info: &Value) {
+    fn note_session(&self, agent: &str, pane: &str, info: &Value, asked: Instant) -> bool {
+        let mut changed = false;
         if let Some(id) = session_of(info) {
-            self.heard_session(agent, id);
+            match self.heard_session(agent, id, asked) {
+                Some(c) => changed = c,
+                // An older answer: nothing it says is news.
+                None => return false,
+            }
         }
         if agent != self.agent_id(pane)
             && let (Some(kind), Some(id)) = (info["agent"].as_str(), session_of(info))
         {
             self.remember_session(agent, kind, id);
         }
+        changed
+    }
+
+    /// The agent in `pane` changed session in place (`/clear`): a new `agent.up`, so a report
+    /// stamped with the old one is refused.
+    async fn born_again(&self, pane: &str, info: &Value) {
+        let Some((agent, state)) = self
+            .panes
+            .lock()
+            .unwrap()
+            .get(pane)
+            .map(|l| (l.agent.clone(), l.state))
+        else {
+            return;
+        };
+        self.publish(self.presence(Known::AgentUp(AgentUp {
+            agent,
+            host: self.cfg.host.clone(),
+            kind: info["agent"].as_str().map(str::to_string),
+            state,
+            pane: Some(pane.to_string()),
+        })))
+        .await;
     }
 
     /// Records `agent`'s session on disk when it changed. A session is one agent's: an agent
@@ -1605,13 +1642,7 @@ impl Host {
         };
         if let Some(l) = gone {
             // Every attempt made on it is an older one now.
-            *self
-                .incarnations
-                .lock()
-                .unwrap()
-                .life
-                .entry(l.agent.clone())
-                .or_default() += 1;
+            self.ended(&l.agent);
             // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
             // once that is 24 h old. Only a real close retires; a pane its agent merely left, or a
             // herdr listing gap, leaves a live shell in the tree.
@@ -3009,6 +3040,7 @@ impl Host {
     /// herdr's current list, reconciled against what the hub believes about this session: agents
     /// it has but herdr does not are marked down. Returns the panes to watch.
     async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
+        let asked = Instant::now();
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
         // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
@@ -3027,7 +3059,13 @@ impl Host {
         // Panes with no agent any more are forgotten before the listed ones come up, so an agent
         // herdr restored in a new pane is not up "elsewhere"; their downs follow, unless the
         // agent came up again. A pane herdr no longer lists loses its name too.
-        let gone: Vec<Local> = {
+        // Panes herdr lists with no program in them: what ran there ended.
+        let shells: HashSet<&str> = entries
+            .iter()
+            .filter(|a| a["agent"].is_null())
+            .filter_map(|a| a["pane_id"].as_str())
+            .collect();
+        let gone: Vec<(String, Local)> = {
             let mut panes = self.panes.lock().unwrap();
             let stale: Vec<String> = panes
                 .keys()
@@ -3041,14 +3079,14 @@ impl Host {
                     if !entries.iter().any(|a| a["pane_id"] == p.as_str()) {
                         names.remove(p);
                     }
-                    panes.remove(p)
+                    panes.remove(p).map(|l| (p.clone(), l))
                 })
                 .collect()
         };
         let mut watch = Vec::new();
         for a in entries.iter().filter(|a| !a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default().to_string();
-            let epoch = self.agent_listed(&pane, a, hub.as_ref()).await;
+            let epoch = self.agent_listed(&pane, a, hub.as_ref(), asked).await;
             watch.push((pane, epoch));
         }
         let live: HashSet<String> = self
@@ -3059,9 +3097,24 @@ impl Host {
             .map(|l| l.agent.clone())
             .collect();
         let prefix = self.agent_id("");
+        let at_shell = gone
+            .iter()
+            .map(|(p, l)| (p.as_str(), &l.agent))
+            .chain(
+                known
+                    .agents
+                    .iter()
+                    .filter_map(|(id, a)| Some((a.pane.as_deref()?, id))),
+            )
+            .filter(|(p, a)| shells.contains(p) && a.starts_with(&prefix) && !live.contains(*a))
+            .map(|(_, a)| a.clone())
+            .collect::<BTreeSet<String>>();
+        for agent in &at_shell {
+            self.ended(agent);
+        }
         let down: BTreeSet<String> = gone
             .into_iter()
-            .map(|l| l.agent)
+            .map(|(_, l)| l.agent)
             .chain(known.agents.keys().cloned())
             .filter(|a| a.starts_with(&prefix) && !live.contains(a))
             .collect();
@@ -4824,6 +4877,15 @@ impl Host {
                 } else {
                     json!({ "target": pane, "text": text, "wait": { "until": ["working"], "timeout_ms": 20000 } })
                 };
+                // The pane may have changed hands while the screen was read.
+                let holds =
+                    self.panes.lock().unwrap().get(&pane).is_some_and(|l| {
+                        l.agent == to && (!queue || l.state == AgentState::Working)
+                    });
+                if !holds || !self.still(&key) {
+                    ring.tried = None;
+                    continue;
+                }
                 ring.attempts += 1;
                 let attempt = ring.attempts;
                 bump(&self.n.rings);
@@ -4905,6 +4967,7 @@ impl Host {
                         };
                         let how = format!("{} to {}", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
+                        self.save_unseen(&rings, &mut saved);
                     }
                     Ok(_) => {
                         bump(&self.n.ring_failures);
@@ -4928,7 +4991,14 @@ impl Host {
                     }
                 }
             }
+            self.save_unseen(&rings, &mut saved);
         }
+    }
+
+    /// `agent`'s program left: every attempt made on it is an older one now.
+    fn ended(&self, agent: &str) {
+        let mut inc = self.incarnations.lock().unwrap();
+        *inc.life.entry(agent.to_string()).or_default() += 1;
     }
 
     /// The attempt key of `to` as it is now.
@@ -4949,12 +5019,21 @@ impl Host {
     /// herdr says `agent` runs `session`. Another one than it said before is another program.
     /// The first one said names the attempts made before it, on disk at once: the loop may be
     /// waiting on another ring, and the host may stop before it passes again.
-    fn heard_session(&self, agent: &str, session: &str) {
+    ///
+    /// `asked`: when herdr was asked. `None`: a later answer was already heard. `Some(true)`:
+    /// the session changed.
+    fn heard_session(&self, agent: &str, session: &str, asked: Instant) -> Option<bool> {
         let mut inc = self.incarnations.lock().unwrap();
+        if inc.asked.get(agent).is_some_and(|t| *t > asked) {
+            return None;
+        }
+        inc.asked.insert(agent.to_string(), asked);
+        let mut changed = false;
         let mut life = inc.life.get(agent).copied().unwrap_or(0);
         match inc.session.get(&(agent.to_string(), life)) {
-            Some(s) if s == session => return,
+            Some(s) if s == session => return Some(false),
             Some(_) => {
+                changed = true;
                 life += 1;
                 inc.life.insert(agent.to_string(), life);
             }
@@ -4981,17 +5060,18 @@ impl Host {
         }
         inc.session
             .insert((agent.to_string(), life), session.into());
+        Some(changed)
     }
 
-    /// Writes `Delivery::Unseen` entries when they differ from `saved`, the last bytes written.
-    /// `false`: they are not on disk.
+    /// Writes the attempts not to be typed again (`Unseen`, `Delivered`), if they differ from
+    /// `saved`, the last bytes written. `false`: they are not on disk.
     fn save_unseen(&self, rings: &HashMap<String, Ring>, saved: &mut Vec<u8>) -> bool {
         // Held over the write: `heard_session` writes the same file.
         let inc = self.incarnations.lock().unwrap();
         let unseen: BTreeMap<String, (Key, Option<u32>)> = rings
             .iter()
             .filter_map(|(id, r)| match &r.state {
-                Delivery::Unseen { key, cycle } => {
+                Delivery::Unseen { key, cycle } | Delivery::Delivered { key, cycle, .. } => {
                     let mut key = key.clone();
                     if key.session.is_empty()
                         && let Some(s) = inc.session.get(&(key.to.clone(), key.life))
@@ -5140,8 +5220,8 @@ fn how(cycle: Option<u32>) -> &'static str {
     }
 }
 
-/// `Delivery::Unseen` entries on disk, the one state a restart must not forget: the tell is in a
-/// pane's input, and typing it again would show it twice.
+/// What a restart must not forget: the tells in a pane's input, seen or not. Typing one again
+/// would show it twice. Each loads as `Delivery::Unseen`.
 const UNSEEN: &str = "unseen-rings.json";
 
 fn load_unseen(dir: &Path) -> HashMap<String, Ring> {
@@ -5183,6 +5263,8 @@ struct Incarnations {
     life: HashMap<String, u64>,
     /// (agent, life) → the herdr session said for it.
     session: HashMap<(String, u64), String>,
+    /// agent → when the newest answer heard about its session was asked for.
+    asked: HashMap<String, Instant>,
 }
 
 /// The id of the dead letter (or digest) handing over the tells `ids`: a ULID made from the whole
@@ -6155,6 +6237,8 @@ pub(crate) mod tests {
         prompts: Mutex<Vec<String>>,
         /// The `target` of each `agent.read`.
         reads: Mutex<Vec<String>>,
+        /// How long `agent.read` and `pane.process_info` take to answer, in ms.
+        delay: Mutex<u64>,
         /// `agent.prompt` takes the text and hangs up without answering.
         hangup: Mutex<bool>,
         /// `agent.prompt` answers with an error.
@@ -6227,6 +6311,8 @@ pub(crate) mod tests {
                                 .unwrap()
                                 .push(req["params"]["target"].as_str().unwrap().into());
                             let text = fake.screen.lock().unwrap().clone();
+                            let delay = *fake.delay.lock().unwrap();
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
                             wr.write_all(
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
                                     .as_bytes(),
@@ -6271,6 +6357,8 @@ pub(crate) mod tests {
                         "pane.process_info" => {
                             let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
                             let pid = fake.shell_pids.lock().unwrap().get(pane).copied();
+                            let delay = *fake.delay.lock().unwrap();
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
                             wr.write_all(
                                 reply(json!({ "type": "pane_process_info",
                                         "process_info": { "shell_pid": pid } }))
@@ -6615,6 +6703,122 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let saved = std::fs::read_to_string(dir.path().join(UNSEEN)).unwrap();
         assert_eq!(saved, "{}");
+    }
+
+    fn agent_info(name: &str, status: &str, session: &str) -> Value {
+        json!({ "name": name, "agent": "claude", "agent_status": status,
+            "agent_session": { "value": session } })
+    }
+
+    /// A fake host and its delivery loop with one tell to `a`; `echo`: the screen shows it.
+    async fn ringing(dir: &Path, echo: bool) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let (host, fake, _) = fake_host(dir, "working", "claude", ("> ", echo)).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        (host, fake)
+    }
+
+    /// #504: the pane changes hands while the screen is read: nothing is typed into it.
+    #[tokio::test]
+    async fn a_queued_ring_is_not_typed_into_the_panes_next_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = ringing(dir.path(), true).await;
+        *fake.delay.lock().unwrap() = 1000;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.reads.lock().unwrap().is_empty()).await);
+        host.agent_down("w:1", "agent left the pane").await;
+        let other = json!({ "name": "b", "agent": "claude", "agent_status": "working" });
+        host.agent_up("w:1", &other).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(fake.prompts.lock().unwrap().is_empty());
+    }
+
+    /// #504: a ring seen but not reported is still not typed again after a restart.
+    #[tokio::test]
+    async fn an_unreported_delivery_is_not_typed_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = ringing(dir.path(), true).await;
+        // Neither the hub nor the spool takes a write.
+        let _ = std::fs::remove_file(dir.path().join("spool.jsonl"));
+        std::fs::create_dir(dir.path().join("spool.jsonl")).unwrap();
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        // One more pass, which saves what the loop holds now.
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        first.abort();
+        let _ = first.await;
+        assert!(observed(&host).is_empty(), "the report was written");
+        *fake.screen.lock().unwrap() = "> ".into();
+        fake.set("idle").await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+    }
+
+    /// #504: a pane seen back at its shell ends the program its ring was typed into.
+    #[tokio::test]
+    async fn a_program_started_after_the_inventory_saw_a_shell_is_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = ringing(dir.path(), false).await;
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "name": "a", "agent": null })];
+        host.inventory().await.unwrap();
+        fake.set("idle").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+    }
+
+    /// #504: a row of an older `agent.list` does not bring an older session back.
+    #[tokio::test]
+    async fn a_stale_list_row_does_not_change_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        host.agent_up("w:2", &agent_info("b", "idle", "1")).await;
+        let row = |pane: &str, name: &str| {
+            let mut info = agent_info(name, "idle", "1");
+            info["pane_id"] = json!(pane);
+            info
+        };
+        *fake.list.lock().unwrap() = vec![row("w:1", "a"), row("w:2", "b")];
+        *fake.delay.lock().unwrap() = 500;
+        let h = host.clone();
+        let scan = tokio::spawn(async move { h.pane_shells().await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        host.agent_up("w:2", &agent_info("b", "idle", "2")).await;
+        scan.await.unwrap().unwrap();
+        assert_eq!(host.key_of("agent:h/s/b").session, "2");
+    }
+
+    /// #504: a new session in place (`/clear`) is a new `agent.up`, so a report sent for the
+    /// old one is refused.
+    #[tokio::test]
+    async fn a_changed_session_opens_a_new_agent_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        host.agent_up("w:1", &agent_info("a", "idle", "1")).await;
+        let session = || {
+            host.view().unwrap().state.agents["agent:h/s/a"]
+                .session
+                .clone()
+        };
+        let before = session();
+        let mut row = agent_info("a", "idle", "2");
+        row["pane_id"] = json!("w:1");
+        *fake.list.lock().unwrap() = vec![row];
+        host.pane_shells().await.unwrap();
+        assert_ne!(session(), before);
     }
 
     /// A queued ring herdr took without answering, on a host whose loop then runs `idle`.
@@ -7888,7 +8092,8 @@ pub(crate) mod tests {
         let hub = host.view().unwrap().state.clone();
         host.panes.lock().unwrap().remove("w:1");
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
-        host.agent_listed("w:1", &info, Some(&hub)).await;
+        host.agent_listed("w:1", &info, Some(&hub), Instant::now())
+            .await;
         assert_eq!(types(&host).last().unwrap(), "agent.up");
     }
 
@@ -7902,7 +8107,8 @@ pub(crate) mod tests {
         let hub = host.view().unwrap().state.clone();
         let session = hub.agents["agent:h/s/a"].session.clone();
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
-        host.agent_listed("w:1", &info, Some(&hub)).await;
+        host.agent_listed("w:1", &info, Some(&hub), Instant::now())
+            .await;
         assert_eq!(types(&host).last().unwrap(), "agent.seen");
         let s = host.view().unwrap().state.clone();
         assert_eq!(s.agents["agent:h/s/a"].session, session);
@@ -7923,7 +8129,7 @@ pub(crate) mod tests {
             ("another pane", "w:2", &info, Some(&hub)),
         ] {
             let before = types(&host).len();
-            host.agent_listed(pane, info, hub).await;
+            host.agent_listed(pane, info, hub, Instant::now()).await;
             let t = types(&host);
             assert_eq!(t[before..], ["agent.up"], "{why}");
         }

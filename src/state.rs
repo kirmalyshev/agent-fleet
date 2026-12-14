@@ -2644,6 +2644,11 @@ impl State {
                 if d.kind == TELL_DIGEST && e.actor.kind == ActorKind::Host {
                     let mut open = false;
                     for id in &d.closes {
+                        // A digest never holds a digest: reading the outer one would leave
+                        // the inner one's tells behind.
+                        if self.mail.get(id).is_some_and(|m| m.msg.kind == TELL_DIGEST) {
+                            continue;
+                        }
                         open |= self.move_mail(id, MailEvent::Digest { digest: &e.id });
                     }
                     if !open {
@@ -2704,10 +2709,11 @@ impl State {
                 if let Some(re) = &e.re {
                     // Only the recipient's host rings it: a `msg.delivered` from another host, or for
                     // an earlier holder of its role, is refused.
+                    // One naming a session needs that agent up, in that session.
                     let current = d.session.as_ref().is_none_or(|s| {
                         self.agents
                             .get(&d.to)
-                            .is_none_or(|a| a.session.is_empty() || a.session == *s)
+                            .is_some_and(|a| a.session.is_empty() || a.session == *s)
                     });
                     // A vacant role has no recipient: nobody's ring counts.
                     let from_host = self.mail.get(re).is_none_or(|m| {
@@ -7135,6 +7141,66 @@ mod tests {
         assert_eq!(s.mail_status("t2"), Some(MailStatus::Sent), "older session");
         apply(&mut s, "d3", "host:h", Some("t2"), ring(Some("u2")));
         assert_eq!(s.mail_status("t2"), Some(MailStatus::Delivered));
+    }
+
+    /// #504: a report naming a session of an agent that is down counts for nothing, and a digest
+    /// never holds a digest.
+    #[test]
+    fn a_down_agents_report_and_a_nested_digest_are_refused() {
+        let mut s = State::default();
+        let apply = |s: &mut State, id: &str, actor: &str, re: Option<&str>, body| {
+            let kind = if actor.starts_with("host:") {
+                ActorKind::Host
+            } else {
+                ActorKind::Agent
+            };
+            let id_ = actor.to_string();
+            let mut e = Envelope::new(Actor { kind, id: id_ }, "p", body);
+            e.id = id.into();
+            e.re = re.map(str::to_string);
+            s.apply(&e.into_event());
+        };
+        let sent = |kind: &str, closes: &[&str]| {
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: kind.into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: closes.iter().map(|s| s.to_string()).collect(),
+                group: None,
+            })
+        };
+        let up = Known::AgentUp(AgentUp {
+            agent: "agent:h/s/b".into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: None,
+        });
+        let down = Known::AgentDown(AgentDown {
+            agent: "agent:h/s/b".into(),
+            reason: None,
+            session: None,
+        });
+        let ring = Known::MsgDelivered(MsgDelivered {
+            to: "agent:h/s/b".into(),
+            observed: AgentState::Working,
+            rung: None,
+            attempts: Some(1),
+            ack: true,
+            session: Some("u1".into()),
+        });
+        apply(&mut s, "u1", "agent:h/s/b", None, up);
+        apply(&mut s, "t1", "agent:h/s/a", None, sent("ASK", &[]));
+        apply(&mut s, "x", "host:h", None, down);
+        apply(&mut s, "d1", "host:h", Some("t1"), ring);
+        assert_eq!(s.mail_status("t1"), Some(MailStatus::Sent), "down agent");
+        apply(&mut s, "g1", "host:h", None, sent(TELL_DIGEST, &["t1"]));
+        apply(&mut s, "g2", "host:h", None, sent(TELL_DIGEST, &["g1"]));
+        assert_eq!(s.mail_status("g2"), None, "a digest of a digest");
+        let read = Known::MsgRead(MsgRead {});
+        apply(&mut s, "r", "agent:h/s/b", Some("g1"), read);
+        assert_eq!(s.mail_status("t1"), Some(MailStatus::Read));
     }
 
     #[test]
