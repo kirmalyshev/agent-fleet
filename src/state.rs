@@ -451,12 +451,14 @@ pub struct Usage {
 /// the retire marked the tree with. A success for it is refused (#505); a failure launches
 /// nothing and is taken, so the claim can be resolved while the retire runs.
 pub fn retire_owns(retiring: &BTreeMap<String, RetiringTree>, r: &SpawnRequested) -> bool {
-    r.worktree
-        .as_deref()
-        .is_some_and(|w| retiring.contains_key(&worktree_key(&r.host, w)))
-        || retiring.iter().any(|(k, t)| {
+    match r.worktree.as_deref() {
+        // A spawn that names its tree is owned by that tree's retire only, never by an
+        // agent-marked retire of another path.
+        Some(w) => retiring.contains_key(&worktree_key(&r.host, w)),
+        None => retiring.iter().any(|(k, t)| {
             k.starts_with(&format!("{}:", r.host)) && t.agent.as_deref() == Some(&r.agent)
-        })
+        }),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -9430,6 +9432,88 @@ mod tests {
             ]));
         }
     }
+    fn retire_ev(
+        host: &str,
+        by: &str,
+        path: &str,
+        agent: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Envelope<Known> {
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: format!("host:{host}"),
+            },
+            "p",
+            Known::WorktreeRetiring(crate::event::WorktreeRetiring {
+                host: host.into(),
+                path: path.into(),
+                by: by.into(),
+                at,
+                agent: agent.map(Into::into),
+            }),
+        )
+    }
+
+    #[test]
+    fn the_first_retire_to_start_keeps_the_tree() {
+        let t0 = Utc::now();
+        let s = fold_all(vec![
+            retire_ev("h", "h", "/w/a", None, t0),
+            retire_ev("h", "h", "/w/a", None, t0 + chrono::Duration::minutes(1)),
+        ]);
+        assert_eq!(s.retiring[&worktree_key("h", "/w/a")].at, t0);
+    }
+
+    #[test]
+    fn a_retire_started_by_another_than_the_host_is_refused() {
+        let s = fold_all(vec![retire_ev("h", "other", "/w/a", None, Utc::now())]);
+        assert!(s.retiring.is_empty());
+    }
+
+    fn spawn_ask(worktree: Option<&str>) -> Envelope<Known> {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": worktree
+        }))
+        .unwrap();
+        ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req)))
+    }
+
+    fn ok_answer(id: &str) -> Envelope<Known> {
+        ev(
+            ActorKind::Host,
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("p".into()),
+                worktree: Some("/w/new".into()),
+                error: None,
+            }),
+        )
+        .re(id)
+    }
+
+    fn answered_after(retire: Envelope<Known>, worktree: Option<&str>) -> bool {
+        let ask = spawn_ask(worktree);
+        let id = ask.id.clone();
+        fold_all(vec![ask, retire, ok_answer(&id)]).spawns[&id]
+            .result
+            .is_some()
+    }
+
+    #[test]
+    fn a_retire_marked_with_the_agent_owns_the_spawn_that_names_no_path() {
+        let marked = |path| retire_ev("h", "h", path, Some("agent:h/s/a"), Utc::now());
+        assert!(!answered_after(marked("/w/other"), None));
+        // A request that names its own path is judged by that path alone.
+        assert!(answered_after(marked("/w/other"), Some("/w/a")));
+        assert!(!answered_after(marked("/w/a"), Some("/w/a")));
+        // Another agent's marker owns nothing of this one's.
+        let other = retire_ev("h", "h", "/w/x", Some("agent:h/s/b"), Utc::now());
+        assert!(answered_after(other, None));
+    }
+
     type Mk = fn(&str, &str, DateTime<Utc>) -> Envelope<Known>;
     fn retire_fixture() -> (Mk, Mk) {
         let start = |actor: &str, host: &str, at: DateTime<Utc>| {
