@@ -683,7 +683,7 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
     // log never saw up is still addressed, so its tells wait for it.
     let dead = |l: &str| {
         !s.agents.contains_key(l)
-            && (s.gone.contains_key(l)
+            && (s.agents.away_since(l).is_some()
                 || s.retires
                     .values()
                     .any(|r| r.request.agent == l && r.result.as_ref().is_some_and(|x| x.ok)))
@@ -1463,7 +1463,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     // it; `tell` refuses such a recipient.
     let mut waiting: BTreeMap<&str, (usize, DateTime<Utc>)> = BTreeMap::new();
     for m in s.msgs.values().filter(|m| now - m.since >= UNDELIVERED) {
-        let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(*r)) else {
+        let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(r)) else {
             continue;
         };
         let w = waiting.entry(r).or_insert((0, m.since));
@@ -3013,14 +3013,14 @@ mod tests {
         // a transient owner down inside the grace still covers: a restart or a reboot
         // gap proves nothing
         s.agents.remove("agent:h/s/gate");
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/gate".into(),
             now - crate::state::KEEP_DOWN_GRACE / 2,
         );
         assert!(crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
         // past the grace the keep lapses: ORPHAN returns with the kill lines, and `ps`
         // drops the KEPT line
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/gate".into(),
             now - crate::state::KEEP_DOWN_GRACE - Duration::minutes(1),
         );
