@@ -1070,6 +1070,13 @@
                 "null"
               ]
             },
+            "session": {
+              "description": "The id of the `agent.up` of the recipient the ring was made to: a report naming an older\none is refused. No host writes it yet: the fold reads it first, so that a rollback from the\nbinary that does still replays the log.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "to": {
               "type": "string"
             }
@@ -1972,6 +1979,23 @@
           "required": [
             "agent",
             "ok"
+          ],
+          "type": "object"
+        },
+        "SpawnStarted": {
+          "additionalProperties": false,
+          "description": "The host began the `spawn.requested` named by `re` and will run it. Written before the host\ntouches a worktree, pane or agent, so a restarted host can tell a spawn its old run began\nfrom one nobody started (#503). `run` names the host process that began it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "run": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "run"
           ],
           "type": "object"
         },
@@ -2995,6 +3019,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/SpawnStarted"
+            },
+            "type": {
+              "const": "spawn.started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/SpawnResult"
             },
             "type": {
@@ -3772,44 +3812,6 @@
           ],
           "type": "object"
         },
-        "Digested": {
-          "description": "A relayed tell represented by a coordinator digest. It stays here, rather than in `msgs` or\n`unread`, so the recipient sees and acks the digest alone while the sender's own tell still\nturns `read` when the digest is read.",
-          "properties": {
-            "digest": {
-              "description": "The digest's `msg.sent` id.",
-              "type": "string"
-            },
-            "from": {
-              "type": "string"
-            },
-            "kind": {
-              "type": "string"
-            },
-            "ref": {
-              "type": "string"
-            },
-            "since": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "text": {
-              "type": "string"
-            },
-            "to": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "from",
-            "to",
-            "kind",
-            "ref",
-            "text",
-            "since",
-            "digest"
-          ],
-          "type": "object"
-        },
         "DiskEntry": {
           "additionalProperties": false,
           "description": "One large directory in a host's cached disk-use breakdown.",
@@ -4221,6 +4223,162 @@
           ],
           "type": "object"
         },
+        "Mail": {
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "mail": {
+              "$ref": "#/$defs/MailState"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "kind",
+            "ref",
+            "text",
+            "since",
+            "mail"
+          ],
+          "type": "object"
+        },
+        "MailState": {
+          "oneOf": [
+            {
+              "description": "Queued, not rung yet.",
+              "properties": {
+                "state": {
+                  "const": "sent",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Rung and not read: retransmitted from `at` (the last ring).",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "rings": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "state": {
+                  "const": "delivered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at",
+                "rings"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The coordinator digest `digest` stands for it.",
+              "properties": {
+                "digest": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "digested",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "digest"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`by`: the agent that read it.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "by": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "read",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "by",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Handed to the coordinator by the dead letter `letter`.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "letter": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "dead-lettered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "letter",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Closed unrung, or by a ring that asked for no `msg.read`.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "dropped",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Merge": {
           "description": "A `merge.requested` and the `merge.result` that answered it.",
           "properties": {
@@ -4318,38 +4476,6 @@
           "required": [
             "ok",
             "text"
-          ],
-          "type": "object"
-        },
-        "Msg": {
-          "properties": {
-            "from": {
-              "type": "string"
-            },
-            "kind": {
-              "type": "string"
-            },
-            "ref": {
-              "type": "string"
-            },
-            "since": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "text": {
-              "type": "string"
-            },
-            "to": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "from",
-            "to",
-            "kind",
-            "ref",
-            "text",
-            "since"
           ],
           "type": "object"
         },
@@ -4659,37 +4785,6 @@
           "required": [
             "name",
             "used_pct"
-          ],
-          "type": "object"
-        },
-        "Read": {
-          "description": "A doorbell its recipient read.",
-          "properties": {
-            "at": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "by": {
-              "description": "The reader: the agent the message reached.",
-              "type": "string"
-            },
-            "from": {
-              "type": "string"
-            },
-            "since": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "to": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "from",
-            "to",
-            "by",
-            "since",
-            "at"
           ],
           "type": "object"
         },
@@ -5429,6 +5524,24 @@
           ],
           "type": "object"
         },
+        "SpawnStart": {
+          "description": "When a host began a spawn: the `spawn.started` that named it.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "run": {
+              "description": "The host process that began it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "at"
+          ],
+          "type": "object"
+        },
         "Stuck": {
           "description": "An agent's current stuck record: the latest `agent.stuck` with a cause.",
           "properties": {
@@ -5742,52 +5855,6 @@
             "pid",
             "program",
             "since"
-          ],
-          "type": "object"
-        },
-        "Unread": {
-          "description": "A delivered doorbell not read yet.",
-          "properties": {
-            "delivered": {
-              "description": "The last delivery's `ts`: the retransmit clock starts here.",
-              "format": "date-time",
-              "type": "string"
-            },
-            "from": {
-              "type": "string"
-            },
-            "kind": {
-              "type": "string"
-            },
-            "ref": {
-              "type": "string"
-            },
-            "rings": {
-              "description": "Deliveries so far, the first one included.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "since": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "text": {
-              "type": "string"
-            },
-            "to": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "from",
-            "to",
-            "kind",
-            "ref",
-            "text",
-            "since",
-            "delivered",
-            "rings"
           ],
           "type": "object"
         },
@@ -6212,14 +6279,6 @@
           "description": "Detached groups `run --detach` started, keyed `<host>:<leader pid>` — the group id.",
           "type": "object"
         },
-        "digested": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Digested"
-          },
-          "default": {},
-          "description": "Relayed tells folded into a coordinator digest, by their own `msg.sent` id, until the\ndigest is read or handed over as a dead letter.",
-          "type": "object"
-        },
         "disk_sweeps": {
           "additionalProperties": {
             "$ref": "#/$defs/DiskSweep"
@@ -6363,19 +6422,19 @@
           "description": "Capacity rules by `<host>:<name>`.",
           "type": "object"
         },
+        "mail": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Mail"
+          },
+          "description": "Undelivered doorbells by the id of their `msg.sent`.\nRequired: an older hub's `/state` must fail to parse, not read as an empty inbox.",
+          "type": "object"
+        },
         "merges": {
           "additionalProperties": {
             "$ref": "#/$defs/Merge"
           },
           "default": {},
           "description": "Merge requests by their `merge.requested` id, kept for 24 h.",
-          "type": "object"
-        },
-        "msgs": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Msg"
-          },
-          "description": "Undelivered doorbells by the id of their `msg.sent`.",
           "type": "object"
         },
         "orphans": {
@@ -6408,14 +6467,6 @@
           },
           "default": {},
           "description": "Usage quotas of the agent programs by `<host>:<kind>`.",
-          "type": "object"
-        },
-        "read": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Read"
-          },
-          "default": {},
-          "description": "Read doorbells by the id of their `msg.sent`, kept for 24 h after the read.",
           "type": "object"
         },
         "recent_tells": {
@@ -6498,6 +6549,14 @@
           "description": "The latest `agent.signal` per agent, keyed by agent id; cleared when a `prompt` or\n`turn_end` signal opens a new episode, and when the agent turns `working` or goes down.",
           "type": "object"
         },
+        "spawn_started": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SpawnStart"
+          },
+          "default": {},
+          "description": "The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).",
+          "type": "object"
+        },
         "spawned": {
           "default": [],
           "description": "Every agent a spawn answered `ok`, kept after the request itself prunes: the compact,\nindefinite proof cache attribution uses without retaining briefs and worktree details.",
@@ -6569,14 +6628,6 @@
           "description": "Agent programs outside herdr on each host, keyed `<host>:<pid>`.",
           "type": "object"
         },
-        "unread": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Unread"
-          },
-          "default": {},
-          "description": "Delivered doorbells their recipient has not read (`msg.read`) yet: retransmitted until it does.",
-          "type": "object"
-        },
         "updates": {
           "additionalProperties": {
             "$ref": "#/$defs/Update"
@@ -6630,7 +6681,7 @@
         "tasks",
         "blockers",
         "asks",
-        "msgs",
+        "mail",
         "worktrees",
         "worktree_procs",
         "unknown"

@@ -14,6 +14,7 @@ mod idle;
 mod kill;
 mod merge;
 mod orphanpr;
+mod presence;
 mod prs;
 mod queued;
 mod quota;
@@ -31,6 +32,7 @@ mod stats;
 mod store;
 mod stuck;
 mod sweep;
+mod tell;
 mod tick;
 mod tmpdir;
 mod transcripts;
@@ -522,7 +524,7 @@ enum Cmd {
     /// so it stops being rung again. Run it at every turn start.
     Read,
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
-    /// read yet), or `read`.
+    /// read yet), `read`, `dead-lettered` or `dropped`.
     Sent,
     /// Slow work now: per lead the five open tasks furthest past their expected time, the
     /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
@@ -1622,6 +1624,17 @@ async fn rotation_start(
         bail!(
             "rotation attempt {} is still owned by its finish process",
             current.last_attempt()
+        );
+    }
+    if let rotate::Rotation::Done {
+        session: rotated, ..
+    } = &current
+        && rotated == &session
+    {
+        bail!(
+            "rotation attempt {} is done, but the fleet still sees {} in the rotated session; run again once its new agent.up has folded",
+            current.last_attempt(),
+            me.id
         );
     }
     let attempt = current.last_attempt() + 1;
@@ -4472,7 +4485,7 @@ fn rotate_acks(
         .into_iter()
         .filter(|a| {
             a.re.as_ref()
-                .and_then(|id| s.unread.get(id).map(|u| &u.msg).or_else(|| s.msgs.get(id)))
+                .and_then(|id| s.mail.get(id).filter(|m| m.queued()).map(|m| &m.msg))
                 .is_some_and(|m| m.kind == rotate::NUDGE_KIND)
         })
         .collect()
@@ -4633,6 +4646,7 @@ mod tests {
                     rung: None,
                     attempts: Some(1),
                     ack: true,
+                    session: None,
                 }),
             )
         };
@@ -4644,12 +4658,12 @@ mod tests {
         for a in acks {
             s.apply(&a.into_event());
         }
-        assert!(s.unread.is_empty() && s.read.contains_key("t1"));
+        assert!(s.unread().is_empty() && s.mail["t1"].ended().is_some());
         assert!(read_acks(&s, &agent(b), "p", now).is_empty(), "read once");
         // Never read: due for a retransmit once its backoff is up.
         s.apply(&tell("t2", 10));
         s.apply(&delivered("d2", "t2", 6));
-        let u = &s.unread["t2"];
+        let u = &s.unread()["t2"];
         assert!(now - u.delivered >= host::retransmit_after(u.rings));
         // Another agent's read acks nothing of b's.
         assert!(read_acks(&s, &agent("agent:h/s/c"), "p", now).is_empty());
@@ -4767,7 +4781,7 @@ mod tests {
             s.rotations
         );
         assert!(
-            s.msgs.values().any(|m| {
+            s.msgs().values().any(|m| {
                 m.to == COORDINATOR
                     && m.kind == "BLOCKED"
                     && m.reference == "coordinator-rotate"
@@ -4775,7 +4789,7 @@ mod tests {
                     && m.text.contains("finish process")
             }),
             "the recovery is told: {:?}",
-            s.msgs.values().collect::<Vec<_>>()
+            s.msgs().values().collect::<Vec<_>>()
         );
         server.abort();
     }
@@ -4821,9 +4835,11 @@ mod tests {
         );
         let s = seed.state().await.unwrap();
         assert!(
-            s.msgs.values().all(|m| m.reference != "coordinator-rotate"),
+            s.msgs()
+                .values()
+                .all(|m| m.reference != "coordinator-rotate"),
             "no half-reported failure: {:?}",
-            s.msgs.values().collect::<Vec<_>>()
+            s.msgs().values().collect::<Vec<_>>()
         );
         server.abort();
     }
@@ -4931,18 +4947,19 @@ mod tests {
             s.rotations
         );
         assert!(
-            !s.msgs
+            !s.msgs()
                 .values()
                 .any(|m| m.reference == "coordinator-rotate" && m.kind == "BLOCKED"),
             "no failure tell: {:?}",
-            s.msgs.values().collect::<Vec<_>>()
+            s.msgs().values().collect::<Vec<_>>()
         );
         server.abort();
     }
 
     /// Herdr seeing an agent in the pane past durable `OldGone` is the same success proof for a
     /// CLI reader as it is for the host, even before the replacement's `agent.up` folds. Without
-    /// it a retry reports the successful rotation as a dead-child failure.
+    /// it a retry reports the successful rotation as a dead-child failure. The caller, still seen
+    /// in the rotated session, cannot start the next attempt until its own `agent.up` folds.
     #[tokio::test]
     async fn a_cli_reader_takes_an_agent_in_the_past_exit_pane_as_the_rotation_success() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -5009,8 +5026,20 @@ mod tests {
                 });
             }
         });
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", &sock).await.unwrap();
-        assert_eq!(started.attempt, 2);
+        let err = rotation_start(&ctx, &me, &cfg, "w:1", &sock)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("again"),
+            "a caller still seen in the rotated session is asked to wait for its agent.up: {err:#}"
+        );
+        assert!(
+            matches!(
+                rotate::read_rotation(&cfg).await.unwrap(),
+                rotate::Rotation::Done { attempt: 1, .. }
+            ),
+            "the pane's agent completed the rotation"
+        );
         assert!(
             cfg.join("coordinator-handover.md.used").exists(),
             "the proved replacement consumed the handover"
@@ -5025,11 +5054,11 @@ mod tests {
             s.rotations
         );
         assert!(
-            !s.msgs
+            !s.msgs()
                 .values()
                 .any(|m| m.reference == "coordinator-rotate" && m.kind == "BLOCKED"),
             "no failure tell: {:?}",
-            s.msgs.values().collect::<Vec<_>>()
+            s.msgs().values().collect::<Vec<_>>()
         );
         fake.abort();
         server.abort();
@@ -5150,7 +5179,7 @@ mod tests {
         assert!(err.to_string().contains("root-coordinator"), "{err:#}");
         let s = seed.state().await.unwrap();
         assert!(
-            s.msgs.values().any(|m| {
+            s.msgs().values().any(|m| {
                 m.to == COORDINATOR
                     && m.kind == "BLOCKED"
                     && m.reference == "coordinator-rotate"
@@ -5158,7 +5187,7 @@ mod tests {
                     && m.text.contains("root-coordinator")
             }),
             "the pre-start failure is a BLOCKED tell: {:?}",
-            s.msgs.values().collect::<Vec<_>>()
+            s.msgs().values().collect::<Vec<_>>()
         );
         server.abort();
     }
@@ -5214,6 +5243,7 @@ mod tests {
                     rung: None,
                     attempts: Some(1),
                     ack: true,
+                    session: None,
                 }),
             )
         };
@@ -5259,14 +5289,14 @@ mod tests {
         ));
         s.apply(&up("u1", 29));
         assert!(
-            !s.unread.contains_key("rot"),
+            !s.unread().contains_key("rot"),
             "never rung into the next session"
         );
-        assert!(s.unread.contains_key("ask"), "other tells carry over");
+        assert!(s.unread().contains_key("ask"), "other tells carry over");
         for a in read_acks(&s, &agent(c), "p", now) {
             s.apply(&a.into_event());
         }
-        assert!(s.unread.is_empty() && s.read.contains_key("ask"));
+        assert!(s.unread().is_empty() && s.mail["ask"].ended().is_some());
     }
 
     #[tokio::test]
@@ -5395,16 +5425,16 @@ mod tests {
         for k in REPORT_KINDS {
             assert_eq!(send(&s, k, false).unwrap(), "shipped");
         }
-        s.msgs.insert(
+        s.mail.insert(
             "01A".into(),
-            state::Msg {
+            crate::tell::Mail::sent(state::Msg {
                 from: "agent:h/s/lead".into(),
                 to: me.into(),
                 kind: "ASK".into(),
                 reference: "o/r#1".into(),
                 text: "rebase first".into(),
                 since: Utc::now(),
-            },
+            }),
         );
         for k in REPORT_KINDS {
             let err = send(&s, k, false).unwrap_err();
