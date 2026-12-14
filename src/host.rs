@@ -4437,6 +4437,9 @@ impl Host {
         let mut waiting: HashSet<String> = HashSet::new();
         // Queued rings typed once whose text was not seen: never typed a second time.
         let mut typed: HashSet<String> = HashSet::new();
+        // Who `typed` and `mailed` are about: the fold takes a report only from a role's current
+        // holder, so what was done for another one counts for nothing.
+        let mut rung_to: HashMap<String, String> = HashMap::new();
         // Retransmits typed, by the ring count they answer: one typing per backoff cycle, even when
         // its `msg.delivered` fails to write (the next pass writes it, never types again).
         let mut retyped: HashMap<String, u32> = HashMap::new();
@@ -4560,6 +4563,7 @@ impl Host {
             attempts.retain(|id, _| live(id));
             waiting.retain(live);
             typed.retain(live);
+            rung_to.retain(|id, _| live(id));
             retyped.retain(|id, _| unread.contains_key(id));
             posted.retain(|id, (file, _)| {
                 live(id) || {
@@ -4594,7 +4598,14 @@ impl Host {
                     continue;
                 }
                 // Resolved per pass: a message to `coordinator` follows the role to its holder now.
-                let Some(to) = view.state.recipient(&msg.to) else {
+                let to = view.state.recipient(&msg.to);
+                if rung_to.get(id).is_some_and(|was| Some(was.as_str()) != to) {
+                    rung_to.remove(id);
+                    typed.remove(id);
+                    mailed.remove(id);
+                    tried.remove(id);
+                }
+                let Some(to) = to else {
                     continue;
                 };
                 // A pane outside the fleet tree is rung for its tell once, never again
@@ -4665,6 +4676,7 @@ impl Host {
                         {
                             posted.remove(id);
                             mailed.insert(id.clone(), cycle);
+                            rung_to.insert(id.clone(), to.to_string());
                             let how = if again { "retransmitted" } else { "delivered" };
                             eprintln!("agent-fleet host: {how} {id} to {} at a tool call", msg.to);
                         } else {
@@ -4800,6 +4812,7 @@ impl Host {
                             && self.queued_visible(&pane, id).await != Some(true) =>
                     {
                         typed.insert(id.clone());
+                        rung_to.insert(id.clone(), to.to_string());
                         bump(&self.n.ring_failures);
                         eprintln!(
                             "agent-fleet host: ALERT {id} to {}: typed into a busy pane, not seen in its input after {}s (or its screen was unreadable); left pending, not typed again",
@@ -4817,6 +4830,7 @@ impl Host {
                         if queue {
                             // Typed: if `msg.delivered` fails to write, never type it again.
                             typed.insert(id.clone());
+                            rung_to.insert(id.clone(), to.to_string());
                         }
                         if let Some(r) = cycle {
                             retyped.insert(id.clone(), r);
@@ -6941,6 +6955,43 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         false
+    }
+
+    /// #504: what was typed to the old holder of a role says nothing about the new one, whose
+    /// report the fold alone accepts.
+    #[tokio::test]
+    async fn a_new_role_holder_is_rung_after_a_ring_to_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        let other = json!({ "name": "b", "agent": "claude", "agent_status": "blocked" });
+        host.agent_up("w:2", &other).await;
+        let mut told = tell("OK");
+        let Known::MsgSent(m) = &mut told.body else {
+            unreachable!()
+        };
+        m.to = COORDINATOR.into();
+        for e in [coordinator_role("agent:h/s/a"), told] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        fake.set("idle").await;
+        host.agent_up(
+            "w:2",
+            &json!({ "name": "b", "agent": "claude", "agent_status": "idle" }),
+        )
+        .await;
+        let mut moved = coordinator_role("agent:h/s/b").into_event();
+        moved.ts += chrono::Duration::seconds(1);
+        host.replica.lock().unwrap().append(&moved).unwrap();
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
     }
 
     /// #504: a rollback must replay this log, and the binary before this one refuses a whole
