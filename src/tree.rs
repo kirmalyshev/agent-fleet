@@ -267,6 +267,25 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
     t
 }
 
+/// `derived` (what `tree_of` read), unless the log says a retire owns the tree: then
+/// `Retiring`, so the table refuses a second retire and a late spawn result (#505).
+pub fn owned(s: &State, host: &str, path: &str, derived: Tree) -> Tree {
+    match s.retiring.get(&crate::state::worktree_key(host, path)) {
+        Some(r) => Tree::Retiring {
+            by: r.by.clone(),
+            since: r.at,
+            started: r.at,
+        },
+        None => derived,
+    }
+}
+
+/// How a retire ends: the table's answer, or why it refuses it. A refusal means the retire is
+/// not treated as ended and the tree stays.
+pub fn end(retiring: &Tree, ended: &Event) -> Result<Tree, String> {
+    next(retiring, ended).ok_or_else(|| format!("{ended:?} is not a legal end from {retiring:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,5 +681,53 @@ mod tests {
             Event::Missing { .. } => "missing",
             Event::BootTimeout { .. } => "boot-timeout",
         }
+    }
+
+    #[test]
+    fn a_retire_ends_through_the_table_and_a_refused_end_changes_nothing() {
+        let retiring = Tree::Retiring {
+            by: "h".into(),
+            since: at(0),
+            started: at(2),
+        };
+        assert_eq!(
+            end(&retiring, &Event::RetireDone { at: at(3) }),
+            Ok(Tree::Retired { at: at(3) })
+        );
+        assert_eq!(
+            end(&retiring, &Event::RetireRefused { reason: "x".into() }),
+            Ok(dead(0))
+        );
+        // Not retiring: no end is legal.
+        for t in [
+            dead(0),
+            held(&["a"]),
+            Tree::Foreign,
+            Tree::Retired { at: at(1) },
+        ] {
+            let r = end(&t, &Event::RetireDone { at: at(3) });
+            assert!(r.is_err(), "{t:?} -> {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_tree_the_log_says_is_retiring_is_retiring_whatever_was_derived() {
+        let mut s = State::default();
+        assert_eq!(owned(&s, "h", "/w", dead(0)), dead(0));
+        s.retiring.insert(
+            "h:/w".into(),
+            crate::state::RetiringTree {
+                by: "h".into(),
+                at: at(2),
+                agent: None,
+            },
+        );
+        let t = owned(&s, "h", "/w", dead(0));
+        assert!(matches!(t, Tree::Retiring { .. }), "{t:?}");
+        assert!(
+            next(&t, &retire_start("h", 5)).is_none(),
+            "no second retire"
+        );
+        assert_eq!(owned(&s, "h", "/other", dead(0)), dead(0));
     }
 }
