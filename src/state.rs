@@ -2167,8 +2167,6 @@ impl State {
             .map(|s| s.unit.as_str())
     }
 
-    /// Fold one event into the canonical PR lifecycle. The mapping from protocol events to
-    /// lifecycle inputs lives here; every state move itself is `pr_lifecycle::next`'s table.
     /// What the fold already holds about reviewer spawn `sp`'s agent and task: its down, its
     /// closed task, its accepted retire. Each was a one-shot lifecycle event when it folded, so a
     /// spawn replayed later (its READY folded late) gets them again through the same table.
@@ -2202,6 +2200,8 @@ impl State {
         out
     }
 
+    /// Fold one event into the canonical PR lifecycle. The mapping from protocol events to
+    /// lifecycle inputs lives here; every state move itself is `pr_lifecycle::next`'s table.
     fn apply_pr_lifecycle(&mut self, e: &Event, k: &Known, agent_down_counted: bool) {
         use crate::pr_lifecycle::PrEvent;
         let ts = e.ts;
