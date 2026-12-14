@@ -2997,6 +2997,14 @@ profile = "p"
     /// A host over `f`'s checkout whose hub is unreachable: its writes spool and reach its own
     /// replica, so the view shows what `serve` answered.
     fn serving_host(f: &Fx, sock: PathBuf) -> (crate::host::Host, crate::store::Store) {
+        serving_host_of(f, sock, "http://127.0.0.1:1".into())
+    }
+
+    fn serving_host_of(
+        f: &Fx,
+        sock: PathBuf,
+        hub: String,
+    ) -> (crate::host::Host, crate::store::Store) {
         let dir = f.co.parent().unwrap();
         let cfg = crate::host::Config {
             host: "h".into(),
@@ -3014,7 +3022,7 @@ profile = "p"
         };
         let host = crate::host::Host::new(
             cfg,
-            crate::client::Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl")),
+            crate::client::Client::new(&hub, "t".into(), dir.join("spool.jsonl")),
             crate::store::Store::open(&dir.join("replica.db")).unwrap(),
         );
         let store = crate::store::Store::open(&dir.join("replica.db")).unwrap();
@@ -3082,8 +3090,92 @@ profile = "p"
             let closed = view.state.retires[&id].closed();
             assert_eq!(closed.map(|c| c.0), Some(want), "{closed:?}");
             assert!(calls.lock().unwrap().is_empty() && f.wt.exists());
-            assert!(view.state.sweeps.is_empty());
         }
+    }
+
+    /// Another host that reported just now: the one a removal asks to sweep its trees.
+    fn wrote_peer(store: &crate::store::Store) {
+        let health = serde_json::from_value(serde_json::json!({
+            "host": "h2", "disk_free": 1, "disk_total": 1, "agents": 0
+        }))
+        .unwrap();
+        wrote(store, crate::event::Known::HostHealth(Box::new(health)), 0);
+    }
+
+    #[tokio::test]
+    async fn serve_asks_other_hosts_for_trees_only_after_a_removal() {
+        for (decide, asked_of) in [(None, vec!["h2"]), (Some("keep"), Vec::new())] {
+            let f = fx();
+            configure(&f);
+            let (sock, _) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+            wrote_spawn(&store, &sp);
+            wrote_peer(&store);
+            wrote(&store, asked(decide), 1);
+            serve(&host, &mut Served::default()).await;
+            let view = host.view().unwrap();
+            let hosts: Vec<_> = view
+                .state
+                .sweeps
+                .values()
+                .map(|s| &s.request.host)
+                .collect();
+            assert_eq!(hosts, asked_of, "{decide:?}");
+        }
+    }
+
+    /// A hub that refuses the first write and accepts every later one.
+    async fn hub_refusing_once() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut status = "400 Bad Request";
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0; 4096];
+                // A retire answer fits one request: read until its JSON body closes.
+                while !req.ends_with(b"}") {
+                    match c.read(&mut buf).await {
+                        Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let body = r#"{"error":"no"}"#;
+                let res = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(res.as_bytes()).await;
+                status = "200 OK";
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_hub_refused_is_sent_again_without_running_again() {
+        let f = fx();
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host_of(&f, sock, hub_refusing_once().await);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let up = serde_json::from_value(serde_json::json!({
+            "agent": "agent:h/s/t-1", "host": "h", "state": "idle", "pane": "p1"
+        }))
+        .unwrap();
+        wrote(&store, crate::event::Known::AgentUp(up), 2);
+        let id = wrote(&store, asked(None), 1);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let mut served = Served::default();
+        serve(&host, &mut served).await;
+        assert!(host.view().unwrap().state.retires[&id].open());
+        serve(&host, &mut served).await;
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&id].closed().map(|c| c.0);
+        assert_eq!(closed, Some(RetireOutcome::Gone));
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
     }
 
     #[tokio::test]
