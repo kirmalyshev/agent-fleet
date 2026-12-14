@@ -1484,7 +1484,7 @@ chmod +x "$root/bin/agent-fleet"
         assert_eq!(log.last().unwrap(), "exit 75");
         let warn = log.iter().find(|l| l.starts_with("warn ")).expect("told");
         assert!(
-            warn.contains("spawn of agent:h/s/x") && warn.contains("from scratch"),
+            warn.contains("spawn of agent:h/s/x") && warn.contains("host restarted"),
             "{warn}"
         );
     }

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::client::Refused;
 use crate::event::*;
-use crate::host::{Host, herdr_call};
+use crate::host::{Busy, Host, herdr_call};
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
 
 // ---------- the project's fleet.toml ----------
@@ -10011,7 +10011,7 @@ profile = "devin"
                 }),
             },
         );
-        execute(&host, "req1", &spawn_of(req(None)), &s).await;
+        execute(&host, "req1", &spawn_of(req(None)), &s, busy(&host)).await;
         let r = result(&host).unwrap();
         assert!(!r.ok, "{r:?}");
         assert!(co.join("wt-live").is_dir(), "the live worktree survived");
