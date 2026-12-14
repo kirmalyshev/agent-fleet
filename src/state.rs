@@ -6124,8 +6124,8 @@ mod tests {
         let mut ready = ready_by("agent:h/s/dv-7", "o/r", 7, sha);
         ready.ts = t0;
         for order in [
-            vec![ready.clone(), result.clone(), spawn.clone()],
-            vec![result, spawn, ready],
+            [ready.clone(), result.clone(), spawn.clone()],
+            [result, spawn, ready],
         ] {
             let mut s = State::default();
             for e in order {
