@@ -7699,7 +7699,7 @@ profile = "devin"
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
 
         let calls = stub.calls();
         assert!(
