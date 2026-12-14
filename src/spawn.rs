@@ -3686,7 +3686,7 @@ async fn idle(host: &Host, state: &State) {
                         agent: agent.clone(),
                         host: host.cfg.host.clone(),
                         decide: None,
-                        rule: Some("idle.auto_retire".into()),
+                        rule: Some(crate::idle::AUTO_RETIRE_RULE.into()),
                         replace_lead: None,
                     }),
                 ))
@@ -4046,7 +4046,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut warned: HashSet<String> = HashSet::new();
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
-    let mut retire_seen: HashSet<String> = HashSet::new();
+    let mut retire_served = crate::retire::Served::default();
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
@@ -4095,7 +4095,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
                 start_and_run(&host, &id, sp, state, &run, &mut seen).await;
             }
         }
-        crate::retire::serve(&host, &mut retire_seen).await;
+        crate::retire::serve(&host, &mut retire_served).await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
@@ -4873,6 +4873,7 @@ host = ["rule-a", "rule-b"]
         let now = Utc::now();
         let mut s = State::default();
         let agent = |host: &str| crate::state::Agent {
+            life: String::new(),
             host: host.into(),
             kind: Some("devin".into()),
             pane: None,
@@ -4920,6 +4921,7 @@ host = ["rule-a", "rule-b"]
             s.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: Some("devin".into()),
                     pane: None,
@@ -5112,6 +5114,7 @@ profile = ["devin", "codex", "agy"]
             s.agents.insert(
                 id.clone(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,
@@ -6226,6 +6229,7 @@ profile = "devin"
             worked: None,
             finished: None,
             session: String::new(),
+            life: String::new(),
             usage: None,
         };
         s.agents.insert(rv.into(), up);
@@ -6347,6 +6351,7 @@ profile = "devin"
     }
     fn live_agent() -> crate::state::Agent {
         crate::state::Agent {
+            life: String::new(),
             host: "h".into(),
             kind: None,
             pane: None,
@@ -8282,6 +8287,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/dv-7".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -8608,6 +8614,7 @@ profile = "devin"
             state.agents.insert(
                 r.agent.clone(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: Some("devin".into()),
                     pane: None,
@@ -8928,6 +8935,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -9016,6 +9024,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/root".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -10449,6 +10458,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/dv-7".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -10492,6 +10502,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/live".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
                 pane: None,
@@ -10880,6 +10891,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -10896,6 +10908,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/l1".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -10910,6 +10923,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/l2".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -11310,6 +11324,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -11993,6 +12008,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/stray".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -12092,6 +12108,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/stray".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -12230,6 +12247,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
