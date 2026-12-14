@@ -3701,33 +3701,22 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
             group: None,
         })))
         .await;
-    } // #567: a stall only a person can clear raises one ask and rings the root at once.
+    }
+    // #567: a stall only a person can clear raises one ask; `slow::asks` rings it next pass.
     for step in crate::slow::escalations(state, &host.cfg.host, now, &fleet) {
         match step {
             crate::slow::Step::Raise {
-                to,
                 cause,
                 question,
                 action,
+                ..
             } => {
-                let ask = host.presence(Known::AskRaised(crate::event::AskRaised {
-                    question: question.clone(),
+                host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+                    question,
                     options: Vec::new(),
-                    recommendation: Some(action.clone()),
+                    recommendation: Some(action),
                     context: None,
                     cause: Some(cause),
-                }));
-                let id = ask.id.clone();
-                if !host.publish(ask).await {
-                    continue;
-                }
-                host.publish(host.presence(Known::MsgSent(MsgSent {
-                    to,
-                    kind: "DECISION".into(),
-                    reference: id,
-                    text: format!("{question}. The one action: {action}"),
-                    closes: Vec::new(),
-                    group: None,
                 })))
                 .await;
             }

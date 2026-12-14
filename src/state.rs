@@ -1921,19 +1921,19 @@ impl State {
     }
 
     /// Whether `writer` may write the `ask.withdrawn` for `ask`: it is the asker, sits on the
-    /// asker's lead chain, or holds the root-coordinator role; a host's escalation, any host.
+    /// asker's lead chain, or holds the root-coordinator role; a host's escalation, any host or
+    /// the root coordinator.
     /// The hub refuses anyone else.
     pub fn may_withdraw(&self, writer: &str, ask: &Ask) -> bool {
+        let root = self
+            .roles
+            .get(writer)
+            .is_some_and(|r| r.level == Level::RootCoordinator);
         // A host's escalation is the root's host's to withdraw, and the root may have moved.
         if ask.by.starts_with("host:") {
-            return writer.starts_with("host:");
+            return root || writer.starts_with("host:");
         }
-        writer == ask.by
-            || self.chain(&ask.by).contains(&writer)
-            || self
-                .roles
-                .get(writer)
-                .is_some_and(|r| r.level == Level::RootCoordinator)
+        writer == ask.by || self.chain(&ask.by).contains(&writer) || root
     }
 
     /// Whether `actor`, an agent of another host than the pid's, may keep it for `owner`.

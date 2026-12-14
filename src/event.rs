@@ -1695,9 +1695,13 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "{to:?} is not an agent id (agent:<host>/<session>/<name>)"
         )));
     }
-    // A host's escalation is about a cause, not one task (#567).
-    let escalation = matches!(&e.body, Known::AskRaised(a) if a.cause.is_some())
-        && e.actor.kind == ActorKind::Host;
+    // A host's escalation is about a cause, not one task (#567), and only a host writes one.
+    let escalation = matches!(&e.body, Known::AskRaised(a) if a.cause.is_some());
+    if escalation && e.actor.kind != ActorKind::Host {
+        return Err(Reject::BadRequest(
+            "ask.raised `cause` is a host's escalation: only a host sets it".into(),
+        ));
+    }
     if e.body.needs_task() && e.task.is_none() && !escalation {
         return Err(Reject::BadRequest(format!(
             "{} needs `task`",

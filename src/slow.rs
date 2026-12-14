@@ -373,8 +373,13 @@ fn ask_line(s: &State, id: &str, a: &crate::state::Ask, now: DateTime<Utc>) -> S
         let names: Vec<&str> = holds.into_iter().map(task_name).collect();
         format!("; holds {}", names.join(", "))
     };
+    let action = a
+        .recommendation
+        .as_deref()
+        .filter(|_| escalation(a))
+        .map_or(String::new(), |r| format!("; the one action: {r}"));
     format!(
-        "open {}: {} (asked by {}){holds}",
+        "open {}: {} (asked by {}){holds}{action}",
         crate::ui::ago(now, a.since),
         a.question,
         crate::spawn::short(&a.by)
@@ -401,7 +406,13 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
     None
 }
 
-/// `DECISION` to the root, once per ask open longer than `ask_min`.
+/// A host's escalation (#567): rung at once, not after `ask_min`.
+fn escalation(a: &crate::state::Ask) -> bool {
+    a.by.starts_with("host:") && a.cause.is_some()
+}
+
+/// `DECISION` to the root, once per ask open longer than `ask_min`, and once per host
+/// escalation at once (a ring lost on the way is sent again on the next pass).
 pub fn asks(
     s: &State,
     events: &[crate::event::Event],
@@ -414,7 +425,10 @@ pub fn asks(
     };
     s.asks
         .iter()
-        .filter(|(_, a)| live_ask(s, a) && now - a.since >= Duration::minutes(cfg.ask_min as i64))
+        .filter(|(_, a)| {
+            live_ask(s, a)
+                && (escalation(a) || now - a.since >= Duration::minutes(cfg.ask_min as i64))
+        })
         .filter(|(id, _)| {
             !crate::watch::unsent(
                 events,
@@ -638,8 +652,8 @@ fn trusted_since(s: &State, h: &str, repo: &str, since: DateTime<Utc>) -> bool {
 
 /// The person-only causes holding now, by `<cause>@<host>`: a spawn that failed on, or an up
 /// agent stopped at, a dialog the fleet never answers; an agent logged out; an agent out of
-/// quota with no fallback running and a reset further than `min` (or unknown).
-fn cards<'a>(s: &'a State, now: DateTime<Utc>, min: Duration) -> BTreeMap<String, Card<'a>> {
+/// quota with no fallback running (raised only while its reset is far: `escalations`).
+fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
     use crate::event::StuckCause;
     let mut out: BTreeMap<String, Card> = BTreeMap::new();
     let spawn_of = |agent: &str| {
@@ -660,39 +674,48 @@ fn cards<'a>(s: &'a State, now: DateTime<Utc>, min: Duration) -> BTreeMap<String
             continue;
         };
         let since = sp.answered.unwrap_or(sp.since);
+        // A later spawn that started in the same repository on that host proves it cleared.
+        let later_ok = || {
+            s.spawns.values().any(|o| {
+                o.request.host == r.host
+                    && o.request.repo == r.repo
+                    && o.since > sp.since
+                    && o.result.as_ref().is_some_and(|x| x.ok)
+            })
+        };
         if s.agents.contains_key(&r.agent)
+            || later_ok()
             || (kind == "claude-trust" && trusted_since(s, &r.host, &r.repo, since))
         {
             continue;
         }
-        out.entry(format!("{kind}@{}", r.host))
-            .or_default()
-            .held
-            .push(Held {
-                agent: &r.agent,
-                since,
-                repo: Some(&r.repo),
-                prs: prs_of(s, &r.agent, Some(&r.why)),
-            });
+        let held = &mut out.entry(format!("{kind}@{}", r.host)).or_default().held;
+        if held.iter().any(|h| h.agent == r.agent) {
+            continue;
+        }
+        held.push(Held {
+            agent: &r.agent,
+            since,
+            repo: Some(&r.repo),
+            prs: prs_of(s, &r.agent, Some(&r.why)),
+        });
     }
     for (id, st) in &s.stuck {
         let Some(a) = s.agents.get(id) else { continue };
         let program = a.kind.as_deref().unwrap_or("its program");
+        // A fallback still starting or running took the work.
+        let fallback = || {
+            s.spawns.values().any(|sp| {
+                sp.request.replaces.as_deref() == Some(id.as_str())
+                    && sp.result.as_ref().is_none_or(|x| x.ok)
+            })
+        };
         let key = match (st.cause, dialog(&st.detail)) {
-            (StuckCause::Permission | StuckCause::Quota, Some(kind)) => kind.to_string(),
+            (StuckCause::Quota, Some(kind)) if !fallback() => kind.to_string(),
+            (StuckCause::Permission, Some(kind)) => kind.to_string(),
             (StuckCause::Account, _) => format!("login:{program}"),
-            (StuckCause::Quota, None) => {
-                let far = st.until.is_none_or(|u| u - now > min);
-                // A fallback still starting or running took the work.
-                let fallback = s.spawns.values().any(|sp| {
-                    sp.request.replaces.as_deref() == Some(id.as_str())
-                        && sp.result.as_ref().is_none_or(|x| x.ok)
-                });
-                if !far || fallback {
-                    continue;
-                }
-                format!("quota:{program}")
-            }
+            // Held until it lifts or a fallback runs; a near reset only holds back the raise.
+            (StuckCause::Quota, None) if !fallback() => format!("quota:{program}"),
             _ => continue,
         };
         let sp = spawn_of(id);
@@ -803,17 +826,20 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
         return Vec::new();
     };
     let min = Duration::minutes(cfg.escalate_min as i64);
-    let cards = cards(s, now, min);
+    let cards = cards(s, now);
     let mut out = Vec::new();
     for (key, card) in &cards {
         let Some(since) = card.held.iter().map(|h| h.since).min() else {
             continue;
         };
-        let mine = |a: &crate::state::Ask| a.cause.as_deref() == Some(key.as_str());
+        let mine = |a: &crate::state::Ask| {
+            a.by.starts_with("host:") && a.cause.as_deref() == Some(key.as_str())
+        };
         let settled = s.asks.values().any(mine)
             || s.answers.values().any(|x| mine(&x.ask) && x.at >= since)
             || s.withdrawn.values().any(|x| mine(&x.ask) && x.at >= since);
-        if now - since < min || settled {
+        let resets_soon = key.starts_with("quota:") && card.until.is_some_and(|u| u - now <= min);
+        if now - since < min || settled || resets_soon {
             continue;
         }
         out.push(Step::Raise {
@@ -830,7 +856,9 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
         {
             out.push(Step::Withdraw {
                 ask: id.clone(),
-                reason: format!("cleared: nothing waits on {key} any more"),
+                reason: format!(
+                    "nothing waits on {key} any more: it cleared, or what it held is gone"
+                ),
             });
         }
     }
@@ -1740,6 +1768,10 @@ mod tests {
             matches!(&got[..], [Step::Raise { cause, .. }] if cause.starts_with("quota:")),
             "{got:?}"
         );
+        // Raised, it stays while the reset nears: only the quota lifting withdraws it.
+        let mut asked = log.clone();
+        asked.push(raised("esc1", 20, &got[0]));
+        assert!(escalations(&fold(&asked), "h", at(290), &cfg).is_empty());
         // The reset is near: it clears itself.
         let mut near = fixture();
         near.push(quota("q", WORKER, 30));
@@ -1768,6 +1800,15 @@ mod tests {
             }),
         );
         assert!(parse_strict(&serde_json::to_value(&e).unwrap()).is_ok());
+        let mut forged = e.clone().task(TASK);
+        forged.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        assert!(
+            parse_strict(&serde_json::to_value(&forged).unwrap()).is_err(),
+            "only a host sets cause"
+        );
         let mut s = State::default();
         s.apply(&e.clone().into_event());
         let inbox = s.inbox();
@@ -1776,5 +1817,171 @@ mod tests {
         let ask = &s.asks[&e.id];
         assert!(s.may_withdraw("host:other", ask), "the root may move hosts");
         assert!(!s.may_withdraw("agent:h/s/x", ask));
+        s.apply(&role("role-root", 0, ROOT, Level::RootCoordinator, None));
+        assert!(s.may_withdraw(ROOT, &s.asks[&e.id].clone()));
+    }
+
+    const CX: &str = "agent:h/s/cx";
+
+    fn codex_up() -> Event {
+        let mut e = up("up-cx", 0, CX);
+        if let Body::Known(Known::AgentUp(u)) = &mut e.body {
+            u.kind = Some("codex".into());
+        }
+        e
+    }
+
+    fn stuck_on(id: &str, cause: StuckCause, detail: &str) -> Event {
+        event(
+            id,
+            0,
+            "s",
+            Known::AgentStuck(AgentStuck {
+                agent: CX.into(),
+                cause: Some(cause),
+                detail: detail.into(),
+                until: None,
+                session: None,
+            }),
+        )
+    }
+
+    fn causes(log: &[Event], mins: i64) -> Vec<String> {
+        escalations(&fold(log), "h", at(mins), &Config::default())
+            .into_iter()
+            .filter_map(|s| match s {
+                Step::Raise { cause, .. } => Some(cause),
+                Step::Withdraw { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_agent_stopped_at_a_dialog_or_logged_out_raises_its_cause_and_a_plain_prompt_does_not() {
+        use crate::spawn::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
+        let with = |e: Event| {
+            let mut log = fixture();
+            log.push(codex_up());
+            log.push(e);
+            log
+        };
+        let hooks = with(stuck_on("st", StuckCause::Permission, HOOK_REVIEW_CAUSE));
+        assert_eq!(causes(&hooks, 15), ["codex-hooks@h"]);
+        let login = with(stuck_on("st", StuckCause::Account, "not logged in"));
+        assert_eq!(causes(&login, 15), ["login:codex@h"]);
+        let mut picker = with(stuck_on("st", StuckCause::Quota, SWITCH_PICKER_CAUSE));
+        assert_eq!(causes(&picker, 15), ["codex-picker@h"]);
+        // The fleet answers nothing, but a plain permission prompt is the lead's tell, not an ask.
+        let plain = with(stuck_on(
+            "st",
+            StuckCause::Permission,
+            "a permission or trust prompt waits",
+        ));
+        assert!(causes(&plain, 60).is_empty());
+        // The picker's on_quota fallback took the work.
+        let mut h = reviewer_spawn("handoff", 1, "agent:h/s/fallback", 1);
+        if let Body::Known(Known::SpawnRequested(r)) = &mut h.body {
+            r.replaces = Some(CX.into());
+        }
+        picker.push(h);
+        assert!(causes(&picker, 15).is_empty());
+    }
+
+    #[test]
+    fn an_answered_escalation_is_not_raised_again_until_its_cause_clears_and_comes_back() {
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &trust_error()));
+        let got = escalations(&fold(&log), "h", at(15), &Config::default());
+        log.push(raised("esc1", 15, &got[0]));
+        let mut answer = event(
+            "ans1",
+            20,
+            "s",
+            Known::AskAnswered(AskAnswered {
+                answer: "on it".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            }),
+        );
+        answer.re = Some("esc1".into());
+        log.push(answer);
+        assert!(causes(&log, 60).is_empty(), "answered: not asked again");
+        // Cleared and withdrawn, then a new spawn stalls on the same dialog: a new ask.
+        log.push(health("hh", 70, &[]));
+        let mut w = event(
+            "w1",
+            71,
+            "s",
+            Known::AskWithdrawn(AskWithdrawn {
+                reason: "cleared".into(),
+            }),
+        );
+        w.re = Some("esc1".into());
+        log.push(w);
+        log.push(reviewer_spawn("sp9", 80, "agent:h/s/rv9", 9));
+        log.push(spawn_failed("sp9", 81, "agent:h/s/rv9", &trust_error()));
+        assert!(causes(&log, 95).is_empty(), "held 14 min");
+        assert_eq!(causes(&log, 96), ["claude-trust@h"]);
+    }
+
+    #[test]
+    fn a_host_escalation_rings_the_root_at_once_with_its_action_and_once() {
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &trust_error()));
+        let got = escalations(&fold(&log), "h", at(15), &Config::default());
+        log.push(raised("esc1", 15, &got[0]));
+        let s = fold(&log);
+        let rung = asks(&s, &log, "h", at(15), &Config::default());
+        assert_eq!(rung.len(), 1, "not after ask_min: {rung:?}");
+        assert_eq!(
+            (rung[0].kind, rung[0].reference.as_str()),
+            ("DECISION", "esc1")
+        );
+        assert!(
+            rung[0].text.contains("the one action: on h"),
+            "{}",
+            rung[0].text
+        );
+        let mut sent = event(
+            "dec1",
+            15,
+            "s",
+            Known::MsgSent(MsgSent {
+                to: ROOT.into(),
+                kind: "DECISION".into(),
+                reference: "esc1".into(),
+                text: rung[0].text.clone(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        sent.re = None;
+        log.push(sent);
+        assert!(asks(&fold(&log), &log, "h", at(16), &Config::default()).is_empty());
+    }
+
+    #[test]
+    fn a_later_spawn_that_starts_in_the_same_repository_clears_a_dialog_failure() {
+        let hooks = format!("{}; the screen:", crate::spawn::HOOK_REVIEW_CAUSE);
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &hooks));
+        assert_eq!(causes(&log, 15), ["codex-hooks@h"]);
+        let got = escalations(&fold(&log), "h", at(15), &Config::default());
+        log.push(raised("esc1", 15, &got[0]));
+        log.push(reviewer_spawn("sp8", 30, "agent:h/s/rv8", 8));
+        let mut ok = spawn_failed("sp8", 31, "agent:h/s/rv8", "");
+        if let Body::Known(Known::SpawnResult(r)) = &mut ok.body {
+            (r.ok, r.error) = (true, None);
+        }
+        log.push(ok);
+        let got = escalations(&fold(&log), "h", at(32), &Config::default());
+        assert!(
+            matches!(&got[..], [Step::Withdraw { ask, .. }] if ask == "esc1"),
+            "{got:?}"
+        );
     }
 }
