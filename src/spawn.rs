@@ -3150,6 +3150,34 @@ async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
     }
 }
 
+/// Starts one spawn this process runs (#503). Takes the busy guard first, writes
+/// `spawn.started` while holding it, and runs the spawn only once the start is recorded, so a
+/// drain that begins meanwhile waits for it and never strands a start. A start that is not
+/// recorded runs nothing, and is removed from `seen` so the next scan tries it again.
+async fn start_and_run(
+    host: &Host,
+    id: &str,
+    sp: &Spawn,
+    state: &State,
+    run: &str,
+    seen: &mut HashSet<String>,
+) {
+    // A restart that began meanwhile takes no new spawn: the new process runs it.
+    let Some(busy) = host.busy_guard(format!("spawn of {}", sp.request.agent)) else {
+        return;
+    };
+    let started = Known::SpawnStarted(SpawnStarted {
+        agent: sp.request.agent.clone(),
+        run: run.to_string(),
+    });
+    if host.publish(host.presence(started).re(id)).await {
+        execute(host, id, sp, state, busy).await;
+    } else {
+        seen.remove(id);
+        eprintln!("agent-fleet host: spawn {id}: start not recorded, retrying");
+    }
+}
+
 /// Executes one `spawn.requested` and answers it with `spawn.result`.
 /// `_busy` is the caller's guard: it was taken before `spawn.started` was written, so a restart
 /// that begins meanwhile waits for this spawn and never strands its start (#503).
@@ -3974,24 +4002,8 @@ pub async fn spawn_loop(host: Arc<Host>) {
             }
         }
         for id in todo {
-            let Some(sp) = state.spawns.get(&id) else {
-                continue;
-            };
-            // A restart that began meanwhile takes no new spawn: the new process runs it.
-            let Some(busy) = host.busy_guard(format!("spawn of {}", sp.request.agent)) else {
-                continue;
-            };
-            // The start goes out before anything is touched; without it the spawn does not run.
-            let started = Known::SpawnStarted(SpawnStarted {
-                agent: sp.request.agent.clone(),
-                run: run.clone(),
-            });
-            if host.publish(host.presence(started).re(&id)).await {
-                execute(&host, &id, sp, state, busy).await;
-            } else {
-                // Not started, not answered: let the next scan try the start again.
-                seen.remove(&id);
-                eprintln!("agent-fleet host: spawn {id}: start not recorded, retrying");
+            if let Some(sp) = state.spawns.get(&id) {
+                start_and_run(&host, &id, sp, state, &run, &mut seen).await;
             }
         }
         crate::retire::serve(&host, &mut retire_seen).await;
@@ -7671,6 +7683,95 @@ profile = "devin"
         // This run's own start is in flight, not lost.
         let (_, _, lost) = select(&s, "h", "s", "old-run", &mut seen, Utc::now());
         assert!(lost.is_empty());
+    }
+
+    /// The run of every `spawn.started` the replica holds.
+    fn started_recorded(h: &Host) -> Vec<String> {
+        h.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::SpawnStarted(s)) => Some(s.run.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_draining_host_writes_no_start_and_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        host.drain();
+        let mut seen = HashSet::from(["req1".to_string()]);
+        start_and_run(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(
+            started_recorded(&host).is_empty(),
+            "a start the host will not run is never written"
+        );
+        assert!(result(&host).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_is_not_recorded_runs_nothing_and_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        // The spool sits in a missing directory, so no write of the start can land.
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), dir.path().join("herdr.sock"), false),
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("missing").join("spool.jsonl"),
+            ),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let mut seen = HashSet::from(["req1".to_string()]);
+        start_and_run(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(
+            !seen.contains("req1"),
+            "a refused start is forgotten, so the next scan retries it"
+        );
+        assert!(started_recorded(&host).is_empty());
+        assert!(result(&host).is_none(), "nothing ran");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_start_comes_before_the_spawn_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let mut seen = HashSet::from(["req1".to_string()]);
+        start_and_run(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert_eq!(started_recorded(&host), [RUN], "the start is recorded");
+        assert!(
+            result(&host).is_some(),
+            "then the spawn runs and is answered"
+        );
     }
 
     #[test]
