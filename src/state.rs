@@ -1037,13 +1037,17 @@ impl State {
     pub fn unread(&self) -> BTreeMap<String, Unread<'_>> {
         self.mail
             .iter()
-            .filter_map(|(id, m)| match *m.state() {
-                MailState::Delivered { at, rings } => Some((
+            .filter_map(|(id, m)| match m.state() {
+                MailState::Delivered { at, rings, to } => Some((
                     id.clone(),
                     Unread {
                         msg: &m.msg,
-                        delivered: at,
-                        rings,
+                        delivered: *at,
+                        // Those of another holder of its role are not this one's.
+                        rings: match to {
+                            Some(to) if self.recipient(&m.msg.to) != Some(to) => 0,
+                            _ => *rings,
+                        },
                     },
                 )),
                 _ => None,
@@ -2245,6 +2249,21 @@ impl State {
                 self.compactions.remove(&d.agent);
                 self.rotate_nudged.remove(&d.agent);
                 self.lead_idled.remove(&d.agent);
+                // The program that was rung left: the next one has had no ring. A listing gap
+                // (`gone from herdr`) is no such proof.
+                if d.reason.as_deref() != Some("gone from herdr") {
+                    let rung: Vec<String> = self
+                        .mail
+                        .iter()
+                        .filter(|(_, m)| {
+                            matches!(m.state(), MailState::Delivered { to: Some(to), .. } if *to == d.agent)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in rung {
+                        self.move_mail(&id, MailEvent::Left);
+                    }
+                }
                 if d.reason.as_deref() == Some("agent left the pane") {
                     self.left_pane.insert(d.agent.clone(), ts);
                 }
@@ -2736,6 +2755,7 @@ impl State {
                             at: ts,
                             shown,
                             from_host,
+                            to: &d.to,
                         },
                     );
                     if from_host {
@@ -7201,6 +7221,81 @@ mod tests {
         let read = Known::MsgRead(MsgRead {});
         apply(&mut s, "r", "agent:h/s/b", Some("g1"), read);
         assert_eq!(s.mail_status("t1"), Some(MailStatus::Read));
+    }
+
+    /// #548: rings are counted against who was rung: the next holder of a role, or a program
+    /// started after that one left, has had none.
+    #[test]
+    fn a_new_recipient_has_had_no_ring() {
+        let mut s = State::default();
+        let apply = |s: &mut State, id: &str, at: i64, actor: &str, re: Option<&str>, body| {
+            let kind = if actor.starts_with("host:") {
+                ActorKind::Host
+            } else {
+                ActorKind::Agent
+            };
+            let id_ = actor.to_string();
+            let mut e = Envelope::new(Actor { kind, id: id_ }, "p", body);
+            e.id = id.into();
+            e.re = re.map(str::to_string);
+            e.ts = DateTime::from_timestamp(at, 0).unwrap();
+            s.apply(&e.into_event());
+        };
+        let up = |name: &str| {
+            Known::AgentUp(AgentUp {
+                agent: format!("agent:h/s/{name}"),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            })
+        };
+        let role = |name: &str| {
+            Known::AgentRole(AgentRole {
+                agent: format!("agent:h/s/{name}"),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            })
+        };
+        let ring = |name: &str| {
+            Known::MsgDelivered(MsgDelivered {
+                to: format!("agent:h/s/{name}"),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+            })
+        };
+        let sent = Known::MsgSent(MsgSent {
+            to: COORDINATOR.into(),
+            kind: "ASK".into(),
+            reference: "r".into(),
+            text: "t".into(),
+            closes: Vec::new(),
+            group: None,
+        });
+        apply(&mut s, "u1", 1, "agent:h/s/b", None, up("b"));
+        apply(&mut s, "r1", 2, "agent:h/s/b", None, role("b"));
+        apply(&mut s, "t1", 3, "agent:h/s/a", None, sent);
+        apply(&mut s, "d1", 4, "host:h", Some("t1"), ring("b"));
+        apply(&mut s, "d2", 5, "host:h", Some("t1"), ring("b"));
+        assert_eq!(s.unread()["t1"].rings, 2);
+        apply(&mut s, "u2", 6, "agent:h/s/c", None, up("c"));
+        apply(&mut s, "r2", 7, "agent:h/s/c", None, role("c"));
+        assert_eq!(s.unread()["t1"].rings, 0, "the new holder");
+        apply(&mut s, "d3", 8, "host:h", Some("t1"), ring("c"));
+        assert_eq!(s.unread()["t1"].rings, 1);
+        let down = Known::AgentDown(AgentDown {
+            agent: "agent:h/s/c".into(),
+            reason: Some("agent left the pane".into()),
+            session: None,
+        });
+        apply(&mut s, "x", 9, "host:h", None, down);
+        apply(&mut s, "u3", 10, "agent:h/s/c", None, up("c"));
+        apply(&mut s, "r3", 11, "agent:h/s/c", None, role("c"));
+        assert_eq!(s.unread()["t1"].rings, 0, "a new program");
     }
 
     #[test]
