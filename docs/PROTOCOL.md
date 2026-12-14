@@ -227,7 +227,8 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   If the replacement is still that work's active reviewer, the move is refused for independence
   and the same successful-spawn evidence is re-offered when the review finishes or its reviewer is
   replaced. A replacement's `READY` that folded before the successful handoff is kept as durable
-  evidence and replayed through the same transition when the handoff lands.
+  evidence and replayed through the same transition when the handoff lands, with the handoff's
+  profile, repository and lead filling what the early fold could not yet know.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it

@@ -610,6 +610,16 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                     .max_by_key(|evidence| evidence.at)
                     .cloned()
                 {
+                    let mut evidence = evidence;
+                    if evidence.profile.is_none() {
+                        evidence.profile = Some(profile.clone());
+                    }
+                    if evidence.repo.is_none() {
+                        evidence.repo = Some(repo.clone());
+                    }
+                    if evidence.lead.is_none() {
+                        evidence.lead = lead.clone();
+                    }
                     apply_ready(open.as_mut(), key, &evidence);
                 }
                 refuse_verdict(&mut open.verdict, key, new);
