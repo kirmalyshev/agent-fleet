@@ -305,15 +305,28 @@ pub fn due(
             continue;
         };
         let sp = find_spawn(s, worker);
+        let ready_lead = ready.lead.clone().or_else(|| {
+            sp.and_then(|sp| sp.request.lead.clone())
+                .or_else(|| sp.map(|sp| sp.by.clone()))
+        });
+        // This host owes the spawn and merge waits for it: a skip here tells the lead (#509).
+        let owed = |why: String| {
+            Err(Skip {
+                why: format!("reviewer for {slug}#{pr} not started: {why}"),
+                tell: Some(lead_of(s, worker, ready_lead.clone())),
+            })
+        };
         // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
         // `reviewer_candidate`: both judge the same tree.
         let Some(worker_repo) = sp
             .map(|sp| sp.request.repo.clone())
             .or_else(|| ready.repo.clone())
         else {
+            out.push(owed(format!("{worker}'s repository is unknown")));
             continue;
         };
         let Some(repo) = repos.get(&worker_repo) else {
+            out.push(owed(format!("{worker_repo} is not connected on {host}")));
             continue;
         };
         let Some(profile) = ready
@@ -337,10 +350,7 @@ pub fn due(
             session: worker_session.into(),
             repo: worker_repo,
             profile,
-            lead: ready.lead.clone().or_else(|| {
-                sp.and_then(|sp| sp.request.lead.clone())
-                    .or_else(|| sp.map(|sp| sp.by.clone()))
-            }),
+            lead: ready_lead,
             tree: sp.and_then(|sp| {
                 let r = sp
                     .result
@@ -425,6 +435,15 @@ pub(crate) fn reviewer_host(
     Ok(worker_host.to_string())
 }
 
+/// Who hears about `worker`'s review: its current lead, else the READY's, else the coordinator.
+fn lead_of(s: &State, worker: &str, ready_lead: Option<String>) -> String {
+    s.roles
+        .get(worker)
+        .and_then(|r| r.lead.clone())
+        .or(ready_lead)
+        .unwrap_or_else(|| crate::event::COORDINATOR.into())
+}
+
 fn want(
     s: &State,
     w: &WorkerFacts,
@@ -443,12 +462,7 @@ fn want(
     if let Some(why) = name_problem(&name) {
         return Err(format!("reviewer for {slug}#{pr}: {why}").into());
     }
-    let lead = s
-        .roles
-        .get(worker)
-        .and_then(|r| r.lead.clone())
-        .or_else(|| w.lead.clone())
-        .unwrap_or_else(|| crate::event::COORDINATOR.into());
+    let lead = lead_of(s, worker, w.lead.clone());
     let skip = |why: String| Skip {
         why: format!("reviewer for {slug}#{pr} at {sha8} not started: {why}"),
         tell: Some(lead.clone()),
@@ -1378,6 +1392,20 @@ mod tests {
             1,
             "the durable READY does not age out (`due` reads no clock) while no reviewer spawn exists"
         );
+    }
+
+    /// A due READY whose repository this host does not have connected starts no reviewer, and
+    /// merge would wait for it: the lead hears why instead of a silent skip.
+    #[test]
+    fn a_due_ready_of_a_repository_not_connected_here_tells_the_lead() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let got = due(&s, "h", "s", &BTreeMap::new());
+        let [Err(e)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert!(e.why.contains("o/r is not connected on h"), "{e:?}");
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
     }
 
     #[test]

@@ -430,6 +430,8 @@ enum ReviewDue {
         agent: String,
         sha: String,
         since: DateTime<Utc>,
+        /// False while the lifecycle is `Due`: the worker host owes the spawn, nothing runs yet.
+        spawned: bool,
     },
     /// The reviewer is gone without posting one, with why.
     Gone { sha: String, why: String },
@@ -529,6 +531,7 @@ fn reviewer_candidate(
             agent: format!("agent:{host}/{session}/{name}"),
             sha: sha.into(),
             since,
+            spawned: false,
         },
         Err(why) => ReviewDue::Gone {
             sha: sha.into(),
@@ -624,6 +627,7 @@ fn review_due(
                 agent: reviewer.clone(),
                 sha: at.clone(),
                 since: *since,
+                spawned: true,
             })
         }
         _ => Some(waiting_before_spawn()),
@@ -687,11 +691,28 @@ async fn review_gate(
             ));
             Ok(())
         }
-        Some(ReviewDue::Waiting { agent, sha, since }) => bail!(
+        Some(ReviewDue::Waiting {
+            agent,
+            sha,
+            since,
+            spawned: true,
+        }) => bail!(
             "#{p}: review at {} is due from {agent} (running {ran}); wait for its review or use --skip-review <reason>",
             sha8(&sha),
             p = a.pr,
             ran = ran_for(now, since)
+        ),
+        Some(ReviewDue::Waiting {
+            agent,
+            sha,
+            since,
+            spawned: false,
+        }) => bail!(
+            "#{p}: review at {} is due from {agent}, but no reviewer spawn written since the READY {ago} ago; host {h} owes it (its log says why if it cannot); wait for its review or use --skip-review <reason>",
+            sha8(&sha),
+            p = a.pr,
+            ago = ran_for(now, since),
+            h = worker_place(&agent).map_or("?", |(h, _)| h)
         ),
     }
 }
@@ -1572,6 +1593,14 @@ pub(crate) fn terminal_done(
     Some(done(repo, pr, m, skip_review))
 }
 
+/// What a local `agent-fleet merge` says when it only queued the merge: no host watches it, so
+/// its PR lifecycle stays open until a run finds the PR merged and writes `merge.done`.
+pub(crate) fn queued_note(repo: &str, pr: u64, sha: &str) -> String {
+    format!(
+        "{repo}#{pr}: merge.done is not written while the merge is queued; once GitHub shows it MERGED, run `agent-fleet merge {repo}#{pr} {sha}` again to end its PR lifecycle"
+    )
+}
+
 /// The `merge.done` of a merged PR.
 pub fn done(repo: &str, pr: u64, m: Merged, skip_review: Option<&str>) -> crate::event::MergeDone {
     crate::event::MergeDone {
@@ -1702,35 +1731,71 @@ fn terminal_watch_done(
 async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state::Merge) {
     let r = &m.request;
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    let mut wait = Duration::from_secs(15);
-    loop {
-        tokio::time::sleep(wait).await;
-        wait = Duration::from_secs((wait.as_secs() * 2).min(300));
-        let none = || bail!("no checkout");
-        let ask = Ask {
-            gh: &gh,
-            repo: &r.repo,
-            pr: r.pr,
-            sha: &r.sha,
-            allow_pin_rewind: None,
-            skip_review: None,
-            hub: None,
-            hub_now: None,
-            checkout: &none,
-            tick: Duration::from_secs(1),
-        };
-        let Ok(p) = pr_view(&ask).await else {
-            continue;
-        };
-        if let Some(done) = terminal_watch_done(&r.repo, r.pr, &r.sha, r.skip_review.as_deref(), &p)
-        {
+    let none = || bail!("no checkout");
+    let ask = Ask {
+        gh: &gh,
+        repo: &r.repo,
+        pr: r.pr,
+        sha: &r.sha,
+        allow_pin_rewind: None,
+        skip_review: None,
+        hub: None,
+        hub_now: None,
+        checkout: &none,
+        tick: Duration::from_secs(1),
+    };
+    follow_terminal(
+        (&r.repo, r.pr, &r.sha, r.skip_review.as_deref()),
+        Duration::from_secs(15),
+        || pr_view(&ask),
+        |done| {
             host.publish(Envelope::new(
                 host.actor(),
                 &m.project,
                 crate::event::Known::MergeDone(done),
             ))
-            .await;
-            return;
+        },
+        &|l| eprintln!("agent-fleet host: merge: {l}"),
+    )
+    .await;
+}
+
+/// `watch_terminal`'s loop: reads the PR with backoff from `wait` up to 5 min until it is
+/// terminal and its `merge.done` is written. A failed write is tried again on the next read; a
+/// read error is said once until it changes.
+async fn follow_terminal<V, P>(
+    (repo, pr, sha, skip_review): (&str, u64, &str, Option<&str>),
+    mut wait: Duration,
+    mut view: impl FnMut() -> V,
+    mut publish: impl FnMut(crate::event::MergeDone) -> P,
+    say: &(dyn Fn(String) + Sync),
+) where
+    V: std::future::Future<Output = Result<Pr>>,
+    P: std::future::Future<Output = bool>,
+{
+    let mut last: Option<String> = None;
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(300));
+        let p = match view().await {
+            Ok(p) => p,
+            Err(e) => {
+                let e = format!("{e:#}");
+                if last.as_deref() != Some(e.as_str()) {
+                    say(format!("{repo}#{pr}: watching for its end: {e}"));
+                }
+                last = Some(e);
+                continue;
+            }
+        };
+        last = None;
+        if let Some(done) = terminal_watch_done(repo, pr, sha, skip_review, &p) {
+            if publish(done).await {
+                return;
+            }
+            say(format!(
+                "{repo}#{pr}: merge.done not written; tried again on the next read"
+            ));
         }
     }
 }
@@ -2195,6 +2260,12 @@ esac
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.contains("review at 01234567 is due"), "{e}");
+        assert!(
+            !e.contains("running")
+                && e.contains("no reviewer spawn written")
+                && e.contains("host h owes it"),
+            "a reviewer never spawned is not running: {e}"
+        );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
     }
 
@@ -3680,6 +3751,55 @@ prefix = \"s-\"
         assert!(f.calls().contains("pr merge"));
     }
 
+    /// A gh error is said once, not dropped, and a `merge.done` the hub did not take is written
+    /// again instead of leaving the lifecycle open until a restart.
+    #[tokio::test]
+    async fn the_terminal_watch_says_a_gh_error_once_and_retries_a_failed_write() {
+        let pr = |state: &str| Pr {
+            state: state.into(),
+            head: H.into(),
+            base: "main".into(),
+            mergeable: "MERGEABLE".into(),
+            commit: (state == "MERGED").then(|| "m1".into()),
+        };
+        let views = std::sync::Mutex::new(vec![
+            Ok(pr("MERGED")),
+            Ok(pr("MERGED")),
+            Ok(pr("OPEN")),
+            Err(anyhow!("gh: rate limited")),
+            Err(anyhow!("gh: rate limited")),
+        ]);
+        let (writes, said) = (
+            std::sync::Mutex::new(0),
+            std::sync::Mutex::new(Vec::<String>::new()),
+        );
+        follow_terminal(
+            ("o/r", 7, H, None),
+            Duration::from_millis(1),
+            || {
+                let v = views.lock().unwrap().pop().unwrap();
+                async move { v }
+            },
+            |done| {
+                assert_eq!(done.commit.as_deref(), Some("m1"));
+                let mut n = writes.lock().unwrap();
+                *n += 1;
+                let ok = *n > 1;
+                async move { ok }
+            },
+            &|l| said.lock().unwrap().push(l),
+        )
+        .await;
+        assert_eq!(*writes.lock().unwrap(), 2, "the failed write is retried");
+        let said = said.into_inner().unwrap();
+        assert_eq!(
+            said.iter().filter(|l| l.contains("rate limited")).count(),
+            1,
+            "{said:?}"
+        );
+        assert!(views.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn the_terminal_watch_writes_done_only_when_github_is_terminal() {
         let view = |state: &str, head: &str| Pr {
@@ -3736,6 +3856,14 @@ prefix = \"s-\"
             terminal_done("o/r", 7, merged(None, false), None).is_none(),
             "a merge merely issued to a queue is not terminal: its verdict is not spent"
         );
+    }
+
+    /// No host watches a merge the CLI only queued (#509): the note says how its lifecycle ends.
+    #[test]
+    fn a_locally_queued_merge_says_how_to_write_its_merge_done() {
+        let n = queued_note("o/r", 7, H);
+        assert!(n.contains("merge.done is not written"), "{n}");
+        assert!(n.contains(&format!("agent-fleet merge o/r#7 {H}")), "{n}");
     }
 
     #[tokio::test]
