@@ -1501,7 +1501,7 @@ impl Host {
             return s
                 .roles
                 .iter()
-                .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(*id))
+                .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(id))
                 .map(|(id, _)| id.clone())
                 .collect();
         }
@@ -2559,10 +2559,11 @@ impl Host {
             .spawns
             .values()
             .filter(|s| {
-                s.result
-                    .as_ref()
-                    .and_then(|r| r.worktree.as_deref())
-                    .is_some_and(|w| scan::real(w) == t)
+                !crate::review::borrowed(cx.state, s)
+                    && s.result
+                        .as_ref()
+                        .and_then(|r| r.worktree.as_deref())
+                        .is_some_and(|w| scan::real(w) == t)
             })
             .max_by_key(|s| s.since)
             .or_else(|| {
@@ -3037,7 +3038,7 @@ impl Host {
             .await;
         }
         // After every pane is up: a domain lead listed after the pane hears it too.
-        let was_up: HashSet<String> = known.agents.into_keys().collect();
+        let was_up: HashSet<String> = known.agents.keys().cloned().collect();
         for a in entries.iter().filter(|a| a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default();
             self.at_shell(pane, a, &was_up).await;
@@ -7293,6 +7294,26 @@ pub(crate) mod tests {
         assert!(got.find("first").unwrap() < got.find("second").unwrap());
         assert!(!got.contains("half written"));
         assert!(take_mail(&mailbox).is_none());
+    }
+
+    #[test]
+    fn this_repository_wires_hook_mail_for_a_devin_working_in_it() {
+        // Devin CLI reads its hooks from the project's .claude/settings.json: without
+        // `hook mail` there, a devin here gets no tell until its turn ends (#561).
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/.claude/settings.json");
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        let wired = v["hooks"]["PostToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m.get("matcher").is_none())
+            .flat_map(|m| m["hooks"].as_array().into_iter().flatten())
+            .any(|h| h["command"] == "agent-fleet hook mail || true");
+        assert!(
+            wired,
+            "{path}: no PostToolUse `agent-fleet hook mail || true`"
+        );
     }
 
     #[tokio::test]
