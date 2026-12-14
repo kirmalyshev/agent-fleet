@@ -737,7 +737,8 @@ mod tests {
         let env = |claude: bool| {
             let sock = sock.clone();
             move |k: &str| match k {
-                "HERDR_ENV" | "CLAUDECODE" if k == "HERDR_ENV" || claude => Some("1".into()),
+                "HERDR_ENV" => Some("1".into()),
+                "CLAUDECODE" if claude => Some("1".into()),
                 "HERDR_PANE_ID" => Some("w:1".into()),
                 "HERDR_SESSION" => Some("s".into()),
                 "HERDR_SOCKET_PATH" => Some(sock.clone()),
