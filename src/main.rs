@@ -4166,7 +4166,9 @@ mod tests {
     /// carries that other root.
     #[test]
     fn this_test_binary_was_built_from_this_tree() {
-        let built = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        // The tree that built it may be gone: keep its path, so the message below still prints.
+        let built = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(
             built, here,
