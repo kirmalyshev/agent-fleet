@@ -211,7 +211,7 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
             sp.request.agent == agent || crate::spawn::short(&sp.request.agent) == agent
         })
         .max_by_key(|(_, sp)| sp.since);
-    let gone = s.gone.get(agent).copied();
+    let gone = s.agents.away_since(agent);
     let fold = |t: Tree, e: Event| next(&t, &e).unwrap_or(Tree::Foreign);
     let Some((id, sp)) = spawn else {
         // Down with no spawn record: it was up.
@@ -602,7 +602,7 @@ mod tests {
             .insert("e1".into(), spawn_of("a", at(0), Some((false, at(2)))));
         assert_eq!(of(&s, &["a"], 3), dead(2));
         // Down after the spawn: dead since the down. A later respawn is claimed again.
-        s.gone.insert("a".into(), at(4));
+        s.agents.insert_away("a".into(), at(4));
         assert_eq!(of(&s, &["a"], 6), dead(4));
         s.spawns.insert("e2".into(), spawn_of("a", at(5), None));
         assert_eq!(of(&s, &["a"], 5), claimed("e2"));
@@ -611,8 +611,8 @@ mod tests {
     #[test]
     fn tree_of_many_owners_is_held_by_any_one_up_and_dead_only_when_all_are() {
         let mut s = crate::state::State::default();
-        s.gone.insert("a".into(), at(1));
-        s.gone.insert("b".into(), at(3));
+        s.agents.insert_away("a".into(), at(1));
+        s.agents.insert_away("b".into(), at(3));
         assert_eq!(of(&s, &["a", "b"], 6), dead(3), "the shortest stretch");
         assert_eq!(
             of(&s, &["a", "c"], 6),
