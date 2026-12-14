@@ -2140,14 +2140,19 @@ async fn try_path(
 }
 
 /// After `agent` retired on `here`: one `trees.requested` for each other host up (a
-/// `host.health` in the last 3 minutes), to take the trees the agent left there.
+/// `host.health` in the last 3 minutes), to take the trees the agent left there. None unless
+/// `outcome` removed it: a kept or refused agent still uses its trees.
 pub fn sweep_requests(
     s: &crate::state::State,
     agent: &str,
     repo: &str,
     here: &str,
     now: chrono::DateTime<chrono::Utc>,
+    outcome: RetireOutcome,
 ) -> Vec<crate::event::TreesRequested> {
+    if !outcome.removed() {
+        return Vec::new();
+    }
     s.hosts
         .iter()
         .filter(|(h, x)| h.as_str() != here && now - x.ts <= chrono::Duration::minutes(3))
@@ -2455,19 +2460,18 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             ))
             .await;
         }
-        if done.outcome.removed() {
-            for r in sweep_requests(
-                state,
-                &req.request.agent,
-                &crate::spawn::find_spawn(state, &req.request.agent)
-                    .map(|sp| sp.request.repo.clone())
-                    .unwrap_or_default(),
-                &host.cfg.host,
-                chrono::Utc::now(),
-            ) {
-                host.publish(host.presence(crate::event::Known::TreesRequested(r)))
-                    .await;
-            }
+        for r in sweep_requests(
+            state,
+            &req.request.agent,
+            &crate::spawn::find_spawn(state, &req.request.agent)
+                .map(|sp| sp.request.repo.clone())
+                .unwrap_or_default(),
+            &host.cfg.host,
+            chrono::Utc::now(),
+            done.outcome,
+        ) {
+            host.publish(host.presence(crate::event::Known::TreesRequested(r)))
+                .await;
         }
         let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
         let answer = host.presence(crate::event::Known::RetireResult(answer));
@@ -2816,8 +2820,27 @@ mod tests {
         assert!(unrecorded(&s, id, "h").unwrap().is_none());
         s.spawns.remove("e2");
         // Without the handoff the marker's name still has to match.
-        s.spawns.get_mut("e1").unwrap().request.replaces = None;
-        assert!(unrecorded(&s, id, "h").unwrap().is_none());
+        let mut plain = s.clone();
+        plain.spawns.get_mut("e1").unwrap().request.replaces = None;
+        assert!(unrecorded(&plain, id, "h").unwrap().is_none());
+        // A handoff record naming another tree proves nothing about this one.
+        let mut other = s.clone();
+        let r = other.spawns.get_mut("e1").unwrap().result.as_mut().unwrap();
+        r.worktree = Some(f.co.to_string_lossy().into_owned());
+        assert!(unrecorded(&other, id, "h").unwrap().is_none());
+        // The retire itself, with an earlier name's record still there and that agent down.
+        let mut first = s.spawns["e1"].clone();
+        first.request.agent = "agent:h/s/t-1".into();
+        first.request.replaces = None;
+        first.since -= chrono::Duration::hours(1);
+        first.answered = Some(first.since);
+        s.spawns.insert("e0".into(), first);
+        s.gone.insert("agent:h/s/t-1".into(), chrono::Utc::now());
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let done = retire_unrecorded(&f, &s, id, &sock).await;
+        assert_eq!(done.outcome, RetireOutcome::Retired, "{}", done.text);
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert!(!f.wt.exists());
     }
 
     #[test]
@@ -4819,7 +4842,9 @@ profile = "p"
                 },
             );
         }
-        let got = sweep_requests(&s, "agent:a/s/dv-1", "o/r", "a", now);
+        let asked = |o| sweep_requests(&s, "agent:a/s/dv-1", "o/r", "a", now, o);
+        assert!(asked(RetireOutcome::Kept).is_empty() && asked(RetireOutcome::Refused).is_empty());
+        let got = asked(RetireOutcome::Retired);
         assert_eq!(
             got,
             [crate::event::TreesRequested {

@@ -3531,11 +3531,8 @@ async fn main() -> Result<()> {
                 recheck: None,
             };
             let done = retire::run_here(&here).await;
-            let sweeps = if done.outcome.removed() {
-                retire::sweep_requests(&state, &sp.request.agent, &sp.request.repo, &host, now)
-            } else {
-                Vec::new()
-            };
+            let (agent, repo) = (&sp.request.agent, &sp.request.repo);
+            let sweeps = retire::sweep_requests(&state, agent, repo, &host, now, done.outcome);
             let mut asked = Vec::new();
             // The retire is done: no identity to write with must not lose its line.
             let me = if sweeps.is_empty() {

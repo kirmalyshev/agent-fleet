@@ -858,7 +858,8 @@ spawn record names it and the spawn's marker is not in its git admin dir); a pan
 no agent for must be closed by hand first.
 `agent-fleet retire <name>` for an up agent on this host whose spawn record aged out (or no
 longer proves the tree it was made: `no worktree to retire`) falls back to the worktree its first
-cwd is in, when that is a linked worktree whose spawn marker names this agent: the tree is read
+cwd is in, when that is a linked worktree whose spawn marker names this agent, or one that the
+agent's latest ok spawn received by handoff and no later spawn took on: the tree is read
 under the same locks and refusals (the agent's own claim on it aside), then the agent's pane
 closes and the tree retires; a refusal leaves the pane up and, for a request a host runs, sends
 the lead the BLOCKED. A short name that names two up agents here wants the full id. A standing
