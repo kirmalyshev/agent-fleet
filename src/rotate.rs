@@ -525,9 +525,33 @@ pub(crate) fn restore_handover(cfg_dir: &Path, handover: &str) -> Result<()> {
     }
 }
 
-/// Fail the current rotating attempt through the table, restoring its handover first when it
-/// is not already back. Callers report the failure only after this write, so a report never
-/// creates a failure the file does not know.
+/// `event` through the table under the rotation lock, restoring the rotating attempt's
+/// handover only when the transition is accepted — a refused move leaves no trace, so a
+/// rotation another writer completed first never gets its stale handover back (#508).
+async fn fail_under_lock(
+    cfg_dir: &Path,
+    event: &RotationEvent,
+) -> Result<std::result::Result<Rotation, RotationRefused>> {
+    let _held = rotation_lock(cfg_dir).await?;
+    let from = read_rotation_now(cfg_dir)?;
+    let handover = match &from {
+        Rotation::Rotating { handover, .. } => Some(handover.clone()),
+        _ => None,
+    };
+    let to = match next_rotation(&from, event) {
+        Ok(to) => to,
+        Err(e) => return Ok(Err(e)),
+    };
+    write_rotation_now(cfg_dir, &to)?;
+    if let Some(handover) = handover {
+        restore_handover(cfg_dir, &handover)?;
+    }
+    Ok(Ok(to))
+}
+
+/// Fail the current rotating attempt through the table, restoring its handover when it is not
+/// already back. Callers report the failure only after this write, so a report never creates a
+/// failure the file does not know.
 pub async fn fail_rotation(
     cfg_dir: &Path,
     attempt: u32,
@@ -535,22 +559,17 @@ pub async fn fail_rotation(
     reason: String,
     at_shell: bool,
 ) -> Result<()> {
-    let rotation = read_rotation(cfg_dir).await?;
-    if let Rotation::Rotating { handover, .. } = &rotation {
-        restore_handover(cfg_dir, handover)?;
+    let event = RotationEvent::Fail {
+        attempt,
+        session: session.to_string(),
+        reason,
+        at_shell,
+        at: Utc::now(),
+    };
+    match fail_under_lock(cfg_dir, &event).await? {
+        Ok(_) => Ok(()),
+        Err(e) => Err(anyhow::Error::new(e)),
     }
-    update_rotation(
-        cfg_dir,
-        &RotationEvent::Fail {
-            attempt,
-            session: session.to_string(),
-            reason,
-            at_shell,
-            at: Utc::now(),
-        },
-    )
-    .await?;
-    Ok(())
 }
 
 /// When the process `pid` started, pinned closely enough that a reused pid does not inherit a
@@ -629,7 +648,6 @@ pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<boo
         session,
         pid,
         pid_started,
-        handover,
         ..
     } = &rotation
     else {
@@ -638,7 +656,6 @@ pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<boo
     if holder_alive(*pid, *pid_started) {
         return Ok(false);
     }
-    restore_handover(cfg_dir, handover)?;
     let event = RotationEvent::ChildGone {
         attempt: *attempt,
         session: session.clone(),
@@ -646,10 +663,9 @@ pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<boo
         at_shell,
         at: now,
     };
-    match update_rotation(cfg_dir, &event).await {
+    match fail_under_lock(cfg_dir, &event).await? {
         Ok(_) => Ok(true),
-        Err(e) if e.downcast_ref::<RotationRefused>().is_some() => Ok(false),
-        Err(e) => Err(e),
+        Err(_) => Ok(false),
     }
 }
 
@@ -1598,6 +1614,125 @@ mod tests {
             )
             .is_ok(),
             "the fresh session may be nudged for a later rotation"
+        );
+    }
+
+    /// A finish before the old session is out is not a rotation: `Finish` while the swap
+    /// still waits on the rest or the exit is refused, or two sessions could hold the pane
+    /// while the file already says Done.
+    #[test]
+    fn an_early_finish_is_refused() {
+        let rotating = next_rotation(
+            &Rotation::Idle { last_attempt: 0 },
+            &start_rotation(1, "up-1"),
+        )
+        .unwrap();
+        let finish = RotationEvent::Finish {
+            attempt: 1,
+            session: "up-1".into(),
+            new_session: None,
+        };
+        assert!(
+            next_rotation(&rotating, &finish).is_err(),
+            "finish while the swap waits on the rest"
+        );
+        let sent = next_rotation(
+            &rotating,
+            &RotationEvent::Step {
+                attempt: 1,
+                session: "up-1".into(),
+                step: Step::ExitSent {
+                    dialog_answered: false,
+                },
+            },
+        )
+        .unwrap();
+        assert!(
+            next_rotation(&sent, &finish).is_err(),
+            "finish while the old session is still in the pane"
+        );
+    }
+
+    /// Done is not terminal: the next generation's rotation of the fresh session is a new
+    /// attempt, and the step sub-table refuses a skipped or jumped move.
+    #[test]
+    fn a_done_rotation_accepts_the_next_generation_and_steps_do_not_skip() {
+        let rotating = next_rotation(
+            &Rotation::Idle { last_attempt: 0 },
+            &start_rotation(1, "up-1"),
+        )
+        .unwrap();
+        let gone = next_rotation(
+            &rotating,
+            &RotationEvent::Step {
+                attempt: 1,
+                session: "up-1".into(),
+                step: Step::ExitSent {
+                    dialog_answered: true,
+                },
+            },
+        )
+        .and_then(|s| {
+            next_rotation(
+                &s,
+                &RotationEvent::Step {
+                    attempt: 1,
+                    session: "up-1".into(),
+                    step: Step::OldGone,
+                },
+            )
+        })
+        .unwrap();
+        let done = next_rotation(
+            &gone,
+            &RotationEvent::Finish {
+                attempt: 1,
+                session: "up-1".into(),
+                new_session: Some("up-2".into()),
+            },
+        )
+        .unwrap();
+        let again = next_rotation(&done, &start_rotation(2, "up-2"));
+        assert!(
+            matches!(again, Ok(Rotation::Rotating { attempt: 2, .. })),
+            "the fresh session's own rotation starts: {again:?}"
+        );
+        assert!(
+            next_rotation(&done, &start_rotation(2, "up-1")).is_err(),
+            "never again the session that was rotated away"
+        );
+        assert!(
+            next_rotation(
+                &rotating,
+                &RotationEvent::Step {
+                    attempt: 1,
+                    session: "up-1".into(),
+                    step: Step::OldGone,
+                },
+            )
+            .is_err(),
+            "WaitingRest to OldGone skips the exit"
+        );
+        let starting = next_rotation(
+            &gone,
+            &RotationEvent::Step {
+                attempt: 1,
+                session: "up-1".into(),
+                step: Step::Starting { tries: 1 },
+            },
+        )
+        .unwrap();
+        assert!(
+            next_rotation(
+                &starting,
+                &RotationEvent::Step {
+                    attempt: 1,
+                    session: "up-1".into(),
+                    step: Step::Starting { tries: 3 },
+                },
+            )
+            .is_err(),
+            "start tries count up one at a time"
         );
     }
 

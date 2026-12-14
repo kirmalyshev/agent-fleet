@@ -1599,6 +1599,7 @@ async fn main() -> Result<()> {
             if let Some(pane) = finish {
                 eprintln!("{now}: rotating {} in {pane}", me.id);
                 let state = ctx.state().await?;
+                rotate::refuse_unless_coordinator(&state, &me.id)?;
                 let Some(session) = state.session_of(&me.id) else {
                     bail!("{} is not up in the fleet state; not rotating", me.id);
                 };
@@ -1795,8 +1796,27 @@ async fn main() -> Result<()> {
                             session: session.clone(),
                             new_session: None,
                         };
-                        if let Err(e) = rotate::update_rotation(&dir, &event).await {
-                            eprintln!("agent-fleet: rotate: record the finished rotation: {e:#}");
+                        // The file must know the swap succeeded before this process exits:
+                        // the host fails a Rotating whose finish child is gone. A refusal is
+                        // final; an I/O error is retried for a few seconds.
+                        for try_ in 0..5 {
+                            match rotate::update_rotation(&dir, &event).await {
+                                Ok(_) => break,
+                                Err(e) if e.downcast_ref::<rotate::RotationRefused>().is_some() => {
+                                    eprintln!(
+                                        "agent-fleet: rotate: record the finished rotation: {e:#}"
+                                    );
+                                    break;
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "agent-fleet: rotate: record the finished rotation: {e:#}"
+                                    );
+                                    if try_ < 4 {
+                                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                    }
+                                }
+                            }
                         }
                         println!(
                             "{}: rotated: a fresh session of {name} started in {pane}",

@@ -1516,9 +1516,9 @@ impl Known {
             | Self::ProcessKept(_)
             | Self::ReviewVerdict(_)
             | Self::RotateStarted(_) => &[Agent],
+            Self::RotateNudged(_) => &[Host],
             // The rotating session reports its own failures; its host may report the one
             // failure the session cannot — the detached finish process is already gone.
-            Self::RotateNudged(_) => &[Host],
             Self::RotateFailed(_) => &[Agent, Host],
             Self::AgentSignal(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],

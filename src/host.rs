@@ -3391,6 +3391,7 @@ impl Host {
             pid_started,
             pane,
             session,
+            step,
             ..
         } = &local
         {
@@ -3409,6 +3410,17 @@ impl Host {
                 return;
             }
             let at_shell = crate::rotate::pane_at_shell(&self.cfg.herdr_socket, pane).await;
+            // Past the old session's exit with the pane busy, the dead child's work may
+            // already be the new session starting in it: the NewIncarnation observation
+            // completes the rotation, and a failure declared now would punish a success.
+            // Only a proved shell is a proved empty seat.
+            if matches!(
+                step,
+                crate::rotate::Step::OldGone | crate::rotate::Step::Starting { .. }
+            ) && !at_shell
+            {
+                return;
+            }
             match crate::rotate::recover_dead_rotation(dir, at_shell).await {
                 Ok(true) => {
                     let reason =
@@ -8313,6 +8325,99 @@ pub(crate) mod tests {
                 crate::state::Rotation::Failed { attempt: 1, .. }
             ),
             "the host-written failure folds"
+        );
+    }
+
+    /// The swap's step is the witness of how far a dead finish child got. Past the old
+    /// session's exit with the pane busy, the new session is most likely starting in it:
+    /// the host waits for the new incarnation instead of punishing a success. At a proved
+    /// shell the seat is empty and the failure is real.
+    #[tokio::test]
+    async fn a_dead_finish_past_the_exit_is_failed_only_at_a_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                pid: 4242,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        for step in [
+            crate::rotate::Step::ExitSent {
+                dialog_answered: false,
+            },
+            crate::rotate::Step::OldGone,
+            crate::rotate::Step::Starting { tries: 1 },
+        ] {
+            crate::rotate::update_rotation(
+                &cfgdir,
+                &crate::rotate::RotationEvent::Step {
+                    attempt: 1,
+                    session: session.clone(),
+                    step,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        host.rotate_once(&mut false).await;
+        assert!(
+            matches!(
+                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
+                crate::rotate::Rotation::Rotating { attempt: 1, .. }
+            ),
+            "the pane is busy past the exit: the new session may be starting, no failure yet"
+        );
+        assert!(
+            !host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_)))),
+            "no rotate.failed for a rotation that may have succeeded"
+        );
+        *fake.left.lock().unwrap() = true;
+        host.rotate_once(&mut false).await;
+        assert!(
+            matches!(
+                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
+                crate::rotate::Rotation::Failed { attempt: 1, .. }
+            ),
+            "at a proved shell the seat is empty: the failure is real"
         );
     }
 
