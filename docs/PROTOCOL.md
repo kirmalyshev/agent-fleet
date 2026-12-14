@@ -155,7 +155,7 @@ tasks and drops its process keeps whatever level it holds; `kept`, `refused` and
 nothing. A request is `requested` until its one answer closes it with that outcome. It pins the
 agent's life (the `agent.up` that began it; a re-up in the same pane keeps it) at the moment it was
 asked: a newer life, or for `idle.auto_retire` new work since, is refused by the host, and a late
-answer releases nothing of a newer life. The host answers a request older than 15 min `expired`, from any session. This release is part of the
+answer releases nothing of a newer life. The host answers a request older than 15 min `expired`; a session that does not run the agent does so only after 30 min. This release is part of the
 fold, not a synthetic event appended behind anyone's back. A domain-lead or root-coordinator is a
 standing lead: `agent-fleet retire` refuses one (`standing lead; leads are not retired`) wherever
 the command runs, unless `--replace-lead <reason>` says why the lead is being replaced. A standing

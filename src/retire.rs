@@ -2297,6 +2297,14 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     (idle_rule && new_work).then(|| format!("{agent} has new work since it was idle"))
 }
 
+/// Why the run of `id` must not close anything any more.
+fn void(state: &crate::state::State, id: &str) -> Option<String> {
+    match state.retires.get(id).filter(|r| r.open()) {
+        Some(r) => stale(state, r),
+        None => Some("this retire was answered elsewhere".into()),
+    }
+}
+
 fn expired(r: &crate::retire_state::Retire, now: chrono::DateTime<chrono::Utc>) -> bool {
     now - r.since > crate::spawn::REQUEST_MAX_AGE
 }
@@ -2318,9 +2326,10 @@ pub fn due(
             r.request.host == host
                 // One host agent per herdr session: pane ids repeat across sessions, so only the
                 // session the agent runs in may close its pane.
-                // Once expired, any session may say so: that touches no pane, and the agent's
-                // session or spawn record may be gone.
-                && (expired(r, now)
+                // Much later any session may answer `expired`: that touches no pane, and the
+                // agent's session or spawn record may be gone. Not at once: the owner may still
+                // be running a retire it took just before the request expired.
+                && (now - r.since > crate::spawn::REQUEST_MAX_AGE * 2
                     || crate::spawn::find_spawn(state, &r.request.agent)
                         .is_some_and(|sp| sp.request.session == session))
                 && r.open()
@@ -2396,7 +2405,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .as_deref()
                     .and_then(|d| d.parse::<Decide>().ok());
                 let recheck = || match host.view() {
-                    Ok(v) => v.state.retires.get(&id).and_then(|r| stale(&v.state, r)),
+                    Ok(v) => void(&v.state, &id),
                     Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
                 };
                 let here = Here {
@@ -2924,6 +2933,33 @@ mod tests {
         s.retires.insert("r".into(), r);
         let mut seen = Default::default();
         assert_eq!(due(&s, "h", "s", &mut seen, now), ["r"]);
+    }
+
+    #[test]
+    fn a_request_answered_elsewhere_voids_the_run_and_others_wait_to_expire_it() {
+        let now = chrono::Utc::now();
+        let mut s = crate::state::State::default();
+        let r = Retire::requested(
+            crate::event::RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "host:h".into(),
+            "p".into(),
+            now - chrono::Duration::minutes(20),
+            None,
+        );
+        // No spawn record: this session may not be the one running it, which may still be.
+        s.retires.insert("r".into(), r.clone());
+        assert!(due(&s, "h", "other", &mut Default::default(), now).is_empty());
+        assert!(void(&s, "r").is_none());
+        s.retires
+            .insert("r".into(), r.answered(RetireOutcome::Expired));
+        assert!(void(&s, "r").is_some());
+        assert!(void(&s, "pruned").is_some());
     }
 
     #[tokio::test]
