@@ -7232,7 +7232,10 @@ pub(crate) mod tests {
             .filter(|m| m.get("matcher").is_none())
             .flat_map(|m| m["hooks"].as_array().into_iter().flatten())
             .any(|h| h["command"] == "agent-fleet hook mail || true");
-        assert!(wired, "{path}: no PostToolUse `agent-fleet hook mail || true`");
+        assert!(
+            wired,
+            "{path}: no PostToolUse `agent-fleet hook mail || true`"
+        );
     }
 
     #[tokio::test]
