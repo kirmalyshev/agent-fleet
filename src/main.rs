@@ -2509,13 +2509,31 @@ async fn main() -> Result<()> {
                 .map_or_else(Default::default, |s| doctor::killable(s, now, &host));
             // The scan is minutes old: the pid must still be the process the proof recorded (its
             // start time, every platform), and on Linux still in the directory doctor named.
-            let live = scan::Procs::read();
+            // A descendant keep's cover needs the live cwd too, which macOS only has through
+            // the lsof-backed table. If the table or this pid's cwd cannot be read while a
+            // cwd-declared keep stands, fail closed: the keep may cover this pid and the
+            // missing cwd cannot disprove it.
+            let has_covering_keep = state.as_ref().is_some_and(|s| {
+                s.kepts()
+                    .any(|k| k.host == host && k.cwd.is_some() && s.keep_live(k, now))
+            });
+            let live_table = if has_covering_keep {
+                scan::table_wait().await
+            } else {
+                None
+            };
+            let table_unknown = has_covering_keep && live_table.is_none();
+            let live = live_table.unwrap_or_else(scan::Procs::read);
             let still_orphaned = |pid: u32| {
                 let started = live.0.get(&pid).and_then(|p| p.started);
                 orphans.get(&pid).is_some_and(|proof| {
-                    let keep_covered = state
-                        .as_ref()
-                        .is_some_and(|s| crate::scan::keep_covers(s, &live, &host, pid, now));
+                    let cwd_unknown =
+                        has_covering_keep && live.0.get(&pid).is_some_and(|p| p.cwd.is_none());
+                    let keep_covered = table_unknown
+                        || cwd_unknown
+                        || state
+                            .as_ref()
+                            .is_some_and(|s| crate::scan::keep_covers(s, &live, &host, pid, now));
                     let here = !cfg!(target_os = "linux")
                         || proof.dir.as_deref().is_some_and(|dir| {
                             std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| {

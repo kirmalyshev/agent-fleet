@@ -4110,6 +4110,27 @@ impl Host {
                 .await;
             }
         }
+        // A keep is a claim on one process attempt: the process gone, a zombie, or its pid
+        // reused ends it. A keep written just after this table was read is not judged gone.
+        for k in state.kepts().filter(|k| k.host == self.cfg.host) {
+            let ended = match procs.0.get(&k.pid) {
+                None => true,
+                Some(p) => {
+                    p.zombie
+                        || p.started.is_some_and(|started| {
+                            !crate::proof::same_start(k.started, Some(started))
+                        })
+                }
+            };
+            if ended && !scan::after_read(k.started, read_at) {
+                self.publish(self.presence(Known::ProcessUnkept(ProcessUnkept {
+                    host: self.cfg.host.clone(),
+                    pid: k.pid,
+                    started: k.started,
+                })))
+                .await;
+            }
+        }
         // A `run --detach` record outlives the job it names: the leader gone — or its pid
         // reused by another process — clears it. Only this host may write the clear; the
         // group's surviving members stay attributed by the env marker they inherited.

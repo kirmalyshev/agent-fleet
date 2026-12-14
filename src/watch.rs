@@ -1009,7 +1009,10 @@ pub fn verdict_of(
     if let Some(unit) = s.service_of(host, pid, started) {
         return ("kept", Some(format!("service {unit}")));
     }
-    if let Some(o) = s.orphan(host, pid) {
+    if let Some(o) = s
+        .orphan(host, pid)
+        .filter(|o| crate::proof::same_start(o.started, started))
+    {
         return ("orphan", Some(o.why.clone()));
     }
     for r in s.resources.values().filter(|r| r.host == host) {
@@ -1684,9 +1687,14 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     }
     let kept_at = Utc::now();
     for o in s.orphans().filter(|o| o.host == me) {
+        // The record is proof of one process attempt only: a missing, zombie or reused
+        // pid is not reported from it while the host scan's clear is still in flight.
+        let p = procs.0.get(&o.pid);
+        if !p.is_some_and(|p| !p.zombie && crate::proof::same_start(o.started, p.started)) {
+            continue;
+        }
         // A pid a live keep covers is no orphan: the kept process itself, or a descendant
         // inside its declared cwd tree that started at or after it.
-        let p = procs.0.get(&o.pid);
         if s.covering_keep(
             &me,
             o.pid,
@@ -4809,8 +4817,18 @@ mod tests {
             },
         );
         assert_eq!(
-            verdict_of(&s, "h", 70, None, at(0)),
+            verdict_of(&s, "h", 70, Some(at(0)), at(0)),
             ("orphan", Some("sim lock owner dead".into()))
+        );
+        assert_eq!(
+            verdict_of(&s, "h", 70, Some(at(1)), at(0)).0,
+            "no report",
+            "a reused pid is not the proved attempt"
+        );
+        assert_eq!(
+            verdict_of(&s, "h", 70, None, at(0)).0,
+            "no report",
+            "an unknown live start proves nothing"
         );
         assert_eq!(verdict_of(&s, "h", 40, None, at(0)).0, "waiting");
         assert!(

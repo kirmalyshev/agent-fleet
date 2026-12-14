@@ -1486,6 +1486,31 @@
           ],
           "type": "object"
         },
+        "ProcessUnkept": {
+          "additionalProperties": false,
+          "description": "The host's scan ends a keep because the process attempt it names is gone, a zombie, or\nits pid was reused. Only the keep's own host writes it; a start that does not name the\nstanding keep's attempt folds nothing.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "description": "The process start time of the attempt whose keep ends.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "started"
+          ],
+          "type": "object"
+        },
         "QuotaWindow": {
           "additionalProperties": false,
           "description": "One quota window: `used_pct` of the limit spent, resetting at `resets_at`.",
@@ -3157,6 +3182,22 @@
             },
             "type": {
               "const": "proc.kept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProcessUnkept"
+            },
+            "type": {
+              "const": "proc.unkept",
               "type": "string"
             }
           },

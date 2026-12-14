@@ -175,7 +175,12 @@ pub enum ProofWrite {
         at: DateTime<Utc>,
     },
     /// The keep ended: retired owner, expired deadline, or a scan finding it no longer live.
-    EndKeep { at: DateTime<Utc> },
+    /// `started` is the attempt a host scan names; internal expiry leaves it `None`, meaning
+    /// the current one.
+    EndKeep {
+        started: Option<DateTime<Utc>>,
+        at: DateTime<Utc>,
+    },
 }
 
 impl ProofWrite {
@@ -184,7 +189,7 @@ impl ProofWrite {
             Self::Scan { at, .. }
             | Self::Keep { at, .. }
             | Self::Service { at, .. }
-            | Self::EndKeep { at } => *at,
+            | Self::EndKeep { at, .. } => *at,
         }
     }
 
@@ -205,7 +210,9 @@ impl ProofWrite {
                 .map(|s| s.started)
                 .or(*clear_started)
                 .or_else(|| current.and_then(ProcProof::started)),
-            Self::EndKeep { .. } => current.and_then(ProcProof::started),
+            Self::EndKeep { started, .. } => {
+                started.or_else(|| current.and_then(ProcProof::started))
+            }
         }
     }
 }
@@ -548,7 +555,14 @@ mod tests {
             write_one(Some(&orphan), scan(Some(at(10)), None, at(3))).is_none(),
             "a clear naming a newer process attempt is not this proof's clear"
         );
-        let ended = write_one(Some(&kept), ProofWrite::EndKeep { at: at(4) }).unwrap();
+        let ended = write_one(
+            Some(&kept),
+            ProofWrite::EndKeep {
+                started: None,
+                at: at(4),
+            },
+        )
+        .unwrap();
         assert!(matches!(ended.state, ProofState::Unproved { .. }));
 
         let orphan = write_one(None, scan(Some(t), Some("worktree gone"), at(1))).unwrap();

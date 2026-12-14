@@ -1042,6 +1042,12 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
                 .pids
                 .iter()
                 .filter(|pid| !kept_pid(s, &p.host, **pid, now))
+                .filter(|pid| {
+                    let started = s
+                        .proof(&p.host, **pid)
+                        .and_then(crate::state::ProcProof::started);
+                    legacy_proof_permits(s, &p.host, **pid, started, now)
+                })
                 .map(u32::to_string)
                 .collect();
             let kill = if pids.is_empty() {
@@ -2497,16 +2503,58 @@ mod tests {
             vec![("orphan", "h:/w/gone"), ("forgotten", "h:/w/old")]
         );
         assert!(f[0].detail.ends_with("kill 41 42"), "{}", f[0].detail);
+        // Explicit proof state vetoes the legacy group proof in the kill line too:
+        // a service-owned pid and a report-only stray are not advertised to `kill`.
+        s.worktree_procs
+            .get_mut(&worktree_key("h", "/w/gone"))
+            .unwrap()
+            .procs
+            .pids
+            .push(43);
+        s.insert_test_service(crate::state::Service {
+            host: "h".into(),
+            pid: 41,
+            unit: "example.service".into(),
+            started: now,
+            since: now,
+        });
+        s.insert_test_report_only_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 42,
+            cwd: Some("/w/gone".into()),
+            why: crate::scan::LIVE_WHY.into(),
+            since: now,
+            started: now,
+        });
+        s.insert_test_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 43,
+            cwd: Some("/w/gone".into()),
+            why: "worktree gone".into(),
+            since: now,
+            started: now,
+        });
+        let f = findings(&s, now);
+        let orphan = f
+            .iter()
+            .find(|f| f.kind == "orphan" && f.subject == "h:/w/gone")
+            .unwrap();
+        assert!(orphan.detail.ends_with(": kill 43"), "{}", orphan.detail);
+        let forgotten = f
+            .iter()
+            .find(|f| f.kind == "forgotten" && f.subject == "h:/w/old")
+            .unwrap();
         assert!(
-            f[1].detail
+            forgotten
+                .detail
                 .contains("still runs 2 processes (bun, postgres), 300 MB"),
             "{}",
-            f[1].detail
+            forgotten.detail
         );
         assert!(
-            !f[1].detail.contains("remove it"),
+            !forgotten.detail.contains("remove it"),
             "stop what runs first: {}",
-            f[1].detail
+            forgotten.detail
         );
     }
 

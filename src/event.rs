@@ -298,6 +298,8 @@ pub enum Known {
     ProcessService(ProcessService),
     #[serde(rename = "proc.kept")]
     ProcessKept(ProcessKept),
+    #[serde(rename = "proc.unkept")]
+    ProcessUnkept(ProcessUnkept),
     #[serde(rename = "proc.detached")]
     ProcessDetached(ProcessDetached),
     #[serde(rename = "proc.hog")]
@@ -964,6 +966,18 @@ pub struct ProcessKept {
     pub cwd: Option<String>,
 }
 
+/// The host's scan ends a keep because the process attempt it names is gone, a zombie, or
+/// its pid was reused. Only the keep's own host writes it; a start that does not name the
+/// standing keep's attempt folds nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessUnkept {
+    pub host: String,
+    pub pid: u32,
+    /// The process start time of the attempt whose keep ends.
+    pub started: DateTime<Utc>,
+}
+
 /// A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,
 /// which `run` made its own process group, so `pid` is also the group id. While the
 /// leader lives the group is `agent`'s however it reparents — never an orphan, the watch
@@ -1425,6 +1439,7 @@ impl Known {
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
             Self::ProcessKept(_) => "proc.kept",
+            Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
@@ -1460,6 +1475,7 @@ impl Known {
             | Self::AgentUnmanaged(_)
             | Self::ProcessOrphaned(_)
             | Self::ProcessService(_)
+            | Self::ProcessUnkept(_)
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
             | Self::AgentStuck(_) => &[Host],

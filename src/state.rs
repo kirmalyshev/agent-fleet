@@ -1994,7 +1994,14 @@ impl State {
             .and_then(ProcProof::kept)
             .is_some_and(|k| !self.keep_live(k, ts));
         if lapsed {
-            self.write_proof(host, pid, ProofWrite::EndKeep { at: ts });
+            self.write_proof(
+                host,
+                pid,
+                ProofWrite::EndKeep {
+                    started: None,
+                    at: ts,
+                },
+            );
         }
     }
 
@@ -3008,6 +3015,21 @@ impl State {
                     );
                 }
             }
+            // Only its own host may end a keep from the process table: it proves the attempt
+            // the keep named is gone, a zombie, or no longer the process holding that pid.
+            Known::ProcessUnkept(d)
+                if e.actor.kind != crate::event::ActorKind::Host
+                    || e.actor.id != format!("host:{}", d.host) => {}
+            Known::ProcessUnkept(d) => {
+                self.write_proof(
+                    &d.host,
+                    d.pid,
+                    ProofWrite::EndKeep {
+                        started: Some(d.started),
+                        at: ts,
+                    },
+                );
+            }
             // A keep is written by an agent. One of the pid's own host folds as before. One from
             // another host (a job its agent started there over ssh, #328) folds only with the
             // standing `keep_owner` asks, checked here because a host's token must not silence
@@ -3015,6 +3037,7 @@ impl State {
             // owner's lead chain, or a domain-lead or the root-coordinator.
             Known::ProcessKept(d)
                 if e.actor.kind != crate::event::ActorKind::Agent
+                    || d.until.is_some_and(|until| until <= ts)
                     || (agent_host(&e.actor.id) != Some(d.host.as_str())
                         && !self.may_keep_from_afar(&e.actor.id, &d.agent)) => {}
             Known::ProcessKept(d) => {
@@ -3219,7 +3242,14 @@ impl State {
                     for key in keys {
                         if let Some(p) = self.proofs.get(&key) {
                             let (host, pid) = (p.host.clone(), p.pid);
-                            self.write_proof(&host, pid, ProofWrite::EndKeep { at: ts });
+                            self.write_proof(
+                                &host,
+                                pid,
+                                ProofWrite::EndKeep {
+                                    started: None,
+                                    at: ts,
+                                },
+                            );
                         }
                     }
                 }
@@ -3399,7 +3429,14 @@ impl State {
             .map(|k| (k.host.clone(), k.pid))
             .collect();
         for (host, pid) in expired {
-            self.write_proof(&host, pid, ProofWrite::EndKeep { at: e.ts });
+            self.write_proof(
+                &host,
+                pid,
+                ProofWrite::EndKeep {
+                    started: None,
+                    at: e.ts,
+                },
+            );
         }
         // The reducer has no clock: a spawn is pruned once a later event's `ts` is more than
         // SPAWN_KEPT past its answer (or its request, when it was never answered) — but never
@@ -5142,6 +5179,87 @@ mod tests {
         assert!(
             s.service("h", 42).is_some(),
             "a keep whose deadline passed ends before the service claim folds"
+        );
+    }
+
+    #[test]
+    fn a_host_unkeeps_only_the_process_attempt_it_names() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let keep = |started, ts| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid: 42,
+                    agent: "agent:h/s/a".into(),
+                    why: "review server".into(),
+                    until: None,
+                    started,
+                    cwd: None,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        let unkept = |started, ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::ProcessUnkept(ProcessUnkept {
+                    host: "h".into(),
+                    pid: 42,
+                    started,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        let mut s = State::default();
+        s.apply(&keep(at(0), at(1)));
+        s.apply(&unkept(at(1), at(2)));
+        assert!(
+            s.keep("h", 42).is_some(),
+            "another attempt's end does not clear this one"
+        );
+        let mut wrong_host = unkept(at(0), at(3));
+        wrong_host.actor.id = "host:other".into();
+        s.apply(&wrong_host);
+        assert!(s.keep("h", 42).is_some(), "only the pid's own host ends it");
+        s.apply(&unkept(at(0), at(4)));
+        assert!(
+            matches!(
+                s.proof("h", 42).map(|p| &p.state),
+                Some(crate::proof::ProofState::Unproved { .. })
+            ),
+            "the host's scan end clears the process attempt the keep named"
+        );
+    }
+
+    #[test]
+    fn a_keep_whose_until_is_already_past_folds_nothing() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        let mut keep = ev(
+            ActorKind::Agent,
+            Known::ProcessKept(ProcessKept {
+                host: "h".into(),
+                pid: 42,
+                agent: "agent:h/s/a".into(),
+                why: "review server".into(),
+                until: Some(at(0)),
+                started: at(-1),
+                cwd: None,
+            }),
+        )
+        .into_event();
+        keep.ts = at(1);
+        s.apply(&keep);
+        assert!(
+            s.proof("h", 42).is_none(),
+            "a keep already past its deadline is not a claim"
         );
     }
 
