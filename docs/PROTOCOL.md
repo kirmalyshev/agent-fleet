@@ -2046,9 +2046,10 @@ handoff), it opens a `workspace.create` there instead and never removes the work
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
 refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the
-checkout the replaced agent used. When the request names a worktree, the host opens it and answers
-by its canonical path, and the fold judges a retire's ownership against the request and that answer:
-a request spelled through a symlink cannot slip a success past the retire's claim. A retire of an
+checkout the replaced agent used. A successful spawn answers with its worktree's canonical path.
+The host opens a request's worktree by that canonical spelling too, and the fold judges a retire's
+ownership against the request and that answer: a request spelled through a symlink cannot slip a
+success past the retire's claim. A retire of an
 in-place agent closes its pane and removes nothing (neither `retire` hook nor `git worktree remove`
 runs). `agent-fleet spawn --brief <file>`
 sends the file as `brief` as written: no token rendering, no coordinator prompt; an empty file

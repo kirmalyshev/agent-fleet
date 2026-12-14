@@ -453,21 +453,16 @@ pub fn retire_owns(retiring: &BTreeMap<String, RetiringTree>, r: &SpawnRequested
     }
 }
 
-/// Whether a retire owns the tree an ok answer is for: by the request's spelling or the answer's.
-/// A handoff request may spell its tree through a symlink; the host answers with the canonical
-/// spelling a retire's claim keys by.
+/// Whether a retire owns the tree an ok answer is for: by the answer's spelling, or by the
+/// request's claim. A handoff request may spell its tree through a symlink; the host answers
+/// with the canonical spelling a retire's claim keys by.
 fn retire_owns_landed(
     retiring: &BTreeMap<String, RetiringTree>,
     r: &SpawnRequested,
     landed: Option<&str>,
 ) -> bool {
-    if let Some(requested) = r.worktree.as_deref() {
-        return [Some(requested), landed]
-            .into_iter()
-            .flatten()
-            .any(|w| retiring.contains_key(&worktree_key(&r.host, w)));
-    }
-    retire_owns(retiring, r)
+    landed.is_some_and(|w| retiring.contains_key(&worktree_key(&r.host, w)))
+        || retire_owns(retiring, r)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -5241,8 +5236,44 @@ impl State {
         if crate::review::borrowed(self, mine) {
             return None;
         }
+        // A handoff answers the canonical spelling of the tree its request names; an older
+        // record may still carry the request's spelling. Follow the replacements back, so the
+        // maker's spelling is known however many handoffs ago the spelling changed.
+        let mut spellings: HashSet<&str> = [Some(tree.as_str()), mine.request.worktree.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut seen: HashSet<&str> = [mine.request.agent.as_str()].into();
+        let mut at = mine;
+        while let Some(replaced) = at.request.replaces.as_deref() {
+            if !seen.insert(replaced) {
+                break;
+            }
+            let Some(prev) = self
+                .spawns
+                .values()
+                .filter(|s| s.request.agent == replaced && s.since < at.since)
+                .max_by_key(|s| s.since)
+            else {
+                break;
+            };
+            spellings.extend(
+                [
+                    prev.request.worktree.as_deref(),
+                    prev.result
+                        .as_ref()
+                        .filter(|r| r.ok)
+                        .and_then(|r| r.worktree.as_deref()),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            at = prev;
+        }
         let made = self.spawns.values().any(|s| {
-            s.request.worktree.is_none() && !s.request.in_place && ok(s).as_deref() == Some(&tree)
+            s.request.worktree.is_none()
+                && !s.request.in_place
+                && ok(s).as_deref().is_some_and(|w| spellings.contains(w))
         });
         let held = self.held_by_another(agent, mine.since, |w| w == tree);
         (made && !held).then(|| (mine.request.repo.clone(), tree, mine.request.issue))
@@ -5258,12 +5289,13 @@ impl State {
         names: impl Fn(&str) -> bool,
     ) -> bool {
         self.spawns.values().any(|s| {
-            let in_tree = s
-                .result
-                .as_ref()
-                .filter(|r| r.ok)
-                .and_then(|r| r.worktree.as_deref())
-                .is_some_and(&names);
+            let in_tree = s.result.as_ref().is_some_and(|r| r.ok)
+                && (s
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.worktree.as_deref())
+                    .is_some_and(&names)
+                    || s.request.worktree.as_deref().is_some_and(&names));
             let pending = s.result.is_none() && s.request.worktree.as_deref().is_some_and(&names);
             let up = self.agents.contains_key(&s.request.agent);
             s.request.agent != agent
@@ -15930,6 +15962,21 @@ mod tests {
         assert!(
             folded.spawns[&id].result.is_none(),
             "the retire owns the tree the success reports"
+        );
+    }
+
+    #[test]
+    fn a_success_for_a_tree_a_retire_owns_is_refused_whether_the_request_named_it() {
+        let ask = spawn_ask(None);
+        let id = ask.id.clone();
+        let folded = fold_all(vec![
+            ask,
+            retire_ev("h", "h", "/w/new", None, Utc::now()),
+            ok_answer(&id),
+        ]);
+        assert!(
+            folded.spawns[&id].result.is_none(),
+            "the answer itself says which tree the spawn landed in"
         );
     }
 

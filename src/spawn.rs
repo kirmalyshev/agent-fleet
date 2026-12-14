@@ -2931,6 +2931,9 @@ async fn run_spawn(
                 .map(str::to_string)
         })
         .context("worktree/workspace create: no worktree path")?;
+    // Internally the spawn keeps the spelling herdr opened (program launch config may key it
+    // verbatim); the answer is canonical, so one tree has one spelling in the log.
+    let answer_wt = crate::scan::real(&wt);
     made.pane = Some(pane);
     made.workspace = Some(ws);
     made.worktree = Some(wt.clone());
@@ -3084,7 +3087,7 @@ async fn run_spawn(
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
-        worktree: wt,
+        worktree: answer_wt,
     })
 }
 
@@ -6605,6 +6608,29 @@ profile = "devin"
         );
     }
     #[test]
+    fn a_handoff_holds_its_tree_across_a_change_in_answer_spelling() {
+        let mut second = req(Some("/linked/wt".into()));
+        second.replaces = Some("agent:h/s/dv".into());
+        let mut third = req(Some("/real/wt".into()));
+        third.replaces = Some("agent:h/s/s".into());
+        let s = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/linked/wt", 0),
+            answered(second, "agent:h/s/s", "/real/wt", 10),
+            answered(third, "agent:h/s/c", "/real/wt", 20),
+        ]);
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            None,
+            "the handoff names the first spelling and answers the canonical one"
+        );
+        assert_eq!(
+            s.retire_target("agent:h/s/c", "h"),
+            Some(("o/r".into(), "/real/wt".into(), Some(7))),
+            "the fleet-made tree is still the last replacement's to retire"
+        );
+    }
+
+    #[test]
     fn retire_target_skips_a_tree_handed_to_a_newer_agent_and_follows_a_handoff_to_its_end() {
         let s = state_with(vec![
             answered(req(None), "agent:h/s/dv", "/w", 0),
@@ -6981,10 +7007,38 @@ profile = "devin"
             ]
         );
         let r = result(&host).unwrap();
+        let real = crate::scan::real(wt.to_str().unwrap());
         assert!(
             r.ok && r.pane.as_deref() == Some("w:1")
-                && r.worktree.as_deref() == Some(wt.to_str().unwrap())
+                && r.worktree.as_deref() == Some(real.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_worktree_answer_uses_the_canonical_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
+        let real = crate::scan::real(link.to_str().unwrap());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(link.to_str().unwrap())])],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        let r = result(&host).unwrap();
+        assert!(r.ok, "{:?}", r.error);
+        assert_eq!(r.worktree.as_deref(), Some(real.as_str()));
     }
 
     #[tokio::test]
@@ -7004,7 +7058,8 @@ profile = "devin"
         assert!(!calls.contains(&"worktree.create".to_string()));
         let res = result(&host).unwrap();
         assert!(res.ok, "{:?}", res.error);
-        assert_eq!(res.worktree.as_deref(), Some(co.to_str().unwrap()));
+        let real = crate::scan::real(co.to_str().unwrap());
+        assert_eq!(res.worktree.as_deref(), Some(real.as_str()));
     }
 
     #[test]
@@ -7085,7 +7140,8 @@ profile = "devin"
         .await;
         let r = &results()[1];
         assert!(r.ok, "{r:?}");
-        assert_eq!(r.worktree.as_deref(), Some(wt.to_str().unwrap()));
+        let real = crate::scan::real(wt.to_str().unwrap());
+        assert_eq!(r.worktree.as_deref(), Some(real.as_str()));
         assert_eq!(stub.calls()[0], "worktree.create");
         let cwd = &stub.calls.lock().unwrap()[0].1;
         assert!(cwd.to_string().contains(co.to_str().unwrap()), "{cwd}");
