@@ -139,6 +139,8 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
-clippy, builds and tests on the Intel macOS runner image, with the test step bounded at ten
-minutes. A newer run for the same PR or branch cancels the superseded one so stale runs do not
-compete for macOS runners. CI must be green before a PR merges.
+clippy and tests on the Intel macOS runner image, with each of those steps bounded at ten
+minutes. The macOS leg has no separate build step because `cargo test` already compiles the crate;
+leaving one in would consume scarce macOS runner-minutes without adding coverage. A newer run for
+the same PR or branch cancels the superseded one so stale runs do not compete for macOS runners.
+CI must be green before a PR merges.

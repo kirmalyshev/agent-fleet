@@ -36,9 +36,8 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: Clippy
+      timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
-    - name: Build
-      run: cargo build --verbose
     - name: Run tests
       timeout-minutes: 10
       run: cargo test --verbose
