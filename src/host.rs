@@ -965,6 +965,79 @@ fn live_claim(state: &State, agent: &str, now: DateTime<Utc>) -> bool {
     )
 }
 
+/// The kill scan's view of this host's spawn records: the trees each names (`owners`), and the
+/// ones a spawn still holds (`claimed`) — an unanswered or booting spawn whose claim is live
+/// (`live_claim`), by the tree it names or the marker (`marked_agent`) it left in one.
+fn spawn_claims(
+    state: &State,
+    host: &str,
+    up: &HashSet<String>,
+    all: &[(String, bool)],
+    now: DateTime<Utc>,
+    marked_agent: &dyn Fn(&str) -> Option<String>,
+) -> (HashMap<String, Vec<String>>, HashSet<String>) {
+    let mut owners: HashMap<String, Vec<String>> = HashMap::new();
+    let mut claimed: HashSet<String> = HashSet::new();
+    for s in state.spawns.values() {
+        if s.request.host != host {
+            continue; // another host's spawn claims trees on its own machine
+        }
+        match &s.result {
+            // Unanswered: a handoff's request names the tree it lands in.
+            None => {
+                if let Some(w) = s.request.worktree.as_deref()
+                    && live_claim(state, &s.request.agent, now)
+                {
+                    claimed.insert(crate::scan::real(w));
+                }
+            }
+            Some(r) if r.ok => {
+                if let Some(w) = r.worktree.as_deref() {
+                    owners
+                        .entry(crate::scan::real(w))
+                        .or_default()
+                        .push(s.request.agent.clone());
+                    // The result landed but the agent is not up yet — a tree its agent
+                    // is still booting into is claimed, never a grave.
+                    if !up.contains(&s.request.agent) && live_claim(state, &s.request.agent, now) {
+                        claimed.insert(crate::scan::real(w));
+                    }
+                }
+            }
+            // A failed spawn keeps no claim — its tree's uncommitted work is for a
+            // retire's --decide, not for holding the ground hostage.
+            Some(_) => {}
+        }
+    }
+    // A fresh spawn's worktree is not in its request — the spawn marks the tree before
+    // the answer lands and the marker names the agent, so a marked tree a landing spawn
+    // owns is claimed the same: unanswered, or answered while the agent is not up.
+    let pending: HashSet<&str> = state
+        .spawns
+        .values()
+        .filter(|s| {
+            s.request.host == host
+                && match &s.result {
+                    None => true,
+                    Some(r) => r.ok && !up.contains(&s.request.agent),
+                }
+                && live_claim(state, &s.request.agent, now)
+        })
+        .map(|s| s.request.agent.as_str())
+        .collect();
+    if !pending.is_empty() {
+        for (path, linked) in all {
+            if *linked
+                && let Some(agent) = marked_agent(path)
+                && pending.contains(agent.as_str())
+            {
+                claimed.insert(path.clone());
+            }
+        }
+    }
+    (owners, claimed)
+}
+
 /// The ownership state of each tree the fleet's spawn records or markers name on `host`: what
 /// `retire_dead` reads (`tree_of`, then `owned`), so the kill scan cannot disagree with it.
 fn ground_trees(
@@ -3024,6 +3097,13 @@ impl Host {
         }
     }
 
+    /// The view a scan reads: taken after its recovery pass, so the scan never reads a retire
+    /// nothing runs.
+    async fn scan_view(&self) -> Result<Arc<View>> {
+        self.recover_pass().await;
+        self.view()
+    }
+
     /// Ends every retire this host started that nothing runs (`orphaned_retires`).
     async fn recover_retires(&self, state: &State, now: DateTime<Utc>) {
         let live = self.retiring_live.lock().unwrap().clone();
@@ -3933,8 +4013,7 @@ impl Host {
             .map(|h| h.pid)
             .collect();
         let mut hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
-        self.recover_pass().await;
-        let view = self.view()?;
+        let view = self.scan_view().await?;
         let state = &view.state;
         let known = &state.worktrees;
         let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
@@ -4083,67 +4162,8 @@ impl Host {
             .collect();
         let up: HashSet<String> = state.agents.keys().cloned().collect();
         let now = Utc::now();
-        let mut owners: HashMap<String, Vec<String>> = HashMap::new();
-        let mut claimed: HashSet<String> = HashSet::new();
-        for s in state.spawns.values() {
-            if s.request.host != self.cfg.host {
-                continue; // another host's spawn claims trees on its own machine
-            }
-            match &s.result {
-                // Unanswered: a handoff's request names the tree it lands in.
-                None => {
-                    if let Some(w) = s.request.worktree.as_deref()
-                        && live_claim(state, &s.request.agent, now)
-                    {
-                        claimed.insert(crate::scan::real(w));
-                    }
-                }
-                Some(r) if r.ok => {
-                    if let Some(w) = r.worktree.as_deref() {
-                        owners
-                            .entry(crate::scan::real(w))
-                            .or_default()
-                            .push(s.request.agent.clone());
-                        // The result landed but the agent is not up yet — a tree its agent
-                        // is still booting into is claimed, never a grave.
-                        if !up.contains(&s.request.agent)
-                            && live_claim(state, &s.request.agent, now)
-                        {
-                            claimed.insert(crate::scan::real(w));
-                        }
-                    }
-                }
-                // A failed spawn keeps no claim — its tree's uncommitted work is for a
-                // retire's --decide, not for holding the ground hostage.
-                Some(_) => {}
-            }
-        }
-        // A fresh spawn's worktree is not in its request — the spawn marks the tree before
-        // the answer lands and the marker names the agent, so a marked tree a landing spawn
-        // owns is claimed the same: unanswered, or answered while the agent is not up.
-        let pending: HashSet<&str> = state
-            .spawns
-            .values()
-            .filter(|s| {
-                s.request.host == self.cfg.host
-                    && match &s.result {
-                        None => true,
-                        Some(r) => r.ok && !up.contains(&s.request.agent),
-                    }
-                    && live_claim(state, &s.request.agent, now)
-            })
-            .map(|s| s.request.agent.as_str())
-            .collect();
-        if !pending.is_empty() {
-            for (path, linked) in &all {
-                if *linked
-                    && let Some(agent) = scan::marked_agent(path)
-                    && pending.contains(agent.as_str())
-                {
-                    claimed.insert(path.clone());
-                }
-            }
-        }
+        let (owners, mut claimed) =
+            spawn_claims(state, &self.cfg.host, &up, &all, now, &scan::marked_agent);
         let recorded: Vec<(String, String)> = known
             .values()
             .filter(mine)
@@ -6112,6 +6132,83 @@ pub(crate) mod tests {
         assert!(!live_claim(&failed, a, now), "a failed spawn holds nothing");
     }
 
+    /// A spawn of `agent:h/s/a` asked into `worktree` (none: a fresh tree), not answered.
+    fn asked_state(worktree: Option<&str>) -> State {
+        let mut req = json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        });
+        if let Some(w) = worktree {
+            req["worktree"] = w.into();
+        }
+        let req: SpawnRequested = serde_json::from_value(req).unwrap();
+        let request = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            },
+            "p",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        State::fold(&[request.into_event()])
+    }
+
+    #[test]
+    fn the_kill_scan_claims_a_tree_only_for_a_live_spawn() {
+        let a = "agent:h/s/a";
+        let all = vec![("/w/a".to_string(), true), ("/w/m".to_string(), true)];
+        let up = HashSet::new();
+        let none = |_: &str| None;
+        let marked = |p: &str| (p == "/w/m").then(|| a.to_string());
+        let fresh = Utc::now() + chrono::Duration::minutes(5);
+        let stale = Utc::now() + crate::tree::DEAD_AFTER + chrono::Duration::minutes(5);
+        let claimed = |s: &State, now, marks: &dyn Fn(&str) -> Option<String>| {
+            let mut c: Vec<String> = spawn_claims(s, "h", &up, &all, now, marks)
+                .1
+                .into_iter()
+                .collect();
+            c.sort();
+            c
+        };
+        let booting = answered_state(true, vec![]);
+        assert_eq!(
+            claimed(&booting, fresh, &none),
+            ["/w/a"],
+            "booting holds its tree"
+        );
+        assert!(
+            claimed(&booting, stale, &none).is_empty(),
+            "a stale boot holds nothing"
+        );
+        let (owners, _) = spawn_claims(&booting, "h", &up, &all, stale, &none);
+        assert_eq!(owners["/w/a"], [a], "a stale boot still owns its tree");
+        let failed = answered_state(false, vec![]);
+        assert!(
+            claimed(&failed, fresh, &marked).is_empty(),
+            "a failed spawn holds nothing"
+        );
+        let asked = asked_state(Some("/w/a"));
+        assert_eq!(
+            claimed(&asked, fresh, &none),
+            ["/w/a"],
+            "a fresh claim holds its tree"
+        );
+        assert!(
+            claimed(&asked, stale, &none).is_empty(),
+            "a stale claim holds nothing"
+        );
+        let fresh_tree = asked_state(None);
+        assert_eq!(
+            claimed(&fresh_tree, fresh, &marked),
+            ["/w/m"],
+            "its marker claims"
+        );
+        assert!(
+            claimed(&fresh_tree, stale, &marked).is_empty(),
+            "a stale marker claims nothing"
+        );
+    }
+
     #[test]
     fn a_failed_spawns_tree_is_a_grave_only_once_it_has_been_dead_as_long_as_a_retire_waits() {
         let s = answered_state(false, vec![]);
@@ -6158,8 +6255,44 @@ pub(crate) mod tests {
         let s = answered_state(false, vec![retiring()]);
         let answered = s.spawns.values().next().unwrap().answered.unwrap();
         let now = answered + chrono::Duration::hours(2);
-        let trees = ground_trees(&s, "h", &[("/w/a".to_string(), true)], now);
+        let all = vec![("/w/a".to_string(), true)];
+        let trees = ground_trees(&s, "h", &all, now);
         assert!(matches!(trees["/w/a"], crate::tree::Tree::Retiring { .. }));
+        let owners = HashMap::new();
+        let (claimed, up, on_disk, unanswered) = (
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+        );
+        let (recorded, assigned): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
+        let kill_ground = |trees: &HashMap<String, crate::tree::Tree>| {
+            dead_worktrees(&Ground {
+                all: &all,
+                assigned: &assigned,
+                owners: &owners,
+                claimed: &claimed,
+                up: &up,
+                recorded: &recorded,
+                on_disk: &on_disk,
+                unanswered: &unanswered,
+                marked: &|_, _| true,
+                trees,
+                now,
+            })
+            .0
+        };
+        assert!(
+            kill_ground(&trees).is_empty(),
+            "a retire's tree is kill ground"
+        );
+        let dead = HashMap::from([(
+            "/w/a".to_string(),
+            crate::tree::Tree::Dead {
+                since: now - chrono::Duration::hours(2),
+            },
+        )]);
+        assert_eq!(kill_ground(&dead), ["/w/a"], "control: the dead tree is");
     }
 
     #[test]
@@ -9897,6 +10030,32 @@ pub(crate) mod tests {
                 .retiring
                 .contains_key(&crate::state::worktree_key("h", "/w/a")),
             "the scan ended no retire"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_view_a_scan_reads_has_its_unended_retires_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let at = chrono::Utc::now() - RETIRE_STUCK - chrono::Duration::minutes(1);
+        let start = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: "/w/a".into(),
+            by: "h".into(),
+            at,
+            agent: None,
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&start.into_event())
+            .unwrap();
+        let key = crate::state::worktree_key("h", "/w/a");
+        assert!(host.view().unwrap().state.retiring.contains_key(&key));
+        let v = host.scan_view().await.unwrap();
+        assert!(
+            !v.state.retiring.contains_key(&key),
+            "the scan read an unended retire"
         );
     }
 

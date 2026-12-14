@@ -606,6 +606,108 @@ mod tests {
         assert_eq!(removable(&s, "/w/b").unwrap(), "a retire owns it");
     }
 
+    /// `agent:h/s/a`'s spawn asked into `asked`, answered ok into `landed`, then `after`.
+    fn spawned(asked: Option<&str>, landed: &str, after: Vec<crate::event::Known>) -> State {
+        use crate::event::{Actor, ActorKind, Envelope, Known, SpawnRequested, SpawnResult};
+        let mut req = serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        });
+        if let Some(w) = asked {
+            req["worktree"] = w.into();
+        }
+        let req: SpawnRequested = serde_json::from_value(req).unwrap();
+        let host = |b: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                b,
+            )
+        };
+        let request = host(Known::SpawnRequested(Box::new(req)));
+        let result = host(Known::SpawnResult(SpawnResult {
+            agent: "agent:h/s/a".into(),
+            ok: true,
+            pane: Some("p".into()),
+            worktree: Some(landed.into()),
+            error: None,
+        }))
+        .re(&request.id);
+        let mut evs = vec![request, result];
+        evs.extend(after.into_iter().map(host));
+        let evs: Vec<crate::event::Event> = evs.into_iter().map(Envelope::into_event).collect();
+        State::fold(&evs)
+    }
+
+    fn removable_at(s: &State, path: &str, now: chrono::DateTime<Utc>) -> Option<String> {
+        blocked(false, false, None, &tree_at(s, "h", path, &[], now), 0, &[])
+    }
+
+    #[test]
+    fn a_booting_tree_is_not_removable_by_clean() {
+        let s = spawned(Some("/w/a"), "/w/a", vec![]);
+        assert!(matches!(
+            tree_at(&s, "h", "/w/a", &[], Utc::now()),
+            crate::tree::Tree::Booting { .. }
+        ));
+        assert_eq!(
+            removable_at(&s, "/w/a", Utc::now()).unwrap(),
+            "a spawn claims it"
+        );
+    }
+
+    #[test]
+    fn a_spawn_named_only_in_its_result_blocks_its_tree() {
+        let s = spawned(None, "/w/c", vec![]);
+        assert_eq!(
+            removable_at(&s, "/w/c", Utc::now()).unwrap(),
+            "a spawn claims it"
+        );
+    }
+
+    #[test]
+    fn a_tree_whose_owner_is_dead_past_dead_after_is_removable() {
+        use crate::event::{AgentDown, AgentUp, Known};
+        let later = Utc::now() + crate::tree::DEAD_AFTER + chrono::Duration::minutes(1);
+        let up = Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Working,
+            pane: None,
+        });
+        let down = Known::AgentDown(AgentDown {
+            agent: "agent:h/s/a".into(),
+            reason: None,
+            session: None,
+        });
+        let went = spawned(Some("/w/a"), "/w/a", vec![up, down]);
+        assert_eq!(
+            removable_at(&went, "/w/a", later),
+            None,
+            "its agent went down"
+        );
+        // A claim nobody answered for DEAD_AFTER is dead too, read at the time asked.
+        let ask: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": "/w/a"
+        }))
+        .unwrap();
+        let s = folded(vec![Known::SpawnRequested(Box::new(ask))]);
+        assert_eq!(
+            removable_at(&s, "/w/a", Utc::now()).unwrap(),
+            "a spawn claims it"
+        );
+        assert_eq!(
+            removable_at(&s, "/w/a", later),
+            None,
+            "a stale claim holds nothing"
+        );
+    }
+
     #[test]
     fn the_rules() {
         let prs = [
