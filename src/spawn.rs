@@ -3056,8 +3056,9 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
     }
 }
 
-/// `task.assigned` for the spawned agent's task. A 409 means another agent holds the task —
-/// not a failure — and anything else only warns: the agent already has its brief.
+/// `task.assigned` for the spawned agent's task. A 409 is the ownership table refusing this
+/// write — usually because another agent holds the task — not a failure, and anything else only
+/// warns: the agent already has its brief.
 async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>) {
     let lead = sp
         .request
@@ -3085,11 +3086,14 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>)
             }
         }
         Err(err) => {
-            if err
+            if let Some(r) = err
                 .downcast_ref::<Refused>()
-                .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT)
+                .filter(|r| r.status == reqwest::StatusCode::CONFLICT)
             {
-                eprintln!("agent-fleet host: {task} already has an owner; left as is");
+                eprintln!(
+                    "agent-fleet host: task.assigned for {task} refused: {}",
+                    r.message
+                );
             } else {
                 eprintln!("agent-fleet host: task.assigned for {task} not written: {err:#}");
             }
@@ -6972,21 +6976,13 @@ profile = "devin"
         let mut s = hook_screen_state(AgentState::Idle);
         s.tasks.insert(
             "task:p/1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "t".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    TaskState::Working,
-                    Some("agent:h/s/a".into()),
-                    Utc::now(),
-                ),
-                since: Utc::now(),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "t",
+                TaskState::Working,
+                Some("agent:h/s/a".into()),
+                Utc::now(),
+            ),
         );
         s.blockers.insert(
             "b1".into(),
@@ -8044,17 +8040,7 @@ profile = "devin"
         // a completed task is never reported
         s.tasks.insert(
             task_id("o/r", 7),
-            crate::state::Task {
-                project: "r".into(),
-                title: "t".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(TaskState::Completed, None, Utc::now()),
-                since: Utc::now(),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test("r", "t", TaskState::Completed, None, Utc::now()),
         );
         assert_eq!(
             never_started(&s, &[], &a, &sp, &prof, "h", Utc::now()),
@@ -8413,21 +8399,13 @@ profile = "devin"
             if case == "closed" {
                 s.tasks.insert(
                     "t1".into(),
-                    crate::state::Task {
-                        project: "p".into(),
-                        title: "T".into(),
-                        url: None,
-                        phase: crate::state::task_phase_for_test(
-                            crate::event::TaskState::Completed,
-                            Some("agent:h/s/a".into()),
-                            Utc::now() - chrono::Duration::hours(1),
-                        ),
-                        since: Utc::now() - chrono::Duration::hours(1),
-                        lead: None,
-                        expect: None,
-                        blocked_by: Default::default(),
-                        handoffs: vec![],
-                    },
+                    crate::state::task_for_test(
+                        "p",
+                        "T",
+                        crate::event::TaskState::Completed,
+                        Some("agent:h/s/a".into()),
+                        Utc::now() - chrono::Duration::hours(1),
+                    ),
                 );
             }
             if case == "resource" {

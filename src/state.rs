@@ -581,12 +581,12 @@ pub enum TaskPhase {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Task {
     pub project: String,
     pub title: String,
     pub url: Option<String>,
-    pub phase: TaskPhase,
+    phase: TaskPhase,
     pub since: DateTime<Utc>,
     pub lead: Option<String>,
     /// The expected open time the current task carries; an assignment without one leaves it unchanged.
@@ -595,6 +595,113 @@ pub struct Task {
     pub blocked_by: BTreeSet<String>,
     /// Ids of `handoff` events, oldest first.
     pub handoffs: Vec<String>,
+}
+
+const LEGACY_ASSIGNMENT: &str = "legacy-assignment";
+const LEGACY_UNKNOWN_OWNER: &str = "unknown";
+
+/// The phase of a task in a `/state` document written before ownership became explicit. The old
+/// document had no assignment id, so the compatibility value is a marker: it is never the id of
+/// an event a new hub sequenced. A legacy `submitted` pair with an owner was already impossible;
+/// keeping it owned preserves the live claim the old document still made.
+fn legacy_task_phase(
+    state: TaskState,
+    owner: Option<String>,
+    assigned_at: Option<DateTime<Utc>>,
+    since: DateTime<Utc>,
+) -> TaskPhase {
+    let at = assigned_at.unwrap_or(since);
+    let assignment = || LEGACY_ASSIGNMENT.to_string();
+    let unknown = || LEGACY_UNKNOWN_OWNER.to_string();
+    match state {
+        TaskState::Submitted => match owner {
+            None => TaskPhase::Queued,
+            Some(owner) => TaskPhase::Owned {
+                owner,
+                assignment: assignment(),
+                assigned_at: at,
+                sub: OpenTaskState::Working,
+            },
+        },
+        TaskState::Working | TaskState::InputRequired => {
+            let sub = match state {
+                TaskState::Working => OpenTaskState::Working,
+                TaskState::InputRequired => OpenTaskState::InputRequired,
+                _ => unreachable!(),
+            };
+            match owner {
+                Some(owner) => TaskPhase::Owned {
+                    owner,
+                    assignment: assignment(),
+                    assigned_at: at,
+                    sub,
+                },
+                None => TaskPhase::Orphaned {
+                    last_owner: unknown(),
+                    assignment: assignment(),
+                    sub,
+                },
+            }
+        }
+        TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
+            let outcome = match state {
+                TaskState::Completed => TaskOutcome::Completed,
+                TaskState::Failed => TaskOutcome::Failed,
+                TaskState::Canceled => TaskOutcome::Canceled,
+                _ => unreachable!(),
+            };
+            let had_owner = owner.is_some() || assigned_at.is_some();
+            TaskPhase::Finished {
+                outcome,
+                by: owner.clone().unwrap_or_else(unknown),
+                last_owner: owner,
+                assignment: had_owner.then(assignment),
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskJson {
+    project: String,
+    title: String,
+    url: Option<String>,
+    phase: Option<TaskPhase>,
+    state: Option<TaskState>,
+    since: DateTime<Utc>,
+    owner: Option<String>,
+    assigned_at: Option<DateTime<Utc>>,
+    lead: Option<String>,
+    expect: Option<crate::event::Expect>,
+    #[serde(default)]
+    blocked_by: BTreeSet<String>,
+    #[serde(default)]
+    handoffs: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Task {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let t = TaskJson::deserialize(deserializer)?;
+        let phase = match (t.phase, t.state) {
+            (Some(phase), _) => phase,
+            (None, Some(state)) => legacy_task_phase(state, t.owner, t.assigned_at, t.since),
+            (None, None) => return Err(serde::de::Error::missing_field("phase")),
+        };
+        Ok(Task {
+            project: t.project,
+            title: t.title,
+            url: t.url,
+            phase,
+            since: t.since,
+            lead: t.lead,
+            expect: t.expect,
+            blocked_by: t.blocked_by,
+            handoffs: t.handoffs,
+        })
+    }
 }
 
 impl Task {
@@ -640,11 +747,13 @@ impl Task {
         }
     }
 
-    /// The assignment attempt a state or release event must name in `re`.
+    /// The assignment attempt a state or release event must name in `re`. A task read from a
+    /// pre-attempt `/state` document has a compatibility marker here, not an event id; its
+    /// writer sends no `re`, exactly as a writer before attempts did.
     pub fn attempt(&self) -> Option<&str> {
         match &self.phase {
             TaskPhase::Owned { assignment, .. } | TaskPhase::Orphaned { assignment, .. } => {
-                Some(assignment)
+                (assignment != LEGACY_ASSIGNMENT).then_some(assignment)
             }
             _ => None,
         }
@@ -691,6 +800,27 @@ pub(crate) fn task_phase_for_test(
             }
         }
         (TaskState::Submitted, Some(_)) => panic!("a submitted owner is an impossible task"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn task_for_test(
+    project: &str,
+    title: &str,
+    state: TaskState,
+    owner: Option<String>,
+    since: DateTime<Utc>,
+) -> Task {
+    Task {
+        project: project.into(),
+        title: title.into(),
+        url: None,
+        phase: task_phase_for_test(state, owner, since),
+        since,
+        lead: None,
+        expect: None,
+        blocked_by: Default::default(),
+        handoffs: vec![],
     }
 }
 
@@ -1670,7 +1800,7 @@ impl State {
             .roles
             .get(agent)
             .is_some_and(|r| r.level == crate::event::Level::Implementer);
-        let owns = self.tasks.get(task).and_then(|t| t.owner()) == Some(agent);
+        let owns = self.tasks.get(task).and_then(|t| t.owner_or_finisher()) == Some(agent);
         let lead = self.chain(agent).contains(&by)
             || self
                 .roles
@@ -7914,6 +8044,31 @@ mod tests {
     }
 
     #[test]
+    fn reclaiming_an_orphaned_task_keeps_its_open_substate_and_refreshes_the_attempt() {
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let input_required = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::InputRequired,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let reclaim_id = reclaim.id.clone();
+        let reclaim_ts = reclaim.ts;
+        let s = State::fold(&[assigned, input_required, release, reclaim]);
+        let t = &s.tasks["task:p/1"];
+        assert_eq!(t.state(), TaskState::InputRequired);
+        assert_eq!(t.attempt(), Some(reclaim_id.as_str()));
+        assert_eq!(t.assigned_at(), Some(reclaim_ts));
+    }
+
+    #[test]
     fn the_task_transition_table_lists_every_state_event_pair() {
         let owner = "agent:h/s/a";
         let attempt = "attempt-1";
@@ -8104,6 +8259,45 @@ mod tests {
             .into_event();
         let s = State::fold(&[first, release, second, stale_release]);
         assert_eq!(s.owner_of("task:p/1"), Some(b));
+    }
+
+    #[test]
+    fn a_task_state_written_before_phases_deserializes() {
+        let at = "2025-01-02T03:04:05Z";
+        let legacy = |state: &str, owner: serde_json::Value| {
+            serde_json::json!({
+                "project": "p",
+                "title": "t",
+                "url": null,
+                "state": state,
+                "since": at,
+                "owner": owner,
+                "lead": null,
+                "assigned_at": at,
+                "blocked_by": [],
+                "handoffs": []
+            })
+        };
+        let owned: Task =
+            serde_json::from_value(legacy("input-required", "agent:h/s/a".into())).unwrap();
+        assert_eq!(owned.state(), TaskState::InputRequired);
+        assert_eq!(owned.owner(), Some("agent:h/s/a"));
+        assert!(owned.assigned_at().is_some());
+        assert_eq!(
+            owned.attempt(),
+            None,
+            "a compatibility attempt is not an event id a writer may name"
+        );
+
+        let orphaned: Task =
+            serde_json::from_value(legacy("working", serde_json::Value::Null)).unwrap();
+        assert_eq!(orphaned.state(), TaskState::Working);
+        assert_eq!(orphaned.owner(), None);
+
+        let finished: Task =
+            serde_json::from_value(legacy("completed", "agent:h/s/a".into())).unwrap();
+        assert_eq!(finished.state(), TaskState::Completed);
+        assert_eq!(finished.owner_or_finisher(), Some("agent:h/s/a"));
     }
 
     #[test]

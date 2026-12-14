@@ -1994,21 +1994,13 @@ mod tests {
         let mut st = State::fold(&log);
         st.tasks.insert(
             "t".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "T".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    crate::event::TaskState::Completed,
-                    Some(a.into()),
-                    t0,
-                ),
-                since: t0,
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Completed,
+                Some(a.into()),
+                t0,
+            ),
         );
         assert!(
             worn_out(&st, &log, "h", "agent:h/s/").is_empty(),
@@ -3011,17 +3003,7 @@ mod tests {
         // a held task: the cause is held whatever the screen says
         s.tasks.insert(
             "task:p/1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "t".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(TaskState::Working, Some(id.into()), now),
-                since: now,
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test("p", "t", TaskState::Working, Some(id.into()), now),
         );
         s.blockers.insert(
             "b1".into(),
@@ -3224,21 +3206,13 @@ mod tests {
         // But a finished task is never a quota handoff — the work is done.
         s.tasks.insert(
             "task:p/1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "t".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    TaskState::Completed,
-                    Some(id.into()),
-                    t_out + Duration::minutes(5),
-                ),
-                since: t_out + Duration::minutes(5),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "t",
+                TaskState::Completed,
+                Some(id.into()),
+                t_out + Duration::minutes(5),
+            ),
         );
         assert!(signal_cause(&s, id, &a, now).is_none());
         assert_eq!(cause_of(&s, id, &a, None).kind, StuckCause::Waiting);

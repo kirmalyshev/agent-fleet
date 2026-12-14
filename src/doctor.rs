@@ -3714,21 +3714,13 @@ mod tests {
         s.agents.insert("agent:h/s/held".into(), a);
         s.tasks.insert(
             "task:p/1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "t".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    crate::event::TaskState::Working,
-                    Some("agent:h/s/held".into()),
-                    h(1),
-                ),
-                since: h(1),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/held".into()),
+                h(1),
+            ),
         );
         s.blockers.insert(
             "b1".into(),

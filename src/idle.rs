@@ -441,17 +441,8 @@ mod tests {
     fn a_held_agent_is_rung_as_held_with_the_reason() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        let task = |state| crate::state::Task {
-            project: "p".into(),
-            title: "T".into(),
-            url: None,
-            phase: crate::state::task_phase_for_test(state, Some("agent:h/s/a".into()), t0()),
-            since: t0(),
-            lead: None,
-            expect: None,
-            blocked_by: Default::default(),
-            handoffs: vec![],
-        };
+        let task =
+            |state| crate::state::task_for_test("p", "T", state, Some("agent:h/s/a".into()), t0());
         s.tasks
             .insert("t1".into(), task(crate::event::TaskState::Working));
         s.blockers.insert(
@@ -494,21 +485,13 @@ mod tests {
         spawned(&mut s, "agent:h/s/a");
         s.tasks.insert(
             "t1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "T".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    crate::event::TaskState::Working,
-                    Some("agent:h/s/a".into()),
-                    t0(),
-                ),
-                since: t0(),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
         );
         let blocker = |what: &str| crate::state::Blocker {
             task: Some("t1".into()),
@@ -563,21 +546,13 @@ mod tests {
         );
         s.tasks.insert(
             "t1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "T".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    crate::event::TaskState::Working,
-                    Some("agent:h/s/a".into()),
-                    t0(),
-                ),
-                since: t0(),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
         );
         // stale_min 300: plain gap 600 min > the 8 h cap
         let c = Config {
@@ -625,21 +600,13 @@ mod tests {
         s.reports.clear();
         s.tasks.insert(
             "t1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "T".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    crate::event::TaskState::Completed,
-                    Some("agent:h/s/a".into()),
-                    t0(),
-                ),
-                since: t0(),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
         );
         assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::Retire));
     }
@@ -666,21 +633,13 @@ mod tests {
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(t0() + Duration::minutes(3));
         s.tasks.insert(
             "t1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "T".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    crate::event::TaskState::Completed,
-                    Some("agent:h/s/a".into()),
-                    t0(),
-                ),
-                since: t0(),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
         );
         assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::Retire));
     }
@@ -747,17 +706,8 @@ mod tests {
         // ending finishes the agent.
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        let task = |state| crate::state::Task {
-            project: "p".into(),
-            title: "T".into(),
-            url: None,
-            phase: crate::state::task_phase_for_test(state, Some("agent:h/s/a".into()), t0()),
-            since: t0(),
-            lead: None,
-            expect: None,
-            blocked_by: Default::default(),
-            handoffs: vec![],
-        };
+        let task =
+            |state| crate::state::task_for_test("p", "T", state, Some("agent:h/s/a".into()), t0());
         s.tasks
             .insert("t1".into(), task(crate::event::TaskState::Working));
         s.reports.insert(
@@ -943,21 +893,13 @@ mod tests {
         s.roles.get_mut("agent:h/s/a").unwrap().level = crate::event::Level::DomainLead;
         s.tasks.insert(
             "t".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "T".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    crate::event::TaskState::Completed,
-                    Some("agent:h/s/a".into()),
-                    t0(),
-                ),
-                since: t0(),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
         );
         assert!(!is_retire(&acts(&s, 600, retiring())));
     }
@@ -994,21 +936,13 @@ mod tests {
         // a declared wait is still news: HELD, not IDLE
         s.tasks.insert(
             "t1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "T".into(),
-                url: None,
-                phase: crate::state::task_phase_for_test(
-                    crate::event::TaskState::Working,
-                    Some("agent:h/s/a".into()),
-                    t0(),
-                ),
-                since: t0(),
-                lead: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
         );
         s.blockers.insert(
             "b1".into(),
@@ -1100,17 +1034,8 @@ mod tests {
     fn a_terminal_task_finishes_an_agent_and_a_live_one_does_not() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        let task = |state| crate::state::Task {
-            project: "p".into(),
-            title: "T".into(),
-            url: None,
-            phase: crate::state::task_phase_for_test(state, Some("agent:h/s/a".into()), t0()),
-            since: t0(),
-            lead: None,
-            expect: None,
-            blocked_by: Default::default(),
-            handoffs: vec![],
-        };
+        let task =
+            |state| crate::state::task_for_test("p", "T", state, Some("agent:h/s/a".into()), t0());
         let on = Config {
             auto_retire: true,
             ..Config::default()

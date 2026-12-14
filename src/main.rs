@@ -1199,6 +1199,16 @@ impl Ctx {
     }
 }
 
+/// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
+/// task is not unowned work: assigning it would be an unintended reclaim.
+fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
+    state.is_none_or(|s| {
+        s.tasks
+            .get(task)
+            .is_none_or(|t| !t.state().is_terminal() && t.owner().is_none())
+    })
+}
+
 /// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
 /// blockers open on those tasks, through the existing event types.
 /// `task add --after`: one `task.dep.added` per task not already recorded, written only once
@@ -1256,6 +1266,8 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
     }
     let me = ctx.me().await?;
     let mut resolved = 0usize;
+    let mut canceled = 0usize;
+    let mut failed: Vec<String> = Vec::new();
     for task in &tasks {
         let project = ctx.project_of(task);
         // Resolve first: a crash before the cancel leaves the task in the next sweep's list.
@@ -1267,6 +1279,7 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
             .filter(|(_, b)| b.task.as_deref() == Some(task))
             .map(|(id, _)| id.clone())
             .collect();
+        let mut refusal = None;
         for blocker in blockers {
             let resolve = Envelope::new(
                 me.clone(),
@@ -1276,39 +1289,58 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
                 }),
             )
             .re(blocker);
-            client.write_unspooled(&resolve).await?;
+            if let Err(err) = client.write_unspooled(&resolve).await {
+                refusal = Some(format!("{task}: {err:#}"));
+                break;
+            }
             resolved += 1;
         }
         let attempt = state.tasks.get(task).and_then(|t| t.attempt());
-        let mut release = Envelope::new(
-            me.clone(),
-            project.clone(),
-            Known::TaskUnassigned(TaskUnassigned {
-                reason: Some("retired".into()),
-            }),
-        )
-        .task(task.clone());
-        if let Some(attempt) = attempt {
-            release = release.re(attempt);
+        if refusal.is_none() {
+            let mut release = Envelope::new(
+                me.clone(),
+                project.clone(),
+                Known::TaskUnassigned(TaskUnassigned {
+                    reason: Some("retired".into()),
+                }),
+            )
+            .task(task.clone());
+            if let Some(attempt) = attempt {
+                release = release.re(attempt);
+            }
+            if let Err(err) = client.write_unspooled(&release).await {
+                refusal = Some(format!("{task}: {err:#}"));
+            }
         }
-        client.write_unspooled(&release).await?;
-        let mut cancel = Envelope::new(
-            me.clone(),
-            project.clone(),
-            Known::TaskState(TaskStateChanged {
-                state: TaskState::Canceled,
-            }),
-        )
-        .task(task.clone());
-        if let Some(attempt) = attempt {
-            cancel = cancel.re(attempt);
+        if refusal.is_none() {
+            let mut cancel = Envelope::new(
+                me.clone(),
+                project.clone(),
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Canceled,
+                }),
+            )
+            .task(task.clone());
+            if let Some(attempt) = attempt {
+                cancel = cancel.re(attempt);
+            }
+            if let Err(err) = client.write_unspooled(&cancel).await {
+                refusal = Some(format!("{task}: {err:#}"));
+            }
         }
-        client.write_unspooled(&cancel).await?;
+        match refusal {
+            Some(why) => failed.push(why),
+            None => canceled += 1,
+        }
     }
-    println!(
-        "canceled {} orphaned open tasks, resolved {resolved} open blockers",
-        tasks.len()
-    );
+    println!("canceled {canceled} orphaned open tasks, resolved {resolved} open blockers");
+    if !failed.is_empty() {
+        bail!(
+            "orphan sweep could not write {} task(s): {}",
+            failed.len(),
+            failed.join("; ")
+        );
+    }
     Ok(())
 }
 
@@ -3315,22 +3347,25 @@ async fn main() -> Result<()> {
             if !no_wait {
                 spawn::wait_result(&ctx.client()?, &id).await?;
                 // The host only logs a failed assignment: say it here, where someone reads it.
-                // An unowned task is assigned here, for a host older than #376; a 409 then means
-                // the host did it after all.
-                let owner = ctx.client()?.state().await.ok().and_then(|s| {
+                // An unowned open task is assigned here, for a host older than #376; a 409 then
+                // means the host did it after all.
+                let state = ctx.client()?.state().await.ok();
+                let owner = state.as_ref().and_then(|s| {
                     s.tasks
                         .get(&task)
                         .and_then(|t| t.owner().map(str::to_string))
                 });
+                let may_assign = spawn_fallback_may_assign(state.as_ref(), &task);
                 match owner.as_deref() {
                     Some(o) if o == agent_id => {}
-                    None => match ctx.client()?.write_exclusive(&assign).await {
+                    None if may_assign => match ctx.client()?.write_exclusive(&assign).await {
                         Ok(_) => println!("task.assigned {task}"),
                         Err(e)
                             if e.downcast_ref::<client::Refused>()
                                 .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) => {}
                         Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
                     },
+                    None => {}
                     Some(o) => eprintln!(
                         "warning: {task} is not assigned to {agent_id}: {o} holds it; the host's log says why"
                     ),
@@ -4786,6 +4821,113 @@ mod tests {
             "a submitted task that never had an owner is queued work: the sweep leaves it"
         );
         assert!(s.blockers.is_empty());
+        server.abort();
+    }
+
+    #[test]
+    fn a_finished_task_is_not_open_for_the_spawn_assignment_fallback() {
+        let t0 = Utc::now();
+        let mut s = State::default();
+        s.tasks.insert(
+            "task:p/1".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0,
+            ),
+        );
+        s.tasks.insert(
+            "task:p/2".into(),
+            crate::state::task_for_test("p", "t", TaskState::Working, None, t0),
+        );
+        assert!(!spawn_fallback_may_assign(Some(&s), "task:p/1"));
+        assert!(spawn_fallback_may_assign(Some(&s), "task:p/2"));
+        assert!(spawn_fallback_may_assign(Some(&s), "task:p/never-created"));
+        assert!(spawn_fallback_may_assign(None, "task:p/1"));
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_reports_a_refused_task_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let seed = Client::new(&base, "tok".into(), data.join("spool"));
+        let actor = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let assign = |task: &str, owner: &str| {
+            Envelope::new(
+                actor(owner),
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: owner.into(),
+                    lead: None,
+                }),
+            )
+            .task(task)
+        };
+        let release = |task: &str, owner: &str| {
+            Envelope::new(
+                actor(owner),
+                "p",
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            )
+            .task(task)
+        };
+        seed.write_exclusive(&assign("task:p/1", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write(&release("task:p/1", "agent:h/s/dead"))
+            .await
+            .unwrap();
+        seed.write_exclusive(&assign("task:p/2", "agent:h/s/sweeper"))
+            .await
+            .unwrap();
+        seed.write(&release("task:p/2", "agent:h/s/sweeper"))
+            .await
+            .unwrap();
+
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base.clone(),
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            "agent:h/s/sweeper".into(),
+            "--project".into(),
+            "p".into(),
+            "task".into(),
+            "rm".into(),
+            "--orphaned".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        let err = sweep_orphaned_tasks(&ctx).await.unwrap_err();
+        assert!(err.to_string().contains("task:p/1"), "{err:#}");
+        let s = seed.state().await.unwrap();
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(
+            s.tasks["task:p/2"].state(),
+            TaskState::Canceled,
+            "one refused task must not keep the rest orphaned"
+        );
         server.abort();
     }
 

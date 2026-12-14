@@ -90,8 +90,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | task | `task.created` | title, url? | task | agent, host |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over | agent, host |
-| | `task.unassigned` | reason? | task, `re` = the assignment it releases | agent, host |
-| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) | task, `re` = the assignment it reports on | agent, host |
+| | `task.unassigned` | reason? | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
+| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
@@ -150,24 +150,25 @@ Task states follow the A2A task lifecycle names, so tools that know A2A read the
 Ownership is one explicit phase in the fold, not a state field beside an owner field: `queued`;
 `owned` (owner, the `task.assigned` id that opened the ownership, when it opened, and the open
 sub-state `working`/`input-required`); `orphaned` (last owner, that assignment id and the open
-sub-state); or `finished` (outcome, closer, the assignment it closes and the last owner as
-history). A finished task has no live owner; the finisher is history readers may show, never a
-claim the sequencer protects.
+sub-state); or `finished` (outcome, closer, and the assignment and last owner it closed with,
+when it had any). A finished task has no live owner; the finisher is history readers may show,
+never a claim the sequencer protects.
 
 The sequencer and the fold use one transition table. A task exists from its `task.created`, or
 from the `task.assigned` that first sights it; a state or release write before either is refused.
-A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished` is
-an explicit reclaim and reopens it as `working`, except that a handoff takeover never reopens a
-finished task. A second claim of an `owned` task is refused except the handoff takeover. The
-owner, an agent on its lead chain or the root coordinator may write `working`/`input-required`,
-a terminal state, or a release for an owned task. Those `task.state` and `task.unassigned` writes name the current assignment id in
-`re`, and a handoff takeover names the assignment it takes over; a write naming an older attempt
-is refused. Events written before attempts existed carry no `re`; for those the actor check is
-the only guard, so a current writer must always send it.
-`submitted` on an owned task, a bare non-terminal state on a finished task, and terminal after
-terminal are refused. A terminal state by the last owner, its lead chain or the root
-coordinator closes an orphaned task; any other progress on one is refused. A terminal state
-closes a still queued task (there is no owner to protect).
+A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished`
+is an explicit reclaim and reopens it as `working`, except that a handoff takeover never
+reopens a finished task. A second claim of an `owned` task is refused except the handoff
+takeover. The owner, an agent on its lead chain or the root coordinator may write
+`working`/`input-required`, a terminal state, or a release for an owned task. Those
+`task.state` and `task.unassigned` writes name the current assignment id in `re`, and a
+handoff takeover names the assignment it takes over; a write naming an older attempt is
+refused. Events written before attempts existed carry no `re`; for those the actor check is
+the only guard, so a current writer must always send it. `submitted` on an owned task, a bare
+non-terminal state on a finished task, and terminal after terminal are refused. A terminal
+state by the last owner, its lead chain or the root coordinator closes an orphaned task; any
+other progress on one is refused. A terminal state closes a still queued task (there is no
+owner to protect).
 
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
 already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold and
@@ -185,14 +186,15 @@ logged refusal, and the request carries the replacement's reason as `replace_lea
 `agent-fleet task rm --orphaned` is the coded backlog sweep for logs written before that rule:
 for every open task whose owner is gone, and every ownerless open task past `submitted`, it
 writes the existing events — `task.unassigned` with reason `retired`, `task.state` (`canceled`),
-and a `blocker.resolved` for each blocker open on the task — with the current assignment id in
-`re`. A `submitted` task with no owner is queued work that no agent has started, not a corpse,
-and survives the sweep. Tasks of live domain leads and the live root are outside the sweep by
-definition; tasks of leads retired long ago are not exempt. The ownership table still decides
-what the sweep's actor may write: one still owned by a down lead takes its owner, its chain or
-the root coordinator, and an orphaned one its last owner, that chain or the root. The sweep reads
-the hub itself and refuses rather than choose a bulk cancel from a stale replica or spool it for
-later. Running it again is a no-op.
+and a `blocker.resolved` for each blocker open on the task. The task writes carry the current
+assignment id in `re`. A `submitted` task with no owner is queued work that no agent has
+started, not a corpse, and survives the sweep. Tasks of live domain leads and the live root
+are outside the sweep by definition; tasks of leads retired long ago are not exempt. The
+ownership table still decides what the sweep's actor may write: one still owned by a down lead
+takes its owner, its chain or the root coordinator, and an orphaned one its last owner, that
+chain or the root. One refused task does not stop the rest; the sweep reports every task it
+could not write. The sweep reads the hub itself and refuses rather than choose a bulk cancel
+from a stale replica or spool it for later. Running it again is a no-op.
 
 `agent.role` declares an agent's level of responsibility — `root-coordinator`, then `domain-lead`,
 `implementation-lead`, `implementer` — and the lead it reports to, with `domain` naming what a
@@ -253,8 +255,9 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
-  continues that PR, #477, and the handoff's host may still move the predecessor's work to it) is `409`, unless it already owns the task or the assigner is on its lead chain or
-  the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
+  continues that PR, #477, and the handoff's host may still move the predecessor's work to it)
+  is `409`, unless it owns the task or was its last owner, or the assigner is on its lead chain
+  or the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
   claims no new work itself and no other agent gives it any. A task done or a tell sent without a
   `READY` binds nothing, and only `implementer` is bound. The sequencer and the fold use the
   same rule.
@@ -367,15 +370,15 @@ by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, r
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (agent, by, why,
 until?, started, cwd?, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`,
-`tasks` (`phase` — queued, owned with owner/assignment/assigned_at/sub-state, orphaned with
-last owner/assignment/sub-state, or finished with outcome/by/assignment/last owner — plus
-since, lead, expect?, blocked_by, handoffs), open `blockers` and `asks` (with their context
-link) keyed by their raising event id, undelivered
-`msgs` keyed by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and
-the ring count, kept until read or handed to the coordinator), `digested` ones (relayed tells a
-coordinator digest represents, until it is read or handed over), `escalated` (tells handed back to
-their sender as `UNREAD`, while queued), `gone` (when each agent not up
-went down, 24 h), `read` ones (kept 24 h after the read), the id of the `last` event folded, and the `unknown` count.
+`tasks` (`phase` — queued; owned with owner/assignment/assigned_at/sub-state; orphaned with
+last owner/assignment/sub-state; or finished with outcome/by plus the assignment and last owner
+it had, when it had them — plus since, lead, expect?, blocked_by, handoffs), open `blockers`
+and `asks` (with their context link) keyed by their raising event id, undelivered `msgs` keyed
+by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and the ring count,
+kept until read or handed to the coordinator), `digested` ones (relayed tells a coordinator
+digest represents, until it is read or handed over), `escalated` (tells handed back to their
+sender as `UNREAD`, while queued), `gone` (when each agent not up went down, 24 h), `read` ones
+(kept 24 h after the read), the id of the `last` event folded, and the `unknown` count.
 
 ## Doorbells
 

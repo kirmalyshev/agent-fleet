@@ -1451,8 +1451,10 @@ mod tests {
         post(&mut h, done(a, "task:p/1")).unwrap();
         post(&mut h, tell(a, "DONE")).unwrap();
         post(&mut h, assign(a, a, "task:p/3")).unwrap();
-        // After a READY: no claim of its own, nothing from another agent.
+        // After a READY: reclaiming the task it finished is still its own work, but no claim of
+        // a new one is its own to make, and another agent may not give it one either.
         post(&mut h, tell(a, "READY")).unwrap();
+        post(&mut h, assign(a, a, "task:p/1")).unwrap();
         let refused = post(&mut h, assign(a, a, "task:p/4"));
         assert!(
             matches!(&refused, Err(Reject::Conflict(m)) if m.contains("one implementer, one PR") && m.contains("READY o/r#12")),
@@ -1546,6 +1548,81 @@ mod tests {
         assert!(matches!(h.submit(&release), Err(Reject::Conflict(_))));
         assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a"));
         assert_eq!(h.state.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn stale_and_unknown_task_writes_are_conflicts() {
+        let mut h = hub();
+        let owner = "agent:h/s/a";
+        let first = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: owner.into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1");
+        let first_id = first.id.clone();
+        h.submit(&serde_json::to_value(first).unwrap()).unwrap();
+        let write = |actor: &str, task: &str, body: Known, re: Option<&str>| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: actor.into(),
+                },
+                "p",
+                body,
+            )
+            .task(task);
+            if let Some(re) = re {
+                e = e.re(re);
+            }
+            serde_json::to_value(e).unwrap()
+        };
+        h.submit(&write(
+            owner,
+            "task:p/1",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Some(&first_id),
+        ))
+        .unwrap();
+        h.submit(&assign(owner)).unwrap();
+        let stale_state = write(
+            owner,
+            "task:p/1",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+            Some(&first_id),
+        );
+        let stale_release = write(
+            owner,
+            "task:p/1",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Some(&first_id),
+        );
+        for (e, what) in [(stale_state, "state"), (stale_release, "release")] {
+            assert!(
+                matches!(h.submit(&e), Err(Reject::Conflict(ref m)) if m.contains("names an older assignment")),
+                "stale {what}"
+            );
+        }
+        for body in [
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        ] {
+            let e = write(owner, "task:p/never-created", body, None);
+            assert!(
+                matches!(h.submit(&e), Err(Reject::Conflict(ref m)) if m.contains("no task task:p/never-created"))
+            );
+        }
     }
 
     /// #474: a handoff's replacement takes the replaced agent's task over: its host may assign
