@@ -158,6 +158,10 @@ impl Mail {
 pub struct Key {
     pub to: String,
     pub session: String,
+    /// How many times the agent left its pane while this host ran. Not saved: a restarted host
+    /// counts from zero again.
+    #[serde(skip)]
+    pub life: u64,
 }
 
 impl Key {
@@ -165,6 +169,7 @@ impl Key {
     /// matches any: resetting on it would type a ring twice.
     pub fn same(&self, other: &Key) -> bool {
         self.to == other.to
+            && self.life == other.life
             && (self.session == other.session
                 || self.session.is_empty()
                 || other.session.is_empty())
@@ -221,6 +226,8 @@ pub enum Move {
     },
     /// The mailbox file taken back untouched.
     TakeBack,
+    /// herdr refused the typing an `Unsee` was written ahead of.
+    Untyped,
     /// This pass resolves the tell to `key` and `cycle`: an attempt on others starts over.
     Aim {
         key: Key,
@@ -229,18 +236,6 @@ pub enum Move {
     /// The `msg.delivered` owed was written now.
     Written(std::time::Instant),
     Hand,
-}
-
-impl Delivery {
-    /// The recipient the attempt under way was made on.
-    pub fn key(&self) -> Option<&Key> {
-        match self {
-            Delivery::Mailed { key, .. }
-            | Delivery::Unseen { key, .. }
-            | Delivery::Delivered { key, .. } => Some(key),
-            Delivery::Pending | Delivery::Waiting | Delivery::Handed => None,
-        }
-    }
 }
 
 /// The transition table of the host: a pair it does not list is refused. A ring is never
@@ -294,6 +289,28 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
             },
             E::Aim { key, cycle },
         ) if !k.same(&key) || *c != cycle => S::Pending,
+        // herdr has said the session since: the attempt is that session's from now on.
+        (
+            S::Mailed {
+                key: k, cycle: c, ..
+            }
+            | S::Unseen { key: k, cycle: c }
+            | S::Delivered {
+                key: k, cycle: c, ..
+            },
+            E::Aim { key, cycle },
+        ) if k.same(&key) && *c == cycle && k.session.is_empty() && !key.session.is_empty() => {
+            let mut next = state.clone();
+            if let S::Mailed { key: k, .. }
+            | S::Unseen { key: k, .. }
+            | S::Delivered { key: k, .. } = &mut next
+            {
+                *k = key;
+            }
+            next
+        }
+        // The ring was not typed after all.
+        (S::Unseen { .. }, E::Untyped) => S::Pending,
         (
             S::Delivered {
                 key, cycle, ring, ..
@@ -380,6 +397,7 @@ mod tests {
         let key = |s: &str| Key {
             to: "a".into(),
             session: s.into(),
+            life: 0,
         };
         let ring = MsgDelivered {
             to: "a".into(),
@@ -387,6 +405,7 @@ mod tests {
             rung: None,
             attempts: Some(1),
             ack: true,
+            session: None,
         };
         let post = Move::Post {
             key: key("1"),
@@ -420,17 +439,36 @@ mod tests {
             aim("1", Some(1)),  // 8
             Move::Written(now), // 9
             Move::Hand,         // 10
+            Move::Untyped,      // 11
         ];
         let legal = [
             (S::Pending, vec![0, 1, 2, 3, 4, 10]),
             (S::Waiting, vec![1, 2, 3, 4, 10]),
             (mailed, vec![3, 5, 7, 8, 10]),
-            (unseen, vec![3, 7, 8, 10]),
+            (unseen, vec![3, 7, 8, 10, 11]),
             (delivered, vec![7, 8, 9, 10]),
             (S::Handed, vec![]),
         ];
         // A session herdr has not said yet is not a new attempt.
         assert!(next_delivery(&legal[3].0, &aim("", None)).is_none());
+        // An attempt made before herdr said the session takes the first one said, and only that.
+        let early = next_delivery(
+            &S::Pending,
+            &Move::Unsee {
+                key: key(""),
+                cycle: None,
+            },
+        )
+        .unwrap();
+        let named = next_delivery(&early, &aim("1", None)).unwrap();
+        assert!(matches!(&named, S::Unseen { key: k, .. } if k.session == "1"));
+        assert_eq!(next_delivery(&named, &aim("2", None)), Some(S::Pending));
+        // The same session after the agent left its pane is another attempt.
+        let again = Key {
+            life: 1,
+            ..key("1")
+        };
+        assert!(!again.same(&key("1")));
         for (state, ok) in legal {
             for (i, e) in events.iter().enumerate() {
                 assert_eq!(

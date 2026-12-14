@@ -523,7 +523,7 @@ enum Cmd {
     /// so it stops being rung again. Run it at every turn start.
     Read,
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
-    /// read yet), or `read`.
+    /// read yet), `read`, `dead-lettered` or `dropped`.
     Sent,
     /// Slow work now: per lead the five open tasks furthest past their expected time, the
     /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
@@ -4210,6 +4210,7 @@ mod tests {
                     rung: None,
                     attempts: Some(1),
                     ack: true,
+                    session: None,
                 }),
             )
         };
@@ -4283,6 +4284,7 @@ mod tests {
                     rung: None,
                     attempts: Some(1),
                     ack: true,
+                    session: None,
                 }),
             )
         };

@@ -705,7 +705,7 @@ async fn board_page() -> Response {
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        include_str!("board.html"),
+        BOARD,
     )
         .into_response()
 }
@@ -882,8 +882,21 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
         .into_response()
 }
 
+const BOARD: &str = include_str!("board.html");
+
 #[cfg(test)]
 mod tests {
+    /// #504: the board reads the maps `/state` serves; a removed one throws on every render.
+    #[test]
+    fn the_board_reads_tells_from_the_mail_map() {
+        let state = serde_json::to_value(crate::state::State::default()).unwrap();
+        assert!(state.get("mail").is_some());
+        for gone in ["s.msgs", "s.unread", "s.digested", "s.read["] {
+            assert!(!super::BOARD.contains(gone), "{gone}");
+        }
+        assert!(super::BOARD.contains("s.mail"));
+    }
+
     #[tokio::test]
     async fn a_file_replaced_again_while_it_was_being_checked_is_checked_again_before_the_exec() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1798,6 +1811,7 @@ mod tests {
                 rung: None,
                 attempts: None,
                 ack: false,
+                session: None,
             }),
         )
         .re(mid.clone());

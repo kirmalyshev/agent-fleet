@@ -2704,17 +2704,22 @@ impl State {
                 if let Some(re) = &e.re {
                     // Only the recipient's host rings it: a `msg.delivered` from another host, or for
                     // an earlier holder of its role, is refused.
-                    let from_host = self
-                        .mail
-                        .get(re)
-                        .and_then(|m| self.recipient(&m.msg.to))
-                        .is_none_or(|to| {
-                            to == d.to
+                    let current = d.session.as_ref().is_none_or(|s| {
+                        self.agents
+                            .get(&d.to)
+                            .is_none_or(|a| a.session.is_empty() || a.session == *s)
+                    });
+                    // A vacant role has no recipient: nobody's ring counts.
+                    let from_host = self.mail.get(re).is_none_or(|m| {
+                        self.recipient(&m.msg.to).is_some_and(|to| {
+                            current
+                                && to == d.to
                                 && agent_host(to).is_none_or(|h| {
                                     e.actor.kind == ActorKind::Host
                                         && e.actor.id == format!("host:{h}")
                                 })
-                        });
+                        })
+                    });
                     // Only a ring that asked for an ack leaves the tell unread: one older than the ack
                     // (an upgrade folding its log) never comes back. `attempts: 0` closes a stale
                     // report unrung: nothing was shown, nothing to read.
@@ -5915,6 +5920,7 @@ mod tests {
                 rung: None,
                 attempts: Some(1),
                 ack: true,
+                session: None,
             })
         };
         let mut s = State::default();
@@ -6056,6 +6062,7 @@ mod tests {
                 rung: None,
                 attempts: Some(0),
                 ack: false,
+                session: None,
             }),
         ));
         assert!(s.unread().is_empty());
@@ -6072,6 +6079,7 @@ mod tests {
                 rung: None,
                 attempts: Some(1),
                 ack: false,
+                session: None,
             }),
         ));
         assert!(s.msgs().is_empty() && s.unread().is_empty());
@@ -7041,6 +7049,7 @@ mod tests {
                 rung: None,
                 attempts: Some(1),
                 ack,
+                session: None,
             })
         };
         use ActorKind::{Agent, Host};
@@ -7068,6 +7077,64 @@ mod tests {
             Known::MsgRead(MsgRead {}),
         );
         assert_eq!(s.mail_status("t2"), Some(MailStatus::Read));
+    }
+
+    /// #504: a late `msg.delivered` counts neither while the role is vacant nor after the
+    /// recipient was born again.
+    #[test]
+    fn a_late_ring_of_a_gone_recipient_counts_for_nothing() {
+        let mut s = State::default();
+        let apply = |s: &mut State, id: &str, actor: &str, re: Option<&str>, body| {
+            let kind = if actor.starts_with("host:") {
+                ActorKind::Host
+            } else {
+                ActorKind::Agent
+            };
+            let id_ = actor.to_string();
+            let mut e = Envelope::new(Actor { kind, id: id_ }, "p", body);
+            e.id = id.into();
+            e.re = re.map(str::to_string);
+            s.apply(&e.into_event());
+        };
+        let up = || {
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/b".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            })
+        };
+        let sent = |to: &str| {
+            Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: "ASK".into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: Vec::new(),
+                group: None,
+            })
+        };
+        let ring = |session: Option<&str>| {
+            Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/b".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: session.map(str::to_string),
+            })
+        };
+        apply(&mut s, "t1", "agent:h/s/a", None, sent(COORDINATOR));
+        apply(&mut s, "d1", "host:h", Some("t1"), ring(None));
+        assert_eq!(s.mail_status("t1"), Some(MailStatus::Sent), "vacant role");
+        apply(&mut s, "u1", "agent:h/s/b", None, up());
+        apply(&mut s, "u2", "agent:h/s/b", None, up());
+        apply(&mut s, "t2", "agent:h/s/a", None, sent("agent:h/s/b"));
+        apply(&mut s, "d2", "host:h", Some("t2"), ring(Some("u1")));
+        assert_eq!(s.mail_status("t2"), Some(MailStatus::Sent), "older session");
+        apply(&mut s, "d3", "host:h", Some("t2"), ring(Some("u2")));
+        assert_eq!(s.mail_status("t2"), Some(MailStatus::Delivered));
     }
 
     #[test]
@@ -7862,6 +7929,7 @@ mod tests {
                     rung: None,
                     attempts: None,
                     ack: false,
+                    session: None,
                 }),
             )
             .re(&mid)
@@ -8100,6 +8168,7 @@ mod tests {
                     rung: None,
                     attempts: None,
                     ack: false,
+                    session: None,
                 }),
             )
             .re(&mid)

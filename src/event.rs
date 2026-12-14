@@ -835,6 +835,10 @@ pub struct MsgDelivered {
     /// again, until its recipient's `msg.read`. Absent on rings older than the ack.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ack: bool,
+    /// The id of the `agent.up` of the recipient the ring was made to: a report naming an older
+    /// one is refused. Absent from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// The recipient read the `msg.sent` named by `re` itself (`agent-fleet read`): its ack. Only

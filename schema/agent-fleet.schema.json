@@ -1070,6 +1070,13 @@
                 "null"
               ]
             },
+            "session": {
+              "description": "The id of the `agent.up` of the recipient the ring was made to: a report naming an older\none is refused. Absent from older hosts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "to": {
               "type": "string"
             }
