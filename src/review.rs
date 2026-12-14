@@ -450,6 +450,20 @@ pub(crate) fn reviewer_place(
     if !fresh && !tree {
         return Err(format!("{worker} has no worktree of its own to review in"));
     }
+    // A pinned spawn runs nowhere but its pin. Before writing it, the pin must be known here
+    // and must connect the checkout the request will name; otherwise that host can only fail it.
+    if pinned.is_some() {
+        let Some(report) = s.hosts.get(&host) else {
+            return Err(format!(
+                "the review profile is pinned to {host}, and {host} has not reported its repositories"
+            ));
+        };
+        if !report.repos.iter().any(|r| r == checkout_repo) {
+            return Err(format!(
+                "the review profile is pinned to {host}, and {host} does not connect {checkout_repo}"
+            ));
+        }
+    }
     // Slugs compare exactly: the target host finds its checkout by the request's spelling.
     let asks = kind == "claude"
         && s.hosts
@@ -503,11 +517,24 @@ fn want(
     let at = repos
         .iter()
         .find(|(k, r)| k.eq_ignore_ascii_case(slug) && r.cfg.profiles.contains_key(rv));
-    let (spawn_repo, cfg) = match at {
+    let (mut spawn_repo, mut cfg) = match at {
         Some((k, r)) => (k.clone(), &r.cfg),
         None => (w.repo.clone(), &repo.cfg),
     };
-    let prof = &cfg.profiles[rv];
+    let mut prof = cfg.profiles[rv].clone();
+    // The preference above is for the writing host's checkout. A pinned reviewer runs on its
+    // pin instead; when that host connects the worker's repository but not the PR's, the fresh
+    // worktree belongs in the repository it can actually open and fetches the pull ref there.
+    if let Some(pin) = prof.host.as_deref().filter(|p| *p != w.host)
+        && spawn_repo != w.repo
+        && let Some(report) = s.hosts.get(pin)
+        && !report.repos.iter().any(|r| r == &spawn_repo)
+        && report.repos.iter().any(|r| r == &w.repo)
+    {
+        spawn_repo = w.repo.clone();
+        cfg = &repo.cfg;
+        prof = cfg.profiles[rv].clone();
+    }
     let sha8 = &sha[..sha.len().min(8)];
     let name = reviewer_name(s, &prof.prefix, worker, slug, pr, sha);
     if let Some(why) = name_problem(&name) {
@@ -1239,9 +1266,34 @@ mod tests {
             "{}",
             w.request.brief
         );
-        // Pinned to the author's host: fine, and still borrowed.
+        // Pinned to the author's host: fine, and still borrowed. That needs no health
+        // record: this process itself is the proof the checkout is connected here.
         let here = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h\"");
         assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
+        s.hosts.remove("h");
+        assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
+    }
+
+    /// A pinned host must be known to connect the checkout the spawn will ask it for; otherwise
+    /// the request can only fail there, so the lead hears why instead (#616).
+    #[test]
+    fn a_pinned_reviewer_needs_a_host_that_connects_the_checkout() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        health(&mut s, "h2", &[], &[]);
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("h2 does not connect o/r"), "{e:?}");
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("h2 has not reported"), "{e:?}");
     }
 
     /// A READY naming another repository's PR (a submodule's, say) cannot borrow the author's
@@ -1280,6 +1332,34 @@ mod tests {
         tell(&mut s, "READY", "O/R#7", SHA);
         let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
         assert_eq!(w.request.worktree.as_deref(), Some("/w/dv-7"));
+    }
+
+    /// A pinned cross-repository review falls back to the worker's repository when the pinned
+    /// host connects that but not the PR's: the worktree only needs somewhere to fetch the ref.
+    #[test]
+    fn a_pinned_cross_repository_review_uses_a_repository_its_host_connects() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        health(&mut s, "h2", &["o/r"], &[]);
+        let mut r = repos(&pinned, None);
+        r.insert(
+            "other/repo".into(),
+            Repo {
+                cfg: FleetConfig::parse(&pinned).unwrap(),
+                brief: None,
+            },
+        );
+        let w = due(&s, "h", "s", &r).remove(0).unwrap();
+        assert_eq!(w.request.host, "h2");
+        assert_eq!(w.request.repo, "o/r");
+        assert!(
+            w.request
+                .brief
+                .contains("git fetch https://github.com/other/repo.git pull/7/head"),
+            "{}",
+            w.request.brief
+        );
     }
 
     /// When this host connects the PR's own repository and that fleet.toml knows the reviewer,

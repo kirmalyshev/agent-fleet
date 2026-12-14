@@ -504,27 +504,36 @@ fn reviewer_candidate(
                 .as_ref()
                 .is_some_and(|r| r.ok && r.worktree.is_some())
     });
-    // review::want makes a fresh cross-repository tree in the PR's repository when the worker
-    // host connects it and its fleet.toml knows the reviewer profile; otherwise the tree is of
-    // the worker's repository and fetches the PR there. Claude's trust question is about the
-    // checkout the reviewer actually opens, so the gate mirrors that choice.
-    let checkout_repo = if !worker_repo.eq_ignore_ascii_case(repo)
-        && cfg.profiles.contains_key(reviewer_profile)
-        && state
-            .hosts
-            .get(worker_host)
-            .is_some_and(|h| h.repos.iter().any(|r| r == repo))
-    {
-        repo
-    } else {
-        worker_repo
+    // review::want makes a fresh cross-repository tree in the PR's repository when the host
+    // that will run it connects one and its fleet.toml knows the reviewer profile; otherwise
+    // the tree is of the worker's repository and fetches the PR there. Claude's trust question
+    // is about the checkout the reviewer actually opens, so the gate mirrors that choice.
+    let pin = reviewer.and_then(|p| p.host.as_deref());
+    let running_host = pin.filter(|p| *p != worker_host).unwrap_or(worker_host);
+    let connected = |host: &str, slug: &str| {
+        state.hosts.get(host).and_then(|h| {
+            h.repos
+                .iter()
+                .find(|r| r.eq_ignore_ascii_case(slug))
+                .map(String::as_str)
+        })
     };
+    let writer_pr = connected(worker_host, repo);
+    let target_pr = connected(running_host, repo);
+    let target_worker = connected(running_host, worker_repo).is_some();
+    let checkout_repo =
+        if !worker_repo.eq_ignore_ascii_case(repo) && cfg.profiles.contains_key(reviewer_profile) {
+            match (writer_pr, target_pr, target_worker) {
+                (Some(_), Some(at), _) => at,
+                (Some(at), None, false) => at,
+                _ => worker_repo,
+            }
+        } else {
+            worker_repo
+        };
     match crate::review::reviewer_place(
         state,
-        (
-            reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
-            reviewer.and_then(|p| p.host.as_deref()),
-        ),
+        (reviewer.map(|p| p.kind.as_str()).unwrap_or_default(), pin),
         worker_host,
         worker_repo,
         repo,
@@ -559,24 +568,6 @@ fn review_due(
     use crate::pr_lifecycle::{ReviewState, same_sha};
     let open = state.open_pr(repo, pr)?;
     let ready = open.ready.as_ref()?;
-    let profile = ready.profile.as_deref().or_else(|| {
-        crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
-    })?;
-    let reviewer_profile = cfg.profiles.get(profile)?.review.as_ref()?;
-    let waiting_before_spawn = || {
-        reviewer_candidate(
-            state,
-            repo,
-            pr,
-            &ready.sha,
-            &ready.worker,
-            ready.at,
-            ready.repo.as_deref(),
-            reviewer_profile,
-            cfg,
-            now,
-        )
-    };
     match &open.review {
         ReviewState::Reviewed {
             sha: at, findings, ..
@@ -635,7 +626,24 @@ fn review_due(
                 spawned: true,
             })
         }
-        _ => Some(waiting_before_spawn()),
+        _ => {
+            let profile = ready.profile.as_deref().or_else(|| {
+                crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
+            })?;
+            let reviewer_profile = cfg.profiles.get(profile)?.review.as_ref()?;
+            Some(reviewer_candidate(
+                state,
+                repo,
+                pr,
+                &ready.sha,
+                &ready.worker,
+                ready.at,
+                ready.repo.as_deref(),
+                reviewer_profile,
+                cfg,
+                now,
+            ))
+        }
     }
 }
 
@@ -678,6 +686,13 @@ async fn review_gate(
         );
     };
     let now = Utc::now();
+    // The worker's host writes the spawn even when the reviewer itself is pinned elsewhere:
+    // that host's log is the one that says why no request landed.
+    let owed_by = state
+        .open_pr(a.repo, a.pr)
+        .and_then(|open| open.ready.as_ref())
+        .and_then(|ready| worker_place(&ready.worker))
+        .map(|(host, _)| host);
     match review_due(state, a.repo, a.pr, cfg, now) {
         None => Ok(()),
         Some(ReviewDue::Reviewed { sha, findings }) => {
@@ -717,7 +732,7 @@ async fn review_gate(
             sha8(&sha),
             p = a.pr,
             ago = ran_for(now, since),
-            h = worker_place(&agent).map_or("?", |(h, _)| h)
+            h = owed_by.unwrap_or("?")
         ),
     }
 }
@@ -2895,6 +2910,133 @@ host = \"h2\"
             }
             got => panic!("{got:?}"),
         }
+    }
+
+    /// `review::want` chooses the checkout by the host that will run the reviewer, not by the
+    /// host that writes its spawn; the gate's prediction must make the same choice.
+    #[test]
+    fn a_pinned_cross_repository_review_is_predicted_in_the_repository_its_pin_connects() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        for (host, repos) in [("h", vec!["o/r"]), ("h2", vec!["o/super"])] {
+            state.hosts.insert(
+                host.into(),
+                serde_json::from_value(json!({
+                    "disk_free": 1, "disk_total": 1, "agents": 0, "repos": repos,
+                    "claude_untrusted": [], "ts": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+host = \"h2\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "h2 can open o/super and fetch o/r there"
+        );
+    }
+
+    /// The PR repository is a choice only when the writer can read its fleet.toml and the
+    /// reviewer host can open it; otherwise the fresh tree is of the worker's repository.
+    #[test]
+    fn a_cross_repository_review_needs_the_pr_repo_connected_on_both_hosts() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        for (host, repos, untrusted) in [
+            ("h", vec!["o/super"], vec![]),
+            ("h2", vec!["o/super", "o/r"], vec!["o/r"]),
+        ] {
+            state.hosts.insert(
+                host.into(),
+                serde_json::from_value(json!({
+                    "disk_free": 1, "disk_total": 1, "agents": 0, "repos": repos,
+                    "claude_untrusted": untrusted, "ts": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+host = \"h2\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "o/super is trusted on h2 even though o/r is not"
+        );
+    }
+
+    /// #616: the worker's host writes the reviewer spawn even when the reviewer will run on the
+    /// pinned host; the pre-spawn refusal must send the operator to the writer's log.
+    #[tokio::test]
+    async fn a_pinned_reviews_missing_spawn_names_the_worker_host_as_owing_it() {
+        let (f, mut state) = worker_ready_state(
+            "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\nhost = \"h2\"\n",
+        );
+        state.hosts.insert(
+            "h2".into(),
+            serde_json::from_value(json!({
+                "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+                "claude_untrusted": [], "ts": chrono::Utc::now(),
+            }))
+            .unwrap(),
+        );
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("agent:h2/s/s-rv7-01234567"), "{e}");
+        assert!(e.contains("host h owes it"), "{e}");
+        assert!(!e.contains("host h2 owes it"), "{e}");
+    }
+
+    /// Once any reviewer spawn is written, that lifecycle evidence gates the merge even when
+    /// this PR repository's fleet.toml is too old to explain the review routing again.
+    #[test]
+    fn a_written_reviewer_gates_even_when_the_pr_config_no_longer_names_it() {
+        let state = with_spawn(reviewer_spawn(H, None));
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Waiting { spawned: true, .. })
+            ),
+            "the written spawn is the evidence"
+        );
     }
 
     /// #569: a worker with no tree of its own gets no reviewer (`review::want`), so the gate

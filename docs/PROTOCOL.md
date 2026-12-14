@@ -1849,8 +1849,8 @@ and a reviewer spawn is only for an author that cannot run them. The first attem
 then `-r3` and so on, so a finished attempt's agent and task ids are never reused). In the borrowed form it is in the worker's repository, on the
 worker's host, with `worktree` set to the tree the worker's spawn was answered `ok` with and
 `branch` the worker's: the reviewer opens in the author's tree, as a handoff does, and reuses its
-build. A review profile pinned to another host is honored rather than refused (#616): the reviewer starts there in its own fresh worktree. A PR of another repository than the worker's tree (a submodule's, say) likewise cannot borrow that tree, so the reviewer gets a fresh worktree on the pinned host, else the worker's. A fresh spawn leaves `worktree` unset and makes its own `branch` (the reviewer name); its brief fetches the PR's head and checks it out detached. The fresh worktree is in the PR's repository when the worker's host connects that repository and its fleet.toml knows the review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository, fetching the pull ref from the PR repository. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
-the borrowed form is required but the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), or when the review profile is claude and the target host's
+build. A review profile pinned to another host is honored rather than refused (#616): the reviewer starts there in its own fresh worktree. A PR of another repository than the worker's tree (a submodule's, say) likewise cannot borrow that tree, so the reviewer gets a fresh worktree on the pinned host, else the worker's. A fresh spawn leaves `worktree` unset and makes its own `branch` (the reviewer name); its brief fetches the PR's head and checks it out detached. The fresh worktree is in the PR's repository when the worker's host connects that repository (so its fleet.toml can be read), the host that will run the reviewer connects it too, and that fleet.toml knows the review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository, fetching the pull ref from the PR repository; a pinned host that connects the worker's repository but not the PR's therefore uses the worker's. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
+the borrowed form is required but the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), when the review profile is pinned to a host that has not reported here or whose last `host.health` does not list the checkout repository (that host could only fail the spawn), or when the review profile is claude and the target host's
 last `host.health` lists the checkout repository in `claude_untrusted` (the fleet never answers Claude's
 trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
 it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
@@ -2191,7 +2191,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    overrides; the reason is printed, carried on `merge.requested`/`merge.done`, and posted on the
    PR once the merge is issued. When the hub itself is unreadable the merge refuses (`cannot read
    the hub to check the due review; retry or --skip-review <reason>`); the skip overrides that too.
-   A carried READY (step 4's) uses the sha the READY named unless a newer worker READY has
+   Once the lifecycle carries a requested, running, posted or gone review, that evidence gates
+   the merge even when the base branch's fleet.toml can no longer reconstruct the routing;
+   only predicting a spawn not yet written depends on that config. A carried READY (step 4's)
+   uses the sha the READY named unless a newer worker READY has
    since reset the review due; then that newest READY's review gates the merge.
 6. Every submodule pin the PR moves (a `Subproject commit` change in its file list) moves forward
    from the base branch's: GitHub's compare says the PR's pin is `ahead` of (or `identical` to) the
