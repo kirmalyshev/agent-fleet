@@ -1657,7 +1657,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             RetireOutcome::Kept,
             format!("kept {wt}: decided keep, nothing removed"),
         ),
-        Outcome::Gone => done(RetireOutcome::Gone, format!("{wt} was already retired")),
+        Outcome::Gone => gone_done(&wt, &clean.stopped),
         Outcome::Refused(why) => Done {
             ok: false,
             outcome: RetireOutcome::Refused,
@@ -1686,11 +1686,21 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
             .await
             .with_context(|| format!("{agent}: pane {p} did not close"))?;
     }
-    stop_detached(h.state, h.host, agent).await;
-    Ok(done(
+    let notes = stop_detached(h.state, h.host, agent).await;
+    Ok(gone_done(wt, &notes.join("; ")))
+}
+
+/// The tree was already gone. `notes` says what stopping the agent's jobs came to: the fold
+/// drops its keeps on this answer, so a process left running must be named here.
+fn gone_done(wt: &str, notes: &str) -> Done {
+    let tail = match notes {
+        "" => String::new(),
+        n => format!(" ({n})"),
+    };
+    done(
         RetireOutcome::Gone,
-        format!("{wt} was already retired"),
-    ))
+        format!("{wt} was already retired{tail}"),
+    )
 }
 
 /// The BLOCKED message a refused retire sends the agent's lead.
@@ -1874,10 +1884,16 @@ async fn try_path(
     }
     let tree = Path::new(h.wt);
     if !tree.exists() {
-        return Ok(done(
-            RetireOutcome::Gone,
-            format!("{} was already retired", h.wt),
-        ));
+        // The tree went since `unrecorded` read its marker: the agent's pane is still up.
+        let mut notes = Vec::new();
+        if let Some((u, sock)) = up {
+            if let Some(d) = refused_by(recheck) {
+                return Ok(d);
+            }
+            close_unrecorded(u, sock, h.wt).await?;
+            notes = stop_detached(h.state, h.host, &u.agent).await;
+        }
+        return Ok(gone_done(h.wt, &notes.join("; ")));
     }
     // The tree's own checkout answers for it: `git-common-dir` of a linked worktree is the
     // main checkout's `.git`; of a plain checkout it is the path's own `.git` — never retired.
@@ -2066,8 +2082,11 @@ async fn try_path(
                         return Ok(d);
                     }
                     close_unrecorded(u, sock, &wt).await?;
-                    stop_detached(h.state, h.host, &u.agent).await;
-                    (Outcome::Gone, Clean::default())
+                    let clean = Clean {
+                        stopped: stop_detached(h.state, h.host, &u.agent).await.join("; "),
+                        ..Clean::default()
+                    };
+                    (Outcome::Gone, clean)
                 }
                 Ready::Kept => (Outcome::Kept, Clean::default()),
                 Ready::Refused(why) => (Outcome::Refused(why), Clean::default()),
@@ -2115,7 +2134,7 @@ async fn try_path(
             RetireOutcome::Kept,
             format!("kept {wt}: decided keep, nothing removed"),
         ),
-        Outcome::Gone => done(RetireOutcome::Gone, format!("{wt} was already retired")),
+        Outcome::Gone => gone_done(&wt, &clean.stopped),
         Outcome::Refused(why) => done(RetireOutcome::Refused, why),
     })
 }
@@ -2887,6 +2906,211 @@ mod tests {
         let mut s = s;
         s.spawns.insert("e1".into(), sp.clone());
         (s, sp)
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_agent_whose_tree_is_gone_has_its_pane_closed_first() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        f.mark(id);
+        let mut s = up_in(id, f.wt());
+        unstoppable(&mut s, id);
+        let u = unrecorded(&s, id, "h").unwrap().unwrap();
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let path = PathArgs {
+            state: &s,
+            wt: &u.tree,
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        };
+        let d = run_unrecorded(&u, &path, Some(&sock)).await;
+        assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert!(d.text.contains("group 4000000"), "{}", d.text);
+    }
+
+    /// A detached job no process has: its mark cannot be read, so it is reported, not signalled.
+    fn unstoppable(s: &mut crate::state::State, agent: &str) {
+        s.detached.insert(
+            "h:4000000".into(),
+            crate::state::Detached {
+                host: "h".into(),
+                pid: 4_000_000,
+                agent: agent.into(),
+                cmd: None,
+                started: Default::default(),
+                since: chrono::Utc::now(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gone_answer_says_which_processes_it_could_not_stop() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (mut s, sp) = spawned_in(&f, id);
+        unstoppable(&mut s, id);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
+        assert!(d.text.contains("group 4000000"), "{}", d.text);
+    }
+
+    const FLEET_TOML: &str = r#"
+session = "s"
+brief = "b.md"
+base = "main"
+[profiles.p]
+kind = "claude"
+prefix = "t-"
+[[rules]]
+profile = "p"
+"#;
+
+    fn configure(f: &Fx) {
+        std::fs::create_dir_all(f.co.join(".agent-fleet")).unwrap();
+        std::fs::write(f.co.join(".agent-fleet/fleet.toml"), FLEET_TOML).unwrap();
+        let url = "https://github.com/o/r.git";
+        sh(&f.co, &["remote", "add", "origin", url]);
+    }
+
+    #[tokio::test]
+    async fn keep_answers_kept_and_touches_no_pane() {
+        for in_place in [true, false] {
+            let f = fx();
+            let id = "agent:h/s/t-1";
+            let (s, mut sp) = spawned_in(&f, id);
+            sp.request.in_place = in_place;
+            let (sock, calls) = herdr(f.co.parent().unwrap());
+            let mut here = here_with(&f, &s, &sp, sock, &|| None);
+            here.decide = Some(Decide::Keep);
+            let d = run_here(&here).await;
+            assert_eq!(d.outcome, RetireOutcome::Kept, "{}", d.text);
+            assert!(calls.lock().unwrap().is_empty() && f.wt.exists());
+        }
+    }
+
+    /// A host over `f`'s checkout whose hub is unreachable: its writes spool and reach its own
+    /// replica, so the view shows what `serve` answered.
+    fn serving_host(f: &Fx, sock: PathBuf) -> (crate::host::Host, crate::store::Store) {
+        let dir = f.co.parent().unwrap();
+        let cfg = crate::host::Config {
+            host: "h".into(),
+            session: "s".into(),
+            herdr_socket: sock,
+            replica: dir.join("replica.db"),
+            data_dir: dir.to_path_buf(),
+            repos: Vec::new(),
+            checkouts: [("o/r".to_string(), f.co.clone())].into_iter().collect(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let host = crate::host::Host::new(
+            cfg,
+            crate::client::Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl")),
+            crate::store::Store::open(&dir.join("replica.db")).unwrap(),
+        );
+        let store = crate::store::Store::open(&dir.join("replica.db")).unwrap();
+        (host, store)
+    }
+
+    /// Appends `body` as written `age_min` ago; returns the event id.
+    fn wrote(store: &crate::store::Store, body: crate::event::Known, age_min: i64) -> String {
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: "agent:h/s/me".into(),
+        };
+        let mut e = Envelope::new(actor, "p", body).into_event();
+        e.ts = chrono::Utc::now() - chrono::Duration::minutes(age_min);
+        store.append(&e).unwrap();
+        e.id
+    }
+
+    fn asked(decide: Option<&str>) -> crate::event::Known {
+        crate::event::Known::RetireRequested(crate::event::RetireRequested {
+            agent: "agent:h/s/t-1".into(),
+            host: "h".into(),
+            decide: decide.map(Into::into),
+            rule: None,
+            replace_lead: None,
+        })
+    }
+
+    /// The spawn's two events, so the host knows the agent, its session and its tree.
+    fn wrote_spawn(store: &crate::store::Store, sp: &crate::state::Spawn) {
+        let re = wrote(
+            store,
+            crate::event::Known::SpawnRequested(Box::new(sp.request.clone())),
+            90,
+        );
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let result = crate::event::Known::SpawnResult(sp.result.clone().unwrap());
+        let mut e = Envelope::new(actor, "p", result).re(&re).into_event();
+        e.ts = chrono::Utc::now() - chrono::Duration::minutes(89);
+        store.append(&e).unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_answers_expired_respawned_and_keep_without_touching_the_pane() {
+        for (age, decide, respawn, want) in [
+            (60, None, false, RetireOutcome::Expired),
+            (1, None, true, RetireOutcome::Refused),
+            (1, Some("keep"), false, RetireOutcome::Kept),
+        ] {
+            let f = fx();
+            let (sock, calls) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+            wrote_spawn(&store, &sp);
+            let id = wrote(&store, asked(decide), age);
+            if respawn {
+                let again = crate::event::Known::SpawnRequested(Box::new(sp.request.clone()));
+                wrote(&store, again, 0);
+            }
+            serve(&host, &mut Served::default()).await;
+            let view = host.view().unwrap();
+            let closed = view.state.retires[&id].closed();
+            assert_eq!(closed.map(|c| c.0), Some(want), "{closed:?}");
+            assert!(calls.lock().unwrap().is_empty() && f.wt.exists());
+            assert!(view.state.sweeps.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_rechecks_the_request_after_the_lock_wait() {
+        let f = fx();
+        configure(&f);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let id = wrote(&store, asked(None), 1);
+        let held = locks(&f.co, &f.wt, WAIT).await.unwrap();
+        let mut served = Served::default();
+        tokio::join!(serve(&host, &mut served), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let again = crate::event::Known::SpawnRequested(Box::new(sp.request.clone()));
+            wrote(&store, again, 0);
+            drop(held);
+        });
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&id].closed();
+        assert_eq!(
+            closed.map(|c| c.0),
+            Some(RetireOutcome::Refused),
+            "{closed:?}"
+        );
+        assert!(calls.lock().unwrap().is_empty() && f.wt.exists());
     }
 
     #[tokio::test]
