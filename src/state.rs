@@ -3862,6 +3862,78 @@ mod tests {
 
     /// The rotation projection is one session-scoped state: a failure of the old incarnation
     /// that lands after the fresh `agent.up` is late and changes nothing.
+    /// Host and CLI reader may both report one failure, and a failure of attempt 1 may land
+    /// after attempt 2 started in the same session: neither moves the projection.
+    #[test]
+    fn a_late_or_duplicate_rotate_failure_of_an_older_attempt_is_refused() {
+        let c = "agent:h/s/coordinator";
+        let by_agent = |body: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        s.apply(&up);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let started = |attempt| {
+            by_agent(Known::RotateStarted(RotateStarted {
+                agent: c.into(),
+                session: session.clone(),
+                attempt,
+            }))
+        };
+        let failed = |attempt, reason: &str| {
+            by_agent(Known::RotateFailed(RotateFailed {
+                agent: c.into(),
+                reason: reason.into(),
+                session: Some(session.clone()),
+                attempt: Some(attempt),
+                at_shell: Some(false),
+            }))
+        };
+        s.apply(&started(1));
+        s.apply(&failed(1, "stall"));
+        let first = s.rotations[c].clone();
+        s.apply(&failed(1, "the same failure, from the other reader"));
+        assert_eq!(s.rotations[c], first, "a duplicate failure changes nothing");
+        s.apply(&started(2));
+        s.apply(&failed(1, "late"));
+        assert!(
+            matches!(s.rotations[c], Rotation::Rotating { attempt: 2, .. }),
+            "a late failure of attempt 1 leaves attempt 2: {:?}",
+            s.rotations[c]
+        );
+    }
+
     #[test]
     fn a_late_rotate_failure_of_the_old_session_is_refused() {
         let c = "agent:h/s/coordinator";

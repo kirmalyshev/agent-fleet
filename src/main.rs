@@ -1455,18 +1455,19 @@ async fn complete_replacement_incarnation(dir: &std::path::Path, session: &str) 
     }
 }
 
-/// Herdr already seeing an agent in the pane past durable `OldGone` is the replacement, even
-/// before its `agent.up` folds. Record that success unless another writer already moved the file.
+/// Herdr already seeing an agent in the rotation's pane past durable `OldGone` is the
+/// replacement, even before its `agent.up` folds: the host's check, on the same recorded pane.
+/// Record that success unless another writer already moved the file.
 async fn complete_pane_incarnation(
     dir: &std::path::Path,
     sock: &std::path::Path,
-    pane: &str,
     rotation: &rotate::Rotation,
 ) -> Result<bool> {
     let rotate::Rotation::Rotating {
         attempt,
         session,
         step,
+        pane,
         ..
     } = rotation
     else {
@@ -1506,25 +1507,18 @@ async fn report_recovered_rotation(
     } else {
         recovered.agent.clone()
     };
-    if me.id == agent {
-        let failed = Known::RotateFailed(event::RotateFailed {
-            agent: agent.clone(),
-            reason: recovered.reason.clone(),
-            session: Some(recovered.session.clone()),
-            attempt: Some(recovered.attempt),
-            at_shell: Some(recovered.at_shell),
-        });
-        if let Err(w) = ctx
-            .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
-            .await
-        {
-            eprintln!("agent-fleet: rotate: write the recovered rotate.failed: {w:#}");
-        }
-    } else {
-        eprintln!(
-            "agent-fleet: rotate: recovered {}'s dead rotation as {}; this reader cannot write its rotate.failed",
-            recovered.agent, me.id
-        );
+    let failed = Known::RotateFailed(event::RotateFailed {
+        agent: agent.clone(),
+        reason: recovered.reason.clone(),
+        session: Some(recovered.session.clone()),
+        attempt: Some(recovered.attempt),
+        at_shell: Some(recovered.at_shell),
+    });
+    if let Err(w) = ctx
+        .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
+        .await
+    {
+        eprintln!("agent-fleet: rotate: write the recovered rotate.failed: {w:#}");
     }
     let how = if recovered.at_shell {
         format!(
@@ -1535,8 +1529,8 @@ async fn report_recovered_rotation(
         "inspect the rotation and start it again".into()
     };
     let text = format!(
-        "coordinator rotation of {} attempt {} failed: {}; {}",
-        recovered.agent, recovered.attempt, recovered.reason, how
+        "coordinator rotation of {agent} attempt {} failed: {}; {how}",
+        recovered.attempt, recovered.reason
     );
     for to in rotate::failure_recipients(state, recovered.at_shell) {
         let body = Known::MsgSent(MsgSent {
@@ -1553,6 +1547,37 @@ async fn report_recovered_rotation(
         {
             eprintln!("agent-fleet: rotate: tell {to} about the recovered rotation: {w:#}");
         }
+    }
+}
+
+/// Why `me`, up in `session`, cannot start the next attempt over `current` once recovery ran:
+/// the one check of both the `coordinator rotate` parent and its finish child.
+fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Result<()> {
+    let attempt = current.last_attempt();
+    match current {
+        rotate::Rotation::Rotating {
+            agent,
+            pid,
+            pid_started,
+            started,
+            ..
+        } => {
+            if rotate::rotation_holder_alive(*pid, *pid_started, *started) {
+                bail!("rotation attempt {attempt} is already in flight");
+            }
+            if !(agent.is_empty() || agent == me) {
+                bail!(
+                    "rotation attempt {attempt} belongs to {agent}; its host must recover and report it"
+                );
+            }
+            bail!("rotation attempt {attempt} is still owned by its finish process");
+        }
+        rotate::Rotation::Done {
+            session: rotated, ..
+        } if rotated == session => bail!(
+            "rotation attempt {attempt} is done, but the fleet still sees {me} in the rotated session; run again once its new agent.up has folded"
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -1576,7 +1601,7 @@ async fn rotation_start(
     if rotate::is_replacement_incarnation(&before, &session) {
         complete_replacement_incarnation(dir, &session).await?;
     } else {
-        complete_pane_incarnation(dir, sock, pane, &before).await?;
+        complete_pane_incarnation(dir, sock, &before).await?;
     }
     let at_shell = rotate::pane_at_shell(sock, pane).await;
     let reportable = matches!(
@@ -1601,42 +1626,7 @@ async fn rotation_start(
         )
         .await?;
     }
-    if let rotate::Rotation::Rotating {
-        agent,
-        pid,
-        pid_started,
-        started,
-        ..
-    } = &current
-    {
-        if rotate::rotation_holder_alive(*pid, *pid_started, *started) {
-            bail!(
-                "rotation attempt {} is already in flight",
-                current.last_attempt()
-            );
-        }
-        if !(agent.is_empty() || agent == &me.id) {
-            bail!(
-                "rotation attempt {} belongs to {agent}; its host must recover and report it",
-                current.last_attempt()
-            );
-        }
-        bail!(
-            "rotation attempt {} is still owned by its finish process",
-            current.last_attempt()
-        );
-    }
-    if let rotate::Rotation::Done {
-        session: rotated, ..
-    } = &current
-        && rotated == &session
-    {
-        bail!(
-            "rotation attempt {} is done, but the fleet still sees {} in the rotated session; run again once its new agent.up has folded",
-            current.last_attempt(),
-            me.id
-        );
-    }
+    refuse_unstartable(&current, &me.id, &session)?;
     let attempt = current.last_attempt() + 1;
     let pid = std::process::id();
     let start = rotate::RotationEvent::Start {
@@ -2049,7 +2039,7 @@ async fn main() -> Result<()> {
                     while let Some(why) = late_rx.recv().await {
                         let leads = match ctx.state().await {
                             Ok(s) => rotate::standing_leads(&s),
-                            Err(_) => Vec::new(),
+                            Err(_) => vec![COORDINATOR.to_string()],
                         };
                         report(why, leads, false, false).await;
                     }
@@ -2116,7 +2106,12 @@ async fn main() -> Result<()> {
                     );
                     return Err(e);
                 }
-                let to = rotate::failure_recipients(&ctx.state().await?, at_shell);
+                // The failure is recorded: a failed state read still reports it.
+                let to = ctx
+                    .state()
+                    .await
+                    .map(|s| rotate::failure_recipients(&s, at_shell))
+                    .unwrap_or_else(|_| vec![COORDINATOR.to_string()]);
                 report(reason, to, true, at_shell).await;
                 return Err(e);
             }
@@ -2142,7 +2137,7 @@ async fn main() -> Result<()> {
                     && rotate::is_replacement_incarnation(&current, &current_session)
                 {
                     complete_replacement_incarnation(&dir, &current_session).await?;
-                } else if complete_pane_incarnation(&dir, &sock, &pane, &current).await? {
+                } else if complete_pane_incarnation(&dir, &sock, &current).await? {
                 } else {
                     let reportable = matches!(
                         &current,
@@ -2157,12 +2152,10 @@ async fn main() -> Result<()> {
                     }
                 }
                 current = rotate::read_rotation(&dir).await?;
-                if matches!(current, rotate::Rotation::Rotating { .. }) {
-                    bail!(
-                        "a rotation is still in flight; progress in {}",
-                        log_path.display()
-                    );
-                }
+            }
+            let session = state.session_of(&me.id).unwrap_or_default();
+            if let Err(e) = refuse_unstartable(&current, &me.id, &session) {
+                bail!("{e:#}; progress in {}", log_path.display());
             }
             rotate::read_handover(&dir, std::time::SystemTime::now())?;
             let log = std::fs::OpenOptions::new()
@@ -4781,7 +4774,7 @@ mod tests {
             s.rotations
         );
         assert!(
-            s.msgs().values().any(|m| {
+            s.mail.values().map(|m| &m.msg).any(|m| {
                 m.to == COORDINATOR
                     && m.kind == "BLOCKED"
                     && m.reference == "coordinator-rotate"
@@ -4789,7 +4782,7 @@ mod tests {
                     && m.text.contains("finish process")
             }),
             "the recovery is told: {:?}",
-            s.msgs().values().collect::<Vec<_>>()
+            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
         );
         server.abort();
     }
@@ -4835,11 +4828,12 @@ mod tests {
         );
         let s = seed.state().await.unwrap();
         assert!(
-            s.msgs()
+            s.mail
                 .values()
+                .map(|m| &m.msg)
                 .all(|m| m.reference != "coordinator-rotate"),
             "no half-reported failure: {:?}",
-            s.msgs().values().collect::<Vec<_>>()
+            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
         );
         server.abort();
     }
@@ -4881,6 +4875,16 @@ mod tests {
             ),
             "the legacy recovery folds against the current coordinator: {:?}",
             s.rotations
+        );
+        assert!(
+            s.mail
+                .values()
+                .any(|m| m.msg.reference == "coordinator-rotate"
+                    && m.msg
+                        .text
+                        .contains(&format!("rotation of {} attempt 1", me.id))),
+            "the tell names the agent it was reported as: {:?}",
+            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
         );
         server.abort();
     }
@@ -4947,11 +4951,12 @@ mod tests {
             s.rotations
         );
         assert!(
-            !s.msgs()
+            !s.mail
                 .values()
+                .map(|m| &m.msg)
                 .any(|m| m.reference == "coordinator-rotate" && m.kind == "BLOCKED"),
             "no failure tell: {:?}",
-            s.msgs().values().collect::<Vec<_>>()
+            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
         );
         server.abort();
     }
@@ -5054,11 +5059,12 @@ mod tests {
             s.rotations
         );
         assert!(
-            !s.msgs()
+            !s.mail
                 .values()
+                .map(|m| &m.msg)
                 .any(|m| m.reference == "coordinator-rotate" && m.kind == "BLOCKED"),
             "no failure tell: {:?}",
-            s.msgs().values().collect::<Vec<_>>()
+            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
         );
         fake.abort();
         server.abort();
@@ -5179,7 +5185,7 @@ mod tests {
         assert!(err.to_string().contains("root-coordinator"), "{err:#}");
         let s = seed.state().await.unwrap();
         assert!(
-            s.msgs().values().any(|m| {
+            s.mail.values().map(|m| &m.msg).any(|m| {
                 m.to == COORDINATOR
                     && m.kind == "BLOCKED"
                     && m.reference == "coordinator-rotate"
@@ -5187,7 +5193,7 @@ mod tests {
                     && m.text.contains("root-coordinator")
             }),
             "the pre-start failure is a BLOCKED tell: {:?}",
-            s.msgs().values().collect::<Vec<_>>()
+            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
         );
         server.abort();
     }

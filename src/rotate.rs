@@ -649,9 +649,11 @@ pub(crate) fn restore_handover(cfg_dir: &Path, handover: &str) -> Result<()> {
         .mode(0o600)
         .open(&path)
     {
-        Ok(mut f) => f
-            .write_all(handover.as_bytes())
-            .with_context(|| format!("write {}", path.display())),
+        Ok(mut f) => f.write_all(handover.as_bytes()).or_else(|e| {
+            // A half handover would pass the freshness check: leave none instead.
+            let _ = std::fs::remove_file(&path);
+            Err(e).with_context(|| format!("write {}", path.display()))
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e).with_context(|| format!("restore {}", path.display())),
     }
@@ -675,8 +677,11 @@ async fn fail_under_lock(
         Err(e) => return Ok(Err(e)),
     };
     write_rotation_now(cfg_dir, &to)?;
-    if let Some(handover) = handover {
-        restore_handover(cfg_dir, &handover)?;
+    // The failure is recorded: an error past this point must not stop its report.
+    if let Some(handover) = handover
+        && let Err(e) = restore_handover(cfg_dir, &handover)
+    {
+        eprintln!("agent-fleet: rotate: the failed attempt's handover was not restored: {e:#}");
     }
     Ok(Ok(to))
 }
@@ -1908,6 +1913,82 @@ mod tests {
             )
             .is_ok(),
             "the fresh session may be nudged for a later rotation"
+        );
+    }
+
+    /// `Fail`, `ChildGone` and `Finish` are the compare-and-swap of a reader that read the file
+    /// earlier: one naming an older attempt or another session leaves the current one alone.
+    #[test]
+    fn stale_terminal_moves_of_another_attempt_or_session_are_refused() {
+        let mut rotating = next_rotation(
+            &Rotation::Failed {
+                attempt: 1,
+                session: "up-1".into(),
+                reason: "stall".into(),
+                at_shell: false,
+                at: rt(5),
+            },
+            &start_rotation(2, "up-1"),
+        )
+        .unwrap();
+        for step in [
+            Step::ExitSent {
+                dialog_answered: false,
+            },
+            Step::OldGone,
+        ] {
+            rotating = next_rotation(
+                &rotating,
+                &RotationEvent::Step {
+                    attempt: 2,
+                    session: "up-1".into(),
+                    step,
+                },
+            )
+            .unwrap();
+        }
+        for (attempt, session) in [(1, "up-1"), (2, "up-0")] {
+            let moves = [
+                RotationEvent::Fail {
+                    attempt,
+                    session: session.into(),
+                    reason: "late".into(),
+                    at_shell: false,
+                    at: rt(20),
+                },
+                RotationEvent::ChildGone {
+                    attempt,
+                    session: session.into(),
+                    reason: "late".into(),
+                    at_shell: true,
+                    at: rt(20),
+                },
+                RotationEvent::Finish {
+                    attempt,
+                    session: session.into(),
+                    new_session: Some("up-2".into()),
+                },
+            ];
+            for m in moves {
+                assert!(
+                    next_rotation(&rotating, &m).is_err(),
+                    "{m:?} must not move {rotating:?}"
+                );
+            }
+        }
+        assert!(
+            matches!(
+                next_rotation(
+                    &rotating,
+                    &RotationEvent::Finish {
+                        attempt: 2,
+                        session: "up-1".into(),
+                        new_session: None,
+                    },
+                ),
+                Ok(Rotation::Done { attempt: 2, .. })
+            ),
+            "the current attempt still finishes"
         );
     }
 
