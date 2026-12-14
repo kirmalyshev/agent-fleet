@@ -156,6 +156,7 @@ never a claim the sequencer protects.
 
 The sequencer and the fold use one transition table. A task exists from its `task.created`, or
 from the `task.assigned` that first sights it; a state or release write before either is refused.
+Dependency and handoff writes are not sightings either: they apply only to a task that exists.
 A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished`
 is an explicit reclaim and reopens it as `working`, except that a handoff takeover never
 reopens a finished task. A second claim of an `owned` task is refused except the handoff

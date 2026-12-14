@@ -1909,7 +1909,15 @@ impl State {
                 };
                 match current {
                     TaskPhase::Queued => Ok(owned(OpenTaskState::Working)),
-                    TaskPhase::Orphaned { sub, .. } => Ok(owned(*sub)),
+                    TaskPhase::Orphaned {
+                        assignment, sub, ..
+                    } => {
+                        if e.re.as_deref().is_some_and(|re| re != assignment) {
+                            Err("the claim names an older assignment".into())
+                        } else {
+                            Ok(owned(*sub))
+                        }
+                    }
                     TaskPhase::Finished { .. } => {
                         if self.replaced_by(&d.agent, actor).next().is_some() {
                             Err("a handoff does not reopen a finished task".into())
@@ -2943,12 +2951,12 @@ impl State {
                 }
             }
             Known::DepAdded(d) => {
-                if let Some(t) = self.task_for(e) {
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
                     t.blocked_by.insert(d.on.clone());
                 }
             }
             Known::DepRemoved(d) => {
-                if let Some(t) = self.task_for(e) {
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
                     t.blocked_by.remove(&d.on);
                 }
             }
@@ -3279,9 +3287,9 @@ impl State {
                 }
             }
             Known::Handoff(_) => {
-                let id = e.id.clone();
-                if let Some(t) = self.task_for(e) {
-                    t.handoffs.push(id);
+                let event_id = e.id.clone();
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
+                    t.handoffs.push(event_id);
                 }
             }
             Known::SpawnRequested(d) => {
@@ -3981,13 +3989,8 @@ impl State {
         }
     }
 
-    fn task_for(&mut self, e: &Event) -> Option<&mut Task> {
-        let id = e.task.as_deref()?;
-        Some(self.task_mut(id, &e.project, e.ts))
-    }
-
-    /// A task first seen through an ownership-changing event is created on the spot; a write
-    /// the table accepts as a no-op is not a sighting.
+    /// A task first seen through its creation or an ownership-changing event is created on the
+    /// spot; a write the table accepts as a no-op is not a sighting.
     fn task_mut(&mut self, id: &str, project: &str, ts: DateTime<Utc>) -> &mut Task {
         self.tasks.entry(id.to_string()).or_insert_with(|| Task {
             project: project.to_string(),
@@ -8020,6 +8023,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_takeover_does_not_claim_an_orphaned_task_of_a_later_attempt() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let reclaim_id = reclaim.id.clone();
+        let release_again = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&reclaim.id)
+            .into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let handoff = handoff_req_ev(b, a);
+        let s = State::fold(&[handoff, first, release, reclaim, release_again, takeover]);
+        assert_eq!(s.owner_of("task:p/1"), None);
+        assert_eq!(s.tasks["task:p/1"].attempt(), Some(reclaim_id.as_str()));
+    }
+
+    #[test]
     fn a_takeover_that_names_the_current_assignment_moves_the_task() {
         let (a, b) = ("agent:h/s/a", "agent:h/s/b");
         let first = assign_ev(a, a).into_event();
@@ -8328,6 +8364,30 @@ mod tests {
         )
         .into_event();
         let s = State::fold(&[ownerless, submitted]);
+        assert!(!s.tasks.contains_key("task:p/1"));
+    }
+
+    #[test]
+    fn a_dependency_or_handoff_of_a_task_never_created_does_not_create_it() {
+        let dep = task_ev(
+            "agent:h/s/a",
+            Known::DepAdded(Dep {
+                on: "task:p/0".into(),
+            }),
+        )
+        .into_event();
+        let handoff = task_ev(
+            "agent:h/s/a",
+            Known::Handoff(Handoff {
+                to: "agent:h/s/b".into(),
+                next: "continue".into(),
+                done: None,
+                evidence: Vec::new(),
+                learned: None,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[dep, handoff]);
         assert!(!s.tasks.contains_key("task:p/1"));
     }
 
@@ -9111,14 +9171,18 @@ mod tests {
 
     #[test]
     fn deps_accumulate_per_task() {
-        let events: Vec<Event> = (0..20)
-            .map(|i| {
-                agent_ev(Known::DepAdded(Dep {
-                    on: format!("task:p/{i}"),
-                }))
-                .into_event()
-            })
-            .collect();
+        let created = agent_ev(Known::TaskCreated(TaskCreated {
+            title: "t".into(),
+            url: None,
+        }))
+        .into_event();
+        let mut events = vec![created];
+        events.extend((0..20).map(|i| {
+            agent_ev(Known::DepAdded(Dep {
+                on: format!("task:p/{i}"),
+            }))
+            .into_event()
+        }));
         assert_eq!(State::fold(&events).tasks["task:p/1"].blocked_by.len(), 20);
     }
 
