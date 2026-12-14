@@ -14,6 +14,7 @@ mod idle;
 mod kill;
 mod merge;
 mod orphanpr;
+mod pr_lifecycle;
 mod presence;
 mod prs;
 mod queued;
@@ -460,14 +461,27 @@ enum Cmd {
         /// The reviewed head's full sha (40 hex digits).
         sha: String,
     },
-    /// Merge an approved PR: only when the hub keeps a `review.verdict` READY at the head sha
-    /// (a READY at an ancestor sha carries across clean merges of the base) written by the PR's
-    /// reviewer, a lead or a root — never by the PR's own implementer — its head is still `sha`,
-    /// no submodule pin moves backwards, and the repository's gate
-    /// (`[merge] gate` in the base branch's fleet.toml) or else its required checks pass (a
-    /// required check cancelled before any step of its job ran is re-run once per merge); then
-    /// `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host` names the host
-    /// it runs on, asked through the hub.
+    /// Record the independent reviewer's posted review: the durable `review.posted` evidence
+    /// `merge` reads. The reviewer still posts its findings on the PR as the human-readable
+    /// trail; this event is what the fold keeps. Only the reviewer the lifecycle names for the
+    /// PR at this sha counts.
+    ReviewPosted {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// The reviewed head's full sha (40 hex digits).
+        sha: String,
+        /// The findings count the review comment's last line carries.
+        findings: u64,
+    },
+    /// Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` READY at the
+    /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
+    /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
+    /// still `sha`, a due independent reviewer has written `review.posted` (unless
+    /// `--skip-review <reason>` overrides), no submodule pin moves backwards, and the
+    /// repository's gate (`[merge] gate` in the base branch's fleet.toml) or else its required
+    /// checks pass (a required check cancelled before any step of its job ran is re-run once per
+    /// merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host`
+    /// names the host it runs on, asked through the hub.
     Merge {
         /// `<owner/repo>#<pr>`.
         target: String,
@@ -588,8 +602,8 @@ impl tui::Fleet for Ctx {
         self.snapshot_state().await
     }
 
-    async fn task(&self, task: &str, body: Known) -> Result<String> {
-        self.task_event(task, body).await
+    async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String> {
+        self.ownership_write(task, body, attempt).await
     }
 
     async fn tell(&self, agent: &str, text: &str) -> Result<String> {
@@ -1049,10 +1063,10 @@ impl Ctx {
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
     }
 
-    /// Who `verdict` writes as. The hub does not authenticate the writer per agent, so in a
-    /// herdr pane the verdict pins the pane's own agent — a `--as` or `AGENT_FLEET_AGENT`
+    /// Who a PR evidence command writes as. The hub does not authenticate the writer per agent,
+    /// so in a herdr pane it pins the pane's own agent — a `--as` or `AGENT_FLEET_AGENT`
     /// that disagrees is refused rather than let an agent write in another's name.
-    async fn verdict_me(&self) -> Result<Actor> {
+    async fn pane_pinned_me(&self) -> Result<Actor> {
         let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
             && std::env::var("HERDR_PANE_ID").is_ok()
             && std::env::var("HERDR_SESSION").is_ok()
@@ -1157,9 +1171,45 @@ impl Ctx {
     }
 
     async fn task_event(&self, task: &str, body: Known) -> Result<String> {
+        if matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_)) {
+            // Ownership writes are decided against the hub's present, never against a replica
+            // that may predate a reclaim: a spooled `done` whose attempt no longer fits would be
+            // rejected later, after the agent had already been told it was queued.
+            let s = self.client()?.state().await.map_err(|err| {
+                anyhow::anyhow!(
+                    "could not read the hub's current state ({err:#}); the ownership write is refused, not spooled"
+                )
+            })?;
+            let task = self.task_id(task);
+            let attempt = s
+                .tasks
+                .get(&task)
+                .and_then(|t| t.attempt())
+                .map(String::from);
+            return self.ownership_write(&task, body, attempt).await;
+        }
         let task = self.task_id(task);
-        self.write(Envelope::new(self.me().await?, self.project_of(&task), body).task(task))
-            .await
+        let e = Envelope::new(self.me().await?, self.project_of(&task), body).task(&task);
+        self.write(e).await
+    }
+
+    /// An ownership write that names `attempt`, the attempt its writer decided on, and is sent
+    /// to the hub or not at all: the hub refuses it once a newer claim has replaced that attempt.
+    async fn ownership_write(
+        &self,
+        task: &str,
+        body: Known,
+        attempt: Option<String>,
+    ) -> Result<String> {
+        let task = self.task_id(task);
+        let mut e = Envelope::new(self.me().await?, self.project_of(&task), body).task(&task);
+        if let Some(attempt) = attempt {
+            e = e.re(attempt);
+        }
+        let (ty, id) = (e.body.type_name(), e.id.clone());
+        self.client()?.write_unspooled(&e).await?;
+        println!("{ty} {id}");
+        Ok(id)
     }
 
     /// The `ask.raised` id `ask` names: the id itself, or a task with exactly one open ask —
@@ -1194,6 +1244,16 @@ impl Ctx {
             }
         }
     }
+}
+
+/// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
+/// task is not unowned work: assigning it would be an unintended reclaim.
+fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
+    state.is_some_and(|s| {
+        s.tasks
+            .get(task)
+            .is_none_or(|t| !t.state().is_terminal() && t.owner().is_none())
+    })
 }
 
 /// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
@@ -1253,6 +1313,8 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
     }
     let me = ctx.me().await?;
     let mut resolved = 0usize;
+    let mut canceled = 0usize;
+    let mut failed: Vec<String> = Vec::new();
     for task in &tasks {
         let project = ctx.project_of(task);
         // Resolve first: a crash before the cancel leaves the task in the next sweep's list.
@@ -1264,6 +1326,7 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
             .filter(|(_, b)| b.task.as_deref() == Some(task))
             .map(|(id, _)| id.clone())
             .collect();
+        let mut refusal = None;
         for blocker in blockers {
             let resolve = Envelope::new(
                 me.clone(),
@@ -1273,32 +1336,58 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
                 }),
             )
             .re(blocker);
-            client.write_unspooled(&resolve).await?;
+            if let Err(err) = client.write_unspooled(&resolve).await {
+                refusal = Some(format!("{task}: {err:#}"));
+                break;
+            }
             resolved += 1;
         }
-        let release = Envelope::new(
-            me.clone(),
-            project.clone(),
-            Known::TaskUnassigned(TaskUnassigned {
-                reason: Some("retired".into()),
-            }),
-        )
-        .task(task.clone());
-        client.write_unspooled(&release).await?;
-        let cancel = Envelope::new(
-            me.clone(),
-            project.clone(),
-            Known::TaskState(TaskStateChanged {
-                state: TaskState::Canceled,
-            }),
-        )
-        .task(task.clone());
-        client.write_unspooled(&cancel).await?;
+        let attempt = state.tasks.get(task).and_then(|t| t.attempt());
+        if refusal.is_none() {
+            let mut release = Envelope::new(
+                me.clone(),
+                project.clone(),
+                Known::TaskUnassigned(TaskUnassigned {
+                    reason: Some("retired".into()),
+                }),
+            )
+            .task(task.clone());
+            if let Some(attempt) = attempt {
+                release = release.re(attempt);
+            }
+            if let Err(err) = client.write_unspooled(&release).await {
+                refusal = Some(format!("{task}: {err:#}"));
+            }
+        }
+        if refusal.is_none() {
+            let mut cancel = Envelope::new(
+                me.clone(),
+                project.clone(),
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Canceled,
+                }),
+            )
+            .task(task.clone());
+            if let Some(attempt) = attempt {
+                cancel = cancel.re(attempt);
+            }
+            if let Err(err) = client.write_unspooled(&cancel).await {
+                refusal = Some(format!("{task}: {err:#}"));
+            }
+        }
+        match refusal {
+            Some(why) => failed.push(why),
+            None => canceled += 1,
+        }
     }
-    println!(
-        "canceled {} orphaned open tasks, resolved {resolved} open blockers",
-        tasks.len()
-    );
+    println!("canceled {canceled} orphaned open tasks, resolved {resolved} open blockers");
+    if !failed.is_empty() {
+        bail!(
+            "orphan sweep could not write {} task(s): {}",
+            failed.len(),
+            failed.join("; ")
+        );
+    }
     Ok(())
 }
 
@@ -1795,6 +1884,7 @@ async fn main() -> Result<()> {
                         &cli.project,
                         &host_name(&cli),
                         &input,
+                        |k| std::env::var(k).ok(),
                     )
                     .await
                 {
@@ -2847,17 +2937,9 @@ async fn main() -> Result<()> {
                     add_deps(&ctx, &client, &me, &project, &task, &known, after).await?;
                     return Ok(());
                 }
-                let assigned = Envelope::new(
-                    me.clone(),
-                    &project,
-                    Known::TaskAssigned(TaskAssigned {
-                        expect: None,
-                        agent: agent.clone(),
-                        lead: lead.clone(),
-                    }),
-                );
+                let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
                 let id = assigned.id.clone();
-                client.write_exclusive(&assigned.task(&task)).await?;
+                client.write_exclusive(&assigned).await?;
                 println!("task.assigned {id}: {task} → {agent}");
                 add_deps(&ctx, &client, &me, &project, &task, &known, after).await?;
             }
@@ -3757,23 +3839,27 @@ async fn main() -> Result<()> {
             if !no_wait {
                 spawn::wait_result(&ctx.client()?, &id).await?;
                 // The host only logs a failed assignment: say it here, where someone reads it.
-                // An unowned task is assigned here, for a host older than #376; a 409 then means
-                // the host did it after all.
-                let owner = ctx
-                    .client()?
-                    .state()
-                    .await
-                    .ok()
-                    .and_then(|s| s.tasks.get(&task).and_then(|t| t.owner.clone()));
+                // An unowned open task is assigned here, for a host older than #376; a 409 then
+                // means the host did it after all.
+                let state = ctx.client()?.state().await.ok();
+                let owner = state.as_ref().and_then(|s| {
+                    s.tasks
+                        .get(&task)
+                        .and_then(|t| t.owner().map(str::to_string))
+                });
+                let may_assign = spawn_fallback_may_assign(state.as_ref(), &task);
                 match owner.as_deref() {
                     Some(o) if o == agent_id => {}
-                    None => match ctx.client()?.write_exclusive(&assign).await {
+                    None if may_assign => match ctx.client()?.write_exclusive(&assign).await {
                         Ok(_) => println!("task.assigned {task}"),
                         Err(e)
                             if e.downcast_ref::<client::Refused>()
                                 .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) => {}
                         Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
                     },
+                    None => eprintln!(
+                        "warning: {task} is not assigned to {agent_id}: the hub did not prove it open and unowned"
+                    ),
                     Some(o) => eprintln!(
                         "warning: {task} is not assigned to {agent_id}: {o} holds it; the host's log says why"
                     ),
@@ -4048,7 +4134,7 @@ async fn main() -> Result<()> {
             if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                 bail!("{sha:?} is not the head's full sha (40 hex digits)");
             }
-            let me = ctx.verdict_me().await?;
+            let me = ctx.pane_pinned_me().await?;
             ctx.write(Envelope::new(
                 me.clone(),
                 &ctx.cli.project,
@@ -4067,34 +4153,30 @@ async fn main() -> Result<()> {
             let s = ctx.state().await.with_context(|| {
                 format!("wrote the verdict but cannot confirm the fold keeps it: {key}")
             })?;
-            let is_mine = |k: &state::Verdict| {
-                k.by == me.id
-                    && k.refused.is_none()
-                    && k.verdict == v
-                    && k.sha.eq_ignore_ascii_case(sha)
+            use crate::pr_lifecycle::VerdictState;
+            let is_mine = |at: &str, by: &str, kept: event::Verdict| {
+                by == me.id && kept == v && at.eq_ignore_ascii_case(sha)
             };
-            match s.verdicts.get(&key) {
-                Some(k) if is_mine(k) => {}
-                Some(k) if k.by == me.id => bail!(
-                    "the verdict is refused: {}",
-                    k.refused
-                        .as_deref()
-                        .unwrap_or("an older verdict of yours stands")
+            match s.verdict_of(&repo, pr) {
+                Some(VerdictState::Ready { sha: at, by, .. })
+                    if is_mine(at, by, event::Verdict::Ready) => {}
+                Some(VerdictState::Changes { sha: at, by, .. })
+                    if is_mine(at, by, event::Verdict::Changes) => {}
+                Some(VerdictState::Refused { by, why, .. }) if by == &me.id => {
+                    bail!("the verdict is refused: {why}")
+                }
+                Some(VerdictState::Ready { sha: at, by, .. }) => bail!(
+                    "the kept verdict for {key} is READY at {} by {by}; this one counts for nothing",
+                    &at[..8.min(at.len())]
                 ),
-                Some(k) => bail!(
-                    "the kept verdict for {key} is {} at {} by {}{}; this one counts for nothing",
-                    match k.verdict {
-                        event::Verdict::Ready => "READY",
-                        event::Verdict::Changes => "CHANGES",
-                    },
-                    &k.sha[..8.min(k.sha.len())],
-                    k.by,
-                    k.refused
-                        .as_ref()
-                        .map(|w| format!(" (refused: {w})"))
-                        .unwrap_or_default()
+                Some(VerdictState::Changes { sha: at, by, .. }) => bail!(
+                    "the kept verdict for {key} is CHANGES at {} by {by}; this one counts for nothing",
+                    &at[..8.min(at.len())]
                 ),
-                None => bail!(
+                Some(VerdictState::Refused { by, why, .. }) => bail!(
+                    "the kept verdict for {key} is a refused one by {by} ({why}); this one counts for nothing"
+                ),
+                Some(VerdictState::None) | None => bail!(
                     "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
                 ),
             }
@@ -4103,6 +4185,38 @@ async fn main() -> Result<()> {
             // this public repository must not get.
             let short = me.id.rsplit('/').next().unwrap_or(&me.id);
             merge::post_verdict(&gh, &repo, pr, v, sha, short).await?;
+        }
+        Cmd::ReviewPosted {
+            target,
+            sha,
+            findings,
+        } => {
+            let (repo, Some(pr)) = spawn::parse_target(target)? else {
+                bail!("not <owner/repo>#<pr>: {target}");
+            };
+            if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("{sha:?} is not the head's full sha (40 hex digits)");
+            }
+            let me = ctx.pane_pinned_me().await?;
+            ctx.write(Envelope::new(
+                me.clone(),
+                &ctx.cli.project,
+                Known::ReviewPosted(event::ReviewPosted {
+                    repo: repo.clone(),
+                    pr,
+                    sha: sha.clone(),
+                    findings: *findings,
+                }),
+            ))
+            .await?;
+            let s = ctx.state().await.with_context(|| {
+                format!("wrote the review but cannot confirm the fold keeps it: {repo}#{pr}")
+            })?;
+            match review_post_outcome(s.open_pr(&repo, pr), &me.id, sha, *findings) {
+                Ok(None) => {}
+                Ok(Some(note)) => eprintln!("{repo}#{pr}: {note}"),
+                Err(why) => bail!("{repo}#{pr}: {why}"),
+            }
         }
         Cmd::Merge {
             target,
@@ -4170,17 +4284,20 @@ async fn main() -> Result<()> {
                 tick: std::time::Duration::from_secs(1),
             };
             match merge::run(&ask, &|l| eprintln!("{l}")).await {
-                Ok(m) if m.already => println!("{}", merge::merged_line(&repo, pr, &m)),
                 Ok(m) => {
                     println!("{}", merge::merged_line(&repo, pr, &m));
-                    let body = Known::MergeDone(merge::done(&repo, pr, m, skip_review.as_deref()));
-                    if let Err(e) = async {
-                        ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
-                            .await
-                    }
-                    .await
-                    {
-                        eprintln!("merged, but merge.done was not logged: {e:#}");
+                    if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review.as_deref()) {
+                        let body = Known::MergeDone(done);
+                        if let Err(e) = async {
+                            ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+                                .await
+                        }
+                        .await
+                        {
+                            eprintln!("merged, but merge.done was not logged: {e:#}");
+                        }
+                    } else {
+                        eprintln!("{}", merge::queued_note(&repo, pr, sha));
                     }
                 }
                 Err(e) => {
@@ -4608,9 +4725,139 @@ fn write_script(path: &std::path::Path, body: &str) {
     assert!(ok, "write {}", path.display());
 }
 
+/// The `task.assigned` that `task add` writes. A reclaim of a finished task names the terminal
+/// state it reopens: the hub refuses one that does not.
+fn claim_of(
+    known: &State,
+    me: Actor,
+    project: &str,
+    task: &str,
+    agent: &str,
+    lead: Option<String>,
+) -> Envelope<Known> {
+    let assigned = Envelope::new(
+        me,
+        project,
+        Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: agent.to_string(),
+            lead,
+        }),
+    )
+    .task(task);
+    match known.tasks.get(task).and_then(|t| t.terminal()) {
+        Some(terminal) => assigned.re(terminal),
+        None => assigned,
+    }
+}
+
+/// What `review-posted` reports once its post is written: `Ok(None)` the lifecycle counts it,
+/// `Ok(Some(note))` it keeps it pending (the reviewer's spawn result has not landed yet; the fold
+/// promotes it then, so the reviewer has nothing to fix), `Err` it does not count.
+fn review_post_outcome(
+    open: Option<&crate::pr_lifecycle::OpenPr>,
+    me: &str,
+    sha: &str,
+    findings: u64,
+) -> std::result::Result<Option<String>, String> {
+    use crate::pr_lifecycle::{ReviewState, same_sha};
+    let review = open.map(|o| &o.review);
+    match review {
+        Some(ReviewState::Reviewed {
+            sha: at,
+            findings: n,
+            by,
+            ..
+        }) if by == me && *n == findings && at.eq_ignore_ascii_case(sha) => return Ok(None),
+        Some(ReviewState::Requested {
+            sha: at, reviewer, ..
+        }) if reviewer == me
+            && same_sha(at, sha)
+            && open.is_some_and(|o| {
+                o.review_posts
+                    .iter()
+                    .any(|p| p.by == me && p.findings == findings && same_sha(&p.sha, sha))
+            }) =>
+        {
+            return Ok(Some(format!(
+                "the review at {} is kept pending until its spawn result lands; it counts then, nothing to fix",
+                &sha[..8]
+            )));
+        }
+        _ => {}
+    }
+    Err(format!(
+        "the review does not count at {}: this agent is not the reviewer the lifecycle names, or the sha moved",
+        &sha[..8]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_add_reclaims_a_finished_task_by_naming_its_terminal_state() {
+        let a = "agent:h/s/a";
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: a.into(),
+        };
+        let first = claim_of(&State::default(), me.clone(), "p", "task:p/1", a, None);
+        assert!(first.re.is_none(), "a first claim names nothing");
+        let first = first.into_event();
+        let done = Envelope::new(
+            me.clone(),
+            "p",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let done_id = done.id.clone();
+        let known = State::fold(&[first, done]);
+        let again = claim_of(&known, me, "p", "task:p/1", a, None);
+        assert_eq!(again.re.as_deref(), Some(done_id.as_str()));
+        assert_eq!(known.refuses_task_event(&again.into_event()), None);
+    }
+
+    /// #509: a post kept pending because the reviewer's spawn result has not landed is not a
+    /// refusal the reviewer must fix; another agent's post is.
+    #[test]
+    fn a_review_post_kept_pending_for_its_spawn_result_is_said_not_refused() {
+        use crate::pr_lifecycle::{OpenPr, ReviewPost, ReviewState};
+        let (me, sha) = ("agent:h/s/s-rv7-01234567", "01234567".repeat(5));
+        let now = chrono::Utc::now();
+        let open = OpenPr {
+            review: ReviewState::Requested {
+                sha: sha.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                spawn: "sp".into(),
+                task: "task:r/s-rv7-01234567".into(),
+                reviewer: me.into(),
+                since: now,
+                down_since: None,
+            },
+            review_posts: vec![ReviewPost {
+                sha: sha.clone(),
+                findings: 2,
+                by: me.into(),
+                at: now,
+            }],
+            ..Default::default()
+        };
+        let note = review_post_outcome(Some(&open), me, &sha, 2)
+            .expect("pending is not a refusal")
+            .expect("pending is said");
+        assert!(
+            note.contains("pending until its spawn result lands"),
+            "{note}"
+        );
+        let e = review_post_outcome(Some(&open), "agent:h/s/other", &sha, 2).unwrap_err();
+        assert!(e.contains("not the reviewer"), "{e}");
+    }
 
     /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
     /// acks it, so it is read and never rung again; one left unacked is due for a retransmit.
@@ -5661,19 +5908,19 @@ mod tests {
             )
             .task(task)
         };
-        seed.write_exclusive(&assign("task:p/1", "agent:h/s/dead"))
-            .await
-            .unwrap();
-        seed.write_exclusive(&assign("task:p/2", "agent:h/s/dead"))
-            .await
-            .unwrap();
-        seed.write(
+        let assigned1 = assign("task:p/1", "agent:h/s/dead");
+        seed.write_exclusive(&assigned1).await.unwrap();
+        let assigned2 = assign("task:p/2", "agent:h/s/dead");
+        let attempt2 = assigned2.id.clone();
+        seed.write_exclusive(&assigned2).await.unwrap();
+        seed.write_unspooled(
             &Envelope::new(
                 actor("agent:h/s/dead", ActorKind::Agent),
                 "p",
                 Known::TaskUnassigned(TaskUnassigned { reason: None }),
             )
-            .task("task:p/2"),
+            .task("task:p/2")
+            .re(attempt2),
         )
         .await
         .unwrap();
@@ -5691,6 +5938,18 @@ mod tests {
             )
             .task("task:p/1"),
         )
+        .await
+        .unwrap();
+        seed.write(&Envelope::new(
+            actor("agent:h/s/sweeper", ActorKind::Agent),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/sweeper".into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            }),
+        ))
         .await
         .unwrap();
         seed.write(&Envelope::new(
@@ -5744,16 +6003,350 @@ mod tests {
         };
         sweep_orphaned_tasks(&ctx).await.unwrap();
         let s = seed.state().await.unwrap();
-        assert_eq!(s.tasks["task:p/1"].state, TaskState::Canceled);
-        assert_eq!(s.tasks["task:p/1"].owner, None);
-        assert_eq!(s.tasks["task:p/2"].state, TaskState::Canceled);
-        assert_eq!(s.tasks["task:p/3"].state, TaskState::Working);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/1"].owner(), None);
+        assert_eq!(s.tasks["task:p/2"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/3"].state(), TaskState::Working);
         assert_eq!(
-            s.tasks["task:p/4"].state,
+            s.tasks["task:p/4"].state(),
             TaskState::Submitted,
             "a submitted task that never had an owner is queued work: the sweep leaves it"
         );
         assert!(s.blockers.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_ownership_write_is_refused_not_spooled_from_a_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("replica.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let owner = "agent:h/s/a";
+        let seed = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        seed.write_exclusive(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: owner.into(),
+                },
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: owner.into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/1"),
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            owner.into(),
+            "--project".into(),
+            "p".into(),
+            "task".into(),
+            "done".into(),
+            "task:p/1".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data.clone() },
+        };
+        let err = ctx
+            .task_event(
+                "task:p/1",
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not spooled"), "{err:#}");
+        assert!(!data.join("spool.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn an_ownership_write_names_the_current_attempt_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let owner = "agent:h/s/a";
+        let seed = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let assignment = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: owner.into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1");
+        seed.write_exclusive(&assignment).await.unwrap();
+
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            owner.into(),
+            "--project".into(),
+            "p".into(),
+            "task".into(),
+            "done".into(),
+            "task:p/1".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        ctx.task_event(
+            "task:p/1",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let events = seed.all_events().await.unwrap();
+        let done = events
+            .iter()
+            .find(|e| matches!(&e.body, Body::Known(Known::TaskState(_))))
+            .expect("the state write reached the hub");
+        assert_eq!(done.re.as_deref(), Some(assignment.id.as_str()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_tui_task_action_on_a_replaced_attempt_is_refused_and_not_spooled() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let owner = "agent:h/s/a";
+        let seed = Client::new(&base, "tok".into(), dir.path().join("seed-spool.jsonl"));
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: owner.into(),
+        };
+        let claim = || {
+            Envelope::new(
+                me.clone(),
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: owner.into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/1")
+        };
+        let first = claim();
+        seed.write_exclusive(&first).await.unwrap();
+        let release = Envelope::new(
+            me.clone(),
+            "p",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .task("task:p/1")
+        .re(&first.id);
+        seed.write_exclusive(&release).await.unwrap();
+        seed.write_exclusive(&claim()).await.unwrap();
+
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            owner.into(),
+            "--project".into(),
+            "p".into(),
+            "tui".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data.clone() },
+        };
+        // The screen showed the first claim; the cancel was confirmed after the reclaim.
+        let err = <Ctx as tui::Fleet>::task(
+            &ctx,
+            "task:p/1",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+            Some(first.id.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("older assignment"), "{err:#}");
+        let events = seed.all_events().await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::TaskState(_)))),
+            "the stale cancel did not land"
+        );
+        assert!(
+            std::fs::read_to_string(data.join("spool.jsonl"))
+                .unwrap_or_default()
+                .is_empty(),
+            "a refused ownership write is not spooled"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn a_finished_task_is_not_open_for_the_spawn_assignment_fallback() {
+        let t0 = Utc::now();
+        let mut s = State::default();
+        s.tasks.insert(
+            "task:p/1".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0,
+            ),
+        );
+        s.tasks.insert(
+            "task:p/2".into(),
+            crate::state::task_for_test("p", "t", TaskState::Working, None, t0),
+        );
+        assert!(!spawn_fallback_may_assign(Some(&s), "task:p/1"));
+        assert!(spawn_fallback_may_assign(Some(&s), "task:p/2"));
+        assert!(spawn_fallback_may_assign(Some(&s), "task:p/never-created"));
+        assert!(
+            !spawn_fallback_may_assign(None, "task:p/1"),
+            "an unreadable hub state is not proof the task is open"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_reports_a_refused_task_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let seed = Client::new(&base, "tok".into(), data.join("spool"));
+        let actor = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let assign = |task: &str, owner: &str| {
+            Envelope::new(
+                actor(owner),
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: owner.into(),
+                    lead: None,
+                }),
+            )
+            .task(task)
+        };
+        let release = |task: &str, owner: &str| {
+            Envelope::new(
+                actor(owner),
+                "p",
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            )
+            .task(task)
+        };
+        let assigned1 = assign("task:p/1", "agent:h/s/dead");
+        let attempt1 = assigned1.id.clone();
+        seed.write_exclusive(&assigned1).await.unwrap();
+        seed.write_unspooled(&release("task:p/1", "agent:h/s/dead").re(attempt1))
+            .await
+            .unwrap();
+        let assigned2 = assign("task:p/2", "agent:h/s/sweeper");
+        let attempt2 = assigned2.id.clone();
+        seed.write_exclusive(&assigned2).await.unwrap();
+        seed.write_unspooled(&release("task:p/2", "agent:h/s/sweeper").re(attempt2))
+            .await
+            .unwrap();
+
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base.clone(),
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            "agent:h/s/sweeper".into(),
+            "--project".into(),
+            "p".into(),
+            "task".into(),
+            "rm".into(),
+            "--orphaned".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        let err = sweep_orphaned_tasks(&ctx).await.unwrap_err();
+        assert!(err.to_string().contains("task:p/1"), "{err:#}");
+        let s = seed.state().await.unwrap();
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(
+            s.tasks["task:p/2"].state(),
+            TaskState::Canceled,
+            "one refused task must not keep the rest orphaned"
+        );
         server.abort();
     }
 
