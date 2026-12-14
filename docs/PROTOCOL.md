@@ -169,9 +169,11 @@ claim of an `owned` task is refused except the handoff takeover. The owner, an a
 chain or the root coordinator may write `working`/`input-required`, a terminal state, or a
 release for an owned task. Those `task.state` and `task.unassigned` writes name the current
 assignment id in `re`, and a handoff takeover names the assignment it takes over; a write naming
-an older attempt is refused. Events written before attempts existed carry no `re`; the fold keeps
-that history as written, but the sequencer refuses a new write that omits the attempt once the
-assignment is a logged event. `submitted` on an owned task, a bare non-terminal state on a
+an older attempt is refused. Events written before attempts existed carry no `re`; the fold
+skips the actor and one-PR checks for that history, but the table's other refusals apply to it
+too, so a refold drops a terminal after a terminal, a bare reopen, progress on a queued or
+released task, and a write about a task that was never created. The sequencer refuses a new
+write that omits the attempt once the assignment is a logged event. `submitted` on an owned task, a bare non-terminal state on a
 finished task, and terminal after terminal are refused. A terminal state by the last owner, its
 lead chain or the root coordinator closes an orphaned task; any other progress on one is refused.
 A terminal state closes a still queued task (there is no owner to protect).
