@@ -61,9 +61,11 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/store.rs` | The append-only SQLite log. |
+| `src/tell.rs` | A tell's state machine in the fold. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: herdr presence, replica, doorbells. |
+| `src/presence.rs` | An agent's presence (up or away) and its transition table. |
 | `src/scan.rs` | Processes and worktrees on this machine. |
 | `src/broadcast.rs` | `broadcast`: audience resolution, the role gate, the forward to a lead, the same-text loop guard, lock-grant notices. |
 | `src/hog.rs` | Process-group CPU hogs: sampling, ownership, the three-sample watch. |
