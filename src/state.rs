@@ -1921,6 +1921,8 @@ impl State {
                     TaskPhase::Finished { .. } => {
                         if self.replaced_by(&d.agent, actor).next().is_some() {
                             Err("a handoff does not reopen a finished task".into())
+                        } else if e.re.is_some() {
+                            Err("the claim names an older assignment".into())
                         } else {
                             Ok(owned(OpenTaskState::Working))
                         }
@@ -2050,11 +2052,19 @@ impl State {
     }
 
     /// The task move this event would make, or why it is refused. A task that does not exist
-    /// starts only at its assignment; a state or release write about one is no sighting.
+    /// starts only at its assignment; a state, release, dependency or handoff write about one
+    /// is no sighting.
     fn checked_task_move(&self, e: &Event) -> Option<Result<TaskPhase, String>> {
         if !matches!(
             e.body,
-            Body::Known(Known::TaskAssigned(_) | Known::TaskUnassigned(_) | Known::TaskState(_))
+            Body::Known(
+                Known::TaskAssigned(_)
+                    | Known::TaskUnassigned(_)
+                    | Known::TaskState(_)
+                    | Known::DepAdded(_)
+                    | Known::DepRemoved(_)
+                    | Known::Handoff(_)
+            )
         ) {
             return None;
         }
@@ -8387,8 +8397,20 @@ mod tests {
             }),
         )
         .into_event();
-        let s = State::fold(&[dep, handoff]);
+        let s = State::fold(&[dep.clone(), handoff.clone()]);
         assert!(!s.tasks.contains_key("task:p/1"));
+
+        let created = task_ev(
+            "agent:h/s/a",
+            Known::TaskCreated(TaskCreated {
+                title: "created after its metadata".into(),
+                url: None,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[dep, handoff, created]);
+        assert!(s.tasks["task:p/1"].blocked_by.is_empty());
+        assert!(s.tasks["task:p/1"].handoffs.is_empty());
     }
 
     #[test]
@@ -9092,6 +9114,24 @@ mod tests {
         );
         assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
         assert_eq!(s.owner_of("task:p/1"), Some("agent:h/s/b"));
+    }
+
+    #[test]
+    fn a_claim_naming_an_old_attempt_does_not_reopen_a_finished_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let stale_claim = assign_ev(b, b).re(&first.id).into_event();
+        let s = State::fold(&[first, done, stale_claim]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert_eq!(s.owner_of("task:p/1"), None);
     }
 
     #[test]

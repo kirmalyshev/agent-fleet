@@ -1617,6 +1617,19 @@ mod tests {
                 state: TaskState::Completed,
             }),
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Known::DepAdded(Dep {
+                on: "task:p/0".into(),
+            }),
+            Known::DepRemoved(Dep {
+                on: "task:p/0".into(),
+            }),
+            Known::Handoff(Handoff {
+                to: "agent:h/s/b".into(),
+                next: "continue".into(),
+                done: None,
+                evidence: Vec::new(),
+                learned: None,
+            }),
         ] {
             let e = write(owner, "task:p/never-created", body, None);
             assert!(

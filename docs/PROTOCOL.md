@@ -157,19 +157,19 @@ never a claim the sequencer protects.
 The sequencer and the fold use one transition table. A task exists from its `task.created`, or
 from the `task.assigned` that first sights it; a state or release write before either is refused.
 Dependency and handoff writes are not sightings either: they apply only to a task that exists.
-A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished`
-is an explicit reclaim and reopens it as `working`, except that a handoff takeover never
-reopens a finished task. A second claim of an `owned` task is refused except the handoff
-takeover. The owner, an agent on its lead chain or the root coordinator may write
-`working`/`input-required`, a terminal state, or a release for an owned task. Those
-`task.state` and `task.unassigned` writes name the current assignment id in `re`, and a
-handoff takeover names the assignment it takes over; a write naming an older attempt is
-refused. Events written before attempts existed carry no `re`; for those the actor check is
-the only guard, so a current writer must always send it. `submitted` on an owned task, a bare
-non-terminal state on a finished task, and terminal after terminal are refused. A terminal
-state by the last owner, its lead chain or the root coordinator closes an orphaned task; any
-other progress on one is refused. A terminal state closes a still queued task (there is no
-owner to protect).
+A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished` is an
+explicit reclaim and reopens it as `working`, except that a handoff takeover never reopens a
+finished task. A reclaim is a fresh claim and carries no `re`. A second claim of an `owned` task
+is refused except the handoff takeover. The owner, an agent on its lead chain or the root
+coordinator may write `working`/`input-required`, a terminal state, or a release for an owned
+task. Those `task.state` and `task.unassigned` writes name the current assignment id in `re`,
+and a handoff takeover names the assignment it takes over; a write naming an older attempt is
+refused. Events written before attempts existed carry no `re`; for those the actor check is the
+only guard, so a current writer must always send it. `submitted` on an owned task, a bare
+non-terminal state on a finished task, and terminal after terminal are refused. A terminal state
+by the last owner, its lead chain or the root coordinator closes an orphaned task; any other
+progress on one is refused. A terminal state closes a still queued task (there is no owner to
+protect).
 
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
 already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold and
