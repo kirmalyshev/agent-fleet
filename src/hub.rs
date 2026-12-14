@@ -767,13 +767,14 @@ fn read_error(e: anyhow::Error) -> Response {
 }
 
 /// A `review.verdict`'s `at_head` is the hub's own observation of the PR: whatever the writer
-/// claimed is dropped, so a stale or forged claim cannot outrank a kept verdict (#627).
-async fn stamp_at_head(gh: &str, raw: &mut Value) {
+/// claimed is dropped, so a stale or forged claim cannot outrank a kept verdict (#627). Err: the
+/// head could not be read, so the verdict cannot be ranked.
+async fn stamp_at_head(gh: &str, raw: &mut Value) -> Result<(), String> {
     if raw["type"].as_str() != Some("review.verdict") {
-        return;
+        return Ok(());
     }
     let Some(data) = raw.get_mut("data").and_then(Value::as_object_mut) else {
-        return;
+        return Ok(());
     };
     data.remove("at_head");
     let (Some(repo), Some(pr), Some(sha)) = (
@@ -781,11 +782,33 @@ async fn stamp_at_head(gh: &str, raw: &mut Value) {
         data.get("pr").and_then(Value::as_u64),
         data.get("sha").and_then(Value::as_str),
     ) else {
-        return;
+        return Ok(());
     };
-    if let Some(at_head) = crate::merge::is_live_head(gh, repo, pr, sha).await {
-        data.insert("at_head".into(), at_head.into());
+    let at_head = crate::merge::is_live_head(gh, repo, pr, sha)
+        .await
+        .map_err(|why| format!("hub could not read the PR head: {why}"))?;
+    data.insert("at_head".into(), at_head.into());
+    Ok(())
+}
+
+/// Stamp, then sequence. The stamp runs before the lock: `gh` is a network call.
+async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<Accepted, Reject> {
+    let stamped = stamp_at_head(gh, &mut raw).await;
+    let mut h = hub.lock().unwrap();
+    if let Err(why) = stamped {
+        // A replay of an event already in the log is still acknowledged.
+        let known = match raw["id"].as_str() {
+            Some(id) => h
+                .store
+                .contains(id)
+                .map_err(|e| Reject::Internal(e.to_string()))?,
+            None => false,
+        };
+        if !known {
+            return Err(Reject::Conflict(why));
+        }
     }
+    h.submit_as(&raw, scope)
 }
 
 async fn post_event(
@@ -794,12 +817,9 @@ async fn post_event(
     Json(raw): Json<Value>,
 ) -> Response {
     let started = Instant::now();
-    let mut raw = raw;
-    // Before the lock: `gh` is a network call.
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    stamp_at_head(&gh, &mut raw).await;
+    let result = take(&hub, &gh, raw, &scope).await;
     let mut h = hub.lock().unwrap();
-    let result = h.submit_as(&raw, &scope);
     let outcome = match &result {
         Ok(a) if a.duplicate => "duplicate",
         Ok(_) => "accepted",
@@ -1245,14 +1265,30 @@ mod tests {
                 "data": {"repo": "o/r", "pr": 7, "sha": sha, "at_head": true}})
         };
         let mut stale = claim("def456");
-        stamp_at_head(gh, &mut stale).await;
+        stamp_at_head(gh, &mut stale).await.unwrap();
         assert_eq!(stale["data"]["at_head"], false);
         let mut live = claim("abc123");
-        stamp_at_head(gh, &mut live).await;
+        stamp_at_head(gh, &mut live).await.unwrap();
         assert_eq!(live["data"]["at_head"], true);
-        let mut blind = claim("abc123");
-        stamp_at_head("/nonexistent/gh", &mut blind).await;
-        assert_eq!(blind["data"].get("at_head"), None);
+    }
+
+    #[tokio::test]
+    async fn a_verdict_the_hub_cannot_rank_is_refused_with_the_cause() {
+        let shared: Shared = Arc::new(std::sync::Mutex::new(hub()));
+        let scope = Scope::Shared(Arc::default());
+        let mut raw = note("agent:h/s/lead");
+        raw["type"] = "review.verdict".into();
+        raw["data"] = json!({"repo": "o/r", "pr": 7, "sha": "abc1234", "verdict": "ready"});
+        let Err(Reject::Conflict(why)) =
+            take(&shared, "/nonexistent/gh", raw.clone(), &scope).await
+        else {
+            panic!("accepted or refused otherwise")
+        };
+        assert!(why.starts_with("hub could not read the PR head: "), "{why}");
+        // Already in the log: its replay is acknowledged, gh or no gh.
+        shared.lock().unwrap().submit(&raw).unwrap();
+        let again = take(&shared, "/nonexistent/gh", raw, &scope).await;
+        assert!(again.is_ok_and(|a| a.duplicate));
     }
 
     /// A note from `actor` (`host:<h>` or `agent:<h>/…`): both kinds may write `msg.sent`.

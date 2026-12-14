@@ -1432,9 +1432,8 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `sha` is the PR's head on GitHub right now. `None`, with a warning, when the lookup
-/// failed, hung or answered nothing: it must never keep a verdict, above all a veto, out.
-pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Option<bool> {
+/// Whether `sha` is the PR's head on GitHub right now. Err: why the head could not be read.
+pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Result<bool, String> {
     let n = pr.to_string();
     let args = [
         "pr",
@@ -1447,18 +1446,13 @@ pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Optio
         "-q",
         ".headRefOid",
     ];
-    let head =
-        tokio::time::timeout(std::time::Duration::from_secs(5), gh(gh_bin, &args, &[])).await;
-    let why = match head {
-        Ok(Ok(head)) if !head.trim().is_empty() => {
-            return Some(head.trim().eq_ignore_ascii_case(sha));
-        }
-        Ok(Ok(_)) => "gh answered no head sha".to_string(),
-        Ok(Err(e)) => format!("{e:#}"),
-        Err(_) => "gh pr view timed out".to_string(),
-    };
-    eprintln!("agent-fleet hub: the live head of {repo}#{pr} is unknown: {why}");
-    None
+    // Well inside the client's 10 s write timeout.
+    match tokio::time::timeout(std::time::Duration::from_secs(5), gh(gh_bin, &args, &[])).await {
+        Ok(Ok(head)) if !head.trim().is_empty() => Ok(head.trim().eq_ignore_ascii_case(sha)),
+        Ok(Ok(_)) => Err("gh answered no head sha".into()),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(_) => Err("gh pr view timed out".into()),
+    }
 }
 
 /// Post the `VERDICT:` trail comment `agent-fleet verdict` leaves on the PR. It proves nothing —
@@ -2465,15 +2459,17 @@ esac
             p.to_str().unwrap().to_string()
         };
         let answers = gh("ok", "echo abc123");
-        assert_eq!(is_live_head(&answers, "o/r", 7, "ABC123").await, Some(true));
-        assert_eq!(
-            is_live_head(&answers, "o/r", 7, "def456").await,
-            Some(false)
+        assert_eq!(is_live_head(&answers, "o/r", 7, "ABC123").await, Ok(true));
+        assert_eq!(is_live_head(&answers, "o/r", 7, "def456").await, Ok(false));
+        assert!(
+            is_live_head(&gh("empty", "true"), "o/r", 7, "")
+                .await
+                .is_err()
         );
-        assert_eq!(is_live_head(&gh("empty", "true"), "o/r", 7, "").await, None);
-        assert_eq!(
-            is_live_head(&gh("fails", "exit 1"), "o/r", 7, "abc123").await,
-            None
+        assert!(
+            is_live_head(&gh("fails", "exit 1"), "o/r", 7, "abc123")
+                .await
+                .is_err()
         );
     }
 
