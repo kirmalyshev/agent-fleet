@@ -89,7 +89,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | task | `task.created` | title, url? | task | agent, host |
-| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, required once that assignment is a logged event | agent, host |
+| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
 | | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive** | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
@@ -150,26 +150,35 @@ Task states follow the A2A task lifecycle names, so tools that know A2A read the
 Ownership is one explicit phase in the fold, not a state field beside an owner field: `queued`;
 `owned` (owner, the `task.assigned` id that opened the ownership, when it opened, and the open
 sub-state `working`/`input-required`); `orphaned` (last owner, that assignment id and the open
-sub-state); or `finished` (outcome, closer, and the assignment and last owner it closed with,
-when it had any). A finished task has no live owner; the finisher is history readers may show,
-never a claim the sequencer protects.
+sub-state); or `finished` (outcome, closer, the terminal `task.state` id, and the assignment and
+last owner it closed with, when it had any). A finished task has no live owner; the finisher is
+history readers may show, never a claim the sequencer protects.
 
 The sequencer and the fold use one transition table. A task exists from its `task.created`, or
 from the `task.assigned` that first sights it; a state or release write before either is refused.
 Dependency and handoff writes are not sightings either: they apply only to a task that exists.
 A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished` is an
 explicit reclaim and reopens it as `working`, except that a handoff takeover never reopens a
-finished task. A reclaim is a fresh claim and carries no `re`. A second claim of an `owned` task
-is refused except the handoff takeover. The owner, an agent on its lead chain or the root
-coordinator may write `working`/`input-required`, a terminal state, or a release for an owned
-task. Those `task.state` and `task.unassigned` writes name the current assignment id in `re`,
-and a handoff takeover names the assignment it takes over; a write naming an older attempt is
-refused. Events written before attempts existed carry no `re`; for those the actor check is the
-only guard, so a current writer must always send it. `submitted` on an owned task, a bare
-non-terminal state on a finished task, and terminal after terminal are refused. A terminal state
-by the last owner, its lead chain or the root coordinator closes an orphaned task; any other
-progress on one is refused. A terminal state closes a still queued task (there is no owner to
-protect).
+finished task. The reclaim names the terminal `task.state` it reopens in `re`: a claim written
+before that close but sequenced after it is refused, not silently made the new owner. A second
+claim of an `owned` task is refused except the handoff takeover. The owner, an agent on its lead
+chain or the root coordinator may write `working`/`input-required`, a terminal state, or a
+release for an owned task. Those `task.state` and `task.unassigned` writes name the current
+assignment id in `re`, and a handoff takeover names the assignment it takes over; a write naming
+an older attempt is refused. Events written before attempts existed carry no `re`; the fold keeps
+that history as written, but the sequencer refuses a new write that omits the attempt once the
+assignment is a logged event. `submitted` on an owned task, a bare non-terminal state on a
+finished task, and terminal after terminal are refused. A terminal state by the last owner, its
+lead chain or the root coordinator closes an orphaned task; any other progress on one is refused.
+A terminal state closes a still queued task (there is no owner to protect).
+
+Attempts are a rolling-upgrade migration, not a second ordering system. Writers that read the
+hub's `/state` and send the current attempt or terminal id can run against an old hub, which
+accepts `re` without enforcing it; therefore writers and host daemons upgrade before the hub.
+Once the hub upgrades it refolds the whole log: pre-upgrade writes that carried no `re` keep the
+order they were originally sequenced in, while their assignment and terminal event ids become the
+attempts new writers must name. A hub-first upgrade makes old writers unable to release or finish
+tasks those writers already own and is not a supported order.
 
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
 already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold and
@@ -239,20 +248,26 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
 - **Exclusive assignment and ownership writes.** `task.assigned` for a task that already has
   an owner is `409`. The check and the append happen under one lock. Release with
   `task.unassigned` or finish the task to free it. Claiming a finished task is an explicit
-  reclaim: it reopens the task (`working`), so it is exclusive again. A bare `task.state` never
-  reopens one. A handoff is the one takeover (#474): the host of a `spawn.requested` with
-  `replaces` may assign the replaced agent's task to that spawn's agent; nobody else may, and
-  not to another agent, and never a finished task (#477): only the lead or a plain claim reopens
-  one. The takeover names the assignment it acts on in `re`. `task.state` and `task.unassigned`
-  go through the same table: they must name the current assignment in `re` and come from the
-  owner, its lead chain or the root coordinator, or the write is `409`. The fold applies the
-  same table to what is already in the log and leaves a refused move unchanged.
+  reclaim naming the terminal `task.state` it reopens in `re`: it reopens the task (`working`),
+  so it is exclusive again. A bare `task.state` never reopens one. A handoff is the one takeover
+  (#474): the host of a `spawn.requested` with `replaces` may assign the replaced agent's task to
+  that spawn's agent; nobody else may, and not to another agent, and never a finished task (#477):
+  only the lead or a plain claim reopens one. The takeover names the assignment it acts on in
+  `re`. `task.state` and `task.unassigned` go through the same table: they must name the current
+  assignment in `re` and come from the owner, its lead chain or the root coordinator, or the
+  write is `409`. The fold applies the same table to what is already in the log, except that
+  pre-attempt writes are kept in their historical order, and leaves a refused move unchanged.
 - **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host assigns
   the replaced agent's open tasks as they stand once the spawn is done (one it finished or
-  released meanwhile stays so), and the spawn's own task when it is open and unowned then (even
-  one released meanwhile: it is the spawn's), to the new agent, so they stay owned after the old
-  one's `agent.down`, and tells the lead `HANDOFF` (`ref` the new name): `<old> → <new>, profile
-  <profile> (<why>)`, so review tells and FIX requests go to the new agent.
+  released before that read stays so), and the spawn's own task when it is open and unowned then
+  (even one released meanwhile: it is the spawn's), to the new agent, so they stay owned after
+  the old one's `agent.down`. Each takeover names the attempt it acts on. When the hub refuses
+  that attempt as stale, the host re-reads the hub and retries once against the authoritative
+  attempt if the task is still the replaced agent's open work (or an orphan whose last owner is
+  the replaced agent). A task that still cannot move is named in the lead's `HANDOFF` tell
+  (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`; the replaced agent's pane and
+  workspace are closed only when every task moved, so review tells and FIX requests go to the
+  right agent.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
@@ -1928,8 +1943,11 @@ for working|blocked (15 s; `done` is where the agent rested before the brief) on
 re-send — never twice to an agent that started working. On success the host
 writes `agent.role` (level, lead from the request) and `task.assigned` for the spawn's task —
 `task:<repo name>/<issue>`, or `task:<repo name>/<name>` with no issue; none for a handoff with
-no issue — (a 409 is not a failure), answers `spawn.result`, and closes a
-`replaces` agent's pane and workspace — never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
+no issue. An ordinary spawn's assignment conflict is not a failure: the agent already has its
+brief. A handoff's failed takeover is retried once against the hub's authoritative attempt, and
+when it still does not move the task the `HANDOFF` tell says so and the replaced agent stays up;
+then the host answers `spawn.result` and closes a fully replaced agent's pane and workspace —
+never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
 the agent's lead (the coordinator when neither is an agent). An agent that never reaches `working`
 sends the requester `SPAWN-FAILED` and the lead `NEVER_STARTED` (one message when they are the same
 agent). `retire` runs (5 min) when an agent's

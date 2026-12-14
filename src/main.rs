@@ -2450,7 +2450,7 @@ async fn main() -> Result<()> {
                     add_deps(&ctx, &client, &me, &project, &task, &known, after).await?;
                     return Ok(());
                 }
-                let assigned = Envelope::new(
+                let mut assigned = Envelope::new(
                     me.clone(),
                     &project,
                     Known::TaskAssigned(TaskAssigned {
@@ -2459,6 +2459,9 @@ async fn main() -> Result<()> {
                         lead: lead.clone(),
                     }),
                 );
+                if let Some(terminal) = known.tasks.get(&task).and_then(|t| t.terminal()) {
+                    assigned = assigned.re(terminal);
+                }
                 let id = assigned.id.clone();
                 client.write_exclusive(&assigned.task(&task)).await?;
                 println!("task.assigned {id}: {task} → {agent}");
@@ -4903,6 +4906,74 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not spooled"), "{err:#}");
         assert!(!data.join("spool.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn an_ownership_write_names_the_current_attempt_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let owner = "agent:h/s/a";
+        let seed = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let assignment = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: owner.into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1");
+        seed.write_exclusive(&assignment).await.unwrap();
+
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            owner.into(),
+            "--project".into(),
+            "p".into(),
+            "task".into(),
+            "done".into(),
+            "task:p/1".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        ctx.task_event(
+            "task:p/1",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let events = seed.all_events().await.unwrap();
+        let done = events
+            .iter()
+            .find(|e| matches!(&e.body, Body::Known(Known::TaskState(_))))
+            .expect("the state write reached the hub");
+        assert_eq!(done.re.as_deref(), Some(assignment.id.as_str()));
+        server.abort();
     }
 
     #[test]

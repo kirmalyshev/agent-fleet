@@ -5581,6 +5581,13 @@
                 },
                 "outcome": {
                   "$ref": "#/$defs/TaskOutcome"
+                },
+                "terminal": {
+                  "description": "The id of the `task.state` event that closed the task; a reclaim names it in `re`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [

@@ -1453,13 +1453,16 @@ mod tests {
         post(&mut h, assign(a, a, "task:p/2")).unwrap(); // an issue and its PR: before delivery
         // A task done, or a tell that is not a READY, delivers nothing.
         let finished = with_attempt(&h, "task:p/1", done(a, "task:p/1"));
+        let close = finished["id"].clone();
         post(&mut h, finished).unwrap();
         post(&mut h, tell(a, "DONE")).unwrap();
         post(&mut h, assign(a, a, "task:p/3")).unwrap();
         // After a READY: reclaiming the task it finished is still its own work, but no claim of
         // a new one is its own to make, and another agent may not give it one either.
         post(&mut h, tell(a, "READY")).unwrap();
-        post(&mut h, assign(a, a, "task:p/1")).unwrap();
+        let mut reopen = assign(a, a, "task:p/1");
+        reopen["re"] = close;
+        post(&mut h, reopen).unwrap();
         let refused = post(&mut h, assign(a, a, "task:p/4"));
         assert!(
             matches!(&refused, Err(Reject::Conflict(m)) if m.contains("one implementer, one PR") && m.contains("READY o/r#12")),
@@ -1472,12 +1475,13 @@ mod tests {
         // Its lead chain decides: one PR or several is the lead's call.
         post(&mut h, assign(lead, a, "task:p/4")).unwrap();
         post(&mut h, assign(root, a, "task:p/5")).unwrap();
-        // The fold applies the same table even to an older log: the same self-claim, if one is
-        // already written, replays as refused rather than becoming a second assignment.
+        // A pre-attempt log folds as it was written: the same self-claim, if an older hub
+        // already accepted it, is not dropped retroactively. The sequencer above still refuses
+        // its modern counterpart.
         let mut events = h.store.all().unwrap();
         events.push(serde_json::from_value(assign(a, a, "task:p/6")).unwrap());
         let folded = crate::state::State::fold(&events);
-        assert!(!folded.tasks.contains_key("task:p/6"));
+        assert_eq!(folded.owner_of("task:p/6"), Some(a));
         // The one-PR rule itself does not bind a task it already owns, nor one it owned last.
         assert!(h.state.refuses_assignment(a, "task:p/2", a).is_none());
         let release = ev(
@@ -1780,8 +1784,9 @@ mod tests {
             h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2")),
             Err(Reject::Conflict(_))
         ));
-        h.submit(&by("agent:h/s/lead", ActorKind::Agent, "agent:h/s/a-2"))
-            .unwrap();
+        let mut reopen = by("agent:h/s/lead", ActorKind::Agent, "agent:h/s/a-2");
+        reopen["re"] = done["id"].clone();
+        h.submit(&reopen).unwrap();
         assert_eq!(
             h.state.owner_of("task:p/1"),
             Some("agent:h/s/a-2"),
@@ -1837,8 +1842,12 @@ mod tests {
         )
         .task("task:p/1")
         .re(attempt);
-        h.submit(&serde_json::to_value(done).unwrap()).unwrap();
-        h.submit(&assign("agent:h/s/b")).unwrap();
+        let done = serde_json::to_value(done).unwrap();
+        let close = done["id"].as_str().unwrap().to_string();
+        h.submit(&done).unwrap();
+        let mut reopen = assign("agent:h/s/b");
+        reopen["re"] = close.into();
+        h.submit(&reopen).unwrap();
         assert!(matches!(
             h.submit(&assign("agent:h/s/c")),
             Err(Reject::Conflict(_))
