@@ -497,14 +497,6 @@ fn reviewer_candidate(
         .map(|sp| sp.request.repo.as_str())
         .or(worker_repo)
         .unwrap_or(repo);
-    if !worker_repo.eq_ignore_ascii_case(repo) {
-        return ReviewDue::Gone {
-            sha: sha.into(),
-            why: format!(
-                "no reviewer host: {worker}'s tree is of {worker_repo}, not of {repo}: it cannot be reviewed there"
-            ),
-        };
-    }
     let tree = sp.is_some_and(|sp| {
         !sp.request.in_place
             && sp
@@ -512,13 +504,22 @@ fn reviewer_candidate(
                 .as_ref()
                 .is_some_and(|r| r.ok && r.worktree.is_some())
     });
-    if !tree {
-        return ReviewDue::Gone {
-            sha: sha.into(),
-            why: format!("no reviewer host: {worker} has no worktree of its own to review in"),
-        };
-    }
-    match crate::review::reviewer_host(
+    // review::want makes a fresh cross-repository tree in the PR's repository when the worker
+    // host connects it and its fleet.toml knows the reviewer profile; otherwise the tree is of
+    // the worker's repository and fetches the PR there. Claude's trust question is about the
+    // checkout the reviewer actually opens, so the gate mirrors that choice.
+    let checkout_repo = if !worker_repo.eq_ignore_ascii_case(repo)
+        && cfg.profiles.contains_key(reviewer_profile)
+        && state
+            .hosts
+            .get(worker_host)
+            .is_some_and(|h| h.repos.iter().any(|r| r == repo))
+    {
+        repo
+    } else {
+        worker_repo
+    };
+    match crate::review::reviewer_place(
         state,
         (
             reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
@@ -526,9 +527,13 @@ fn reviewer_candidate(
         ),
         worker_host,
         worker_repo,
+        repo,
+        checkout_repo,
+        tree,
+        worker,
     ) {
-        Ok(host) => ReviewDue::Waiting {
-            agent: format!("agent:{host}/{session}/{name}"),
+        Ok(place) => ReviewDue::Waiting {
+            agent: format!("agent:{}/{session}/{name}", place.host),
             sha: sha.into(),
             since,
             spawned: false,
@@ -2838,10 +2843,10 @@ esac
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
     }
 
-    /// #569: a worker whose tree is of another repository than the PR's gets no reviewer
-    /// (`review::want` skips it), so the gate says so at once instead of waiting the hour.
+    /// #616: a worker whose tree is of another repository than the PR's cannot lend that tree,
+    /// so the reviewer is a fresh one on the worker's host and the gate waits for it.
     #[tokio::test]
-    async fn a_fresh_ready_from_a_tree_of_another_repository_merges_with_the_missing_note() {
+    async fn a_fresh_ready_from_a_tree_of_another_repository_waits_for_a_fresh_reviewer() {
         let (f, mut state) = worker_ready_state(
             "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
         );
@@ -2850,13 +2855,46 @@ esac
                 sp.request.repo = "o/super".into();
             }
         }
-        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
-        assert!(r.is_ok(), "{r:?}");
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
         assert!(
-            said.iter()
-                .any(|l| l.contains("review missing") && l.contains("tree is of o/super")),
-            "{said:?}"
+            e.contains("review at 01234567 is due from agent:h/s/s-rv7-01234567"),
+            "{e}"
         );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #616: a review profile's pin is honored by giving the reviewer its own tree on that host,
+    /// not by refusing because the author's tree is elsewhere.
+    #[test]
+    fn a_due_review_whose_profile_is_pinned_elsewhere_waits_on_that_host() {
+        let mut state = worker_ready(H);
+        state.hosts.insert(
+            "h2".into(),
+            serde_json::from_value(json!({
+                "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+                "claude_untrusted": [], "ts": chrono::Utc::now(),
+            }))
+            .unwrap(),
+        );
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+host = \"h2\"
+",
+        )
+        .unwrap();
+        match review_due(&state, "o/r", 7, &cfg, Utc::now()) {
+            Some(ReviewDue::Waiting { agent, spawned, .. }) => {
+                assert_eq!(agent, "agent:h2/s/s-rv7-01234567");
+                assert!(!spawned);
+            }
+            got => panic!("{got:?}"),
+        }
     }
 
     /// #569: a worker with no tree of its own gets no reviewer (`review::want`), so the gate
@@ -2903,6 +2941,44 @@ esac
             "{said:?}"
         );
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #616: when a cross-repository PR's own repository is connected and knows the reviewer,
+    /// `review::want` makes the fresh tree there. Claude's trust question is therefore about
+    /// that checkout, not about the worker repository the reviewer never opens.
+    #[test]
+    fn a_cross_repository_claude_review_is_trusted_by_the_tree_it_checks_out() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r", "o/super"],
+            "claude_untrusted": ["o/super"], "ts": chrono::Utc::now(),
+        });
+        state
+            .hosts
+            .insert("h".into(), serde_json::from_value(host).unwrap());
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "o/r is trusted on h even though the worker's o/super is not"
+        );
     }
 
     #[test]
