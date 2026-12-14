@@ -3338,12 +3338,27 @@ impl State {
         let made = self.spawns.values().any(|s| {
             s.request.worktree.is_none() && !s.request.in_place && ok(s).as_deref() == Some(&tree)
         });
-        // Another agent holds the tree: up in it now, or handed it in a newer spawn that is
-        // answered ok or not answered yet (the window before its pane exists). A reviewer that
-        // borrowed it holds it from its request until it goes down: it hands nothing on.
-        let held = self.spawns.values().any(|s| {
-            let in_tree = ok(s).as_deref() == Some(&tree);
-            let pending = s.result.is_none() && s.request.worktree.as_deref() == Some(&tree);
+        let held = self.held_by_another(agent, mine.since, |w| w == tree);
+        (made && !held).then(|| (mine.request.repo.clone(), tree, mine.request.issue))
+    }
+    /// Whether another agent holds a tree `agent` got by its spawn of `since`: up in it now,
+    /// or handed it in a newer spawn that is answered ok or not answered yet (the window before
+    /// its pane exists). A reviewer that borrowed it (#569) holds it from its request until it
+    /// goes down: it hands nothing on. `names` says whether a path is that tree.
+    pub(crate) fn held_by_another(
+        &self,
+        agent: &str,
+        since: DateTime<Utc>,
+        names: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.spawns.values().any(|s| {
+            let in_tree = s
+                .result
+                .as_ref()
+                .filter(|r| r.ok)
+                .and_then(|r| r.worktree.as_deref())
+                .is_some_and(&names);
+            let pending = s.result.is_none() && s.request.worktree.as_deref().is_some_and(&names);
             let up = self.agents.contains_key(&s.request.agent);
             s.request.agent != agent
                 && if crate::review::borrowed(self, s) {
@@ -3353,11 +3368,11 @@ impl State {
                         .is_some_and(|t| t >= s.answered.unwrap_or(s.since));
                     pending || in_tree && (up || !down)
                 } else {
-                    in_tree && up || s.since > mine.since && (in_tree || pending)
+                    in_tree && up || s.since > since && (in_tree || pending)
                 }
-        });
-        (made && !held).then(|| (mine.request.repo.clone(), tree, mine.request.issue))
+        })
     }
+
     /// Where the spawn `id` stands, read from its answer and its start (#503).
     pub fn spawn_phase(&self, id: &str) -> SpawnPhase {
         let Some(s) = self.spawns.get(id) else {

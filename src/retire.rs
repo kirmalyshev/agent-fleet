@@ -1825,7 +1825,7 @@ pub fn unrecorded(
 /// whose record may be gone) this shows the fleet's own tree now belongs to `agent` (#507).
 fn handed_to(state: &crate::state::State, agent: &str, host: &str, tree: &str) -> bool {
     let tree = crate::scan::real(tree);
-    let names = |w: Option<&str>| w.is_some_and(|w| crate::scan::real(w) == tree);
+    let names = |w: &str| crate::scan::real(w) == tree;
     let Some(mine) = state
         .spawns
         .values()
@@ -1837,16 +1837,10 @@ fn handed_to(state: &crate::state::State, agent: &str, host: &str, tree: &str) -
     };
     mine.request.replaces.is_some()
         && !mine.request.in_place
-        && names(mine.result.as_ref().and_then(|r| r.worktree.as_deref()))
-        // As `retire_target`: a failed handoff hands nothing on.
-        && !state.spawns.values().any(|s| {
-            s.request.agent != agent
-                && s.since > mine.since
-                && match &s.result {
-                    None => names(s.request.worktree.as_deref()),
-                    Some(r) => r.ok && names(r.worktree.as_deref()),
-                }
-        })
+        // A handed-on reviewer works in its author's tree (#569): never its own.
+        && !crate::review::borrowed(state, mine)
+        && mine.result.as_ref().and_then(|r| r.worktree.as_deref()).is_some_and(names)
+        && !state.held_by_another(agent, mine.since, names)
 }
 
 /// `retire <name>` for an `Unrecorded` agent: the `--worktree` retire of its tree, with the
@@ -2916,6 +2910,29 @@ mod tests {
         let r = other.spawns.get_mut("e1").unwrap().result.as_mut().unwrap();
         r.worktree = Some(f.co.to_string_lossy().into_owned());
         assert!(unrecorded(&other, id, "h").unwrap().is_none());
+        // With no marker the record alone proves nothing, and in place hands on no tree.
+        let gitdir = crate::scan::worktree_gitdir(f.wt()).unwrap();
+        std::fs::remove_file(gitdir.join(crate::scan::SPAWN_MARK)).unwrap();
+        assert!(unrecorded(&s, id, "h").unwrap().is_none());
+        f.mark("agent:h/s/t-1");
+        let mut here = s.clone();
+        here.spawns.get_mut("e1").unwrap().request.in_place = true;
+        assert!(unrecorded(&here, id, "h").unwrap().is_none());
+        // A reviewer that borrowed the tree (#569) and went down hands nothing on.
+        let mut rv = s.spawns["e1"].clone();
+        rv.request.agent = "agent:h/s/s-rv1-01234567".into();
+        rv.request.replaces = None;
+        rv.request.why = format!("{id} READY o/r#1 at 01234567; profile p has review = \"sonnet\"");
+        rv.by = "host:h".into();
+        rv.since += chrono::Duration::seconds(5);
+        rv.answered = Some(rv.since);
+        assert!(crate::review::borrowed(&s, &rv));
+        s.spawns.insert("rv".into(), rv);
+        assert!(unrecorded(&s, id, "h").unwrap().is_none(), "not down yet");
+        s.agents.insert_away(
+            "agent:h/s/s-rv1-01234567".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(10),
+        );
         // The retire itself, with an earlier name's record still there and that agent down.
         let mut first = s.spawns["e1"].clone();
         first.request.agent = "agent:h/s/t-1".into();
@@ -3061,6 +3078,17 @@ mod tests {
                 since: chrono::Utc::now(),
             },
         );
+    }
+
+    #[tokio::test]
+    async fn a_gone_tree_whose_pane_will_not_close_is_refused() {
+        let f = fx();
+        let (s, sp) = spawned_in(&f, "agent:h/s/t-1");
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let reply = r#"{"id":"fleet","error":{"message":"no"}}"#;
+        let (sock, _) = herdr_replying(f.co.parent().unwrap(), reply);
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
     }
 
     #[tokio::test]
