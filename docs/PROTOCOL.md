@@ -1879,7 +1879,8 @@ author's, never the reviewer's (`review::borrowed`: the host-made reviewer spawn
 `worktree` set, or a handoff of one, followed back through `replaces`): retiring the reviewer
 closes its pane and leaves the tree, as for an in-place agent, and is refused while its spawn is
 unanswered (its pane may still come up); the author's retire treats a reviewer in it as holding
-the tree from its request until an `agent.down` after its answer. A fresh reviewer owns its tree, which retires with it. `doctor` does not report the
+the tree from its request until an `agent.down` after its answer; a submodule checkout inside the
+tree counts as in it, because removing the tree would remove that checkout too (#617). A fresh reviewer owns its tree, which retires with it. `doctor` does not report the
 author and its borrowing reviewer in one tree as `duplicate`. Brief tokens:
 `@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin` when the reviewer borrows a tree or checks out the PR's repository, else the PR repository's HTTPS git URL) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@ @@TREE@@` and `[vars]`. The lead
 still gives the deciding verdict (`agent-fleet verdict`, or the reviewer's own); `merge` reads

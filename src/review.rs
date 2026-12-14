@@ -1635,6 +1635,15 @@ mod tests {
                     "https://github.com/o/sub.git",
                 ],
             );
+            sh(
+                &tree,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "160000,0123456789012345678901234567890123456789,link",
+                ],
+            );
             assert_eq!(
                 submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub"),
                 None,

@@ -494,8 +494,8 @@ fn reviewer_candidate(
             ),
         };
     }
-    // review::want: the reviewer works in the worker's own tree, on its host (#569). With no
-    // tree of the PR's repository to review in, no reviewer starts: said at once.
+    // The tree is the worker spawn's answered one, when there is one. Whether its absence is
+    // fatal is placement-specific: a borrowed same-repository review needs it; a fresh one does not.
     let sp = crate::spawn::find_spawn(state, worker);
     let worker_repo = sp
         .map(|sp| sp.request.repo.as_str())
