@@ -205,6 +205,9 @@ pub type HubNow = dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output =
 pub struct Ask<'a> {
     /// The `gh` binary (`AGENT_FLEET_GH`, else `gh`).
     pub gh: &'a str,
+    /// The fleet host this merge runs on; the worker's tree is inspectable only when it is the
+    /// worker's host too.
+    pub host: &'a str,
     pub repo: &'a str,
     pub pr: u64,
     pub sha: &'a str,
@@ -461,6 +464,7 @@ fn reviewer_candidate(
     reviewer_profile: &str,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
+    merge_host: &str,
 ) -> ReviewDue {
     let reviewer = cfg.profiles.get(reviewer_profile);
     let name = crate::review::reviewer_name(
@@ -490,32 +494,36 @@ fn reviewer_candidate(
             ),
         };
     }
-    // review::want: the reviewer works in the worker's own tree, on its host (#569). With no
-    // tree of the PR's repository to review in, no reviewer starts: said at once.
+    // review::want: the reviewer works in the worker's own tree, on its host (#569). Only the
+    // worker's host can inspect that tree for an initialized submodule of the PR's repository
+    // (#617); another merge host cannot prove the negative, so it keeps the review waiting.
     let sp = crate::spawn::find_spawn(state, worker);
     let worker_repo = sp
         .map(|sp| sp.request.repo.as_str())
         .or(worker_repo)
         .unwrap_or(repo);
-    if !worker_repo.eq_ignore_ascii_case(repo) {
-        return ReviewDue::Gone {
-            sha: sha.into(),
-            why: format!(
-                "no reviewer host: {worker}'s tree is of {worker_repo}, not of {repo}: it cannot be reviewed there"
-            ),
-        };
-    }
-    let tree = sp.is_some_and(|sp| {
-        !sp.request.in_place
-            && sp
-                .result
-                .as_ref()
-                .is_some_and(|r| r.ok && r.worktree.is_some())
+    let tree = sp.and_then(|sp| {
+        (!sp.request.in_place).then_some(())?;
+        sp.result
+            .as_ref()
+            .filter(|r| r.ok)
+            .and_then(|r| r.worktree.as_deref())
     });
-    if !tree {
+    let Some(tree) = tree else {
         return ReviewDue::Gone {
             sha: sha.into(),
             why: format!("no reviewer host: {worker} has no worktree of its own to review in"),
+        };
+    };
+    if !worker_repo.eq_ignore_ascii_case(repo)
+        && merge_host == worker_host
+        && crate::review::submodule_checkout(tree, worker_repo, repo).is_none()
+    {
+        return ReviewDue::Gone {
+            sha: sha.into(),
+            why: format!(
+                "no reviewer host: {worker}'s tree is of {worker_repo}, not of {repo}, and has no submodule checkout of it: it cannot be reviewed there"
+            ),
         };
     }
     match crate::review::reviewer_host(
@@ -550,6 +558,7 @@ fn review_due(
     pr: u64,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
+    merge_host: &str,
 ) -> Option<ReviewDue> {
     use crate::pr_lifecycle::{ReviewState, same_sha};
     let open = state.open_pr(repo, pr)?;
@@ -570,6 +579,7 @@ fn review_due(
             reviewer_profile,
             cfg,
             now,
+            merge_host,
         )
     };
     match &open.review {
@@ -673,7 +683,7 @@ async fn review_gate(
         );
     };
     let now = Utc::now();
-    match review_due(state, a.repo, a.pr, cfg, now) {
+    match review_due(state, a.repo, a.pr, cfg, now, a.host) {
         None => Ok(()),
         Some(ReviewDue::Reviewed { sha, findings }) => {
             say(format!(
@@ -1734,6 +1744,7 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
     let none = || bail!("no checkout");
     let ask = Ask {
         gh: &gh,
+        host: &host.cfg.host,
         repo: &r.repo,
         pr: r.pr,
         sha: &r.sha,
@@ -1849,6 +1860,7 @@ pub fn serve(
             let none = || bail!("no checkout");
             let ask = Ask {
                 gh: &gh,
+                host: &host.cfg.host,
                 repo: &r.repo,
                 pr: r.pr,
                 sha: &r.sha,
@@ -1924,6 +1936,7 @@ pub fn serve(
             };
             let ask = Ask {
                 gh: &gh,
+                host: &host.cfg.host,
                 repo: &r.repo,
                 pr: r.pr,
                 sha: &r.sha,
@@ -2097,6 +2110,7 @@ esac
             let co = move || Ok(checkout.clone());
             let a = Ask {
                 gh: &gh,
+                host: "h",
                 repo: "o/r",
                 pr: 7,
                 sha,
@@ -2285,7 +2299,7 @@ esac
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "the newer READY's review must gate even though the verdict names the old sha"
@@ -2838,6 +2852,85 @@ esac
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
     }
 
+    /// #617: the merge gate judges the same borrowed tree as the reviewer spawn: when the PR's
+    /// repository is an initialized submodule of the worker's tree, the review is waiting, not
+    /// missing.
+    #[test]
+    fn a_due_review_in_a_worktree_submodule_waits_for_its_reviewer() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("tree");
+        let sub = tree.join("src/platform");
+        std::fs::create_dir_all(&sub).unwrap();
+        sh(&tree, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            tree.join(".gitmodules"),
+            "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
+        )
+        .unwrap();
+        sh(
+            &tree,
+            &[
+                "config",
+                "submodule.src/platform.url",
+                "https://github.com/o/sub.git",
+            ],
+        );
+        sh(&sub, &["init", "-q", "-b", "main"]);
+
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+                sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
+            }
+        }
+        let open = state.prs.remove("o/r#7").unwrap();
+        state.prs.insert("o/sub#7".into(), open);
+        match state.prs.get_mut("o/sub#7").unwrap() {
+            crate::pr_lifecycle::PrLifecycle::Open(open) => {
+                open.as_mut().ready.as_mut().unwrap().repo = Some("o/super".into());
+            }
+            crate::pr_lifecycle::PrLifecycle::Ended(_) => panic!("the PR lifecycle ended"),
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "the submodule checkout holds the PR commit, so the host can spawn the reviewer"
+        );
+    }
+
+    /// A merge running away from the worker cannot inspect the worker's tree, so it cannot
+    /// prove that a different-repository PR has no submodule checkout there. It waits for the
+    /// worker host's answer rather than calling the review missing.
+    #[test]
+    fn a_due_review_in_a_foreign_workers_tree_waits_rather_than_judging_it_missing() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        let open = state.prs.remove("o/r#7").unwrap();
+        state.prs.insert("o/sub#7".into(), open);
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "only the worker host knows whether its tree has the submodule checkout"
+        );
+    }
+
     /// #569: a worker whose tree is of another repository than the PR's gets no reviewer
     /// (`review::want` skips it), so the gate says so at once instead of waiting the hour.
     #[tokio::test]
@@ -2925,7 +3018,7 @@ review = \"sonnet\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "review::want places the reviewer in the worker's repo here"
@@ -2953,7 +3046,7 @@ review = \"sonnet\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a reviewer host silent past its liveness window cannot still post the review"
@@ -2985,7 +3078,7 @@ review = \"sonnet\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a reviewer host with no liveness evidence at all cannot be waited on forever"
@@ -3014,7 +3107,7 @@ prefix = \"s-\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a dead worker host cannot ever write this reviewer"

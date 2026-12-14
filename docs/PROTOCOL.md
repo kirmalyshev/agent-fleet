@@ -1848,11 +1848,14 @@ for review (#569): a claude author reviews its own PR with review subagents in i
 and a reviewer spawn is only for an author that cannot run them. The first attempt's spawn is for
 `<review prefix>rv<pr>-<sha8>` of the review profile (a re-asked one at the same sha appends `-r2`,
 then `-r3` and so on, so a finished attempt's agent and task ids are never reused), in the worker's repository, on the
-worker's host, with `worktree` set to the tree the worker's spawn was answered `ok` with and
-`branch` the worker's: the reviewer opens in the author's tree, as a handoff does, and reuses its
-build. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
-the PR is in another repository than the worker's (a submodule's: the worker's tree does not hold
-its commit), when the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), when the review
+worker's host, with `branch` the worker's. Its `worktree` is the tree the worker's spawn was
+answered `ok` with, or, when the PR is in another repository that tree's `.gitmodules` names as a
+submodule, the initialized checkout of that submodule inside it (#617): the reviewer opens in the
+checkout holding the PR commit, as a handoff does, and reuses its build. A submodule path escaping
+the worker's tree, or one that is not itself the checked-out repository's top level, counts as no
+checkout. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
+the PR is in another repository than the worker's and the worker's tree has no such initialized
+submodule checkout of it, when the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), when the review
 profile is pinned to another host, or when the review profile is claude and the worker host's
 last `host.health` lists the repository in `claude_untrusted` (the fleet never answers Claude's
 trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
@@ -1878,7 +1881,7 @@ closes its pane and leaves the tree, as for an in-place agent, and is refused wh
 unanswered (its pane may still come up); the author's retire treats a reviewer in it as holding
 the tree from its request until an `agent.down` after its answer. `doctor` does not report the
 author and its reviewer in one tree as `duplicate`. Brief tokens:
-`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin`: the PR is always in the worker's repository) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
+`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin`, read in the checkout the reviewer opens) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
 still gives the deciding verdict (`agent-fleet verdict`, or the reviewer's own); `merge` reads
 the verdict and the independent-review state from the PR lifecycle, never from comments or the
 last-report projection, and waits for the reviewer's own `review.posted` before merging. No `review` key, nothing
@@ -2187,7 +2190,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    host's `host.health` is silent past the same window, its worker's host has no live
    `host.health` with which it could still write the spawn, or its task is terminal;
    when no reviewer spawn exists yet and no host may take its claude reviewer, merge computes the
-   same refusal ("no reviewer host", see Reviewer at READY). Merge prints `review missing at
+   same refusal ("no reviewer host", see Reviewer at READY). Only the worker's host can inspect
+   the worker's tree for the submodule checkout that makes a different-repository PR reviewable
+   there (#617); a merge running on another host cannot prove that negative, so it keeps waiting
+   for the spawn rather than calling the review missing. Merge prints `review missing at
    <sha8>` with why. Otherwise the merge refuses, naming the reviewer agent and how long it has
    run; while no reviewer spawn is written yet it says so instead, with the time since the READY
    and the worker host that owes the spawn (whose log and the lead's `BLOCKED` say why it cannot). A handoff's task assignee takes the review over only when its spawn names the reviewer it

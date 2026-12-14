@@ -4333,8 +4333,10 @@ async fn main() -> Result<()> {
                         >
                 }
             };
+            let merge_host = ctx.host_name();
             let ask = merge::Ask {
                 gh: &gh,
+                host: &merge_host,
                 repo: &repo,
                 pr,
                 sha,

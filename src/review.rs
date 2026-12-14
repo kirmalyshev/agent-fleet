@@ -1,7 +1,8 @@
 //! An independent reviewer at READY (#369), for a worker that cannot run review subagents: a
 //! profile's `review = "<profile>"` makes its agent's `READY <owner/repo>#<pr> ... <sha>` spawn one
 //! reviewer of that profile for the PR at that sha, in the worker's own worktree on its host
-//! (#569): no new tree, no new build. The reviewer posts one PR comment ending
+//! (#569), or in the matching submodule checkout inside it when the PR is in the submodule's
+//! repository (#617): no new tree, no new build. The reviewer posts one PR comment ending
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), writes the durable `review.posted`, marks
 //! its task done and tells the worker's lead `DONE`; the lead still decides and merges, and
 //! `auto_retire` retires it.
@@ -21,7 +22,7 @@ use crate::state::State;
 pub const GENERIC: &str = "\
 You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR@@ at commit @@SHA@@, opened by @@WORKER@@, and change nothing. Your lead is @@LEAD@@.
 
-You work in @@WORKER@@'s own worktree, which is theirs: they may still be working in it.
+You work in @@WORKER@@'s own worktree (or the submodule checkout inside it when the PR is in a submodule's repository), which is theirs: they may still be working in it.
 
 1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the lead decides.
 2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
@@ -448,6 +449,111 @@ pub(crate) fn reviewer_host(
     Ok(worker_host.to_string())
 }
 
+/// The checkout inside `tree` of the submodule whose repository is `slug`, when `tree` is a
+/// checkout of `parent`. Only an initialized git repository whose top level is that path counts:
+/// an unregistered directory inside the parent would otherwise answer as the parent repository.
+/// Paths escaping the worker's tree are never borrowed.
+pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args([
+            "-C",
+            tree,
+            "config",
+            "--file",
+            ".gitmodules",
+            "--get-regexp",
+            r"submodule\..*\.(path|url)",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut paths = BTreeMap::new();
+    let mut urls = BTreeMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some(name) = key.strip_prefix("submodule.") else {
+            continue;
+        };
+        if let Some(name) = name.strip_suffix(".path") {
+            paths.insert(name.to_string(), value.to_string());
+        } else if let Some(name) = name.strip_suffix(".url") {
+            urls.insert(name.to_string(), value.to_string());
+        }
+    }
+    let root = Path::new(tree);
+    let real_root = std::fs::canonicalize(root).ok()?;
+    for (name, rel) in paths {
+        let Some(url) = urls.get(&name) else {
+            continue;
+        };
+        if !crate::merge::github_slug(url, parent).is_some_and(|s| s.eq_ignore_ascii_case(slug)) {
+            continue;
+        }
+        // `git submodule init` copies this key into the tree's config. A directory at the path
+        // without it was never initialized as this submodule, however it got there.
+        let initialized = std::process::Command::new("git")
+            .args([
+                "-C",
+                tree,
+                "config",
+                "--get",
+                &format!("submodule.{name}.url"),
+            ])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !initialized {
+            continue;
+        }
+        let rel = Path::new(&rel);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let candidate = root.join(rel);
+        let Ok(real) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if real == real_root || !real.starts_with(&real_root) {
+            continue;
+        }
+        let top = std::process::Command::new("git")
+            .args([
+                "-C",
+                &candidate.to_string_lossy(),
+                "rev-parse",
+                "--show-toplevel",
+            ])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output();
+        if top.is_ok_and(|top| {
+            top.status.success()
+                && std::fs::canonicalize(String::from_utf8_lossy(&top.stdout).trim())
+                    .is_ok_and(|top| top == real)
+        }) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 /// Who hears about `worker`'s review: its current lead, else the READY's, else the coordinator.
 fn lead_of(s: &State, worker: &str, ready_lead: Option<String>) -> String {
     s.roles
@@ -481,17 +587,22 @@ fn want(
         tell: Some(lead.clone()),
         pr: None,
     };
-    // The author's tree holds the PR's commit only when the PR is in the tree's repository.
-    if !slug.eq_ignore_ascii_case(&w.repo) {
-        return Err(skip(format!(
-            "the PR is in {slug}, and {worker}'s tree is of {}: it cannot be reviewed there",
-            w.repo
-        )));
-    }
     let (tree, branch) = w
         .tree
         .clone()
         .ok_or_else(|| skip(format!("{worker} has no worktree of its own to review in")))?;
+    // The author's tree holds the PR's commit either when the PR is in the tree's repository or
+    // when that repository is an initialized submodule checkout inside the tree (#617).
+    let tree = if slug.eq_ignore_ascii_case(&w.repo) {
+        tree
+    } else {
+        submodule_checkout(&tree, &w.repo, slug).ok_or_else(|| {
+            skip(format!(
+                "the PR is in {slug}, and {worker}'s tree is of {} with no submodule checkout of it: it cannot be reviewed there",
+                w.repo
+            ))
+        })?
+    };
     let host =
         reviewer_host(s, (&prof.kind, prof.host.as_deref()), &w.host, &spawn_repo).map_err(skip)?;
     let agent = format!("agent:{host}/{}/{name}", w.session);
@@ -1053,6 +1164,108 @@ mod tests {
             "names whose tree: {}",
             w.request.brief
         );
+    }
+
+    /// #617: a worker may deliver through a submodule: the PR is in the submodule's repository,
+    /// while its commit is already checked out inside the worker's tree. The reviewer opens
+    /// there, still borrowing the worker's tree and still spawning from the worker repository's
+    /// config.
+    #[test]
+    fn a_ready_for_a_pr_in_a_worktree_submodule_uses_that_checkout() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("tree");
+        let sub = tree.join("src/platform");
+        std::fs::create_dir_all(&sub).unwrap();
+        sh(&tree, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            tree.join(".gitmodules"),
+            "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
+        )
+        .unwrap();
+        sh(
+            &tree,
+            &[
+                "config",
+                "submodule.src/platform.url",
+                "https://github.com/o/sub.git",
+            ],
+        );
+        sh(&sub, &["init", "-q", "-b", "main"]);
+
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.request.repo = "o/super".into();
+            sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
+        }
+        tell(&mut s, "READY", "o/sub#12", SHA);
+        let mut rr = repos(TOML, None);
+        let repo = rr.remove("o/r").unwrap();
+        rr.insert("o/super".into(), repo);
+
+        let w = oks(&s, &rr).remove(0);
+        assert_eq!(w.request.repo, "o/super", "the worker repository's config");
+        assert_eq!(
+            w.request.worktree.as_deref(),
+            Some(sub.to_string_lossy().as_ref()),
+            "the submodule checkout holding the PR commit"
+        );
+        assert_eq!(w.title, "review o/sub#12 at 01234567");
+    }
+
+    /// The resolver never follows a submodule path out of the worker's tree, and a directory
+    /// that is only inside the parent's repository is not a checkout of the submodule.
+    #[test]
+    fn a_submodule_checkout_stays_inside_the_tree_and_is_its_own_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("tree");
+        let outside = d.path().join("outside");
+        for x in [&tree, &outside] {
+            std::fs::create_dir_all(x).unwrap();
+            sh(x, &["init", "-q", "-b", "main"]);
+        }
+        std::fs::create_dir_all(tree.join("src/plain")).unwrap();
+        std::fs::write(
+            tree.join(".gitmodules"),
+            "[submodule \"root\"]\n\tpath = .\n\turl = https://github.com/o/sub.git\n[submodule \"out\"]\n\tpath = ../outside\n\turl = https://github.com/o/sub.git\n[submodule \"plain\"]\n\tpath = src/plain\n\turl = https://github.com/o/sub.git\n",
+        )
+        .unwrap();
+        for name in ["root", "out", "plain"] {
+            sh(
+                &tree,
+                &[
+                    "config",
+                    &format!("submodule.{name}.url"),
+                    "https://github.com/o/sub.git",
+                ],
+            );
+        }
+        assert_eq!(
+            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub"),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, tree.join("link")).unwrap();
+            std::fs::write(
+                tree.join(".gitmodules"),
+                "[submodule \"link\"]\n\tpath = link\n\turl = https://github.com/o/sub.git\n",
+            )
+            .unwrap();
+            sh(
+                &tree,
+                &[
+                    "config",
+                    "submodule.link.url",
+                    "https://github.com/o/sub.git",
+                ],
+            );
+            assert_eq!(
+                submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub"),
+                None,
+                "a symlink out of the worker's tree is not borrowed"
+            );
+        }
     }
 
     /// #610: a skip of a due review names its PR, so `serve` asks GitHub whether it is still
