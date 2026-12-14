@@ -892,8 +892,8 @@ pub struct ProcessHung {
 
 /// A process on the writer's host doctor proved an orphan: reparented to init with its
 /// device gone, a lock's recorded owner dead, or a reparented leftover of a retired,
-/// deleted or unheld worktree. `why`/`cwd`/`since` absent clears it — the process is gone
-/// or somebody's parent chain claimed it.
+/// deleted or unheld worktree. `why` absent clears it — the process is gone or somebody's
+/// parent chain claimed it. A positive proof without `started` folds nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessOrphaned {
@@ -911,8 +911,8 @@ pub struct ProcessOrphaned {
     /// When the proof first held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
-    /// The proved process's start time: a keep answers only the process it named, and a
-    /// descendant cover reads the start order from it.
+    /// The proved process's start time: the process-attempt id. A positive proof without it
+    /// folds nothing, and a kill matches the live process against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
 }
@@ -922,7 +922,7 @@ pub struct ProcessOrphaned {
 /// or a job `launchctl list` names on macOS. Reported only for pids an orphan proof
 /// would otherwise hold. Service-managed is intentional: the watch never proves it an
 /// orphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process
-/// is gone or its cgroup moved.
+/// is gone or its cgroup moved. A positive report without `started` folds nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessService {

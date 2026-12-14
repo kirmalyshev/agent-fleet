@@ -765,6 +765,11 @@ pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
 /// host scans (`SCAN_EVERY`), so a restart or reboot gap cannot orphan what it covers.
 pub const KEEP_DOWN_GRACE: chrono::Duration = chrono::Duration::minutes(11);
 
+/// How long an `Unproved` proof tombstone is kept to refuse a late event of its attempt.
+/// Bounding it keeps one record per cleared pid from accumulating forever; kill permission
+/// still fails closed on the live process start after it prunes.
+pub const PROOF_TOMBSTONE_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Msg {
     pub from: String,
@@ -2970,6 +2975,9 @@ impl State {
                 if e.actor.kind != crate::event::ActorKind::Host
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::ProcessService(d) => {
+                if d.unit.is_some() {
+                    self.end_lapsed_keep_for_proof(&d.host, d.pid, ts);
+                }
                 let record = match (&d.unit, d.started) {
                     (Some(unit), Some(started)) => {
                         let since = self
@@ -3381,6 +3389,10 @@ impl State {
         self.gone.retain(|_, at| e.ts - *at <= MSG_EXPIRE);
         self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
         self.detached.retain(|_, d| e.ts - d.since <= DETACHED_KEPT);
+        self.proofs.retain(|_, p| {
+            !matches!(p.state, crate::proof::ProofState::Unproved { .. })
+                || e.ts - p.at <= PROOF_TOMBSTONE_KEPT
+        });
         let expired: Vec<(String, u32)> = self
             .kepts()
             .filter(|k| k.until.is_some_and(|u| u <= e.ts))
@@ -5091,6 +5103,81 @@ mod tests {
         assert!(
             s.orphan("h", 42).is_none(),
             "the tombstone refuses the ended attempt's late proof"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_keep_does_not_block_the_same_attempts_service_claim() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        let mut keep = ev(
+            ActorKind::Agent,
+            Known::ProcessKept(ProcessKept {
+                host: "h".into(),
+                pid: 42,
+                agent: "agent:h/s/a".into(),
+                why: "review server".into(),
+                until: Some(at(2)),
+                started: at(0),
+                cwd: None,
+            }),
+        )
+        .into_event();
+        keep.ts = at(1);
+        s.apply(&keep);
+        assert!(s.keep("h", 42).is_some());
+        let mut service = ev(
+            ActorKind::Host,
+            Known::ProcessService(ProcessService {
+                host: "h".into(),
+                pid: 42,
+                unit: Some("example.service".into()),
+                started: Some(at(0)),
+            }),
+        )
+        .into_event();
+        service.ts = at(3);
+        s.apply(&service);
+        assert!(
+            s.service("h", 42).is_some(),
+            "a keep whose deadline passed ends before the service claim folds"
+        );
+    }
+
+    #[test]
+    fn an_unproved_tombstone_prunes_after_a_day() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        let scan = |pid, started, why: Option<&str>, ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid,
+                    cwd: Some("/w".into()),
+                    why: why.map(str::to_string),
+                    since: None,
+                    started,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        s.apply(&scan(42, Some(at(0)), Some("worktree gone"), at(1)));
+        s.apply(&scan(42, Some(at(0)), None, at(2)));
+        assert!(s.proof("h", 42).is_some(), "the clear leaves a tombstone");
+        s.apply(&scan(
+            43,
+            None,
+            None,
+            at(2) + crate::state::PROOF_TOMBSTONE_KEPT + chrono::Duration::minutes(1),
+        ));
+        assert!(
+            s.proof("h", 42).is_none(),
+            "an old tombstone does not grow the state forever"
         );
     }
 

@@ -1470,6 +1470,35 @@ pub fn inside(cwd: &str, dir: &str) -> bool {
     cwd == dir || cwd.starts_with(&format!("{dir}/"))
 }
 
+/// Whether a live keep covers `pid` in this process table: the pid itself, or a descendant
+/// of the still-running process the keep named, inside that keep's cwd tree and started at
+/// or after it. Callers about to signal use the live table so a keep written after the last
+/// scan still vetoes the signal.
+pub fn keep_covers(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(p) = procs.0.get(&pid) else {
+        return false;
+    };
+    state
+        .covering_keep(
+            host,
+            pid,
+            p.started,
+            p.cwd.as_deref(),
+            |k| {
+                procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+                    && procs.under_any(pid, &HashSet::from([k.pid]))
+            },
+            now,
+        )
+        .is_some()
+}
+
 /// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
 /// `/private/var`); as given when it cannot be resolved.
 pub fn real(dir: &str) -> String {
@@ -3093,6 +3122,46 @@ mod tests {
         assert!(!t.under(11, "agent-fleet"));
         assert!(t.under(31, "agent-fleet"));
         assert!(!t.under(999, "herdr"));
+    }
+
+    #[test]
+    fn a_live_keep_covers_its_process_and_the_descendants_it_declares() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[
+            (60, 1, 60, "server"),
+            (61, 60, 60, "worker"),
+            (62, 60, 60, "elsewhere"),
+        ]);
+        for (pid, cwd) in [(60, "/repo"), (61, "/repo/backend"), (62, "/elsewhere")] {
+            let p = t.0.get_mut(&pid).unwrap();
+            p.started = Some(started + chrono::Duration::minutes(1));
+            p.cwd = Some(cwd.into());
+        }
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/repo".into()),
+            since: started,
+        });
+        assert!(keep_covers(&s, &t, "h", 60, now));
+        assert!(keep_covers(&s, &t, "h", 61, now), "declared descendant");
+        assert!(
+            !keep_covers(&s, &t, "h", 62, now),
+            "outside the declared cwd tree"
+        );
+        t.0.get_mut(&60).unwrap().started = Some(now);
+        assert!(
+            !keep_covers(&s, &t, "h", 61, now),
+            "a reused keep pid covers nothing"
+        );
     }
 
     #[test]

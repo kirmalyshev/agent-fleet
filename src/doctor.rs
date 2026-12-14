@@ -724,6 +724,25 @@ pub struct Killable {
     pub scan_proof: Option<crate::state::ProcProof>,
 }
 
+/// Whether the legacy cwd-backed worktree-group proof may act on a pid whose `<host>:<pid>`
+/// key also has an explicit proof record. No record is the legacy case; every record goes
+/// through `may_kill`, except that a keep which no longer holds is not a veto. `live_started`
+/// is the process-table start when the caller has one, or the record's own start when doctor
+/// is only deciding which records may name the pid.
+pub fn legacy_proof_permits(
+    s: &State,
+    host: &str,
+    pid: u32,
+    live_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    match s.proof(host, pid) {
+        None => true,
+        Some(p) if p.kept().is_some_and(|k| !s.keep_live(k, now)) => true,
+        Some(p) => crate::proof::may_kill(Some(p), live_started).is_ok(),
+    }
+}
+
 /// Pids on `host` that doctor proves orphaned. A repo's main checkout is never included:
 /// its processes may be the human's. The host's own `proc.orphaned` proofs — a reparented
 /// tool whose device is gone, a lock whose recorded owner died — count the same.
@@ -745,6 +764,12 @@ pub fn killable(
         .filter(|p| p.procs.host == host)
         .flat_map(|p| p.procs.pids.iter().map(|&pid| (pid, p.procs.path.clone())))
         .filter(|(pid, _)| !kept_pid(s, host, *pid, now))
+        .filter(|(pid, _)| {
+            let started = s
+                .proof(host, *pid)
+                .and_then(crate::state::ProcProof::started);
+            legacy_proof_permits(s, host, *pid, started, now)
+        })
         .map(|(pid, dir)| {
             (
                 pid,
@@ -2523,6 +2548,76 @@ mod tests {
         assert_eq!(
             killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
             vec![41]
+        );
+    }
+
+    #[test]
+    fn a_group_pid_with_a_claim_or_scan_state_is_not_legacy_killable() {
+        // The worktree group's pid list is legacy cwd-backed proof. Once the same key's
+        // explicit proof state says report-only, kept or service, that state machine answer
+        // wins and the legacy proof no longer permits a signal.
+        use crate::event::WorktreeProcs;
+        use crate::state::Procs;
+        let now = Utc::now();
+        let started = now - Duration::minutes(5);
+        let mut s = State::default();
+        s.worktree_procs.insert(
+            worktree_key("h", "/w/gone"),
+            Procs {
+                procs: WorktreeProcs {
+                    host: "h".into(),
+                    path: "/w/gone".into(),
+                    procs: 5,
+                    rss_kb: 1024,
+                    cpu_pct: 0,
+                    names: vec!["server".into()],
+                    pids: vec![41, 42, 43, 44, 45],
+                    orphaned: true,
+                },
+                ts: now,
+            },
+        );
+        s.insert_test_service(crate::state::Service {
+            host: "h".into(),
+            pid: 42,
+            unit: "example.service".into(),
+            started,
+            since: now,
+        });
+        s.insert_test_report_only_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 43,
+            cwd: Some("/w/live".into()),
+            why: crate::scan::LIVE_WHY.into(),
+            since: now,
+            started,
+        });
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 44,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: Some(now + Duration::hours(1)),
+            started,
+            cwd: None,
+            since: now,
+        });
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 45,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "finished review server".into(),
+            until: Some(now - Duration::minutes(1)),
+            started,
+            cwd: None,
+            since: now - Duration::minutes(2),
+        });
+        assert_eq!(
+            killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
+            vec![41, 45],
+            "only the pid with no contradicting proof state keeps legacy proof"
         );
     }
 

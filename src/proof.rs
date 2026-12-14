@@ -268,10 +268,6 @@ pub fn write(
         return None;
     }
     let same = same_attempt_started(current, attempted);
-    let newer = match (current.and_then(ProcProof::started), attempted) {
-        (Some(c), Some(a)) => a > c,
-        _ => false,
-    };
     let record = |state| ProcProof {
         host: host.into(),
         pid,
@@ -324,14 +320,14 @@ pub fn write(
         ProofWrite::Keep { record: k, .. } => {
             let service_claimed =
                 matches!(current.map(|c| &c.state), Some(ProofState::Service(_))) && same;
-            (!service_claimed || newer).then(|| record(ProofState::Kept(k)))
+            (!service_claimed).then(|| record(ProofState::Kept(k)))
         }
         ProofWrite::Service {
             record: Some(s), ..
         } => {
             let keep_claimed =
                 matches!(current.map(|c| &c.state), Some(ProofState::Kept(_))) && same;
-            (!keep_claimed || newer).then(|| record(ProofState::Service(s)))
+            (!keep_claimed).then(|| record(ProofState::Service(s)))
         }
         ProofWrite::Service { record: None, .. } => {
             if matches!(current.map(|c| &c.state), Some(ProofState::Service(_))) && same {
@@ -362,6 +358,8 @@ pub enum KillRefusal {
 }
 
 /// Whether the live process's start is the recorded attempt, to the second `ps` reports.
+/// Two attempts started inside the same second are indistinguishable here; the tombstone
+/// rules narrow but do not erase that pid-reuse window.
 pub fn same_start(recorded: DateTime<Utc>, live: Option<DateTime<Utc>>) -> bool {
     live.is_some_and(|l| (recorded - l).num_seconds().abs() <= 1)
 }

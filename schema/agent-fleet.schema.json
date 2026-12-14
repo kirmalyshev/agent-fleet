@@ -1405,7 +1405,7 @@
         },
         "ProcessOrphaned": {
           "additionalProperties": false,
-          "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, a lock's recorded owner dead, or a reparented leftover of a retired,\ndeleted or unheld worktree. `why`/`cwd`/`since` absent clears it — the process is gone\nor somebody's parent chain claimed it.",
+          "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, a lock's recorded owner dead, or a reparented leftover of a retired,\ndeleted or unheld worktree. `why` absent clears it — the process is gone or somebody's\nparent chain claimed it. A positive proof without `started` folds nothing.",
           "properties": {
             "cwd": {
               "description": "Where it runs, when the platform reports one.",
@@ -1431,7 +1431,7 @@
               ]
             },
             "started": {
-              "description": "The proved process's start time: a keep answers only the process it named, and a\ndescendant cover reads the start order from it.",
+              "description": "The proved process's start time: the process-attempt id. A positive proof without it\nfolds nothing, and a kill matches the live process against it.",
               "format": "date-time",
               "type": [
                 "string",
@@ -1454,7 +1454,7 @@
         },
         "ProcessService": {
           "additionalProperties": false,
-          "description": "A process on the writer's host a service manager runs: a member of a systemd\n`*.service` cgroup on Linux (a `*.scope` — a login session, a pane — is never one),\nor a job `launchctl list` names on macOS. Reported only for pids an orphan proof\nwould otherwise hold. Service-managed is intentional: the watch never proves it an\norphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process\nis gone or its cgroup moved.",
+          "description": "A process on the writer's host a service manager runs: a member of a systemd\n`*.service` cgroup on Linux (a `*.scope` — a login session, a pane — is never one),\nor a job `launchctl list` names on macOS. Reported only for pids an orphan proof\nwould otherwise hold. Service-managed is intentional: the watch never proves it an\norphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process\nis gone or its cgroup moved. A positive report without `started` folds nothing.",
           "properties": {
             "host": {
               "type": "string"

@@ -337,7 +337,9 @@ by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, r
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `proofs` (one
 process-attempt state — killable or report-only scan proof, keep or service claim, or the
-unproved tombstone; every scan or claim state carries the attempt's mandatory `started`) keyed by `<host>:<pid>`,
+unproved tombstone; every scan or claim state carries the attempt's mandatory `started`, and
+a tombstone prunes 24 h after its last accepted write so cleared pids do not accumulate forever)
+keyed by `<host>:<pid>`,
 `tasks` (state + since, owner, lead, assigned_at?, expect?,
 blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, undelivered
 `msgs` keyed by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and
@@ -651,7 +653,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   databases, test suites. Processes whose working directory is in a worktree, outside every
   agent's tree, are grouped per worktree (`worktree.procs`). A process still running in a
   *deleted* directory beside the worktrees is an orphan: nothing that could stop it knows it is
-  there. An ssh ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
+  there. A deleted-directory group also drops any pid a live keep covers (the live parentage
+  walk proves the cover), so the record's kill line never contradicts the keep. An ssh
+  ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
   ControlPersist backgrounds it; or an `ssh -M`) and what runs under it are never orphans:
   every later ssh/git call rides its socket. Nor is a crashpad handler (Chrome's or an Electron
   app's `chrome_crashpad_handler`), which detaches to init on purpose, while the browser it was
@@ -1181,7 +1185,12 @@ refuses, killing nothing, when any pid is:
 
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
-main checkout) (on Linux, still in that directory). It kills an orphan (parent pid 1,
+main checkout) (on Linux, still in that directory). The worktree group's pid list is legacy
+cwd-backed proof; where the same `<host>:<pid>` has an explicit proof record, that record's
+state wins: report-only, a keep that still holds, service or unproved refuses, and an orphan
+proof must also match the live process start. A live keep covering the pid in the process
+table `kill` just read refuses either proof, even in the scan-latency window before the host
+clears it. It kills an orphan (parent pid 1,
 `systemd` or `launchd`) whose working directory is inside the caller's worktree, and every
 descendant of that orphan with it, unless the orphan's path is also inside a worktree
 recorded for another agent. The caller's worktree is the one from its most recent `spawn.result`

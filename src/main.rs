@@ -2513,6 +2513,9 @@ async fn main() -> Result<()> {
             let still_orphaned = |pid: u32| {
                 let started = live.0.get(&pid).and_then(|p| p.started);
                 orphans.get(&pid).is_some_and(|proof| {
+                    let keep_covered = state
+                        .as_ref()
+                        .is_some_and(|s| crate::scan::keep_covers(s, &live, &host, pid, now));
                     let here = !cfg!(target_os = "linux")
                         || proof.dir.as_deref().is_some_and(|dir| {
                             std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| {
@@ -2529,7 +2532,7 @@ async fn main() -> Result<()> {
                         .scan_proof
                         .as_ref()
                         .is_none_or(|p| crate::proof::may_kill(Some(p), started).is_ok());
-                    attempt && here
+                    !keep_covered && attempt && here
                 })
             };
             // A hung report is only a claim: any process that can read the host's token file can

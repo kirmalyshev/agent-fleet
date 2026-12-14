@@ -3912,6 +3912,14 @@ impl Host {
         // `still_orphaned` proof) reads it as "the pids the fleet may act on". A pid
         // attribution still gives to a live agent — its own detached job, however it
         // leaked into a deleted worktree — is nobody's to signal (#449).
+        let group_now = chrono::Utc::now();
+        // A keep's cover is kill evidence too: in a deleted-worktree group, a descendant
+        // inside its tree never joins the kill line merely because the keep was written
+        // after the group's scan proof.
+        for g in groups.values_mut().filter(|g| g.orphaned) {
+            g.pids
+                .retain(|pid| !scan::keep_covers(state, &procs, &self.cfg.host, *pid, group_now));
+        }
         scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
         for (path, g) in &groups {
             let (rss_kb, _) = procs.sum(&g.pids);
@@ -4033,23 +4041,7 @@ impl Host {
         // declared cwd tree that started at or after it: it carries no proof, so the
         // reports skip it, no hot-group stop can prove it killable, and a stale record
         // clears below.
-        proved.retain(|pid, _| {
-            state
-                .covering_keep(
-                    &self.cfg.host,
-                    *pid,
-                    procs.0.get(pid).and_then(|p| p.started),
-                    procs.0.get(pid).and_then(|p| p.cwd.as_deref()),
-                    // the kept pid must still run the process the keep named — a reused
-                    // keep pid covers nothing — and `pid` descend from it
-                    |k| {
-                        procs.0.get(&k.pid).and_then(|p| p.started) == Some(k.started)
-                            && procs.under_any(*pid, &HashSet::from([k.pid]))
-                    },
-                    now,
-                )
-                .is_none()
-        });
+        proved.retain(|pid, _| !scan::keep_covers(state, &procs, &self.cfg.host, *pid, now));
         // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
         // tree, its own or any attributed ancestor's — is never an orphan, whatever the
         // scans above proved (#449).
@@ -4090,10 +4082,10 @@ impl Host {
         let mut seen_services = HashSet::new();
         for (&pid, unit) in &serviced {
             let started = procs.0.get(&pid).and_then(|p| p.started);
+            seen_services.insert(pid);
             if started.is_none() {
                 continue;
             }
-            seen_services.insert(pid);
             if state
                 .service(&self.cfg.host, pid)
                 .is_none_or(|s| s.unit != *unit || Some(s.started) != started)

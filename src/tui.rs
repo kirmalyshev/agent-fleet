@@ -1028,11 +1028,24 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             Err(e) => format!("answer failed: {e:#}"),
         },
         Pending::Kill(pids, dir) => {
+            let host = fleet.host();
+            let (state, _) = match fleet.snapshot().await {
+                Ok(x) => x,
+                Err(e) => return format!("kill skipped: no proof state: {e:#}"),
+            };
+            let live = crate::scan::Procs::read();
+            let now = Utc::now();
             let mut out = Vec::new();
             for pid in pids {
                 // A pid may have been reused since the scan. Kill only a process whose own
                 // directory is deleted, inside `dir`, which is itself gone; never herdr or a
-                // pane's shell.
+                // pane's shell. When the same `<host>:<pid>` has an explicit proof record,
+                // that state machine is the permission even though this group record is the
+                // legacy cwd-backed proof; a live keep's cover vetoes either proof.
+                let started = live.0.get(&pid).and_then(|p| p.started);
+                let proof_permits =
+                    crate::doctor::legacy_proof_permits(&state, &host, pid, started, now);
+                let keep_covered = crate::scan::keep_covers(&state, &live, &host, pid, now);
                 let link = std::fs::read_link(format!("/proc/{pid}/cwd"))
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
@@ -1043,7 +1056,9 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
                     .and_then(|s| crate::scan::parse_stat(&s))
                     .map_or(0, |(ppid, ..)| ppid);
                 let terminal = comm(pid).trim() == "herdr" || comm(ppid).trim() == "herdr";
-                let here = !terminal
+                let here = proof_permits
+                    && !keep_covered
+                    && !terminal
                     && !Path::new(&dir).exists()
                     && link
                         .strip_suffix(" (deleted)")
