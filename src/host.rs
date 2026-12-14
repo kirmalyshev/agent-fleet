@@ -1530,6 +1530,7 @@ impl Host {
         }
         self.at_shell_due.lock().unwrap().insert(key.clone());
         // After a herdr restart the shell is in a new pane: the program ended all the same.
+        self.ended(&agent);
         self.publish_cleared(&agent).await;
         let resume = match sess.kind.as_str() {
             "codex" => format!("codex resume {}", sess.id),
@@ -8676,6 +8677,7 @@ pub(crate) mod tests {
             ))
             .unwrap();
         known_up(&host, "c", "w:5").await;
+        let before = host.key_of("agent:h/s/c");
         *fake.list.lock().unwrap() =
             vec![a_listed(), serde_json::from_str(RESTORED_AT_SHELL).unwrap()];
         host.inventory().await.unwrap();
@@ -8689,6 +8691,10 @@ pub(crate) mod tests {
             ),
             "{}",
             got[0].1
+        );
+        assert!(
+            !host.key_of("agent:h/s/c").same(&before),
+            "an attempt at the old program is over"
         );
         // The program ended, so the fold starts its tells' rings over.
         let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
