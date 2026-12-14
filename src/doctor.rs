@@ -855,7 +855,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         let wt = worktree_of(s, a);
         // A READY reviewer in its author's tree (#569) is there on purpose.
         if let Some((key, _)) = wt
-            && !crate::spawn::find_spawn(s, id).is_some_and(crate::review::borrowed)
+            && !crate::spawn::find_spawn(s, id).is_some_and(|sp| crate::review::borrowed(s, sp))
         {
             occupied.entry(key).or_default().push(id);
         }

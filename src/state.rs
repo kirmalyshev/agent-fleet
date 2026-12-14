@@ -3277,7 +3277,7 @@ impl State {
             .filter_map(|s| ok(s).map(|t| (s, t)))
             .max_by_key(|(s, _)| s.since)?;
         // A READY reviewer works in its author's tree (#569): never its own to retire.
-        if crate::review::borrowed(mine) {
+        if crate::review::borrowed(self, mine) {
             return None;
         }
         let made = self.spawns.values().any(|s| {
@@ -3285,13 +3285,21 @@ impl State {
         });
         // Another agent holds the tree: up in it now, or handed it in a newer spawn that is
         // answered ok or not answered yet (the window before its pane exists). A reviewer that
-        // borrowed it holds it only while up or not answered yet: it hands nothing on.
+        // borrowed it holds it from its request until it goes down: it hands nothing on.
         let held = self.spawns.values().any(|s| {
             let in_tree = ok(s).as_deref() == Some(&tree);
             let pending = s.result.is_none() && s.request.worktree.as_deref() == Some(&tree);
+            let up = self.agents.contains_key(&s.request.agent);
             s.request.agent != agent
-                && (in_tree && self.agents.contains_key(&s.request.agent)
-                    || s.since > mine.since && (in_tree && !crate::review::borrowed(s) || pending))
+                && if crate::review::borrowed(self, s) {
+                    let down = self
+                        .gone
+                        .get(&s.request.agent)
+                        .is_some_and(|t| *t >= s.answered.unwrap_or(s.since));
+                    pending || in_tree && (up || !down)
+                } else {
+                    in_tree && up || s.since > mine.since && (in_tree || pending)
+                }
         });
         (made && !held).then(|| (mine.request.repo.clone(), tree, mine.request.issue))
     }

@@ -2559,7 +2559,7 @@ impl Host {
             .spawns
             .values()
             .filter(|s| {
-                !crate::review::borrowed(s)
+                !crate::review::borrowed(cx.state, s)
                     && s.result
                         .as_ref()
                         .and_then(|r| r.worktree.as_deref())

@@ -27,9 +27,9 @@ You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR
 
 You work in @@WORKER@@'s own worktree, which is theirs: they may still be working in it.
 
-1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, then `agent-fleet task done @@TASK@@`, and stop.
+1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the lead decides.
 2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
-3. Review the diff at @@SHA@@ against its merge base: correctness, tests, what the issue asks, the repository's rules. Builds and tests reuse the tree's own build output.
+3. Review the commit, not the working files: `git diff <merge base> @@SHA@@` and `git show @@SHA@@:<path>`. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while `git status --porcelain` prints nothing (they reuse the tree's own build output); otherwise say in your comment that they were not run because the tree had uncommitted changes.
 4. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
 5. Never write a `VERDICT`, never push, never merge: the lead decides. Never check out, switch, commit, stash, reset or edit anything in this tree; leave `git status` as you found it.
 6. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
@@ -44,10 +44,27 @@ pub fn made(sp: &crate::state::Spawn) -> bool {
     sp.by.starts_with("host:") && sp.request.why.contains(MADE)
 }
 
-/// Whether `sp` is a reviewer that works in its author's tree (#569): the tree is the author's,
-/// never the reviewer's to retire or to be counted against.
-pub fn borrowed(sp: &crate::state::Spawn) -> bool {
-    made(sp) && sp.request.worktree.is_some()
+/// Whether `sp` is a reviewer that works in its author's tree (#569), or a handoff of one
+/// (`replaces`, followed back through the fold): the tree is the author's, never the
+/// reviewer's to retire or to be counted against.
+pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
+    let mut at = sp;
+    loop {
+        if made(at) && at.request.worktree.is_some() {
+            return true;
+        }
+        // Each step goes to an older spawn, so the walk ends.
+        match at
+            .request
+            .replaces
+            .as_deref()
+            .and_then(|r| find_spawn(s, r))
+            .filter(|p| p.since < at.since)
+        {
+            Some(p) => at = p,
+            None => return false,
+        }
+    }
 }
 
 /// The deterministic task id `serve` gives the reviewer spawn.
@@ -241,14 +258,9 @@ fn want(
 ) -> Result<Want, Skip> {
     let w = &sp.request;
     let repo = &repos[&w.repo];
-    // The reviewer's spawn is in the worker's repository, whose fleet.toml names `rv`; its
-    // REMOTE is where the PR lives, for a repository brief that fetches it.
+    // The reviewer's spawn is in the worker's repository, whose fleet.toml names `rv`.
     let (spawn_repo, cfg) = (w.repo.clone(), &repo.cfg);
-    let remote = if slug.eq_ignore_ascii_case(&w.repo) {
-        "origin".to_string()
-    } else {
-        format!("https://github.com/{slug}.git")
-    };
+    let remote = "origin".to_string();
     let prof = &cfg.profiles[rv];
     let sha8 = &sha[..sha.len().min(8)];
     let name = format!("{}rv{pr}-{sha8}", prof.prefix);
@@ -265,6 +277,13 @@ fn want(
         why: format!("reviewer for {slug}#{pr} at {sha8} not started: {why}"),
         tell: Some(lead.clone()),
     };
+    // The author's tree holds the PR's commit only when the PR is in the tree's repository.
+    if !slug.eq_ignore_ascii_case(&w.repo) {
+        return Err(skip(format!(
+            "the PR is in {slug}, and {worker}'s tree is of {}: it cannot be reviewed there",
+            w.repo
+        )));
+    }
     let tree = sp
         .result
         .as_ref()
@@ -381,18 +400,20 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
 /// reviewer's spawn, then its task and the task's assignment. A spawn the hub did not take is
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
 /// problem to one log line.
+/// Logs `msg` once per host process; true the first time.
+fn warn_once(warned: &mut HashSet<String>, msg: String) -> bool {
+    let new = warned.insert(msg.clone());
+    if new {
+        eprintln!("agent-fleet host: review: {msg}");
+    }
+    new
+}
+
 pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
-    let mut warn = |msg: String| {
-        let new = warned.insert(msg.clone());
-        if new {
-            eprintln!("agent-fleet host: review: {msg}");
-        }
-        new
-    };
     let checkouts = match host.cfg.checkouts_now() {
         Ok(c) => c,
         Err(e) => {
-            warn(format!("connected repositories unreadable: {e:#}"));
+            warn_once(warned, format!("connected repositories unreadable: {e:#}"));
             return;
         }
     };
@@ -401,12 +422,12 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
         match load(&dir, host.cfg.config_dir.as_deref()) {
             Ok((repo, note)) => {
                 if let Some(n) = note {
-                    warn(format!("{slug}: {n}"));
+                    warn_once(warned, format!("{slug}: {n}"));
                 }
                 repos.insert(slug, repo);
             }
             Err(e) => {
-                warn(format!("{slug}: fleet.toml: {e:#}"));
+                warn_once(warned, format!("{slug}: fleet.toml: {e:#}"));
             }
         }
     }
@@ -416,9 +437,10 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
             Ok(w) => w,
             Err(e) => {
                 // Told once, like the log line: no spawn is written, so nothing else shows it.
-                if warn(e.why.clone())
+                if warn_once(warned, e.why.clone())
                     && let Some(lead) = e.tell
                 {
+                    let why = e.why.clone();
                     let m = Known::MsgSent(crate::event::MsgSent {
                         to: lead,
                         kind: "BLOCKED".into(),
@@ -428,7 +450,10 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
                         group: None,
                     });
                     if !host.publish(host.presence(m)).await {
-                        eprintln!("agent-fleet host: review: the lead was not told");
+                        eprintln!(
+                            "agent-fleet host: review: the lead was not told; asked again next tick"
+                        );
+                        warned.remove(&why);
                     }
                 }
                 continue;
@@ -692,26 +717,25 @@ mod tests {
         assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
     }
 
-    /// A READY naming another repository's PR: the reviewer still opens in the author's tree,
-    /// spawned in the author's repository, and the brief names the PR where it lives.
+    /// A READY naming another repository's PR (a submodule's, say): the author's tree does not
+    /// hold that commit, so no reviewer starts there and the lead hears why.
     #[test]
-    fn a_ready_naming_another_repository_s_pr_reviews_it_in_the_author_s_tree() {
+    fn a_ready_naming_another_repository_s_pr_starts_no_reviewer_and_tells_the_lead() {
         let mut s = worker("devin");
         tell(&mut s, "READY", "other/repo#7", SHA);
-        let mut r = repos(TOML, None);
-        let other = TOML.replace("prefix = \"s-\"", "prefix = \"x-\"");
-        r.extend(
-            repos(&other, None)
-                .into_values()
-                .map(|v| ("Other/Repo".to_string(), v)),
+        let e = due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("the PR is in other/repo"), "{e:?}");
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+        // The same repository spelled otherwise is the author's.
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "O/R#7", SHA);
+        assert!(
+            due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+                .remove(0)
+                .is_ok()
         );
-        let w = due(&s, "h", "s", Utc::now(), &r).remove(0).unwrap();
-        assert_eq!(w.title, "review other/repo#7 at 01234567");
-        assert_eq!(w.request.repo, "o/r", "the author's repository");
-        assert_eq!(w.request.worktree.as_deref(), Some("/w/dv-7"));
-        assert_eq!(w.request.name, "s-rv7-01234567");
-        assert_eq!(w.task, "task:r/s-rv7-01234567");
-        assert!(w.request.brief.contains("gh pr view 7 -R other/repo"));
     }
 
     #[test]
@@ -940,6 +964,12 @@ mod tests {
         );
         assert!(!b.contains("git fetch"), "{b}");
         assert!(b.contains("Never write a `VERDICT`, never push, never merge"));
+        let mismatch = &b[..b.find("2. ").unwrap()];
+        assert!(mismatch.contains("task left open"), "{b}");
+        assert!(
+            !mismatch.contains("task done"),
+            "a closed task would let merge pass: {b}"
+        );
         assert!(b.contains("agent-fleet task done task:r/s-rv12-01234567"));
         assert!(b.contains("agent-fleet tell agent:h/s/lead DONE o/r#12"));
         assert!(!b.contains("@@"), "{b}");
@@ -988,9 +1018,12 @@ mod tests {
             "task:r/7",
             &format!("sub/mod#3 (o/r#12) {SHA}"),
         );
-        assert_eq!(
-            oks(&s, &repos(TOML, None))[0].title,
-            "review sub/mod#3 at 01234567"
+        let e = due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(
+            e.why.contains("sub/mod#3"),
+            "the ref's PR, not the text's: {e:?}"
         );
         let mut s = worker("devin");
         tell(&mut s, "READY", "o/r#12", &format!("sub/mod#3 {SHA}"));
