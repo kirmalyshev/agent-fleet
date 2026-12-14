@@ -152,6 +152,15 @@ impl ReviewState {
             _ => None,
         }
     }
+
+    /// The reviewer of an attempt whose evidence is still being collected. Once the attempt is
+    /// Reviewed or Gone, that reviewer may take other roles in later work without rewriting it.
+    fn active_reviewer(&self) -> Option<&str> {
+        match self {
+            Self::Requested { reviewer, .. } | Self::Running { reviewer, .. } => Some(reviewer),
+            _ => None,
+        }
+    }
 }
 
 /// The verdict evidence. A refused verdict can only be a READY verdict: CHANGES is a veto and
@@ -353,12 +362,24 @@ fn review_matches(review: &ReviewState, sha: &str) -> bool {
     review.sha().is_some_and(|s| same_sha(s, sha))
 }
 
+/// Whether `reviewer` is independent of the work `worker` delivered. A handoff predecessor is
+/// still an implementer of the same work, never newly independent of it.
+fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
+    reviewer != worker
+        && open.implementer.as_deref() != Some(reviewer)
+        && !open
+            .implementer_predecessors
+            .iter()
+            .any(|old| old == reviewer)
+}
+
 /// Promote a folded post only when the running review attempt proves both the writer and that
 /// the post belongs to this attempt. `since` is the attempt's spawn request or handoff time, so
 /// a spooled post of a prior same-sha attempt cannot satisfy a later one.
 fn settle_review(open: &mut OpenPr) {
     let ReviewState::Running {
         sha,
+        worker,
         reviewer,
         since,
         ..
@@ -366,10 +387,13 @@ fn settle_review(open: &mut OpenPr) {
     else {
         return;
     };
-    let post = open
-        .review_posts
-        .iter()
-        .find(|post| post.by == *reviewer && same_sha(&post.sha, sha) && post.at >= *since);
+    let post = independent_reviewer(open, reviewer, worker)
+        .then(|| {
+            open.review_posts
+                .iter()
+                .find(|post| post.by == *reviewer && same_sha(&post.sha, sha) && post.at >= *since)
+        })
+        .flatten();
     if let Some(post) = post {
         open.review = ReviewState::Reviewed {
             sha: post.sha.clone(),
@@ -505,9 +529,11 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             repo,
             lead,
         } => {
+            let active_reviewer = open.review.active_reviewer().map(str::to_string);
             if open.implementer.as_deref() == Some(old.as_str())
                 && new != old
                 && !open.implementer_predecessors.contains(new)
+                && active_reviewer.as_deref() != Some(new.as_str())
             {
                 open.implementer = Some(new.clone());
                 if !open.implementer_predecessors.contains(old) {
@@ -559,7 +585,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 .ready
                 .as_ref()
                 .is_some_and(|ready| ready.worker == *worker && same_sha(&ready.sha, &sha));
-            if reviewer != worker
+            if independent_reviewer(&open, reviewer, worker)
                 && worker_matches
                 && ready_allows
                 && !conflicts
@@ -803,41 +829,50 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             agent,
             replaces,
             at,
-        } => match &mut open.review {
-            ReviewState::Requested {
-                task: current,
-                worker,
-                reviewer,
-                since,
-                down_since,
-                ..
-            } if current == task
-                && agent != worker
-                && reviewer != agent
-                && replaces.as_deref() == Some(reviewer.as_str()) =>
-            {
-                *reviewer = agent.clone();
-                *since = *at;
-                *down_since = None;
+        } => {
+            let predecessors = open.implementer_predecessors.clone();
+            let implementer = open.implementer.clone();
+            let independent = |worker: &str| {
+                agent != worker
+                    && implementer.as_deref() != Some(agent.as_str())
+                    && !predecessors.iter().any(|old| old == agent)
+            };
+            match &mut open.review {
+                ReviewState::Requested {
+                    task: current,
+                    worker,
+                    reviewer,
+                    since,
+                    down_since,
+                    ..
+                } if current == task
+                    && independent(worker)
+                    && reviewer != agent
+                    && replaces.as_deref() == Some(reviewer.as_str()) =>
+                {
+                    *reviewer = agent.clone();
+                    *since = *at;
+                    *down_since = None;
+                }
+                ReviewState::Running {
+                    task: current,
+                    worker,
+                    reviewer,
+                    since,
+                    down_since,
+                    ..
+                } if current == task
+                    && independent(worker)
+                    && reviewer != agent
+                    && replaces.as_deref() == Some(reviewer.as_str()) =>
+                {
+                    *reviewer = agent.clone();
+                    *since = *at;
+                    *down_since = None;
+                }
+                _ => {}
             }
-            ReviewState::Running {
-                task: current,
-                worker,
-                reviewer,
-                since,
-                down_since,
-                ..
-            } if current == task
-                && agent != worker
-                && reviewer != agent
-                && replaces.as_deref() == Some(reviewer.as_str()) =>
-            {
-                *reviewer = agent.clone();
-                *since = *at;
-                *down_since = None;
-            }
-            _ => {}
-        },
+        }
         PrEvent::ReviewerUp { agent } => {
             if let ReviewState::Requested {
                 reviewer,
@@ -1101,6 +1136,190 @@ mod tests {
             panic!("not requested")
         };
         assert_eq!(reviewer, "agent:h/s/rv");
+    }
+
+    #[test]
+    fn independence_the_active_reviewer_cannot_inherit_the_work_it_reviews() {
+        let (worker, reviewer) = ("agent:h/s/dv", "agent:h/s/rv");
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready(worker, SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp".into(),
+                worker: worker.into(),
+                sha: SHA.into(),
+                task: "task:r/s-rv".into(),
+                reviewer: reviewer.into(),
+                at: at(2),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawnResult {
+                spawn: "sp".into(),
+                ok: true,
+                error: None,
+                at: at(3),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ImplementerReplaced {
+                old: worker.into(),
+                new: reviewer.into(),
+                profile: "devin".into(),
+                repo: "o/r".into(),
+                lead: Some("agent:h/s/lead".into()),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert_eq!(open.implementer.as_deref(), Some(worker));
+        let ReviewState::Running {
+            worker: review_worker,
+            reviewer: current,
+            ..
+        } = &open.review
+        else {
+            panic!("not running: {:?}", open.review)
+        };
+        assert_eq!(review_worker, worker);
+        assert_eq!(current, reviewer);
+    }
+
+    #[test]
+    fn independence_an_implementer_predecessor_cannot_take_the_review_over() {
+        let (old, worker, reviewer) = ("agent:h/s/dv", "agent:h/s/dv2", "agent:h/s/rv");
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready(old, SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ImplementerReplaced {
+                old: old.into(),
+                new: worker.into(),
+                profile: "devin".into(),
+                repo: "o/r".into(),
+                lead: Some("agent:h/s/lead".into()),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp".into(),
+                worker: worker.into(),
+                sha: SHA.into(),
+                task: "task:r/s-rv".into(),
+                reviewer: reviewer.into(),
+                at: at(2),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerAssigned {
+                task: "task:r/s-rv".into(),
+                agent: old.into(),
+                replaces: Some(reviewer.into()),
+                at: at(3),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        let ReviewState::Requested {
+            reviewer: current, ..
+        } = &open.review
+        else {
+            panic!("not requested: {:?}", open.review)
+        };
+        assert_eq!(current, reviewer);
+    }
+
+    #[test]
+    fn independence_an_implementer_predecessor_cannot_be_the_initial_reviewer() {
+        let (old, worker) = ("agent:h/s/dv", "agent:h/s/dv2");
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready(old, SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ImplementerReplaced {
+                old: old.into(),
+                new: worker.into(),
+                profile: "devin".into(),
+                repo: "o/r".into(),
+                lead: Some("agent:h/s/lead".into()),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp".into(),
+                worker: worker.into(),
+                sha: SHA.into(),
+                task: "task:r/s-rv".into(),
+                reviewer: old.into(),
+                at: at(2),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Due { .. }),
+            "the predecessor's spawn must not start the independent review: {:?}",
+            open.review
+        );
+    }
+
+    #[test]
+    fn independence_a_post_by_the_worker_or_a_predecessor_never_promotes() {
+        for (reviewer, predecessors) in [
+            ("agent:h/s/dv", vec![]),
+            ("agent:h/s/old", vec!["agent:h/s/old".to_string()]),
+        ] {
+            let open = OpenPr {
+                implementer: Some("agent:h/s/dv".into()),
+                implementer_predecessors: predecessors,
+                review: ReviewState::Running {
+                    sha: SHA.into(),
+                    worker: "agent:h/s/dv".into(),
+                    spawn: "sp".into(),
+                    task: "task:r/s-rv".into(),
+                    reviewer: reviewer.into(),
+                    since: at(1),
+                    down_since: None,
+                },
+                ..Default::default()
+            };
+            let s = PrLifecycle::Open(Box::new(open));
+            let s = next(
+                "o/r#7",
+                &s,
+                &PrEvent::ReviewPosted {
+                    sha: SHA.into(),
+                    findings: 0,
+                    by: reviewer.into(),
+                    at: at(2),
+                },
+            );
+            let PrLifecycle::Open(open) = &s else {
+                panic!("open")
+            };
+            assert!(
+                matches!(open.review, ReviewState::Running { .. }),
+                "{reviewer} is not independent of the work: {:?}",
+                open.review
+            );
+        }
     }
 
     #[test]

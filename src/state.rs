@@ -113,6 +113,10 @@ pub struct State {
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
+    /// Answers whose request has not folded yet, by that request's id: replica order is not
+    /// causal, so an early answer waits here and the request's fold applies the first valid one.
+    #[serde(default)]
+    pub early_spawn_results: BTreeMap<String, Vec<EarlySpawnResult>>,
     /// Spawns refused for machine pressure and waiting to start, by their `spawn.queued` id.
     #[serde(default)]
     pub queued: BTreeMap<String, Queued>,
@@ -755,6 +759,17 @@ pub struct Spawn {
     /// The answering event's `ts`; finished spawns are pruned 24 h after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DateTime<Utc>>,
+}
+
+/// A `spawn.result` that folded before the request it answers. Whether its writer may answer is
+/// decidable only once the request is known, so every early answer carries writer and time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EarlySpawnResult {
+    pub result: SpawnResult,
+    /// The answering event's actor id.
+    pub by: String,
+    /// The answering event's `ts`.
+    pub at: DateTime<Utc>,
 }
 
 /// A `retire.requested` and the `retire.result` that answered it.
@@ -1999,8 +2014,9 @@ impl State {
                     && let Some(sp) = self.spawns.get(&e.id)
                     && crate::review::made(sp)
                 {
+                    let key = Self::verdict_key(&slug, pr);
                     one.push((
-                        Self::verdict_key(&slug, pr),
+                        key.clone(),
                         PrEvent::ReviewerSpawn {
                             id: e.id.clone(),
                             worker,
@@ -2010,6 +2026,17 @@ impl State {
                             at: ts,
                         },
                     ));
+                    if let Some(result) = sp.result.clone() {
+                        one.push((
+                            key,
+                            PrEvent::ReviewerSpawnResult {
+                                spawn: e.id.clone(),
+                                ok: result.ok,
+                                error: result.error,
+                                at: sp.answered.unwrap_or(ts),
+                            },
+                        ));
+                    }
                 }
             }
             Known::SpawnResult(d) => {
@@ -2177,6 +2204,7 @@ impl State {
         // implementer through the same transition table, repeating for a handoff chain. The table
         // refuses a cycle, so this fixed point is finite.
         let implementer_evidence = matches!(k, Known::SpawnResult(d) if d.ok)
+            || matches!(k, Known::SpawnRequested(d) if d.replaces.is_some())
             || matches!(
                 k,
                 Known::MsgSent(d)
@@ -3182,17 +3210,27 @@ impl State {
                 }
             }
             Known::SpawnRequested(d) => {
-                self.spawns.insert(
-                    e.id.clone(),
-                    Spawn {
-                        request: *d.clone(),
-                        by: e.actor.id.clone(),
-                        project: e.project.clone(),
-                        result: None,
-                        since: ts,
-                        answered: None,
-                    },
-                );
+                let mut spawn = Spawn {
+                    request: *d.clone(),
+                    by: e.actor.id.clone(),
+                    project: e.project.clone(),
+                    result: None,
+                    since: ts,
+                    answered: None,
+                };
+                if let Some(early) = self.early_spawn_results.remove(&e.id)
+                    && let Some(answer) = early.into_iter().find(|answer| {
+                        answer.by == format!("host:{}", spawn.request.host)
+                            && answer.result.agent == spawn.request.agent
+                    })
+                {
+                    if answer.result.ok {
+                        self.spawned.insert(spawn.request.agent.clone());
+                    }
+                    spawn.result = Some(answer.result);
+                    spawn.answered = Some(answer.at);
+                }
+                self.spawns.insert(e.id.clone(), spawn);
             }
             Known::SpawnQueued(d) => {
                 self.queued.insert(
@@ -3441,19 +3479,31 @@ impl State {
                     self.hung.remove(&key);
                 }
             }
-            // Only the host it names may answer, once, for the agent it asked for (#503).
+            // Only the host it names may answer, once, for the agent it asked for (#503). When
+            // the answer folds first, keep it: the request's own fold applies the first valid one.
             Known::SpawnResult(d) => {
-                if let Some(re) = &e.re
-                    && let Some(s) = self.spawns.get_mut(re)
-                    && s.result.is_none()
-                    && e.actor.id == format!("host:{}", s.request.host)
-                    && d.agent == s.request.agent
-                {
-                    if d.ok {
-                        self.spawned.insert(s.request.agent.clone());
+                if let Some(re) = &e.re {
+                    if let Some(s) = self.spawns.get_mut(re) {
+                        if s.result.is_none()
+                            && e.actor.id == format!("host:{}", s.request.host)
+                            && d.agent == s.request.agent
+                        {
+                            if d.ok {
+                                self.spawned.insert(s.request.agent.clone());
+                            }
+                            s.result = Some(d.clone());
+                            s.answered = Some(ts);
+                        }
+                    } else {
+                        self.early_spawn_results
+                            .entry(re.clone())
+                            .or_default()
+                            .push(EarlySpawnResult {
+                                result: d.clone(),
+                                by: e.actor.id.clone(),
+                                at: ts,
+                            });
                     }
-                    s.result = Some(d.clone());
-                    s.answered = Some(ts);
                 }
             }
             Known::RetireRequested(d) => {
@@ -3645,6 +3695,10 @@ impl State {
         });
         self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
         self.left_pane.retain(|_, at| e.ts - *at <= SPAWN_KEPT);
+        self.early_spawn_results.retain(|_, answers| {
+            answers.retain(|answer| e.ts - answer.at <= SPAWN_KEPT);
+            !answers.is_empty()
+        });
         let (agents, left) = (&self.agents, &self.left_pane);
         self.spawns.retain(|_, s| {
             agents.contains_key(&s.request.agent)
@@ -5841,6 +5895,40 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_result_folded_before_its_request_still_moves_the_implementer() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, a2) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": a2, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(a.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: a2.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let mut s = State::default();
+        for e in [ready_by(a, "o/r", 7, sha), result, spawn] {
+            s.apply(&e);
+        }
+        assert_eq!(
+            s.implementer_of("o/r", 7),
+            Some(a2),
+            "the early successful handoff answer must still be evidence once its request lands"
+        );
+    }
+
+    #[test]
     fn a_predecessors_late_ready_binds_the_replacement_with_the_replacements_context() {
         let old_sha = "0123456789abcdef0123456789abcdef01234567";
         let new_sha = "ffffffffffffffffffffffffffffffffffffffff";
@@ -5960,6 +6048,101 @@ mod tests {
             "the successful attempt's folded post must count: {:?}",
             open.review
         );
+    }
+
+    #[test]
+    fn a_spawn_result_folded_before_its_request_is_kept_for_that_request() {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "dv-1", "profile": "devin", "brief": "", "why": "work"
+        }))
+        .unwrap();
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: true,
+                pane: Some("w:dv-1".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let wrong_host = from(
+            "host:h2",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: false,
+                pane: None,
+                worktree: None,
+                error: Some("not this host's answer".into()),
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let mut s = State::default();
+        s.apply(&wrong_host);
+        s.apply(&result);
+        s.apply(&spawn);
+        assert_eq!(
+            s.spawns[&spawn.id].result.as_ref().map(|r| r.ok),
+            Some(true),
+            "a replica order that answers before the request must not drop the answer"
+        );
+    }
+
+    #[test]
+    fn a_reviewer_result_folded_before_its_request_still_runs_the_review() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let t0 = Utc::now();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv7-01234567", "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "s-rv7-01234567", "profile": "sonnet", "brief": "",
+            "why": format!(
+                "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        spawn.ts = t0 + chrono::Duration::seconds(2);
+        let mut result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.into(),
+                ok: true,
+                pane: Some("w:s-rv7".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        result.ts = t0 + chrono::Duration::seconds(1);
+        let mut ready = ready_by("agent:h/s/dv-7", "o/r", 7, sha);
+        ready.ts = t0;
+        for order in [
+            vec![ready.clone(), result.clone(), spawn.clone()],
+            vec![result, spawn, ready],
+        ] {
+            let mut s = State::default();
+            for e in order {
+                s.apply(&e);
+            }
+            let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+                panic!("no open lifecycle")
+            };
+            assert!(
+                matches!(
+                    open.review,
+                    crate::pr_lifecycle::ReviewState::Running { .. }
+                ),
+                "the early result must move the review beyond Requested: {:?}",
+                open.review
+            );
+        }
     }
 
     #[test]

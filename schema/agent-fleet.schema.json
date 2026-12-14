@@ -3852,6 +3852,29 @@
           ],
           "type": "object"
         },
+        "EarlySpawnResult": {
+          "description": "A `spawn.result` that folded before the request it answers. Whether its writer may answer is\ndecidable only once the request is known, so every early answer carries writer and time.",
+          "properties": {
+            "at": {
+              "description": "The answering event's `ts`.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "description": "The answering event's actor id.",
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/SpawnResult"
+            }
+          },
+          "required": [
+            "result",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "Expect": {
           "additionalProperties": false,
           "description": "How long a task is expected to stay open, fixed when it is spawned.",
@@ -6603,6 +6626,17 @@
           },
           "default": {},
           "description": "Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.",
+          "type": "object"
+        },
+        "early_spawn_results": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/EarlySpawnResult"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "description": "Answers whose request has not folded yet, by that request's id: replica order is not\ncausal, so an early answer waits here and the request's fold applies the first valid one.",
           "type": "object"
         },
         "escalated": {
