@@ -1410,7 +1410,7 @@ impl Host {
     fn local_coordinator_session(&self, view: &View) -> Option<String> {
         let coord = view.state.coordinator()?;
         let agent = view.state.agents.get(coord)?;
-        (agent.host == self.cfg.host).then(|| view.state.session_of(coord))?
+        (agent.host == self.cfg.host).then(|| view.state.incarnation_of(coord))?
     }
 
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
@@ -3823,6 +3823,43 @@ impl Host {
     /// (`rotate::due`): its claude context snapshot reached the machine fleet.toml's
     /// `[coordinator] rotate_at_tokens`, or it was compacted 3 times this incarnation and its turn
     /// is over (#458). Never while a rotation is in flight.
+    /// A `Failed` file whose attempt the fleet record still holds as `Rotating` lost its
+    /// `rotate.failed` (refused, lost, or a crash before the report). Until it folds, the
+    /// record drops every later rotation fact, so the host says it again; a repeat folds to
+    /// nothing. The record's `Rotating` names the agent, so a role move never misattributes it.
+    async fn republish_unheard_failure(&self, local: &crate::rotate::Rotation) {
+        let crate::rotate::Rotation::Failed {
+            attempt,
+            session,
+            reason,
+            at_shell,
+            ..
+        } = local
+        else {
+            return;
+        };
+        let Ok(view) = self.view() else {
+            return;
+        };
+        let Some(agent) = view.state.rotations.iter().find_map(|(agent, r)| {
+            matches!(r, crate::state::Rotation::Rotating { session: s, attempt: a, .. }
+                if s == session && a == attempt)
+            .then(|| agent.clone())
+        }) else {
+            return;
+        };
+        let fact = self.presence(Known::RotateFailed(crate::event::RotateFailed {
+            agent,
+            reason: reason.clone(),
+            session: Some(session.clone()),
+            attempt: Some(*attempt),
+            at_shell: Some(*at_shell),
+        }));
+        if !self.publish(fact).await {
+            eprintln!("agent-fleet host: publish the unheard rotate.failed again failed");
+        }
+    }
+
     async fn rotate_once(&self, cfg_warned: &mut bool) {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
@@ -3844,6 +3881,7 @@ impl Host {
                 return;
             }
         };
+        self.republish_unheard_failure(&local).await;
         if let crate::rotate::Rotation::Rotating {
             attempt,
             pid,
@@ -3970,6 +4008,11 @@ impl Host {
                                 eprintln!("agent-fleet host: the rotation failure was not told");
                             }
                         }
+                    } else {
+                        eprintln!(
+                            "agent-fleet host: coordinator rotation attempt {} failed, but no agent is known to report it as: {reason}",
+                            recovered.attempt
+                        );
                     }
                     return;
                 }
@@ -4015,7 +4058,7 @@ impl Host {
         ) else {
             return;
         };
-        if let Some(session) = view.state.session_of(&due.agent) {
+        if let Some(session) = view.state.incarnation_of(&due.agent) {
             // The file is the gate against a duplicate nudge, so it moves first. A crash after
             // it delays the nudge until RENUDGE; the inverse order can ring the next session.
             let event = crate::rotate::RotationEvent::Nudge {
@@ -9316,6 +9359,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// The host's `agent.down` of `agent`'s session `session`: the old incarnation left.
+    fn down_of(agent: &str, session: &str) -> Envelope<Known> {
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentDown(crate::event::AgentDown {
+                agent: agent.into(),
+                reason: Some("agent left the pane".into()),
+                session: Some(session.into()),
+            }),
+        )
+    }
+
     /// The recovery that proves a dead finish child did its work: a fresh local incarnation
     /// after `OldGone` completes the attempt instead of publishing a false failure.
     #[tokio::test]
@@ -9393,6 +9452,12 @@ pub(crate) mod tests {
         )
         .into_event();
         let new_session = up.id.clone();
+        // The old session left the pane before its replacement came up there.
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&down_of(root, &old_session).into_event())
+            .unwrap();
         host.replica.lock().unwrap().append(&up).unwrap();
         std::fs::write(crate::rotate::rotating_path(&cfgdir), "handover").unwrap();
         host.rotate_once(&mut false).await;
@@ -9610,6 +9675,107 @@ pub(crate) mod tests {
                 crate::state::Rotation::Failed { attempt: 1, .. }
             ),
             "the host-written failure folds"
+        );
+    }
+
+    /// The file failed an attempt whose `rotate.failed` never reached the record (refused,
+    /// lost, or a crash between the write and the report): the record still says `Rotating`
+    /// and would drop every later rotation fact. The host says the failure again, once.
+    #[tokio::test]
+    async fn a_failure_the_record_never_heard_is_published_again_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                agent: root.into(),
+                pid: std::process::id(),
+                pid_started: crate::rotate::process_started(std::process::id()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        crate::rotate::fail_rotation(
+            &cfgdir,
+            1,
+            &session,
+            "the prompt did not write".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: root.into(),
+                    },
+                    "p",
+                    Known::RotateStarted(crate::event::RotateStarted {
+                        agent: root.into(),
+                        session: session.clone(),
+                        attempt: 1,
+                    }),
+                )
+                .into_event(),
+            )
+            .unwrap();
+        let failures = |host: &Host| {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_))))
+                .count()
+        };
+        host.rotate_once(&mut false).await;
+        assert_eq!(failures(&host), 1, "the lost failure is published again");
+        let events = host.replica.lock().unwrap().all().unwrap();
+        assert!(
+            matches!(
+                crate::state::State::fold(&events).rotations[root],
+                crate::state::Rotation::Failed { attempt: 1, .. }
+            ),
+            "the record now knows the failure"
+        );
+        host.rotate_once(&mut false).await;
+        assert_eq!(
+            failures(&host),
+            1,
+            "once the record knows, it is not said again"
         );
     }
 
@@ -10111,6 +10277,11 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&down_of(root, &session).into_event())
+            .unwrap();
         host.agent_up(
             "w:1",
             &json!({ "name": "a", "agent": "claude", "agent_status": "working" }),

@@ -1629,7 +1629,7 @@ pub fn due(
     if a.host != host || a.kind.as_deref() != Some("claude") {
         return None;
     }
-    let current_session = state.session_of(coord)?;
+    let current_session = state.incarnation_of(coord)?;
     let compacted = state.compactions.get(coord);
     if matches!(rotation, Rotation::Rotating { .. }) {
         return None;

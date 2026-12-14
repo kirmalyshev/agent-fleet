@@ -1475,10 +1475,15 @@ async fn complete_pane_incarnation(
     else {
         return Ok(false);
     };
-    if !matches!(step, rotate::Step::OldGone | rotate::Step::Starting { .. })
-        || !matches!(rotate::holds_agent(sock, pane).await, Ok(true))
-    {
+    if !matches!(step, rotate::Step::OldGone | rotate::Step::Starting { .. }) {
         return Ok(false);
+    }
+    // Past the old session's exit an unread pane may hold the replacement: refuse rather than
+    // let the caller recover the attempt as failed. The host decides it after its grace.
+    match rotate::holds_agent(sock, pane).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(e) => bail!("cannot read {pane} past the old session's exit; run again: {e:#}"),
     }
     let event = rotate::RotationEvent::Finish {
         attempt: *attempt,
@@ -1595,7 +1600,7 @@ async fn rotation_start(
 ) -> Result<RotationStart> {
     let state = ctx.state().await?;
     rotate::refuse_unless_coordinator(&state, &me.id)?;
-    let Some(session) = state.session_of(&me.id) else {
+    let Some(session) = state.incarnation_of(&me.id) else {
         bail!("{} is not up in the fleet state; not rotating", me.id);
     };
     let handover = rotate::read_handover(dir, std::time::SystemTime::now())?;
@@ -2135,7 +2140,7 @@ async fn main() -> Result<()> {
                         log_path.display()
                     );
                 }
-                if let Some(current_session) = state.session_of(&me.id)
+                if let Some(current_session) = state.incarnation_of(&me.id)
                     && rotate::is_replacement_incarnation(&current, &current_session)
                 {
                     complete_replacement_incarnation(&dir, &current_session).await?;
@@ -2155,7 +2160,7 @@ async fn main() -> Result<()> {
                 }
                 current = rotate::read_rotation(&dir).await?;
             }
-            let session = state.session_of(&me.id).unwrap_or_default();
+            let session = state.incarnation_of(&me.id).unwrap_or_default();
             if let Err(e) = refuse_unstartable(&current, &me.id, &session) {
                 bail!("{e:#}; progress in {}", log_path.display());
             }
