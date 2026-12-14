@@ -399,7 +399,7 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
     for (id, t) in s
         .tasks
         .iter()
-        .filter(|(_, t)| all || !t.state.is_terminal())
+        .filter(|(_, t)| all || !t.state().is_terminal())
     {
         let blocked = if t.blocked_by.is_empty() {
             String::new()
@@ -412,9 +412,9 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
         let _ = writeln!(
             out,
             "{id:<28} {:<15} {:>7}  {:<36} {}{blocked}",
-            state_name(t.state),
+            state_name(t.state()),
             ago(now, t.since),
-            t.owner.as_deref().unwrap_or("-"),
+            t.owner_or_finisher().unwrap_or("-"),
             t.title
         );
     }
@@ -447,10 +447,10 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     let _ = writeln!(
         out,
         "  state     {} for {}",
-        state_name(t.state),
+        state_name(t.state()),
         ago(now, t.since)
     );
-    let _ = writeln!(out, "  owner     {}", t.owner.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "  owner     {}", t.owner_or_finisher().unwrap_or("-"));
     if let Some(l) = &t.lead {
         let _ = writeln!(out, "  lead      {l}");
     }
@@ -503,7 +503,10 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
     let _ = writeln!(
         out,
         "\n== tasks ({} open)",
-        s.tasks.values().filter(|t| !t.state.is_terminal()).count()
+        s.tasks
+            .values()
+            .filter(|t| !t.state().is_terminal())
+            .count()
     );
     out.push_str(&tasks(s, false, now));
     let _ = writeln!(out, "\n== blockers ({})", s.blockers.len());

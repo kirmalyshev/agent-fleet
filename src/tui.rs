@@ -1187,7 +1187,11 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         .values()
         .filter(|a| a.state == AgentState::Working)
         .count();
-    let open = s.tasks.values().filter(|t| !t.state.is_terminal()).count();
+    let open = s
+        .tasks
+        .values()
+        .filter(|t| !t.state().is_terminal())
+        .count();
     let summary = Line::from(vec![
         Span::styled(
             format!("agent-fleet {}", fleet.instance()),
@@ -1393,7 +1397,7 @@ fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
     let owned = |id: &str| {
         s.tasks
             .iter()
-            .find(|(_, t)| t.owner.as_deref() == Some(id) && !t.state.is_terminal())
+            .find(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
             .map(|(k, _)| short(k).to_string())
             .unwrap_or_default()
     };
@@ -1705,7 +1709,7 @@ fn tasks(app: &App, now: DateTime<Utc>) -> View<'_> {
         .tasks
         .iter()
         .map(|(id, t)| {
-            let color = match t.state {
+            let color = match t.state() {
                 TaskState::Working => Color::Green,
                 TaskState::InputRequired => Color::Yellow,
                 TaskState::Failed => Color::Red,
@@ -1718,9 +1722,9 @@ fn tasks(app: &App, now: DateTime<Utc>) -> View<'_> {
                 .count();
             Row::new(vec![
                 Cell::from(id.trim_start_matches("task:").to_string()),
-                Cell::from(state_name(t.state)).fg(color),
+                Cell::from(state_name(t.state())).fg(color),
                 Cell::from(ago(now, t.since)),
-                Cell::from(t.owner.as_deref().map(short).unwrap_or("-").to_string()),
+                Cell::from(t.owner_or_finisher().map(short).unwrap_or("-").to_string()),
                 Cell::from(if blockers > 0 {
                     blockers.to_string()
                 } else {

@@ -1154,8 +1154,15 @@ impl Ctx {
 
     async fn task_event(&self, task: &str, body: Known) -> Result<String> {
         let task = self.task_id(task);
-        self.write(Envelope::new(self.me().await?, self.project_of(&task), body).task(task))
-            .await
+        let ownership_write = matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_));
+        let mut e = Envelope::new(self.me().await?, self.project_of(&task), body).task(&task);
+        if ownership_write {
+            let s = self.state().await?;
+            if let Some(attempt) = s.tasks.get(&task).and_then(|t| t.attempt()) {
+                e = e.re(attempt);
+            }
+        }
+        self.write(e).await
     }
 
     /// The `ask.raised` id `ask` names: the id itself, or a task with exactly one open ask —
@@ -1272,7 +1279,8 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
             client.write_unspooled(&resolve).await?;
             resolved += 1;
         }
-        let release = Envelope::new(
+        let attempt = state.tasks.get(task).and_then(|t| t.attempt());
+        let mut release = Envelope::new(
             me.clone(),
             project.clone(),
             Known::TaskUnassigned(TaskUnassigned {
@@ -1280,8 +1288,11 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
             }),
         )
         .task(task.clone());
+        if let Some(attempt) = attempt {
+            release = release.re(attempt);
+        }
         client.write_unspooled(&release).await?;
-        let cancel = Envelope::new(
+        let mut cancel = Envelope::new(
             me.clone(),
             project.clone(),
             Known::TaskState(TaskStateChanged {
@@ -1289,6 +1300,9 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
             }),
         )
         .task(task.clone());
+        if let Some(attempt) = attempt {
+            cancel = cancel.re(attempt);
+        }
         client.write_unspooled(&cancel).await?;
     }
     println!(
@@ -3303,12 +3317,11 @@ async fn main() -> Result<()> {
                 // The host only logs a failed assignment: say it here, where someone reads it.
                 // An unowned task is assigned here, for a host older than #376; a 409 then means
                 // the host did it after all.
-                let owner = ctx
-                    .client()?
-                    .state()
-                    .await
-                    .ok()
-                    .and_then(|s| s.tasks.get(&task).and_then(|t| t.owner.clone()));
+                let owner = ctx.client()?.state().await.ok().and_then(|s| {
+                    s.tasks
+                        .get(&task)
+                        .and_then(|t| t.owner().map(str::to_string))
+                });
                 match owner.as_deref() {
                     Some(o) if o == agent_id => {}
                     None => match ctx.client()?.write_exclusive(&assign).await {
@@ -4701,6 +4714,18 @@ mod tests {
         .await
         .unwrap();
         seed.write(&Envelope::new(
+            actor("agent:h/s/sweeper", ActorKind::Agent),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/sweeper".into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        seed.write(&Envelope::new(
             actor("host:h", ActorKind::Host),
             "p",
             Known::AgentUp(AgentUp {
@@ -4751,12 +4776,12 @@ mod tests {
         };
         sweep_orphaned_tasks(&ctx).await.unwrap();
         let s = seed.state().await.unwrap();
-        assert_eq!(s.tasks["task:p/1"].state, TaskState::Canceled);
-        assert_eq!(s.tasks["task:p/1"].owner, None);
-        assert_eq!(s.tasks["task:p/2"].state, TaskState::Canceled);
-        assert_eq!(s.tasks["task:p/3"].state, TaskState::Working);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/1"].owner(), None);
+        assert_eq!(s.tasks["task:p/2"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/3"].state(), TaskState::Working);
         assert_eq!(
-            s.tasks["task:p/4"].state,
+            s.tasks["task:p/4"].state(),
             TaskState::Submitted,
             "a submitted task that never had an owner is queued work: the sweep leaves it"
         );

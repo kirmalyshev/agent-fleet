@@ -553,14 +553,14 @@ fn review_due(
         // A handoff moved the review task to a replacement that is up: it still reviews.
         let task = state.tasks.get(&crate::review::task_of(sp));
         if let Some(t) = task
-            && !t.state.is_terminal()
-            && let Some(owner) = t.owner.as_deref()
+            && !t.state().is_terminal()
+            && let Some(owner) = t.owner()
             && owner != sp.request.agent
             && state.agents.contains_key(owner)
         {
             return Some(ReviewDue::Waiting {
                 agent: owner.to_string(),
-                since: t.assigned_at.unwrap_or(t.since),
+                since: t.assigned_at().unwrap_or(t.since),
             });
         }
         // Down and not back past `GONE_AFTER` (any `agent.down`: a closed pane nobody retired,
@@ -578,7 +578,7 @@ fn review_due(
         if state
             .tasks
             .get(&crate::review::task_of(sp))
-            .is_some_and(|t| t.state.is_terminal())
+            .is_some_and(|t| t.state().is_terminal())
         {
             return Some(ReviewDue::Gone {
                 why: "its task is closed".into(),
@@ -2230,8 +2230,12 @@ esac
         state.tasks.insert(
             task,
             serde_json::from_value(serde_json::json!({
-                "project": "r", "title": "review", "url": null, "state": "working",
-                "since": chrono::Utc::now(), "owner": next, "lead": null,
+                "project": "r", "title": "review", "url": null,
+                "phase": {
+                    "kind": "owned", "owner": next, "assignment": "h1",
+                    "assigned_at": chrono::Utc::now(), "sub": "working"
+                },
+                "since": chrono::Utc::now(), "lead": null,
                 "blocked_by": [], "handoffs": ["h1"]
             }))
             .unwrap(),

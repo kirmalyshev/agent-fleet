@@ -492,7 +492,7 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
 /// `None` when no open task of its is held.
 pub fn held(s: &State, id: &str) -> Option<String> {
     for (tid, t) in &s.tasks {
-        if t.owner.as_deref() != Some(id) || t.state.is_terminal() {
+        if t.owner() != Some(id) || t.state().is_terminal() {
             continue;
         }
         for b in s.blockers.values() {
@@ -510,7 +510,7 @@ pub fn held(s: &State, id: &str) -> Option<String> {
         if let Some(dep) = t
             .blocked_by
             .iter()
-            .find(|d| s.tasks.get(*d).is_none_or(|dt| !dt.state.is_terminal()))
+            .find(|d| s.tasks.get(*d).is_none_or(|dt| !dt.state().is_terminal()))
         {
             return Some(format!("held: waits for {dep}"));
         }
@@ -3718,11 +3718,13 @@ mod tests {
                 project: "p".into(),
                 title: "t".into(),
                 url: None,
-                state: crate::event::TaskState::Working,
+                phase: crate::state::task_phase_for_test(
+                    crate::event::TaskState::Working,
+                    Some("agent:h/s/held".into()),
+                    h(1),
+                ),
                 since: h(1),
-                owner: Some("agent:h/s/held".into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],

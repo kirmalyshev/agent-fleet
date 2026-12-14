@@ -63,7 +63,7 @@ pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssi
             // A reviewer that came up and went down is not handed its task again.
             let down =
                 s.gone.contains_key(&sp.request.agent) && !s.agents.contains_key(&sp.request.agent);
-            (t.owner.is_none() && !t.state.is_terminal() && !down).then(|| {
+            (t.owner().is_none() && !t.state().is_terminal() && !down).then(|| {
                 let a = TaskAssigned {
                     expect: None,
                     agent: sp.request.agent.clone(),
@@ -798,7 +798,7 @@ mod tests {
             )
             .into_event(),
         );
-        assert!(s.tasks[&w.task].owner.is_none(), "released on down");
+        assert!(s.tasks[&w.task].owner().is_none(), "released on down");
         assert!(
             unassigned(&s, "h", "s").is_empty(),
             "down: not handed again"

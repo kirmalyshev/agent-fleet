@@ -105,7 +105,7 @@ pub fn due(
         let mine: Vec<_> = s
             .tasks
             .values()
-            .filter(|t| t.owner.as_deref() == Some(id))
+            .filter(|t| t.owner_or_finisher() == Some(id))
             .collect();
         // Every task it owns ended, or it reported MERGED since it last worked. A DONE alone is
         // not enough: agents send it for one step of a job (#352). A tell from its lead since
@@ -119,7 +119,7 @@ pub fn due(
             .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since));
         let finished = !told
             && (report.is_some_and(|r| r.kind == "MERGED")
-                || (!mine.is_empty() && mine.iter().all(|t| t.state.is_terminal())));
+                || (!mine.is_empty() && mine.iter().all(|t| t.state().is_terminal())));
         // A retire is asked once per stretch since it last worked, not per state flip.
         if c.auto_retire
             && finished
@@ -188,7 +188,7 @@ pub fn due(
                     || {
                         s.tasks
                             .values()
-                            .find(|t| t.owner.as_deref() == Some(id) && !t.state.is_terminal())
+                            .find(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
                             .map_or("no report".to_string(), |t| t.title.clone())
                     },
                     |r| format!("{} {}", r.kind, r.text),
@@ -445,11 +445,9 @@ mod tests {
             project: "p".into(),
             title: "T".into(),
             url: None,
-            state,
+            phase: crate::state::task_phase_for_test(state, Some("agent:h/s/a".into()), t0()),
             since: t0(),
-            owner: Some("agent:h/s/a".into()),
             lead: None,
-            assigned_at: None,
             expect: None,
             blocked_by: Default::default(),
             handoffs: vec![],
@@ -500,11 +498,13 @@ mod tests {
                 project: "p".into(),
                 title: "T".into(),
                 url: None,
-                state: crate::event::TaskState::Working,
+                phase: crate::state::task_phase_for_test(
+                    crate::event::TaskState::Working,
+                    Some("agent:h/s/a".into()),
+                    t0(),
+                ),
                 since: t0(),
-                owner: Some("agent:h/s/a".into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -567,11 +567,13 @@ mod tests {
                 project: "p".into(),
                 title: "T".into(),
                 url: None,
-                state: crate::event::TaskState::Working,
+                phase: crate::state::task_phase_for_test(
+                    crate::event::TaskState::Working,
+                    Some("agent:h/s/a".into()),
+                    t0(),
+                ),
                 since: t0(),
-                owner: Some("agent:h/s/a".into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -627,11 +629,13 @@ mod tests {
                 project: "p".into(),
                 title: "T".into(),
                 url: None,
-                state: crate::event::TaskState::Completed,
+                phase: crate::state::task_phase_for_test(
+                    crate::event::TaskState::Completed,
+                    Some("agent:h/s/a".into()),
+                    t0(),
+                ),
                 since: t0(),
-                owner: Some("agent:h/s/a".into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -666,11 +670,13 @@ mod tests {
                 project: "p".into(),
                 title: "T".into(),
                 url: None,
-                state: crate::event::TaskState::Completed,
+                phase: crate::state::task_phase_for_test(
+                    crate::event::TaskState::Completed,
+                    Some("agent:h/s/a".into()),
+                    t0(),
+                ),
                 since: t0(),
-                owner: Some("agent:h/s/a".into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -745,11 +751,9 @@ mod tests {
             project: "p".into(),
             title: "T".into(),
             url: None,
-            state,
+            phase: crate::state::task_phase_for_test(state, Some("agent:h/s/a".into()), t0()),
             since: t0(),
-            owner: Some("agent:h/s/a".into()),
             lead: None,
-            assigned_at: None,
             expect: None,
             blocked_by: Default::default(),
             handoffs: vec![],
@@ -923,7 +927,7 @@ mod tests {
             .into();
             let s = State::fold(&events);
             assert_eq!(
-                s.tasks["task:p/1"].state,
+                s.tasks["task:p/1"].state(),
                 crate::event::TaskState::Completed,
                 "{level:?}"
             );
@@ -943,11 +947,13 @@ mod tests {
                 project: "p".into(),
                 title: "T".into(),
                 url: None,
-                state: crate::event::TaskState::Completed,
+                phase: crate::state::task_phase_for_test(
+                    crate::event::TaskState::Completed,
+                    Some("agent:h/s/a".into()),
+                    t0(),
+                ),
                 since: t0(),
-                owner: Some("agent:h/s/a".into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -992,11 +998,13 @@ mod tests {
                 project: "p".into(),
                 title: "T".into(),
                 url: None,
-                state: crate::event::TaskState::Working,
+                phase: crate::state::task_phase_for_test(
+                    crate::event::TaskState::Working,
+                    Some("agent:h/s/a".into()),
+                    t0(),
+                ),
                 since: t0(),
-                owner: Some("agent:h/s/a".into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -1096,11 +1104,9 @@ mod tests {
             project: "p".into(),
             title: "T".into(),
             url: None,
-            state,
+            phase: crate::state::task_phase_for_test(state, Some("agent:h/s/a".into()), t0()),
             since: t0(),
-            owner: Some("agent:h/s/a".into()),
             lead: None,
-            assigned_at: None,
             expect: None,
             blocked_by: Default::default(),
             handoffs: vec![],

@@ -471,11 +471,11 @@ pub fn stuck_cause(
 fn task_closed(s: &State, id: &str) -> bool {
     s.tasks
         .values()
-        .any(|t| t.owner.as_deref() == Some(id) && t.state.is_terminal())
+        .any(|t| t.owner_or_finisher() == Some(id) && t.state().is_terminal())
         && !s
             .tasks
             .values()
-            .any(|t| t.owner.as_deref() == Some(id) && !t.state.is_terminal())
+            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
 }
 
 /// The cause the program's own signal names — the latest `agent.signal` stored for `id` —
@@ -1998,11 +1998,13 @@ mod tests {
                 project: "p".into(),
                 title: "T".into(),
                 url: None,
-                state: crate::event::TaskState::Completed,
+                phase: crate::state::task_phase_for_test(
+                    crate::event::TaskState::Completed,
+                    Some(a.into()),
+                    t0,
+                ),
                 since: t0,
-                owner: Some(a.into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -3013,11 +3015,9 @@ mod tests {
                 project: "p".into(),
                 title: "t".into(),
                 url: None,
-                state: TaskState::Working,
+                phase: crate::state::task_phase_for_test(TaskState::Working, Some(id.into()), now),
                 since: now,
-                owner: Some(id.into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -3228,11 +3228,13 @@ mod tests {
                 project: "p".into(),
                 title: "t".into(),
                 url: None,
-                state: TaskState::Completed,
+                phase: crate::state::task_phase_for_test(
+                    TaskState::Completed,
+                    Some(id.into()),
+                    t_out + Duration::minutes(5),
+                ),
                 since: t_out + Duration::minutes(5),
-                owner: Some(id.into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],

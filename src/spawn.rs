@@ -1321,18 +1321,33 @@ pub fn handoff_moves(s: &State, r: &SpawnRequested) -> Vec<String> {
     let mut out: Vec<String> = s
         .tasks
         .iter()
-        .filter(|(_, t)| !t.state.is_terminal() && t.owner.as_ref() == Some(old))
+        .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(old))
         .map(|(id, _)| id.clone())
         .collect();
     if let Some(own) = spawn_task(r)
         && !out.contains(&own)
         && s.tasks
             .get(&own)
-            .is_some_and(|t| !t.state.is_terminal() && t.owner.is_none())
+            .is_some_and(|t| !t.state().is_terminal() && t.owner().is_none())
     {
         out.push(own);
     }
     out
+}
+
+/// The handoff moves with the ownership attempt each names. The assignment event carries it in
+/// `re`, so a takeover computed before the old owner released and reclaimed its task is refused.
+fn handoff_attempts(s: &State, r: &SpawnRequested) -> Vec<(String, Option<String>)> {
+    handoff_moves(s, r)
+        .into_iter()
+        .map(|task| {
+            let attempt = s
+                .tasks
+                .get(&task)
+                .and_then(|t| t.attempt().map(str::to_string));
+            (task, attempt)
+        })
+        .collect()
 }
 
 /// #474: the tell to `lead` that a handoff's replacement is up: both names, so review tells and
@@ -3043,14 +3058,14 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
 
 /// `task.assigned` for the spawned agent's task. A 409 means another agent holds the task —
 /// not a failure — and anything else only warns: the agent already has its brief.
-async fn assign_task(host: &Host, sp: &Spawn, task: &str) {
+async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>) {
     let lead = sp
         .request
         .lead
         .clone()
         .filter(|l| is_agent_id(l))
         .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
-    let e = Envelope::new(
+    let mut e = Envelope::new(
         host.actor(),
         task_project(&sp.request.repo),
         Known::TaskAssigned(TaskAssigned {
@@ -3060,6 +3075,9 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str) {
         }),
     )
     .task(task);
+    if let Some(attempt) = attempt {
+        e = e.re(attempt);
+    }
     match host.client.write_exclusive(&e).await {
         Ok(_) => {
             if let Err(err) = host.replica.lock().unwrap().append(&e.into_event()) {
@@ -3174,16 +3192,16 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
                 .await;
             }
             // A handoff moves what the old agent still owns now, not at the request.
-            let tasks = match (&r.replaces, host.view()) {
-                (None, _) => spawn_task(r).into_iter().collect(),
-                (Some(_), Ok(v)) => handoff_moves(&v.state, r),
+            let tasks: Vec<(String, Option<String>)> = match (&r.replaces, host.view()) {
+                (None, _) => spawn_task(r).into_iter().map(|t| (t, None)).collect(),
+                (Some(_), Ok(v)) => handoff_attempts(&v.state, r),
                 (Some(_), Err(e)) => {
                     eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
                     Vec::new()
                 }
             };
-            for task in &tasks {
-                assign_task(host, sp, task).await;
+            for (task, attempt) in &tasks {
+                assign_task(host, sp, task, attempt.as_deref()).await;
             }
             host.publish(
                 host.presence(Known::SpawnResult(SpawnResult {
@@ -3249,7 +3267,7 @@ fn never_started(
         .request
         .issue
         .map(|i| task_id(&sp.request.repo, i))
-        .and_then(|t| state.tasks.get(&t).map(|t| t.state))
+        .and_then(|t| state.tasks.get(&t).map(|t| t.state()))
         .is_some_and(|st| st.is_terminal());
     if a.worked.is_some()
         || reached_working(events, id, sp.since)
@@ -5802,6 +5820,13 @@ profile = "devin"
         r.replaces = Some("agent:h/s/dv-7".into());
         r.why = "3 compactions".into();
         assert_eq!(handoff_moves(&s, &r), ["task:r/7"]);
+        assert_eq!(
+            handoff_attempts(&s, &r),
+            [(
+                "task:r/7".to_string(),
+                s.tasks["task:r/7"].attempt().map(str::to_string)
+            )]
+        );
         // The spawn's own task: taken when open and unowned; never reopened when finished
         // or someone else's.
         r.issue = Some(10);
@@ -6951,11 +6976,13 @@ profile = "devin"
                 project: "p".into(),
                 title: "t".into(),
                 url: None,
-                state: TaskState::Working,
+                phase: crate::state::task_phase_for_test(
+                    TaskState::Working,
+                    Some("agent:h/s/a".into()),
+                    Utc::now(),
+                ),
                 since: Utc::now(),
-                owner: Some("agent:h/s/a".into()),
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -8021,11 +8048,9 @@ profile = "devin"
                 project: "r".into(),
                 title: "t".into(),
                 url: None,
-                state: TaskState::Completed,
+                phase: crate::state::task_phase_for_test(TaskState::Completed, None, Utc::now()),
                 since: Utc::now(),
-                owner: None,
                 lead: None,
-                assigned_at: None,
                 expect: None,
                 blocked_by: Default::default(),
                 handoffs: vec![],
@@ -8392,11 +8417,13 @@ profile = "devin"
                         project: "p".into(),
                         title: "T".into(),
                         url: None,
-                        state: crate::event::TaskState::Completed,
+                        phase: crate::state::task_phase_for_test(
+                            crate::event::TaskState::Completed,
+                            Some("agent:h/s/a".into()),
+                            Utc::now() - chrono::Duration::hours(1),
+                        ),
                         since: Utc::now() - chrono::Duration::hours(1),
-                        owner: Some("agent:h/s/a".into()),
                         lead: None,
-                        assigned_at: None,
                         expect: None,
                         blocked_by: Default::default(),
                         handoffs: vec![],
