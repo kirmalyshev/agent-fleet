@@ -1193,7 +1193,7 @@ attempt, another session, or a fact of an agent that does not hold the root-coor
 attempt's accepted start already proves it was the coordinator's). Any newer attempt of the same
 session folds, so a lost best-effort `rotate.started` or `rotate.failed` never blinds the
 projection. When the local file has failed an attempt that the projection still holds as
-`Rotating`, the host publishes that `rotate.failed` again.
+`Rotating`, the host publishes that `rotate.failed` again and repeats its `BLOCKED` tell.
 A coordinator that did not rotate, or whose rotation failed and left it in place,
 is asked again after its next compaction or 6 h, whichever comes first. A rotation that failed
 with the pane at its shell leaves no coordinator to ask: its standing leads are told now, and
@@ -1221,12 +1221,15 @@ incarnation as the rotation's success; an earlier re-up of the old session is no
 `coordinator rotate` applies the same incarnation proof before it may recover a dead finish
 process as a failure. Because `OldGone` is durable before the replacement may start, herdr
 already seeing an agent in that pane is the same success even before the fresh session's
-`agent.up` folds. When the pane
+`agent.up` folds. `coordinator rotate` refuses, asking to run again, when it cannot read that pane
+past `OldGone`, rather than recover the attempt as failed. When the pane
 cannot be read and no new incarnation proves itself, the host waits at most 10 minutes from the
 file's last step write before recovering the dead child anyway. The
 finish process's other step writes are best effort while the irreversible swap runs, but the
 replacement never starts before `OldGone` is durable in the file; its finish write replays any
-other proved step chain the best-effort writes lost rather than skipping the table. A failure before that
+other proved step chain the best-effort writes lost rather than skipping the table. If the finish process's own start fails after the host already recorded
+the attempt `Done` from a new session in the pane, no failure is declared: the role's holder gets
+a `BLOCKED` note to check the pane, never the standing leads. A failure before that
 first `Start` write has no attempt to carry on `rotate.failed`; the finish child reports it as a
 `BLOCKED` tell to `coordinator` instead of leaving it only in the rotation log. The swap steps are
 `WaitingRest`, `ExitSent`, `Stalled`, `OldGone` and `Starting`, with no backward or skipped move.

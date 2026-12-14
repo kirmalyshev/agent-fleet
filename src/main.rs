@@ -2111,22 +2111,21 @@ async fn main() -> Result<()> {
                     eprintln!(
                         "agent-fleet: rotate: record the failure: {w:#}; no rotate.failed is reported"
                     );
-                    // Another reader already recorded the attempt done, yet this process saw
-                    // its own start fail: the two disagree, so someone must look at the pane.
+                    // The host recorded the attempt done from a new session in the pane, yet this
+                    // process saw its own start fail. That session is most likely the
+                    // replacement, so no failure is declared; the coordinator role's holder
+                    // gets a note to check the pane, never the standing leads.
                     if matches!(
                         rotate::read_rotation(&dir).await,
                         Ok(rotate::Rotation::Done { attempt: done, .. }) if done == attempt
                     ) {
-                        let to = ctx
-                            .state()
-                            .await
-                            .map(|s| rotate::failure_recipients(&s, at_shell))
-                            .unwrap_or_else(|_| vec![COORDINATOR.to_string()]);
                         report(
-                            format!("{reason}, though the rotation was already recorded done"),
-                            to,
+                            format!(
+                                "its own start failed ({reason}), though the rotation was recorded done; check that {pane} holds the coordinator"
+                            ),
+                            vec![COORDINATOR.to_string()],
                             false,
-                            at_shell,
+                            false,
                         )
                         .await;
                     }

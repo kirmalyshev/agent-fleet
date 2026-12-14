@@ -3839,13 +3839,13 @@ impl Host {
         };
         let Some(agent) = view.state.rotations.iter().find_map(|(agent, r)| {
             matches!(r, crate::state::Rotation::Rotating { session: s, attempt: a, .. }
-                if s == session && a == attempt)
+                if s == session && a <= attempt)
             .then(|| agent.clone())
         }) else {
             return;
         };
         let fact = self.presence(Known::RotateFailed(crate::event::RotateFailed {
-            agent,
+            agent: agent.clone(),
             reason: reason.clone(),
             session: Some(session.clone()),
             attempt: Some(*attempt),
@@ -3853,6 +3853,19 @@ impl Host {
         }));
         if !self.publish(fact).await {
             eprintln!("agent-fleet host: publish the unheard rotate.failed again failed");
+            return;
+        }
+        // Its tells may have been lost with it: a duplicate tell is better than none.
+        let text = format!(
+            "coordinator rotation of {agent} attempt {attempt} failed: {reason}; the failure was not on the fleet record until now"
+        );
+        for to in crate::rotate::failure_recipients(&view.state, *at_shell) {
+            if !self
+                .tell_ref(to, "BLOCKED", "coordinator-rotate", text.clone())
+                .await
+            {
+                eprintln!("agent-fleet host: the unheard rotation failure was not told");
+            }
         }
     }
 
@@ -9771,6 +9784,22 @@ pub(crate) mod tests {
             failures(&host),
             1,
             "once the record knows, it is not said again"
+        );
+        let tells = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                matches!(&e.body, Body::Known(Known::MsgSent(m))
+                if m.kind == "BLOCKED" && m.reference == "coordinator-rotate")
+            })
+            .count();
+        assert_eq!(
+            tells, 1,
+            "the coordinator is told once with the republished failure"
         );
     }
 

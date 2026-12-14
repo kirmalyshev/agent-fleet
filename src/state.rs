@@ -3958,8 +3958,6 @@ mod tests {
         ev(ActorKind::Agent, body).task("task:p/1")
     }
 
-    /// The rotation projection is one session-scoped state: a failure of the old incarnation
-    /// that lands after the fresh `agent.up` is late and changes nothing.
     /// `rotate.started` and `rotate.failed` are best effort. A lost one must not blind the
     /// fold: any newer attempt of the same incarnation is taken, and it ends an unreported
     /// `Rotating`. Older and duplicate attempts are still refused.
