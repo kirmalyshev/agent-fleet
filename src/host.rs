@@ -374,6 +374,8 @@ pub(crate) struct Host {
     /// inventory, though the hub has that agent down by then.
     at_shell_due: Mutex<HashSet<String>>,
     next_epoch: AtomicU64,
+    /// Reads a filesystem's free space (#577): `real_fs`; a test's never short.
+    pub(crate) fs: crate::sweep::FsReader,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
     /// Fires after an `agent.state` is recorded.
@@ -1345,6 +1347,11 @@ impl Host {
             sessions,
             at_shell_due: Mutex::default(),
             next_epoch: AtomicU64::new(1),
+            fs: if cfg!(test) {
+                crate::sweep::roomy_fs
+            } else {
+                crate::sweep::real_fs
+            },
             wake: Notify::new(),
             seen: Notify::new(),
             started: Instant::now(),
@@ -2162,18 +2169,15 @@ impl Host {
         let short = crate::sweep::short_filesystems(
             &fleet_roots,
             crate::state::Limits::default().min_disk_free,
-            crate::sweep::real_fs,
+            self.fs,
         );
         // Only the host's own figure runs the repos' `[sweep] clean`: a short `/` or `/tmp`
         // is not the checkouts' to free.
         let home_disk = disk;
         // The floor pass runs while a spawn would be refused for disk (#577): under the floor
         // plus one spawn's tree and build.
-        let floor_short = crate::sweep::short_filesystems(
-            &fleet_roots,
-            crate::sweep::floor_line(),
-            crate::sweep::real_fs,
-        );
+        let floor_short =
+            crate::sweep::short_filesystems(&fleet_roots, crate::sweep::floor_line(), self.fs);
         let disk = disk || !short.is_empty() || !floor_short.is_empty();
         let now = Utc::now().timestamp();
         // The newest retire this host answered: its leftovers are swept soon, not next day.
@@ -2300,7 +2304,7 @@ impl Host {
             floor_short,
             retired_tmp,
             asked,
-            free_before: crate::sweep::free_by_fs(&fleet_roots, crate::sweep::real_fs),
+            free_before: crate::sweep::free_by_fs(&fleet_roots, self.fs),
             roots: fleet_roots,
             // herdr's and every spawn's trees are never orphans, however their HEAD stands:
             // a lead's tree may be detached (#226).
@@ -2464,7 +2468,17 @@ impl Host {
                     &job.retired_tmp,
                     &crate::sweep::build_caches(),
                 );
-                let fs = |p: &Path| crate::sweep::real_fs(p).map(|(_, f, _)| f);
+                // A filesystem under twice the line is never short (`short_filesystems`): no
+                // sweep could lift it, so nothing on it goes.
+                let fs = |p: &Path| {
+                    (self.fs)(p).map(|(_, f, t)| {
+                        if t < crate::sweep::floor_line().saturating_mul(2) {
+                            u64::MAX
+                        } else {
+                            f
+                        }
+                    })
+                };
                 let stop = |pids: Vec<u32>| crate::sweep::stop_leaked(pids);
                 // A retired agent's dir goes only if it is still retired now: the job's
                 // snapshot may be minutes old, and a respawn of the same id reuses the dir.
@@ -2498,13 +2512,6 @@ impl Host {
             if let Ok(c) = &job.target_cfg {
                 match c.dead_tree_after() {
                     Ok(after) => {
-                        // Under the floor a dead agent's pushed, clean tree waits only long
-                        // enough for a requested respawn to land.
-                        let after = if floor {
-                            crate::sweep::FLOOR_DOWN
-                        } else {
-                            after
-                        };
                         // Each dead agent's trees are its lead's to hear about (#456); the
                         // coordinator's share (no lead) joins the host-wide report.
                         let mut by_lead = BTreeMap::new();
@@ -2570,7 +2577,7 @@ impl Host {
                 let still = crate::sweep::short_filesystems(
                     &job.roots,
                     crate::sweep::floor_line(),
-                    crate::sweep::real_fs,
+                    self.fs,
                 );
                 if let Some(card) = crate::sweep::floor_card(&still, &rep.kept) {
                     let roots: Vec<&str> = still
@@ -2600,7 +2607,7 @@ impl Host {
             }
         }
         if !job.asked.is_empty() {
-            let after = crate::sweep::free_by_fs(&job.roots, crate::sweep::real_fs);
+            let after = crate::sweep::free_by_fs(&job.roots, self.fs);
             let mut answer = done.report.clone().unwrap_or_default();
             for l in crate::sweep::free_lines(&job.free_before, &after) {
                 answer.push('\n');
@@ -3371,11 +3378,18 @@ impl Host {
                         .and_then(|m| m.modified().ok())
                         .map(chrono::DateTime::<chrono::Utc>::from)
                 });
+            // The floor's 10 minutes and its unseen-process pass hold only for a tree whose own
+            // filesystem is still short (#577): one with room keeps `dead_tree_after`.
+            let floor = floor && crate::sweep::short_here(self.fs, tree);
             let claim = Candidacy {
                 os,
                 marked,
                 tree: state_of,
-                after,
+                after: if floor {
+                    crate::sweep::FLOOR_DOWN
+                } else {
+                    after
+                },
                 born,
                 siblings: true,
                 stash_kept: false,

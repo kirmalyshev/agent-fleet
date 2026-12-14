@@ -934,15 +934,7 @@ pub fn real_fs(p: &Path) -> Option<(u64, u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(p).ok()?.dev();
     let s = rustix::fs::statvfs(p).ok()?;
-    let total = s.f_blocks * s.f_frsize;
-    // A test's sweep never sees the machine it runs on as short: whether one is due, and what
-    // the floor pass takes, must not hang on that disk.
-    let free = if cfg!(test) {
-        total
-    } else {
-        s.f_bavail * s.f_frsize
-    };
-    Some((dev, free, total))
+    Some((dev, s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
 }
 
 /// The bytes `docker … prune` says it reclaimed.
@@ -1668,6 +1660,21 @@ pub fn retired_tmp_dirs(s: &State, host: &str) -> Vec<PathBuf> {
     d
 }
 
+/// Reads a path's device, free and total bytes: `real_fs`, or a test's fake (#577).
+pub type FsReader = fn(&Path) -> Option<(u64, u64, u64)>;
+
+/// `real_fs` with every disk roomy: a host test's sweep never hangs on the machine it runs on.
+pub fn roomy_fs(p: &Path) -> Option<(u64, u64, u64)> {
+    real_fs(p).map(|(d, _, t)| (d, t, t))
+}
+
+/// Whether the filesystem under `p` is short by `floor_line` (#577), and big enough that a
+/// sweep could lift it (`short_filesystems`' rule).
+pub fn short_here(fs: FsReader, p: &Path) -> bool {
+    let line = floor_line();
+    fs(p).is_some_and(|(_, f, t)| f < line && t >= line.saturating_mul(2))
+}
+
 /// What the floor pass (#577) deletes without a person, in the order it takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Regen {
@@ -1711,8 +1718,8 @@ pub fn floor_candidates(
             .filter(|e| {
                 let n = e.file_name();
                 let n = n.to_string_lossy();
-                // A dot-name is no candidate, except a removal that failed half way: it was
-                // proven unused when moved aside, and is tried again.
+                // A dot-name is no candidate, except a removal left half way (a failed delete,
+                // or a busy dir whose move back failed): tried again under its own probe.
                 !n.starts_with('.') || n.ends_with(".agent-fleet-removing")
             })
             .map(|e| e.path())
@@ -1738,9 +1745,23 @@ pub fn floor_candidates(
             }
         }
     }
-    // A cache's child dirs only: its files (`ccache.conf`) are a person's settings.
+    // A cache's child dirs only, and only those shaped like its own: ccache's hex shards and
+    // `tmp`, DerivedData's `<Name>-<hash>`. Its files (`ccache.conf`) are a person's settings;
+    // a `CCACHE_DIR` pointed somewhere else loses nothing.
     for b in build {
-        out.extend(dirs(b));
+        let derived = b.file_name().is_some_and(|n| n == "DerivedData");
+        out.extend(dirs(b).into_iter().filter(|d| {
+            let n = d
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if derived {
+                n.rsplit_once('-')
+                    .is_some_and(|(a, h)| !a.is_empty() && h.len() >= 20)
+            } else {
+                n == "tmp" || (n.len() == 1 && n.chars().all(|c| c.is_ascii_hexdigit()))
+            }
+        }));
     }
     let mut c: Vec<Regenerable> = out
         .into_iter()
@@ -1780,26 +1801,37 @@ pub fn build_caches() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Stops the processes a retired agent leaked (#577): only one no agent is above, never one
+/// Stops the processes a retired agent leaked (#577): only an orphan (`orphan`), never one
 /// `kill`'s own guard protects (an agent, a pane, a multiplexer, a fleet daemon) nor this one:
-/// TERM, then KILL 2 s on.
+/// TERM, then KILL 2 s on to each still the same orphan.
 pub fn stop_leaked(pids: Vec<u32>) {
     match crate::kill::table() {
         Ok(t) => stop_leaked_in(
             &t,
             pids,
             std::process::id(),
-            // SAFETY: kill only sends a signal. ponytail: a pid recycled within 2 s is hit.
+            // SAFETY: kill only sends a signal; KILL goes only to a pid that is still the same.
             |p, sig| unsafe {
                 libc::kill(p as i32, sig);
             },
             // ponytail: blocks one runtime worker 2 s, once per held retired dir.
             || std::thread::sleep(Duration::from_secs(2)),
+            || crate::kill::table().ok(),
         ),
         Err(e) => {
             eprintln!("agent-fleet host: disk floor: leaked pids {pids:?} not stopped: {e:#}")
         }
     }
+}
+
+/// Whether `p` is an orphan: its parent is init or a user's service manager, which adopts what
+/// a dead pane leaves (#577). A person's shell or tool has its sshd, terminal or shell above it.
+fn orphan(t: &crate::kill::Table, p: u32) -> bool {
+    t.get(&p).is_some_and(|x| {
+        x.ppid == 1
+            || t.get(&x.ppid)
+                .is_some_and(|q| q.name == "systemd" || q.name == "launchd")
+    })
 }
 
 fn stop_leaked_in(
@@ -1808,33 +1840,44 @@ fn stop_leaked_in(
     me: u32,
     mut signal: impl FnMut(u32, i32),
     pause: impl Fn(),
+    again: impl Fn() -> Option<crate::kill::Table>,
 ) {
-    let ok: Vec<u32> = pids
+    let ok: Vec<(u32, String)> = pids
         .into_iter()
-        .filter(|&p| match crate::kill::never_killable(t, p) {
-            _ if p == me => false,
-            // A live agent's process, or a person's, is never stopped here.
-            None if crate::kill::command_of(t, p).is_some() => {
-                eprintln!("agent-fleet host: disk floor: pid {p} not stopped: an agent's");
-                false
-            }
-            Some(why) => {
+        .filter(|&p| {
+            let skip = if p == me {
+                Some("this process".to_string())
+            } else if let Some(why) = crate::kill::never_killable(t, p) {
+                Some(why)
+            } else if !orphan(t, p) {
+                // An agent's, a person's: only a leak, adopted by init, is stopped here.
+                Some("not an orphan".into())
+            } else {
+                None
+            };
+            if let Some(why) = &skip {
                 eprintln!("agent-fleet host: disk floor: pid {p} not stopped: {why}");
-                false
             }
-            None => true,
+            skip.is_none()
         })
+        .filter_map(|p| t.get(&p).map(|x| (p, x.name.clone())))
         .collect();
     if ok.is_empty() {
         return;
     }
-    for sig in [libc::SIGTERM, libc::SIGKILL] {
-        for &p in &ok {
-            eprintln!("agent-fleet host: disk floor: signal {sig} to leaked pid {p}");
-            signal(p, sig);
-        }
-        if sig == libc::SIGTERM {
-            pause();
+    for (p, _) in &ok {
+        eprintln!("agent-fleet host: disk floor: TERM to leaked pid {p}");
+        signal(*p, libc::SIGTERM);
+    }
+    pause();
+    // KILL only what is still the same orphan: a pid freed by TERM may be reused in the pause.
+    let Some(t2) = again() else {
+        return;
+    };
+    for (p, name) in &ok {
+        if t2.get(p).is_some_and(|x| &x.name == name) && orphan(&t2, *p) {
+            eprintln!("agent-fleet host: disk floor: KILL to leaked pid {p}");
+            signal(*p, libc::SIGKILL);
         }
     }
 }
@@ -4106,7 +4149,7 @@ mod tests {
         let ccache = root.join("ccache");
         mb(&ccache.join("0"));
         std::fs::write(ccache.join("ccache.conf"), "max_size = 50G\n").unwrap();
-        let dd = root.join("DerivedData/App-abc");
+        let dd = root.join("DerivedData/App-abcdefghijklmnopqrstuvwxyz");
         mb(&dd);
         let leaked = std::process::Command::new("sleep")
             .arg("300")
@@ -4310,29 +4353,66 @@ mod tests {
     #[test]
     fn only_a_leaked_process_no_agent_or_mux_is_above_is_stopped() {
         // 1 init; 50 herdr, 51 its pane shell, 52 claude in it, 53 cargo under the agent;
-        // 60 a leaked tmux server and 61 a leaked test, reparented to init; 70 is the host.
-        let t = crate::kill::parse_ps(
-            "1 0 init\n50 1 herdr\n51 50 zsh\n52 51 claude\n53 52 cargo\n60 1 tmux\n61 1 sleep\n70 1 agent-fleet\n",
-        );
+        // 60 a leaked tmux server and 61 a leaked test, reparented to init; 70 is the host;
+        // 80 sshd, 81 a person's shell, 82 their `tail`; 90 a user systemd, 91 a leak it adopted.
+        let ps = "1 0 init\n50 1 herdr\n51 50 zsh\n52 51 claude\n53 52 cargo\n60 1 tmux\n\
+                  61 1 sleep\n70 1 agent-fleet\n80 1 sshd\n81 80 bash\n82 81 tail\n\
+                  90 1 systemd\n91 90 node\n";
+        let t = crate::kill::parse_ps(ps);
         let mut sent = Vec::new();
         let paused = std::cell::Cell::new(0);
+        // In the pause 61 exited and its pid went to a stranger: it gets no KILL.
+        let after = ps.replace("61 1 sleep", "61 1 python3");
         stop_leaked_in(
             &t,
-            vec![50, 51, 52, 53, 60, 61, 70],
+            vec![50, 51, 52, 53, 60, 61, 70, 81, 82, 91],
             70,
             |p, s| sent.push((p, s)),
             || paused.set(paused.get() + 1),
+            || Some(crate::kill::parse_ps(&after)),
         );
         assert_eq!(
             sent,
             vec![
                 (60, libc::SIGTERM),
                 (61, libc::SIGTERM),
+                (91, libc::SIGTERM),
                 (60, libc::SIGKILL),
-                (61, libc::SIGKILL)
+                (91, libc::SIGKILL)
             ]
         );
         assert_eq!(paused.get(), 1);
+    }
+
+    #[test]
+    fn a_build_cache_gives_only_children_shaped_like_its_own() {
+        let root = tmp("t577c");
+        let cc = root.join("ccache");
+        let dd = root.join("DerivedData");
+        for d in [
+            cc.join("0"),
+            cc.join("f"),
+            cc.join("tmp"),
+            cc.join("projects"),
+            dd.join("App-abcdefghijklmnopqrstuvwxyz"),
+            dd.join("ModuleCache.noindex"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut got: Vec<_> = floor_candidates(None, None, &[], &[cc.clone(), dd.clone()])
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                dd.join("App-abcdefghijklmnopqrstuvwxyz"),
+                cc.join("0"),
+                cc.join("f"),
+                cc.join("tmp"),
+            ]
+        );
     }
 
     /// #577: under the floor a dead agent's tree waits `FLOOR_DOWN`, long enough for a
@@ -4368,5 +4448,30 @@ mod tests {
                 .unwrap_err()
                 .contains("no remote")
         );
+    }
+
+    /// #577: the floor's short grace holds only for a tree whose own filesystem is short and
+    /// big enough to lift; one with room, or a small `/tmp`, keeps the normal rules.
+    #[test]
+    fn a_tree_is_on_the_floor_only_where_its_own_disk_is_short() {
+        let line = floor_line();
+        fn short(_: &Path) -> Option<(u64, u64, u64)> {
+            Some((1, 1, 100 * floor_line()))
+        }
+        fn roomy(_: &Path) -> Option<(u64, u64, u64)> {
+            Some((1, 99 * floor_line(), 100 * floor_line()))
+        }
+        fn small(_: &Path) -> Option<(u64, u64, u64)> {
+            Some((1, 1, floor_line()))
+        }
+        fn unread(_: &Path) -> Option<(u64, u64, u64)> {
+            None
+        }
+        let p = Path::new("/t");
+        assert!(line > 0);
+        assert!(short_here(short, p));
+        assert!(!short_here(roomy, p));
+        assert!(!short_here(small, p), "no sweep could lift it");
+        assert!(!short_here(unread, p), "unproven is not short");
     }
 }
