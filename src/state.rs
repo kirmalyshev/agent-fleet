@@ -1971,14 +1971,29 @@ impl State {
         let Body::Known(body) = &e.body else {
             return Ok(current.clone());
         };
-        if matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_))
-            && !Self::current_attempt(e, current)
-        {
-            return Err(if matches!(body, Known::TaskUnassigned(_)) {
-                "the release names an older assignment".into()
-            } else {
-                "the state change names an older assignment".into()
-            });
+        if matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_)) {
+            let release = matches!(body, Known::TaskUnassigned(_));
+            let attempt = match current {
+                TaskPhase::Owned { assignment, .. } | TaskPhase::Orphaned { assignment, .. } => {
+                    Some(assignment.as_str())
+                }
+                _ => None,
+            };
+            if strict_attempts && e.re.is_none() && attempt.is_some_and(|a| a != LEGACY_ASSIGNMENT)
+            {
+                return Err(if release {
+                    "the release must name the current assignment".into()
+                } else {
+                    "the state change must name the current assignment".into()
+                });
+            }
+            if !Self::current_attempt(e, current) {
+                return Err(if release {
+                    "the release names an older assignment".into()
+                } else {
+                    "the state change names an older assignment".into()
+                });
+            }
         }
         match body {
             Known::TaskAssigned(d) => {

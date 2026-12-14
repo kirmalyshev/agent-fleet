@@ -1214,7 +1214,7 @@ impl Ctx {
 /// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
 /// task is not unowned work: assigning it would be an unintended reclaim.
 fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
-    state.is_none_or(|s| {
+    state.is_some_and(|s| {
         s.tasks
             .get(task)
             .is_none_or(|t| !t.state().is_terminal() && t.owner().is_none())
@@ -3377,7 +3377,9 @@ async fn main() -> Result<()> {
                                 .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) => {}
                         Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
                     },
-                    None => {}
+                    None => eprintln!(
+                        "warning: {task} is not assigned to {agent_id}: the hub did not prove it open and unowned"
+                    ),
                     Some(o) => eprintln!(
                         "warning: {task} is not assigned to {agent_id}: {o} holds it; the host's log says why"
                     ),
@@ -4728,19 +4730,19 @@ mod tests {
             )
             .task(task)
         };
-        seed.write_exclusive(&assign("task:p/1", "agent:h/s/dead"))
-            .await
-            .unwrap();
-        seed.write_exclusive(&assign("task:p/2", "agent:h/s/dead"))
-            .await
-            .unwrap();
-        seed.write(
+        let assigned1 = assign("task:p/1", "agent:h/s/dead");
+        seed.write_exclusive(&assigned1).await.unwrap();
+        let assigned2 = assign("task:p/2", "agent:h/s/dead");
+        let attempt2 = assigned2.id.clone();
+        seed.write_exclusive(&assigned2).await.unwrap();
+        seed.write_unspooled(
             &Envelope::new(
                 actor("agent:h/s/dead", ActorKind::Agent),
                 "p",
                 Known::TaskUnassigned(TaskUnassigned { reason: None }),
             )
-            .task("task:p/2"),
+            .task("task:p/2")
+            .re(attempt2),
         )
         .await
         .unwrap();
@@ -4924,7 +4926,10 @@ mod tests {
         assert!(!spawn_fallback_may_assign(Some(&s), "task:p/1"));
         assert!(spawn_fallback_may_assign(Some(&s), "task:p/2"));
         assert!(spawn_fallback_may_assign(Some(&s), "task:p/never-created"));
-        assert!(spawn_fallback_may_assign(None, "task:p/1"));
+        assert!(
+            !spawn_fallback_may_assign(None, "task:p/1"),
+            "an unreadable hub state is not proof the task is open"
+        );
     }
 
     #[tokio::test]
@@ -4966,16 +4971,16 @@ mod tests {
             )
             .task(task)
         };
-        seed.write_exclusive(&assign("task:p/1", "agent:h/s/dead"))
+        let assigned1 = assign("task:p/1", "agent:h/s/dead");
+        let attempt1 = assigned1.id.clone();
+        seed.write_exclusive(&assigned1).await.unwrap();
+        seed.write_unspooled(&release("task:p/1", "agent:h/s/dead").re(attempt1))
             .await
             .unwrap();
-        seed.write(&release("task:p/1", "agent:h/s/dead"))
-            .await
-            .unwrap();
-        seed.write_exclusive(&assign("task:p/2", "agent:h/s/sweeper"))
-            .await
-            .unwrap();
-        seed.write(&release("task:p/2", "agent:h/s/sweeper"))
+        let assigned2 = assign("task:p/2", "agent:h/s/sweeper");
+        let attempt2 = assigned2.id.clone();
+        seed.write_exclusive(&assigned2).await.unwrap();
+        seed.write_unspooled(&release("task:p/2", "agent:h/s/sweeper").re(attempt2))
             .await
             .unwrap();
 

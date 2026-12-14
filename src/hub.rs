@@ -1433,6 +1433,10 @@ mod tests {
         );
         let mut h = hub();
         let post = |h: &mut Hub, v: Value| h.submit(&v);
+        let with_attempt = |h: &Hub, task: &str, mut e: Value| {
+            e["re"] = h.state.tasks[task].attempt().unwrap().into();
+            e
+        };
         for v in [
             up(a),
             role(a, Level::Implementer, Some(lead)),
@@ -1448,7 +1452,8 @@ mod tests {
         post(&mut h, assign(a, a, "task:p/1")).unwrap();
         post(&mut h, assign(a, a, "task:p/2")).unwrap(); // an issue and its PR: before delivery
         // A task done, or a tell that is not a READY, delivers nothing.
-        post(&mut h, done(a, "task:p/1")).unwrap();
+        let finished = with_attempt(&h, "task:p/1", done(a, "task:p/1"));
+        post(&mut h, finished).unwrap();
         post(&mut h, tell(a, "DONE")).unwrap();
         post(&mut h, assign(a, a, "task:p/3")).unwrap();
         // After a READY: reclaiming the task it finished is still its own work, but no claim of
@@ -1481,6 +1486,7 @@ mod tests {
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
             Some("task:p/2"),
         );
+        let release = with_attempt(&h, "task:p/2", release);
         post(&mut h, release).unwrap();
         post(&mut h, assign(a, a, "task:p/2")).unwrap();
         // b has not delivered; a domain-lead that sent a READY is not bound.
@@ -1529,7 +1535,9 @@ mod tests {
     #[test]
     fn foreign_task_state_and_release_writes_are_conflicts() {
         let mut h = hub();
-        h.submit(&assign("agent:h/s/a")).unwrap();
+        let first = assign("agent:h/s/a");
+        let attempt = first["id"].as_str().unwrap().to_string();
+        h.submit(&first).unwrap();
         let write = |actor: &str, body: Known| {
             let e = Envelope::new(
                 Actor {
@@ -1552,8 +1560,15 @@ mod tests {
             "agent:h/s/b",
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
         );
-        assert!(matches!(h.submit(&done), Err(Reject::Conflict(_))));
-        assert!(matches!(h.submit(&release), Err(Reject::Conflict(_))));
+        let mut foreign_done = done;
+        foreign_done["re"] = attempt.clone().into();
+        let mut foreign_release = release;
+        foreign_release["re"] = attempt.into();
+        assert!(matches!(h.submit(&foreign_done), Err(Reject::Conflict(_))));
+        assert!(matches!(
+            h.submit(&foreign_release),
+            Err(Reject::Conflict(_))
+        ));
         assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a"));
         assert_eq!(h.state.tasks["task:p/1"].state(), TaskState::Working);
     }
@@ -1592,6 +1607,25 @@ mod tests {
             }
             serde_json::to_value(e).unwrap()
         };
+        for (body, what) in [
+            (
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+                "state",
+            ),
+            (
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+                "release",
+            ),
+        ] {
+            let e = write(owner, "task:p/1", body, None);
+            assert!(
+                matches!(h.submit(&e), Err(Reject::Conflict(ref m)) if m.contains("must name the current assignment")),
+                "a {what} without its assignment attempt is refused"
+            );
+        }
+        assert_eq!(h.state.tasks["task:p/1"].state(), TaskState::Working);
         h.submit(&write(
             owner,
             "task:p/1",
@@ -1709,6 +1743,7 @@ mod tests {
         );
         let mut takeover = by("host:h", ActorKind::Host, "agent:h/s/a-2");
         takeover["re"] = first_id.into();
+        let takeover_id = takeover["id"].as_str().unwrap().to_string();
         h.submit(&takeover).unwrap();
         assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a-2"));
         // The replaced agent's down leaves the task with the new one.
@@ -1738,7 +1773,9 @@ mod tests {
             }),
         )
         .task("task:p/1");
-        h.submit(&serde_json::to_value(done).unwrap()).unwrap();
+        let mut done = serde_json::to_value(done).unwrap();
+        done["re"] = takeover_id.into();
+        h.submit(&done).unwrap();
         assert!(matches!(
             h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2")),
             Err(Reject::Conflict(_))
@@ -1764,7 +1801,9 @@ mod tests {
     #[test]
     fn released_or_finished_tasks_can_be_assigned_again() {
         let mut h = hub();
-        h.submit(&assign("agent:h/s/a")).unwrap();
+        let first = assign("agent:h/s/a");
+        let attempt = first["id"].as_str().unwrap().to_string();
+        h.submit(&first).unwrap();
         let release = Envelope::new(
             Actor {
                 kind: ActorKind::Agent,
@@ -1773,7 +1812,8 @@ mod tests {
             "p",
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
         )
-        .task("task:p/1");
+        .task("task:p/1")
+        .re(attempt);
         h.submit(&serde_json::to_value(release).unwrap()).unwrap();
         h.submit(&assign("agent:h/s/b")).unwrap();
         assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/b"));
@@ -1782,7 +1822,9 @@ mod tests {
     #[test]
     fn a_reclaimed_finished_task_is_exclusive_again() {
         let mut h = hub();
-        h.submit(&assign("agent:h/s/a")).unwrap();
+        let first = assign("agent:h/s/a");
+        let attempt = first["id"].as_str().unwrap().to_string();
+        h.submit(&first).unwrap();
         let done = Envelope::new(
             Actor {
                 kind: ActorKind::Agent,
@@ -1793,7 +1835,8 @@ mod tests {
                 state: TaskState::Completed,
             }),
         )
-        .task("task:p/1");
+        .task("task:p/1")
+        .re(attempt);
         h.submit(&serde_json::to_value(done).unwrap()).unwrap();
         h.submit(&assign("agent:h/s/b")).unwrap();
         assert!(matches!(
