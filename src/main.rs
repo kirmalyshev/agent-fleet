@@ -20,6 +20,7 @@ mod prs;
 mod queued;
 mod quota;
 mod retire;
+mod retire_state;
 mod review;
 mod rotate;
 mod scan;
@@ -37,6 +38,7 @@ mod tell;
 mod tick;
 mod tmpdir;
 mod transcripts;
+mod tree;
 mod tui;
 mod ui;
 mod update;
@@ -3592,13 +3594,11 @@ async fn main() -> Result<()> {
                 cwd_checkout: git_toplevel().ok().map(PathBuf::from),
                 data_dir: &ctx.paths.dir,
                 sock: std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
+                recheck: None,
             };
             let done = retire::run_here(&here).await;
-            let sweeps = if done.ok {
-                retire::sweep_requests(&state, &sp.request.agent, &sp.request.repo, &host, now)
-            } else {
-                Vec::new()
-            };
+            let (agent, repo) = (&sp.request.agent, &sp.request.repo);
+            let sweeps = retire::sweep_requests(&state, agent, repo, &host, now, done.outcome);
             let mut asked = Vec::new();
             // The retire is done: no identity to write with must not lose its line.
             let me = if sweeps.is_empty() {
@@ -4486,6 +4486,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,
