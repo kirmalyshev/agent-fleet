@@ -4159,6 +4159,21 @@ fn write_script(path: &std::path::Path, body: &str) {
 mod tests {
     use super::*;
 
+    /// #590: worktrees that share one cargo target dir share one test binary, judged fresh by
+    /// source mtimes, so `cargo test` in one tree can run a binary another tree built and
+    /// report its green. cargo runs unit tests in the package root; a binary built elsewhere
+    /// carries that other root.
+    #[test]
+    fn this_test_binary_was_built_from_this_tree() {
+        let built = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(
+            built, here,
+            "this test binary was built from another checkout: give each worktree its own cargo \
+             target dir (#590)"
+        );
+    }
+
     /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
     /// acks it, so it is read and never rung again; one left unacked is due for a retransmit.
     #[test]
