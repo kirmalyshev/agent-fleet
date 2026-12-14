@@ -498,7 +498,7 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
 /// `None` when no open task of its is held.
 pub fn held(s: &State, id: &str) -> Option<String> {
     for (tid, t) in &s.tasks {
-        if t.owner.as_deref() != Some(id) || t.state.is_terminal() {
+        if t.owner() != Some(id) || t.state().is_terminal() {
             continue;
         }
         for b in s.blockers.values() {
@@ -516,7 +516,7 @@ pub fn held(s: &State, id: &str) -> Option<String> {
         if let Some(dep) = t
             .blocked_by
             .iter()
-            .find(|d| s.tasks.get(*d).is_none_or(|dt| !dt.state.is_terminal()))
+            .find(|d| s.tasks.get(*d).is_none_or(|dt| !dt.state().is_terminal()))
         {
             return Some(format!("held: waits for {dep}"));
         }
@@ -823,17 +823,19 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
     }
     // #458: a failed coordinator rotation, until a new session of it comes up.
-    for (id, f) in &s.rotate_failed {
-        out.push(finding(
-            "rotate",
-            id,
-            format!(
-                "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
-                ago(now, f.at),
-                f.reason,
-                crate::rotate::RENUDGE.num_hours()
-            ),
-        ));
+    for (id, rotation) in &s.rotations {
+        if let crate::state::Rotation::Failed { reason, at, .. } = rotation {
+            out.push(finding(
+                "rotate",
+                id,
+                format!(
+                    "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
+                    ago(now, *at),
+                    reason,
+                    crate::rotate::RENUDGE.num_hours()
+                ),
+            ));
+        }
     }
     for (id, w) in &s.waiting {
         if s.agents
@@ -1505,11 +1507,14 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         assert!(!findings(&s, now).iter().any(|f| f.kind == "rotate"));
-        s.rotate_failed.insert(
+        s.rotations.insert(
             "agent:h/s/coordinator".into(),
-            crate::state::RotateFailure {
+            crate::state::Rotation::Failed {
+                session: "session-1".into(),
+                attempt: 1,
                 reason: "agent_pane_busy".into(),
                 at: now - chrono::Duration::minutes(5),
+                at_shell: false,
             },
         );
         let f: Vec<_> = findings(&s, now)
@@ -3763,19 +3768,13 @@ mod tests {
         s.agents.insert("agent:h/s/held".into(), a);
         s.tasks.insert(
             "task:p/1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "t".into(),
-                url: None,
-                state: crate::event::TaskState::Working,
-                since: h(1),
-                owner: Some("agent:h/s/held".into()),
-                lead: None,
-                assigned_at: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/held".into()),
+                h(1),
+            ),
         );
         s.blockers.insert(
             "b1".into(),

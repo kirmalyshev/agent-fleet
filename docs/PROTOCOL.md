@@ -27,13 +27,14 @@ Three rules carry the design:
 ```
 
 - **Hub** (`agent-fleet hub`): appends events, folds them, serves `/state` and an SSE feed. It is the
-  single sequencer for the one exclusive operation in v1, `task.assigned`. It binds a specific
+  single sequencer for the task-ownership writes (`task.assigned`, `task.unassigned` and
+  `task.state`). It binds a specific
   address (default `127.0.0.1:7710`) and refuses `0.0.0.0` / `::`.
 - **Host agent** (`agent-fleet host`): one per machine and herdr session. It publishes presence from
   herdr's push events, reports machine load, memory and disk health, keeps a full local replica
   of the log, and delivers doorbells to its agents.
 - **CLI** (`agent-fleet …`): what agents use. Ordinary writes go to a local spool when the hub is down
-  and replay later. Exclusive writes refuse instead.
+  and replay later. Exclusive writes refuse instead; the task-ownership writes are exclusive.
 
 The hub is never on a hot path: local locks, builds and merges do not depend on it. Hub down
 means degraded visibility, not stopped work.
@@ -91,9 +92,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | task | `task.created` | title, url? | task | agent, host |
-| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task | agent, host |
-| | `task.unassigned` | reason? | task | agent, host |
-| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) | task | agent, host |
+| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
+| | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
+| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive** | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
@@ -131,7 +132,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, first answer per host | re = the request | host |
-| rotate | `rotate.failed` | agent, reason — `agent-fleet coordinator rotate` could not hand the root coordinator `agent` to a fresh session, or its old session is still in the pane past the exit wait while the swap waits on (#458); folded only from `agent` itself, into `State.rotate_failed`, which stands (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent |
+| rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor and only while `agent` holds the root-coordinator role, into `State.rotations` | | host |
+| | `rotate.started` | agent, session, attempt — `agent` began rotation `attempt` of `session`; attempts increase monotonically, and a start of an older attempt or another session folds nothing. The fold takes it only while `agent` holds the root-coordinator role | | agent |
+| | `rotate.failed` | agent, reason, session?, attempt?, at_shell? — rotation `attempt` of `session` failed; the rotating coordinator writes its own, and its host may write the one failure the session cannot (the detached finish process is gone). The fold takes it only while `agent` holds the root-coordinator role, or when that attempt's accepted start already proves it was the coordinator's. A legacy report without `session` or `attempt` is kept in the log but folds nothing. A session- and attempt-tagged report of any newer attempt folds even when its `rotate.started` was lost. The failure stands in `State.rotations` (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent, host |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -151,9 +154,44 @@ that does not exist (400). The fold takes the ask off the open asks and keeps it
 reason and the writer, for 24 h.
 
 Task states follow the A2A task lifecycle names, so tools that know A2A read them as-is.
+Ownership is one explicit phase in the fold, not a state field beside an owner field: `queued`;
+`owned` (owner, the `task.assigned` id that opened the ownership, when it opened, and the open
+sub-state `working`/`input-required`); `orphaned` (last owner, that assignment id and the open
+sub-state); or `finished` (outcome, closer, the terminal `task.state` id, and the assignment and
+last owner it closed with, when it had any). A finished task has no live owner; the finisher is
+history readers may show, never a claim the sequencer protects.
+
+The sequencer and the fold use one transition table. A task exists from its `task.created`, or
+from the `task.assigned` that first sights it; a state or release write before either is refused.
+Dependency and handoff writes are not sightings either: they apply only to a task that exists.
+A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished` is an
+explicit reclaim and reopens it as `working`, except that a handoff takeover never reopens a
+finished task. The reclaim names the terminal `task.state` it reopens in `re`: a claim written
+before that close but sequenced after it is refused, not silently made the new owner. A second
+claim of an `owned` task is refused except the handoff takeover. The owner, an agent on its lead
+chain or the root coordinator may write `working`/`input-required`, a terminal state, or a
+release for an owned task. Those `task.state` and `task.unassigned` writes name the current
+assignment id in `re`, and a handoff takeover names the assignment it takes over; a write naming
+an older attempt is refused. Events written before attempts existed carry no `re`; the fold
+skips the actor and one-PR checks for that history, but the table's other refusals apply to it
+too, so a refold drops a terminal after a terminal, a bare reopen, progress on a queued or
+released task, and a write about a task that was never created. The sequencer refuses a new
+write that omits the attempt once the assignment is a logged event. `submitted` on an owned task, a bare non-terminal state on a
+finished task, and terminal after terminal are refused. A terminal state by the last owner, its
+lead chain or the root coordinator closes an orphaned task; any other progress on one is refused.
+A terminal state closes a still queued task (there is no owner to protect).
+
+Attempts are a rolling-upgrade migration, not a second ordering system. Writers that read the
+hub's `/state` and send the current attempt or terminal id can run against an old hub, which
+accepts `re` without enforcing it; therefore writers and host daemons upgrade before the hub.
+Once the hub upgrades it refolds the whole log: pre-upgrade writes that carried no `re` keep the
+order they were originally sequenced in, while their assignment and terminal event ids become the
+attempts new writers must name. A hub-first upgrade makes old writers unable to release or finish
+tasks those writers already own and is not a supported order.
+
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
-already gone: an `agent.down` releases that owner's open tasks in the fold and resolves the
-blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
+already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold and
+resolves the blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
 because that role survives the restart and its holder comes back under the same id. An explicit
 retire is different: a `retire.result` of `retired`, `stashed` or `gone` releases the owner's open
 tasks and drops its process keeps whatever level it holds; `kept`, `refused` and `expired` release
@@ -171,10 +209,14 @@ the replacement's reason as `replace_lead`.
 `agent-fleet task rm --orphaned` is the coded backlog sweep for logs written before that rule:
 for every open task whose owner is gone, and every ownerless open task past `submitted`, it
 writes the existing events — `task.unassigned` with reason `retired`, `task.state` (`canceled`),
-and a `blocker.resolved` for each blocker open on the task. A `submitted` task with no owner is
-queued work that no agent has started, not a corpse, and survives the sweep. Tasks of live
-domain leads and the live root are outside the sweep by definition; tasks of leads retired long
-ago are not exempt. The sweep reads the hub itself and refuses rather than choose a bulk cancel
+and a `blocker.resolved` for each blocker open on the task. The task writes carry the current
+assignment id in `re`. A `submitted` task with no owner is queued work that no agent has
+started, not a corpse, and survives the sweep. Tasks of live domain leads and the live root
+are outside the sweep by definition; tasks of leads retired long ago are not exempt. The
+ownership table still decides what the sweep's actor may write: one still owned by a down lead
+takes its owner, its chain or the root coordinator, and an orphaned one its last owner, that
+chain or the root. One refused task does not stop the rest; the sweep reports every task it
+could not write. The sweep reads the hub itself and refuses rather than choose a bulk cancel
 from a stale replica or spool it for later. Running it again is a no-op.
 
 `agent.role` declares an agent's level of responsibility — `root-coordinator`, then `domain-lead`,
@@ -216,20 +258,31 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   (`{ask, answer, approve?}`) is `400` for an unknown ask or an empty answer, `403` for an ask
   outside the Inbox, and `409` for one already answered. Clients apply the same rules before sending,
   so an invalid event is refused locally and never spooled.
-- **Exclusive assignment.** `task.assigned` for a task that already has an owner and is not
-  finished (`completed`, `failed`, `canceled`) is `409`. The check and the append happen under
-  one lock. Release with `task.unassigned` or finish the task to free it. Claiming a finished
-  task reopens it (`working`), so it is exclusive again. Reopening it through `task.state`
-  clears the old owner. A handoff is the one move (#474): the host of a `spawn.requested` with
-  `replaces` may assign the replaced agent's task to that spawn's agent; nobody else may, and
-  not to another agent, and never a finished task (#477): only the lead or a plain claim reopens one.
+- **Exclusive assignment and ownership writes.** `task.assigned` for a task that already has
+  an owner is `409`. The check and the append happen under one lock. Release with
+  `task.unassigned` or finish the task to free it. Claiming a finished task is an explicit
+  reclaim naming the terminal `task.state` it reopens in `re`: it reopens the task (`working`),
+  so it is exclusive again. A bare `task.state` never reopens one. A handoff is the one takeover
+  (#474): the host of a `spawn.requested` with `replaces` may assign the replaced agent's task to
+  that spawn's agent; nobody else may, and not to another agent, and never a finished task (#477):
+  only the lead or a plain claim reopens one. The takeover names the assignment it acts on in
+  `re`. `task.state` and `task.unassigned` go through the same table: they must name the current
+  assignment in `re` and come from the owner, its lead chain or the root coordinator, or the
+  write is `409`. The fold applies the same table to what is already in the log, except that
+  pre-attempt writes are kept in their historical order, and leaves a refused move unchanged.
 - **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host assigns
   the replaced agent's open tasks as they stand once the spawn is done (one it finished or
-  released meanwhile stays so), and the spawn's own task when it is open and unowned then (even
-  one released meanwhile: it is the spawn's), to the new agent, so they stay owned after the old
-  one's `agent.down`, and tells the lead `HANDOFF` (`ref` the new name): `<old> → <new>, profile
-  <profile> (<why>)`, so review tells and FIX requests go to the new agent. The PR lifecycle's
-  implementer binding moves at that successful spawn too — never at a mere `agent.up` a failed
+  released before that read stays so), and the spawn's own task when it is open and unowned then
+  (even one released meanwhile: it is the spawn's), to the new agent, so they stay owned after
+  the old one's `agent.down`. Each takeover names the attempt it acts on. When the hub refuses
+  that attempt as stale, the host re-reads the hub and retries once against the authoritative
+  attempt if the task is still the replaced agent's open work (or an orphan whose last owner is
+  the replaced agent). A task that still cannot move is named in the lead's `HANDOFF` tell
+  (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host cannot read the
+  task list, no task moves and the tell says so. The replaced agent's pane and workspace are
+  closed only when its start is verified and every task moved, so review tells and FIX requests
+  go to the right agent.
+  The PR lifecycle's implementer binding moves at that successful spawn too — never at a mere `agent.up` a failed
   handoff may have reached first — so even the replaced worker's late `READY` binds the
   replacement; the predecessor remains an implementer of the same work for verdict independence.
   If the replacement is still that work's active reviewer, the move is refused for independence
@@ -240,17 +293,18 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
-  continues that PR, #477, and the handoff's host may still move the predecessor's work to it) is `409`, unless it already owns the task or the assigner is on its lead chain or
-  the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
+  continues that PR, #477, and the handoff's host may still move the predecessor's work to it)
+  is `409`, unless it owns the task or was its last owner, or the assigner is on its lead chain
+  or the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
   claims no new work itself and no other agent gives it any. A task done or a tell sent without a
-  `READY` binds nothing, and only `implementer` is bound. Only the hub refuses: the fold keeps
-  every assignment the hub accepted, older logs included.
+  `READY` binds nothing, and only `implementer` is bound. The sequencer and the fold use the
+  same rule.
 - **Idempotent append.** An event whose `id` is already in the log is acknowledged as
   `{"duplicate": true}` and not appended again, before any other check, so replaying an
   accepted event never fails, even after the rules tighten.
-- **A readable log.** The hub refuses to start on a log holding events it cannot fold: that
-  means the binary and the log drifted apart, and a skipped `task.assigned` would let a task be
-  granted twice.
+- **A readable log.** The hub refuses to start on a log holding events it cannot parse or fold:
+  that means the binary and the log drifted apart. A task event the ownership table refuses is
+  not a parse failure; it folds as no change, exactly as the sequencer would have refused it.
 - **Bearer token.** Every endpoint needs `Authorization: Bearer <token>`; a missing or unknown
   token is `401`. The hub creates a random shared token file (mode 0600) on first start;
   clients read the same file.
@@ -355,10 +409,13 @@ by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, r
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (agent, by, why,
 until?, started, cwd?, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`,
-`tasks` (state + since, owner, lead, assigned_at?, expect?,
-blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, every
-tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated` (tells handed back to
-their sender as `UNREAD`, while queued), `gone` (when each agent not up
+`tasks` (`phase` — queued; owned with owner/assignment/assigned_at/sub-state; orphaned with
+last owner/assignment/sub-state; or finished with outcome/by/terminal plus the assignment and
+last owner it had, when it had them — plus since, lead, expect?, blocked_by, handoffs; each task
+also carries the flat `state`, `owner` and `assigned_at` compatibility view readers before
+`phase` needed), open `blockers` and `asks` (with their context link) keyed by their raising
+event id, every tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated`
+(tells handed back to their sender as `UNREAD`, while queued), `gone` (when each agent not up
 went down, 24 h), the id of the `last` event folded, and the `unknown` count.
 
 A tell's state, with the only moves the fold makes (any other event leaves it as it is):
@@ -984,7 +1041,8 @@ the host re-reads it each minute.
   in the INFO tell to the coordinator and in `report` of `sweep-last.json` (rewritten at every sweep). Low disk by this
   knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
   cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
-  their gates do not queue on a shared target's lock): a directory four to six levels under
+  their gates do not queue on a shared target's lock; one target per worktree, never one for
+  two: a shared one runs one tree's test binary in another, #590): a directory four to six levels under
   Claude's per-uid scratch root (`/tmp/claude-<uid>`), so inside a scratchpad and never a
   scratchpad itself, holding cargo's `CACHEDIR.TAG` line and the `.rustc_info.json` only a
   target root has (never cargo's registry or git cache), untouched for 1 h and that nothing has
@@ -1193,21 +1251,67 @@ unless set) and its snapshot is fresh (written in the last 10 minutes) and at or
 threshold, or (#458) when it was compacted automatically 3 times this incarnation (the #457 count,
 `State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
-rotate`. The fold keeps when it was last sent (`State.rotate_nudged`, cleared on the agent's
-`agent.down`): a coordinator that did not rotate, or whose rotation failed and left it in place,
-is asked again after its next compaction or 6 h, whichever comes first (a rotation that failed
-with the pane at its shell leaves no coordinator to ask: its `BLOCKED` tell carries the start
-command), and the fresh session a rotation starts counts
-anew. No nudge goes while a rotation is in flight (`coordinator-handover.md.rotating` exists). `ROTATE` is never folded into a
-coordinator digest: the tell rings even a busy coordinator at once, under its own id.
+rotate`; the host writes the session-scoped `rotate.nudged` fact with it. `ROTATE` is never folded
+into a coordinator digest: the tell rings even a busy coordinator at once, under its own id.
+
+The fleet projection is `State.rotations`: `Fresh`, `Nudged`, `Rotating` or `Failed`, one value per
+coordinator id. Every rotation event names its `agent.up` session. Starts and failures name their
+attempt, and the fold's transition table refuses a move it does not list, an older or repeated
+attempt, another session, or a fact of an agent that does not hold the root-coordinator role (unless the
+attempt's accepted start already proves it was the coordinator's). Any newer attempt of the same
+session folds, so a lost best-effort `rotate.started` or `rotate.failed` never blinds the
+projection. When the local file has failed an attempt that the projection still holds as
+`Rotating`, the host publishes that `rotate.failed` again and repeats its `BLOCKED` tell.
+A coordinator that did not rotate, or whose rotation failed and left it in place,
+is asked again after its next compaction or 6 h, whichever comes first. A rotation that failed
+with the pane at its shell leaves no coordinator to ask: its standing leads are told now, and
+the `BLOCKED` tell to `coordinator` carries the start command and waits for the role's next
+holder. The fresh session a rotation starts counts anew. The projection is evidence for
+`doctor` and the other machines; it is not the host's gate.
+
+The machine's own authority is `coordinator-rotation.json` in its config dir, written whole and
+renamed: `Idle`, `Nudged`, `Rotating` (with the rotating agent id, its finish process pid
+pinned by start time, the handover text and the swap step), `Done` or `Failed`. Every local
+writer — the host's nudge and
+incarnation checks, `coordinator rotate`, and the detached finish process — applies one verb
+through the same transition table under the file lock and a refusal writes nothing. The host moves
+the file to `Nudged` before it publishes the nudge, so a crash can delay a nudge but cannot ring
+its replacement session with it. While the recorded finish process lives, a second rotation is
+refused; when its start time could not be pinned or the live pid's start cannot be read,
+that ownership proof expires after the rotation's bounded waits instead of wedging forever. Once any reader proves that pid gone
+without a proof the swap succeeded, it moves the attempt to `Failed` and puts the handover back;
+the attempt's agent id, not whoever
+holds the role when recovery runs, names the failure. The reader that makes this recovery owns
+its report: no later reader can see the dead `Rotating` state it already consumed. If the fresh
+coordinator is already up on the same host after the file reached `OldGone` or `Starting`, the
+host instead records the new
+incarnation as the rotation's success; an earlier re-up of the old session is not that proof.
+`coordinator rotate` applies the same incarnation proof before it may recover a dead finish
+process as a failure. Because `OldGone` is durable before the replacement may start, herdr
+already seeing an agent in that pane is the same success even before the fresh session's
+`agent.up` folds. `coordinator rotate` refuses, asking to run again, when it cannot read that pane
+past `OldGone`, rather than recover the attempt as failed. When the pane
+cannot be read and no new incarnation proves itself, the host waits at most 10 minutes from the
+file's last step write before recovering the dead child anyway. The
+finish process's other step writes are best effort while the irreversible swap runs, but the
+replacement never starts before `OldGone` is durable in the file; its finish write replays any
+other proved step chain the best-effort writes lost rather than skipping the table. If the finish process's own start fails after the host already recorded
+the attempt `Done` from a new session in the pane, no failure is declared: the role's holder gets
+a `BLOCKED` note to check the pane, never the standing leads. A failure before that
+first `Start` write has no attempt to carry on `rotate.failed`; the finish child reports it as a
+`BLOCKED` tell to `coordinator` instead of leaving it only in the rotation log. The swap steps are
+`WaitingRest`, `ExitSent`, `Stalled`, `OldGone` and `Starting`, with no backward or skipped move.
+The host's re-nudge gate is this file: no nudge while it is `Rotating`; a `Nudged` entry for the
+current session holds for 6 h unless a later compaction arrives; a `Failed` entry for that
+session holds the retry for the same 6 h unless a later compaction arrives.
+
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
 `claude-rotate-nudged.json` in the data dir, whose sessions never count against the threshold
-again unless that rotation failed (`State.rotate_failed`) and the session is still the
-coordinator. A nudge belongs to the session that rotates: it is never
-retransmitted into the fresh session under the same name, and the old session's snapshot, which
-stays until the fresh session's first statusline, never nudges the fresh one. Other unread
-tells carry over.
+again unless the machine's rotation file is `Failed` for that session and the session is still
+the coordinator. A nudge belongs to the session that rotates: it is never retransmitted
+into the fresh session under the same name, and the old session's snapshot, which stays until the
+fresh session's first statusline, never nudges the fresh one. Other unread tells carry over.
 
 ## Killing processes
 
@@ -1648,7 +1752,12 @@ The fleet starts agents itself. A `fleet.toml` says how (`docs/fleet.example.tom
 commented reference, and the template `agent-fleet init` writes): a `session` (absent: the herdr session the CLI runs
 in, from `HERDR_SESSION`), a `base` ref (default `origin/main`), a
 `brief` template next to the file with `@@KEY@@` placeholders, an optional `ready` script run
-inside a new worktree before the agent starts, an optional `retire` script (same path rules; the
+inside a new worktree before the agent starts (absent: the new tree's own
+`.agent-fleet/ready.sh`, run as the host user with the tree as `$1` only when it is the copy
+committed on `origin/HEAD`, the trust rule of a repo's `[sweep] clean`; a copy that differs or is
+not committed there is logged and skipped, and a run that fails fails the spawn. So a repository
+brings its hook to a fleet.toml several repositories share, and a `ready` in fleet.toml replaces
+it), an optional `retire` script (same path rules; the
 scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
@@ -1704,7 +1813,7 @@ has no fleet.toml it reads the working tree's (or the machine's), and logs once 
 has a fleet.toml of its own. The spawn still reads the reviewer profile from the working tree, so a
 base-branch `review` whose profile the working tree lacks is ignored and logged once until the
 checkout is pulled. When an agent spawned on this host and session from such a profile sends a `READY` tell naming `<owner/repo>#<pr>`
-(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. Before spawning for one, the host asks GitHub whether the PR is still open (one fresh positive answer lasts a minute, a negative one an hour): a READY of a PR merged or closed outside `agent-fleet merge` does not resurrect a reviewer. While the lifecycle still owes the reviewer, the host
+(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. Before spawning for one, and before telling the lead why it cannot, the host asks GitHub whether the PR is still open (one fresh positive answer lasts a minute, a negative one an hour; a failed check does nothing this tick): a READY of a PR merged or closed outside `agent-fleet merge` owes no review, so it neither resurrects a reviewer nor tells anyone (#610). While the lifecycle still owes the reviewer, the host
 writes the attempt: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
 and `task.assigned` to the reviewer with the worker's lead as lead. There is no new worktree
 for review (#569): a claude author reviews its own PR with review subagents in its own session,
@@ -1949,8 +2058,11 @@ for working|blocked (15 s; `done` is where the agent rested before the brief) on
 re-send — never twice to an agent that started working. On success the host
 writes `agent.role` (level, lead from the request) and `task.assigned` for the spawn's task —
 `task:<repo name>/<issue>`, or `task:<repo name>/<name>` with no issue; none for a handoff with
-no issue — (a 409 is not a failure), answers `spawn.result`, and closes a
-`replaces` agent's pane and workspace — never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
+no issue. An ordinary spawn's assignment conflict is not a failure: the agent already has its
+brief. A handoff's failed takeover is retried once against the hub's authoritative attempt, and
+when it still does not move the task the `HANDOFF` tell says so and the replaced agent stays up;
+then the host answers `spawn.result` and closes a fully replaced agent's pane and workspace —
+never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
 the agent's lead (the coordinator when neither is an agent). An agent that never reaches `working`
 sends the requester `SPAWN-FAILED` and the lead `NEVER_STARTED` (one message when they are the same
 agent). `retire` runs (5 min) when an agent's
