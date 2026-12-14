@@ -459,6 +459,13 @@
         "AskRaised": {
           "additionalProperties": false,
           "properties": {
+            "cause": {
+              "description": "Set on a host's escalation (#567): the stall only a person can clear, `<cause>@<host>`.\nOne open ask per cause; the host withdraws it when the cause clears.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "context": {
               "description": "A link to the context needed to answer.",
               "type": [
@@ -489,7 +496,7 @@
         },
         "AskWithdrawn": {
           "additionalProperties": false,
-          "description": "The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so\nunlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead\nchain, or the root coordinator. The hub refuses anyone else, and an ask already answered\nor withdrawn.",
+          "description": "The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so\nunlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead\nchain, or the root coordinator — or, for a host's escalation, host-written. The hub refuses\nanyone else, and an ask already answered or withdrawn.",
           "properties": {
             "reason": {
               "description": "Why the ask no longer needs an answer.",
@@ -1638,6 +1645,38 @@
           ],
           "type": "object"
         },
+        "RetireOutcome": {
+          "description": "How a retire ended. Only `retired`, `stashed` and `gone` mean the agent is retired: they\nalone release its tasks, drop its process keeps and ask other hosts for its trees (#507).",
+          "oneOf": [
+            {
+              "enum": [
+                "retired",
+                "refused"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "stashed",
+              "description": "Retired after the uncommitted changes were saved as a patch.",
+              "type": "string"
+            },
+            {
+              "const": "kept",
+              "description": "`--decide keep`: nothing removed, the agent stays.",
+              "type": "string"
+            },
+            {
+              "const": "gone",
+              "description": "The tree was already gone.",
+              "type": "string"
+            },
+            {
+              "const": "expired",
+              "description": "No host ran it within the request's age limit.",
+              "type": "string"
+            }
+          ]
+        },
         "RetireRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet retire` run on a host that is not the agent's asks the agent's host to run the\nretire itself: the pane, the locks and the repository's hook are all that host's.",
@@ -1688,6 +1727,17 @@
             "ok": {
               "description": "False when nothing was retired: refused over uncommitted changes, or an error.",
               "type": "boolean"
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RetireOutcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What became of it. Absent from an older host: `ok` then reads as retired or refused."
             },
             "text": {
               "description": "What `agent-fleet retire` prints on that host.",
@@ -2342,6 +2392,68 @@
           ],
           "type": "object"
         },
+        "WorktreeRetireEnded": {
+          "additionalProperties": false,
+          "description": "The retire of the tree ended: done or refused, the tree is no longer owned by it.",
+          "properties": {
+            "at": {
+              "description": "The `at` of the `worktree.retiring` this ends: the attempt. An end of any other attempt\nis refused (#505).",
+              "format": "date-time",
+              "type": "string"
+            },
+            "done": {
+              "description": "True: removed (`RetireDone`). False: kept (`RetireRefused`).",
+              "type": "boolean"
+            },
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "path",
+            "done",
+            "at"
+          ],
+          "type": "object"
+        },
+        "WorktreeRetiring": {
+          "additionalProperties": false,
+          "description": "A retire owns the tree (`tree::Tree::Retiring`): until `worktree.retire_ended`, no\n`spawn.result` for a spawn that claims it is taken (#505).",
+          "properties": {
+            "agent": {
+              "description": "The agent whose spawn claims the tree, when the tree is marked with one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "description": "The host that runs the retire.",
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "path",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "WorktreeState": {
           "additionalProperties": false,
           "description": "A git worktree on a host, as its last scan found it. Sent when it changes.",
@@ -2602,6 +2714,38 @@
             },
             "type": {
               "const": "worktree.gone",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WorktreeRetiring"
+            },
+            "type": {
+              "const": "worktree.retiring",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WorktreeRetireEnded"
+            },
+            "type": {
+              "const": "worktree.retire_ended",
               "type": "string"
             }
           },
@@ -3462,6 +3606,11 @@
                 "null"
               ]
             },
+            "life": {
+              "default": "",
+              "description": "The id of the `agent.up` that began this incarnation. A re-up of the same pane and\nprogram (a host restart) keeps it, unlike `session`.",
+              "type": "string"
+            },
             "pane": {
               "type": [
                 "string",
@@ -3567,6 +3716,13 @@
           "properties": {
             "by": {
               "type": "string"
+            },
+            "cause": {
+              "description": "A host's escalation (#567): `<cause>@<host>`.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "context": {
               "type": [
@@ -4458,6 +4614,59 @@
           ],
           "type": "object"
         },
+        "Phase": {
+          "oneOf": [
+            {
+              "description": "`life`: `Agent::life` of the agent when it was asked; `None` when it was not up.",
+              "properties": {
+                "life": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "phase": {
+                  "const": "requested",
+                  "type": "string"
+                },
+                "superseded": {
+                  "default": false,
+                  "description": "A newer life of the agent came up since. It stays true once that one is down.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "phase"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "$ref": "#/$defs/RetireOutcome"
+                },
+                "phase": {
+                  "const": "closed",
+                  "type": "string"
+                },
+                "superseded": {
+                  "default": false,
+                  "description": "The answer was about a life since replaced: it retired nobody who is there now.",
+                  "type": "boolean"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "outcome",
+                "text"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "ProcessHog": {
           "additionalProperties": false,
           "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both\nabsent clears the report; `stopped` records what the host's kill path did to a group every\nmember of which was a proved orphan.",
@@ -4921,27 +5130,25 @@
           "type": "object"
         },
         "Retire": {
-          "description": "A `retire.requested` and the `retire.result` that answered it.",
+          "description": "A `retire.requested` and what became of it.",
           "properties": {
             "by": {
               "description": "Who asked (the request's actor id).",
               "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/Phase",
+              "default": {
+                "phase": "requested",
+                "superseded": false
+              },
+              "description": "Absent from an older hub's state: the whole state must still parse."
             },
             "project": {
               "type": "string"
             },
             "request": {
               "$ref": "#/$defs/RetireRequested"
-            },
-            "result": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/RetireResult"
-                },
-                {
-                  "type": "null"
-                }
-              ]
             },
             "since": {
               "description": "The request's `ts`.",
@@ -4956,6 +5163,38 @@
             "since"
           ],
           "type": "object"
+        },
+        "RetireOutcome": {
+          "description": "How a retire ended. Only `retired`, `stashed` and `gone` mean the agent is retired: they\nalone release its tasks, drop its process keeps and ask other hosts for its trees (#507).",
+          "oneOf": [
+            {
+              "enum": [
+                "retired",
+                "refused"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "stashed",
+              "description": "Retired after the uncommitted changes were saved as a patch.",
+              "type": "string"
+            },
+            {
+              "const": "kept",
+              "description": "`--decide keep`: nothing removed, the agent stays.",
+              "type": "string"
+            },
+            {
+              "const": "gone",
+              "description": "The tree was already gone.",
+              "type": "string"
+            },
+            {
+              "const": "expired",
+              "description": "No host ran it within the request's age limit.",
+              "type": "string"
+            }
+          ]
         },
         "RetireRequested": {
           "additionalProperties": false,
@@ -4997,26 +5236,25 @@
           ],
           "type": "object"
         },
-        "RetireResult": {
-          "additionalProperties": false,
-          "description": "The `retire.requested` named by `re`, answered by the host that ran it.",
+        "RetiringTree": {
           "properties": {
             "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "at": {
+              "format": "date-time",
               "type": "string"
             },
-            "ok": {
-              "description": "False when nothing was retired: refused over uncommitted changes, or an error.",
-              "type": "boolean"
-            },
-            "text": {
-              "description": "What `agent-fleet retire` prints on that host.",
+            "by": {
               "type": "string"
             }
           },
           "required": [
-            "agent",
-            "ok",
-            "text"
+            "by",
+            "at"
           ],
           "type": "object"
         },
@@ -6160,6 +6398,15 @@
           "description": "When each agent that is not up went down (`agent.down`), kept 24 h: a tell to it goes to\nthe coordinator `GONE_AFTER` later, never on a listing flap.",
           "type": "object"
         },
+        "gone_trees": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "default": {},
+          "description": "When each tree was last reported gone (`worktree.gone`), by `<host>:<path>`: a\n`worktree.state` observed before it does not bring the tree back (the table's `Gone`\nrefuses a revival).",
+          "type": "object"
+        },
         "held_streak": {
           "additionalProperties": {
             "maxItems": 2,
@@ -6353,6 +6600,14 @@
           },
           "default": {},
           "description": "Retire requests by their `retire.requested` id, kept for 24 h.",
+          "type": "object"
+        },
+        "retiring": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RetiringTree"
+          },
+          "default": {},
+          "description": "Trees a retire owns now (`worktree.retiring`, until `worktree.retire_ended`), by\n`<host>:<path>` (#505).",
           "type": "object"
         },
         "roles": {
