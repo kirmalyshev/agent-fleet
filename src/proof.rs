@@ -364,11 +364,22 @@ pub enum KillRefusal {
     ReusedPid,
 }
 
-/// Whether the live process's start is the recorded attempt, to the second `ps` reports.
-/// Two attempts started inside the same second are indistinguishable here; the tombstone
-/// rules narrow but do not erase that pid-reuse window.
+/// Whether the live process's start is the recorded attempt. Both sides come from the
+/// platform's one-second start reader, so equality is exact; two attempts inside one
+/// displayed second remain indistinguishable, a window no comparison here can close.
 pub fn same_start(recorded: DateTime<Utc>, live: Option<DateTime<Utc>>) -> bool {
-    live.is_some_and(|l| (recorded - l).num_seconds().abs() <= 1)
+    live.is_some_and(|l| recorded == l)
+}
+
+/// Whether a live process can still be the one legacy scan evidence grouped. The legacy
+/// worktree-group record carries no start time, so its scan read time is the only attempt
+/// bound: what started after it cannot be proved the process the scan saw. Equality is the
+/// same-second window the platform's start reader cannot close.
+pub fn legacy_scan_attempt(
+    evidence_at: DateTime<Utc>,
+    live_started: Option<DateTime<Utc>>,
+) -> bool {
+    live_started.is_some_and(|started| started <= evidence_at)
 }
 
 /// The single kill-permission check. Only `Orphan` permits a kill, and only while the live
@@ -453,6 +464,11 @@ mod tests {
         assert!(proof.killable_orphan().is_some());
         assert_eq!(may_kill(Some(&proof), Some(at(0))), Ok(()));
         assert_eq!(
+            may_kill(Some(&proof), Some(at(0) + chrono::Duration::seconds(1))),
+            Err(KillRefusal::ReusedPid),
+            "one second of start-time resolution is still another process attempt"
+        );
+        assert_eq!(
             may_kill(Some(&proof), Some(at(0) + chrono::Duration::seconds(30))),
             Err(KillRefusal::ReusedPid),
             "the pid is another process attempt"
@@ -462,6 +478,17 @@ mod tests {
             Err(KillRefusal::LiveStartUnknown),
             "an unreadable live start fails closed"
         );
+    }
+
+    #[test]
+    fn legacy_scan_evidence_ends_at_its_scan_write() {
+        assert!(legacy_scan_attempt(at(10), Some(at(9))));
+        assert!(legacy_scan_attempt(at(10), Some(at(10))));
+        assert!(
+            !legacy_scan_attempt(at(10), Some(at(10) + chrono::Duration::seconds(1))),
+            "a process started after the evidence is a reuse, not what it grouped"
+        );
+        assert!(!legacy_scan_attempt(at(10), None));
     }
 
     #[test]

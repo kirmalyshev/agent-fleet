@@ -1986,13 +1986,25 @@ impl State {
         }
     }
 
-    /// End the keep covering this pid when its clock or owner no longer holds it, so a scan
-    /// proof of the same attempt may fold again.
-    fn end_lapsed_keep_for_proof(&mut self, host: &str, pid: u32, ts: DateTime<Utc>) {
-        let lapsed = self
-            .proof(host, pid)
-            .and_then(ProcProof::kept)
-            .is_some_and(|k| !self.keep_live(k, ts));
+    /// End the keep covering this pid when its own deadline passed, but only for a fresh
+    /// positive report of the same attempt: that report is what the expired keep would
+    /// otherwise block. An older-attempt, missing-start or stale report is refused by the
+    /// table and must not clear the claim first. A keep lapsed only because its owner is down
+    /// is not ended here: the owner may return, and the hog stop's rule vetoes it by the record.
+    fn end_expired_keep_for_proof(
+        &mut self,
+        host: &str,
+        pid: u32,
+        write_started: Option<DateTime<Utc>>,
+        ts: DateTime<Utc>,
+    ) {
+        let lapsed = self.proof(host, pid).is_some_and(|p| {
+            p.kept().is_some_and(|k| {
+                k.until.is_some_and(|until| until <= ts)
+                    && write_started == Some(k.started)
+                    && ts >= p.at
+            })
+        });
         if lapsed {
             self.write_proof(
                 host,
@@ -2037,6 +2049,68 @@ impl State {
         }
     }
 
+    /// `covering_keep` with the caller's liveness rule: normal coverage and the wider
+    /// automatic-stop veto share the parentage, cwd and start-time proof.
+    fn covering_keeps_if(
+        &self,
+        host: &str,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        cwd: Option<&str>,
+        under: impl Fn(&Kept) -> bool,
+        live: impl Fn(&Kept) -> bool,
+    ) -> Vec<&Kept> {
+        let mut out: Vec<&Kept> = self
+            .proof(host, pid)
+            .and_then(ProcProof::kept)
+            .filter(|k| Some(k.started) == started && live(k))
+            .into_iter()
+            .collect();
+        let (Some(cwd), Some(started)) = (cwd, started) else {
+            return out;
+        };
+        out.extend(self.kepts().filter(|k| {
+            k.host == host
+                && k.pid != pid
+                && live(k)
+                && under(k)
+                && k.cwd
+                    .as_deref()
+                    .is_some_and(|d| crate::scan::inside(cwd, d))
+                && started >= k.started
+        }));
+        out
+    }
+
+    fn covering_keep_if(
+        &self,
+        host: &str,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        cwd: Option<&str>,
+        under: impl Fn(&Kept) -> bool,
+        live: impl Fn(&Kept) -> bool,
+    ) -> Option<&Kept> {
+        self.covering_keeps_if(host, pid, started, cwd, under, live)
+            .into_iter()
+            .next()
+    }
+
+    /// Every keep covering `pid` under the automatic-stop liveness rule.
+    pub fn covering_keeps_for_automation(
+        &self,
+        host: &str,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        cwd: Option<&str>,
+        under: impl Fn(&Kept) -> bool,
+        now: DateTime<Utc>,
+    ) -> Vec<&Kept> {
+        self.covering_keeps_if(host, pid, started, cwd, under, |k| {
+            k.until.is_none() || self.keep_live(k, now)
+        })
+    }
+
     /// The live keep covering `pid` on `host`: `keep_of` for the pid itself, or a keep on
     /// a process `under` reports it descended from — inside that keep's declared `cwd`
     /// tree, started at or after it (one-second start times make a child born in the same
@@ -2052,22 +2126,7 @@ impl State {
         under: impl Fn(&Kept) -> bool,
         now: DateTime<Utc>,
     ) -> Option<&Kept> {
-        if let Some(k) = self.keep_of(host, pid, started, now) {
-            return Some(k);
-        }
-        let (Some(cwd), Some(started)) = (cwd, started) else {
-            return None;
-        };
-        self.kepts().find(|k| {
-            k.host == host
-                && k.pid != pid
-                && self.keep_live(k, now)
-                && under(k)
-                && k.cwd
-                    .as_deref()
-                    .is_some_and(|d| crate::scan::inside(cwd, d))
-                && started >= k.started
-        })
+        self.covering_keep_if(host, pid, started, cwd, under, |k| self.keep_live(k, now))
     }
 
     /// The service unit that owns `<host>:<pid>` when the record still names the live
@@ -2963,7 +3022,7 @@ impl State {
             }
             Known::ProcessOrphaned(d) => {
                 if d.why.is_some() {
-                    self.end_lapsed_keep_for_proof(&d.host, d.pid, ts);
+                    self.end_expired_keep_for_proof(&d.host, d.pid, d.started, ts);
                 }
                 self.write_proof(
                     &d.host,
@@ -2983,7 +3042,7 @@ impl State {
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::ProcessService(d) => {
                 if d.unit.is_some() {
-                    self.end_lapsed_keep_for_proof(&d.host, d.pid, ts);
+                    self.end_expired_keep_for_proof(&d.host, d.pid, d.started, ts);
                 }
                 let record = match (&d.unit, d.started) {
                     (Some(unit), Some(started)) => {
@@ -4580,6 +4639,29 @@ mod tests {
             s.covering_keep("h", 60, Some(t0), Some("/repo"), desc, now)
                 .is_none()
         );
+        assert!(
+            !s.covering_keeps_for_automation("h", 60, Some(t0), Some("/repo"), desc, now)
+                .is_empty(),
+            "an automatic stop does not use the owner being down as license"
+        );
+        assert!(
+            !s.covering_keeps_for_automation(
+                "h",
+                61,
+                Some(t0 + chrono::Duration::minutes(1)),
+                Some("/repo/backend"),
+                desc,
+                now
+            )
+            .is_empty(),
+            "the stop veto covers the same declared descendants"
+        );
+        s.test_keep_mut("h", 60).unwrap().until = Some(now - chrono::Duration::minutes(1));
+        assert!(
+            s.covering_keeps_for_automation("h", 60, Some(t0), Some("/repo"), desc, now)
+                .is_empty(),
+            "an expired deadline is no stop veto"
+        );
     }
 
     #[test]
@@ -5223,6 +5305,13 @@ mod tests {
             s.keep("h", 42).is_some(),
             "another attempt's end does not clear this one"
         );
+        let mut agent_writer = unkept(at(0), at(3));
+        agent_writer.actor.kind = ActorKind::Agent;
+        s.apply(&agent_writer);
+        assert!(
+            s.keep("h", 42).is_some(),
+            "only a host actor may end a keep from the process table"
+        );
         let mut wrong_host = unkept(at(0), at(3));
         wrong_host.actor.id = "host:other".into();
         s.apply(&wrong_host);
@@ -5234,6 +5323,88 @@ mod tests {
                 Some(crate::proof::ProofState::Unproved { .. })
             ),
             "the host's scan end clears the process attempt the keep named"
+        );
+    }
+
+    #[test]
+    fn a_down_lapsed_keep_is_not_ended_by_a_scan_proof() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let started = at(0);
+        let mut s = State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 42,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: None,
+            started,
+            cwd: None,
+            since: at(1),
+        });
+        s.gone.insert(
+            "agent:h/s/a".into(),
+            at(1) - KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
+        );
+        let mut scan = ev(
+            ActorKind::Host,
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: "h".into(),
+                pid: 42,
+                cwd: Some("/w".into()),
+                why: Some("worktree gone".into()),
+                since: None,
+                started: Some(started),
+            }),
+        )
+        .into_event();
+        scan.ts = at(2);
+        s.apply(&scan);
+        assert!(
+            s.keep("h", 42).is_some(),
+            "an owner may come back: a keep lapsed only by being down stays a record and vetoes automatic stops"
+        );
+    }
+
+    #[test]
+    fn an_invalid_scan_proof_does_not_end_a_lapsed_keep() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let started = at(0);
+        let mut s = State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 42,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: None,
+            started,
+            cwd: None,
+            since: at(1),
+        });
+        s.gone.insert(
+            "agent:h/s/a".into(),
+            at(1) - KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
+        );
+        let mut scan = ev(
+            ActorKind::Host,
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: "h".into(),
+                pid: 42,
+                cwd: Some("/w".into()),
+                why: Some("worktree gone".into()),
+                since: None,
+                started: None,
+            }),
+        )
+        .into_event();
+        scan.ts = at(2);
+        s.apply(&scan);
+        assert!(
+            s.keep("h", 42).is_some(),
+            "a positive proof without its process attempt must not end the keep it cannot replace"
         );
     }
 

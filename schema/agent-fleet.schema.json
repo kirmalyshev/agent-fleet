@@ -2312,6 +2312,14 @@
               "minimum": 0,
               "type": "integer"
             },
+            "read_at": {
+              "description": "When the scan's process table read began. The pid list is legacy evidence with no\nper-pid start times; this conservative read time is its reuse bound. Absent only in\nrecords written before the field existed, which fail closed as kill proof.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "rss_kb": {
               "format": "uint64",
               "minimum": 0,
@@ -6028,6 +6036,14 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "read_at": {
+              "description": "When the scan's process table read began. The pid list is legacy evidence with no\nper-pid start times; this conservative read time is its reuse bound. Absent only in\nrecords written before the field existed, which fail closed as kill proof.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "rss_kb": {
               "format": "uint64",

@@ -2592,6 +2592,7 @@ impl Host {
             merged: &merged,
             reviewer,
             transcripts: &transcripts,
+            protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),
         };
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, Some(crate::retire::Decide::Stash)) {
@@ -3469,9 +3470,15 @@ impl Host {
             Instant::now(),
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
-        // What started after this is not in the table yet: no clear below may judge it gone.
+        // A process started after the table read begins may be missing from it: no clear
+        // below may judge it gone, and legacy proof cannot name it the scan's process.
         let read_at = Utc::now();
         let procs = scan::table_wait().await.unwrap_or_else(scan::Procs::read);
+        if !scan::clear_safe(&procs) {
+            anyhow::bail!(
+                "process table empty or without working directories: no scan fact is safe to clear"
+            );
+        }
         let gap = t0.elapsed().as_millis() as u64;
         let mut repos: BTreeSet<String> = self.cfg.repos.iter().cloned().collect();
         match self.cfg.checkouts_now() {
@@ -3915,10 +3922,18 @@ impl Host {
         let group_now = chrono::Utc::now();
         // A keep's cover is kill evidence too: in a deleted-worktree group, a descendant
         // inside its tree never joins the kill line merely because the keep was written
-        // after the group's scan proof.
+        // after the group's scan proof. An unreadable cwd cannot disprove that cover.
         for g in groups.values_mut().filter(|g| g.orphaned) {
-            g.pids
-                .retain(|pid| !scan::keep_covers(state, &procs, &self.cfg.host, *pid, group_now));
+            g.pids.retain(|pid| {
+                !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, group_now)
+                    && !scan::keep_cover_unknown_for_automation(
+                        state,
+                        &procs,
+                        &self.cfg.host,
+                        *pid,
+                        group_now,
+                    )
+            });
         }
         scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
         for (path, g) in &groups {
@@ -3937,6 +3952,7 @@ impl Host {
                 names: names.into_iter().take(8).map(str::to_string).collect(),
                 pids: g.pids.iter().take(20).copied().collect(),
                 orphaned: g.orphaned,
+                read_at: Some(read_at),
             })))
             .await;
         }
@@ -4037,11 +4053,21 @@ impl Host {
                 .is_some_and(|x| !x.zombie && x.started.is_some())
         });
         let now = chrono::Utc::now();
-        // What a live keep covers is no orphan — the kept pid, or a descendant inside its
-        // declared cwd tree that started at or after it: it carries no proof, so the
+        // What a live keep covers — or may cover while its cwd is unreadable — is no orphan:
+        // the kept pid, or a descendant inside its declared cwd tree that started at or
+        // after it. It carries no proof, so the
         // reports skip it, no hot-group stop can prove it killable, and a stale record
         // clears below.
-        proved.retain(|pid, _| !scan::keep_covers(state, &procs, &self.cfg.host, *pid, now));
+        proved.retain(|pid, _| {
+            !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, now)
+                && !scan::keep_cover_unknown_for_automation(
+                    state,
+                    &procs,
+                    &self.cfg.host,
+                    *pid,
+                    now,
+                )
+        });
         // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
         // tree, its own or any attributed ancestor's — is never an orphan, whatever the
         // scans above proved (#449).
@@ -4215,7 +4241,13 @@ impl Host {
             if targets.len() != hog.pids.len() {
                 continue;
             }
-            match scan::stop_identified(&targets, scan::GRACE).await {
+            let host = self.cfg.host.clone();
+            let protect = |table: &scan::Procs, pid: u32| {
+                let at = Utc::now();
+                scan::keep_covers_for_automation(state, table, &host, pid, at)
+                    || scan::keep_cover_unknown_for_automation(state, table, &host, pid, at)
+            };
+            match scan::stop_identified_guarded(&targets, scan::GRACE, &protect).await {
                 Ok(how) => {
                     self.publish(self.presence(Known::ProcessHog(ProcessHog {
                         host: self.cfg.host.clone(),

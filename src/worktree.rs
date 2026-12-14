@@ -456,7 +456,14 @@ pub async fn run(
                 }
             }
             if !r.stops.is_empty() {
-                match crate::scan::stop(&r.stops, &r.path, crate::scan::GRACE).await {
+                let protect = |table: &crate::scan::Procs, pid: u32| {
+                    let at = chrono::Utc::now();
+                    crate::scan::keep_covers_for_automation(s, table, &host, pid, at)
+                        || crate::scan::keep_cover_unknown_for_automation(s, table, &host, pid, at)
+                };
+                match crate::scan::stop_guarded(&r.stops, &r.path, crate::scan::GRACE, &protect)
+                    .await
+                {
                     Ok(line) => out += &format!("  {line}\n"),
                     Err(e) => {
                         out += &format!("  could not stop all in {}: {e}; kept\n", r.path);

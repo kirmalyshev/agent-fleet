@@ -722,6 +722,9 @@ fn told(s: &State, id: &str) -> String {
 pub struct Killable {
     pub dir: Option<String>,
     pub scan_proof: Option<crate::state::ProcProof>,
+    /// The legacy worktree-group evidence's conservative process-table read time. It carries
+    /// no start time, so a live process started after it cannot be proved the scan's process.
+    pub evidence_at: Option<DateTime<Utc>>,
 }
 
 /// Whether the legacy cwd-backed worktree-group proof may act on a pid whose `<host>:<pid>`
@@ -762,20 +765,27 @@ pub fn killable(
         })
         .filter_map(|f| s.worktree_procs.get(&f.subject))
         .filter(|p| p.procs.host == host)
-        .flat_map(|p| p.procs.pids.iter().map(|&pid| (pid, p.procs.path.clone())))
-        .filter(|(pid, _)| !kept_pid(s, host, *pid, now))
-        .filter(|(pid, _)| {
+        .flat_map(|p| {
+            p.procs
+                .pids
+                .iter()
+                .map(|&pid| (pid, p.procs.path.clone(), p.procs.read_at))
+        })
+        .filter(|(_, _, evidence_at)| evidence_at.is_some())
+        .filter(|(pid, _, _)| !kept_pid(s, host, *pid, now))
+        .filter(|(pid, _, _)| {
             let started = s
                 .proof(host, *pid)
                 .and_then(crate::state::ProcProof::started);
             legacy_proof_permits(s, host, *pid, started, now)
         })
-        .map(|(pid, dir)| {
+        .map(|(pid, dir, evidence_at)| {
             (
                 pid,
                 Killable {
                     dir: Some(dir),
                     scan_proof: None,
+                    evidence_at,
                 },
             )
         })
@@ -800,6 +810,7 @@ pub fn killable(
             .or_insert_with(|| Killable {
                 dir: o.cwd.clone(),
                 scan_proof: Some(p.clone()),
+                evidence_at: None,
             });
     }
     out
@@ -2490,6 +2501,7 @@ mod tests {
                 names: vec!["bun".into(), "postgres".into()],
                 pids: vec![41, 42],
                 orphaned,
+                read_at: Some(now),
             },
             ts: now,
         };
@@ -2577,6 +2589,7 @@ mod tests {
                 names: vec!["bun".into()],
                 pids,
                 orphaned,
+                read_at: Some(now),
             },
             ts: now,
         };
@@ -2621,6 +2634,7 @@ mod tests {
                     names: vec!["server".into()],
                     pids: vec![41, 42, 43, 44, 45],
                     orphaned: true,
+                    read_at: Some(now),
                 },
                 ts: now,
             },
@@ -2662,10 +2676,25 @@ mod tests {
             cwd: None,
             since: now - Duration::minutes(2),
         });
+        let found = killable(&s, now, "h");
         assert_eq!(
-            killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
+            found.keys().copied().collect::<Vec<_>>(),
             vec![41, 45],
             "only the pid with no contradicting proof state keeps legacy proof"
+        );
+        assert_eq!(
+            found[&41].evidence_at,
+            Some(now),
+            "the conservative process-table read time is the legacy proof's attempt bound"
+        );
+        s.worktree_procs
+            .get_mut(&worktree_key("h", "/w/gone"))
+            .unwrap()
+            .procs
+            .read_at = None;
+        assert!(
+            killable(&s, now, "h").is_empty(),
+            "legacy evidence from before read_at existed fails closed"
         );
     }
 
@@ -2690,6 +2719,7 @@ mod tests {
                     names: vec!["server".into()],
                     pids: vec![77],
                     orphaned: false,
+                    read_at: Some(now),
                 },
                 ts: now,
             },

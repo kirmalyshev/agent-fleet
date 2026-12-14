@@ -844,7 +844,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             };
             let pids = pids_of(f);
             if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") {
-                return app.say("only a hung or orphaned process finding names pids to kill");
+                return app.say("only a hung or orphaned process finding may be killed here");
             }
             let host = f.subject.split_once(':').map_or("", |(h, _)| h);
             if host != fleet.host() {

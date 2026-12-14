@@ -2524,32 +2524,42 @@ async fn main() -> Result<()> {
             };
             let table_unknown = has_covering_keep && live_table.is_none();
             let live = live_table.unwrap_or_else(scan::Procs::read);
+            // Every permission below is judged for the process this table read. The checks
+            // and the hung confirmation can take seconds; both signals still bind that same
+            // attempt, never whatever later reuses its pid.
+            let first_started: std::collections::HashMap<u32, Option<chrono::DateTime<Utc>>> = pids
+                .iter()
+                .map(|&pid| (pid, live.0.get(&pid).and_then(|p| p.started)))
+                .collect();
+            // The whole-table read's cwds first; the per-pid `lsof` is only the fallback.
+            let cwd_of_live = |pid: u32| {
+                live.0
+                    .get(&pid)
+                    .and_then(|p| p.cwd.clone())
+                    .or_else(|| scan::cwd_of(pid))
+            };
             let still_orphaned = |pid: u32| {
                 let started = live.0.get(&pid).and_then(|p| p.started);
                 orphans.get(&pid).is_some_and(|proof| {
-                    let cwd_unknown =
-                        has_covering_keep && live.0.get(&pid).is_some_and(|p| p.cwd.is_none());
                     let keep_covered = table_unknown
-                        || cwd_unknown
-                        || state
-                            .as_ref()
-                            .is_some_and(|s| crate::scan::keep_covers(s, &live, &host, pid, now));
-                    let here = !cfg!(target_os = "linux")
-                        || proof.dir.as_deref().is_some_and(|dir| {
-                            std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| {
-                                let c = c.to_string_lossy();
-                                std::path::Path::new(c.trim_end_matches(" (deleted)"))
-                                    .starts_with(dir)
-                            })
+                        || state.as_ref().is_some_and(|s| {
+                            crate::scan::keep_covers(s, &live, &host, pid, now)
+                                || crate::scan::keep_cover_unknown(s, &live, &host, pid, now)
                         });
+                    let cwd =
+                        cwd_of_live(pid).map(|c| c.trim_end_matches(" (deleted)").to_string());
+                    let here = proof.dir.as_deref().is_some_and(|dir| {
+                        cwd.as_deref().is_some_and(|cwd| scan::inside(cwd, dir))
+                    });
                     // A `proc.orphaned` record is kill permission only for its own process
-                    // attempt. A worktree group's pid list carries no start time (Linux emits
-                    // it only as cwd-backed group evidence), so that legacy proof keeps the
-                    // cwd re-check above and no start check of its own.
-                    let attempt = proof
-                        .scan_proof
-                        .as_ref()
-                        .is_none_or(|p| crate::proof::may_kill(Some(p), started).is_ok());
+                    // attempt. A worktree group's pid list carries no start time, so its
+                    // legacy proof is bounded by the scan's process-table read time instead:
+                    // a pid reused after that scan started later than the evidence and is not its process.
+                    let attempt = match (&proof.scan_proof, proof.evidence_at) {
+                        (Some(p), _) => crate::proof::may_kill(Some(p), started).is_ok(),
+                        (None, Some(at)) => crate::proof::legacy_scan_attempt(at, started),
+                        (None, None) => false,
+                    };
                     !keep_covered && attempt && here
                 })
             };
@@ -2714,7 +2724,30 @@ async fn main() -> Result<()> {
                 }
                 _ => Default::default(),
             };
-            let refused: Vec<(u32, String)> = pids
+            // Why a held-tree kill was allowed, read before the process (and its cwd) can be
+            // gone; the whole-table cwd answer avoids a per-pid `lsof` where there is one.
+            let held: std::collections::HashMap<u32, String> = if homes.held.is_empty() {
+                Default::default()
+            } else {
+                pids.iter()
+                    .filter_map(|&pid| {
+                        let tree = kill::held_in(&homes, cwd_of_live(pid).as_deref())?;
+                        Some((pid, format!("; cwd in your worktree {tree}")))
+                    })
+                    .collect()
+            };
+            let same_attempt = |table: &scan::Procs, pid: u32| {
+                first_started
+                    .get(&pid)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|started| {
+                        table.0.get(&pid).is_some_and(|p| {
+                            !p.zombie && p.started.is_some() && p.started == Some(started)
+                        })
+                    })
+            };
+            let mut refused: Vec<(u32, String)> = pids
                 .iter()
                 .filter_map(|&pid| {
                     if let Some(why) = kill::ssh_master_refusal(&t, pid, &scan::args_of) {
@@ -2726,7 +2759,7 @@ async fn main() -> Result<()> {
                         pid,
                         |foreign| hung_ok(pid) || (!foreign && still_orphaned(pid)),
                         &homes,
-                        &scan::cwd_of,
+                        &cwd_of_live,
                     )
                     .err()
                     .map(|why| match checked.get(&pid) {
@@ -2738,6 +2771,22 @@ async fn main() -> Result<()> {
                     })
                 })
                 .collect();
+            // The judgement above can read argv and cwds for seconds on a slow machine. After
+            // it, and before any signal, prove every pid is still the attempt the first table
+            // read; a refusal here goes through the same logged all-or-nothing path.
+            let confirmed = scan::Procs::read();
+            for &pid in pids {
+                if refused.iter().any(|(p, _)| *p == pid) {
+                    continue;
+                }
+                if !same_attempt(&confirmed, pid) {
+                    refused.push((
+                        pid,
+                        format!("pid {pid}: no longer the process attempt the kill checks read"),
+                    ));
+                }
+            }
+            refused.sort_unstable_by_key(|(pid, _)| *pid);
             if !refused.is_empty() {
                 let actor = ctx.me().await;
                 for (pid, why) in &refused {
@@ -2765,14 +2814,6 @@ async fn main() -> Result<()> {
                     pids.len()
                 );
             }
-            // Why a held-tree kill was allowed, read before the process (and its cwd) is gone.
-            let held: std::collections::HashMap<u32, String> = pids
-                .iter()
-                .filter_map(|&pid| {
-                    let tree = kill::held_in(&homes, scan::cwd_of(pid).as_deref())?;
-                    Some((pid, format!("; cwd in your worktree {tree}")))
-                })
-                .collect();
             let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
             for &pid in pids {
                 signal(pid, libc::SIGTERM);
@@ -2781,13 +2822,18 @@ async fn main() -> Result<()> {
             let mut left: Vec<u32> = pids.clone();
             while !left.is_empty() && std::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                left.retain(|&p| scan::alive(p));
+                left.retain(|&pid| scan::alive(pid));
             }
+            let running = scan::Procs::read();
+            let mut killed = std::collections::HashSet::new();
             for &pid in &left {
-                signal(pid, libc::SIGKILL);
+                if same_attempt(&running, pid) {
+                    signal(pid, libc::SIGKILL);
+                    killed.insert(pid);
+                }
             }
             for &pid in pids {
-                let how = if left.contains(&pid) {
+                let how = if killed.contains(&pid) {
                     format!("KILL after {grace}s")
                 } else {
                     "TERM".into()
@@ -2798,8 +2844,13 @@ async fn main() -> Result<()> {
                 } else {
                     ""
                 };
+                let unconfirmed = if left.contains(&pid) && !killed.contains(&pid) {
+                    "; KILL skipped: the pid no longer proves to be the same process"
+                } else {
+                    ""
+                };
                 println!(
-                    "killed {pid} ({}): {how}{held}{stray}",
+                    "killed {pid} ({}): {how}{held}{stray}{unconfirmed}",
                     t.get(&pid).map_or("?", |p| &p.name)
                 );
             }

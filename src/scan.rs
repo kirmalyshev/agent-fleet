@@ -1499,6 +1499,130 @@ pub fn keep_covers(
         .is_some()
 }
 
+/// Whether `pid` may be a keep-covered descendant whose cover cannot be proved because its
+/// own cwd is unreadable. Only a live keep whose process still runs the named attempt and
+/// whose descendant `pid` is — inside the time bound the cover declares — makes this true;
+/// callers about to prove or signal it fail closed.
+pub fn keep_cover_unknown(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    !keeps_cover_unknown_if(state, procs, host, pid, |k| state.keep_live(k, now)).is_empty()
+}
+
+fn keeps_cover_unknown_if<'a>(
+    state: &'a crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    live: impl Fn(&crate::state::Kept) -> bool,
+) -> Vec<&'a crate::state::Kept> {
+    let Some(p) = procs.0.get(&pid) else {
+        return Vec::new();
+    };
+    if p.cwd.is_some() {
+        return Vec::new();
+    }
+    let Some(started) = p.started else {
+        return Vec::new();
+    };
+    state
+        .kepts()
+        .filter(|k| {
+            k.host == host
+                && k.pid != pid
+                && k.cwd.is_some()
+                && live(k)
+                && started >= k.started
+                && procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+                && procs.under_any(pid, &HashSet::from([k.pid]))
+        })
+        .collect()
+}
+
+/// The keep covering `pid` under the automation rule: an `until`-less keep lapsed only
+/// because its owner is down still blocks automatic proof or stop.
+fn covering_keeps_for_automation<'a>(
+    state: &'a crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> Vec<&'a crate::state::Kept> {
+    let Some(p) = procs.0.get(&pid) else {
+        return Vec::new();
+    };
+    state.covering_keeps_for_automation(
+        host,
+        pid,
+        p.started,
+        p.cwd.as_deref(),
+        |k| {
+            procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+                && procs.under_any(pid, &HashSet::from([k.pid]))
+        },
+        now,
+    )
+}
+
+/// `keep_covers` with the automation rule: an `until`-less keep lapsed only because its
+/// owner is down still blocks automatic proof or stop.
+pub fn keep_covers_for_automation(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    !covering_keeps_for_automation(state, procs, host, pid, now).is_empty()
+}
+
+/// The keep that may cover `pid`, with the automation liveness rule, when its unreadable
+/// cwd cannot disprove the cover.
+fn covering_keeps_unknown_for_automation<'a>(
+    state: &'a crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> Vec<&'a crate::state::Kept> {
+    keeps_cover_unknown_if(state, procs, host, pid, |k| {
+        k.until.is_none() || state.keep_live(k, now)
+    })
+}
+
+/// `keep_cover_unknown` with the automation liveness rule.
+pub fn keep_cover_unknown_for_automation(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    !covering_keeps_unknown_for_automation(state, procs, host, pid, now).is_empty()
+}
+
+/// Whether a stop that ends `retiring`'s own keeps must still spare `pid` for another
+/// agent's cover — proved, or undecidable from an unreadable cwd.
+pub fn keep_protected_except(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+    retiring: &str,
+) -> bool {
+    covering_keeps_for_automation(state, procs, host, pid, now)
+        .iter()
+        .any(|k| k.agent != retiring)
+        || covering_keeps_unknown_for_automation(state, procs, host, pid, now)
+            .iter()
+            .any(|k| k.agent != retiring)
+}
+
 /// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
 /// `/private/var`); as given when it cannot be resolved.
 pub fn real(dir: &str) -> String {
@@ -1571,8 +1695,19 @@ pub async fn table_wait() -> Option<Procs> {
         .ok()?
 }
 
+/// Whether a process table is evidence enough for absence-based clears. An empty table is
+/// broken, not proof every process died; one with no working directories at all cannot
+/// re-prove cwd-backed scan state, so clearing from it would turn a failed `lsof` read into
+/// mass loss of proof.
+pub fn clear_safe(procs: &Procs) -> bool {
+    !procs.0.is_empty() && procs.0.values().any(|p| p.cwd.is_some())
+}
+
 /// Longest a blocking machine read (`lsof`, `du`) may take before the caller moves on without it.
 const BLOCK_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a stopper asks before signalling: whether outside proof protects this pid in this table.
+pub type Protect<'a> = dyn Fn(&Procs, u32) -> bool + Send + Sync + 'a;
 
 /// A process still rooted in a worktree that a retire or a clean stops.
 #[derive(Debug, Clone, PartialEq)]
@@ -1595,6 +1730,7 @@ fn sweep_group(
     them: &[&Leftover],
     extra: &mut Vec<Leftover>,
     signalled: &mut HashSet<u32>,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) {
     let guarded = fleet_pids(procs);
     let groups: HashSet<u32> = them
@@ -1612,6 +1748,7 @@ fn sweep_group(
             || p.pgid.is_none_or(|g| !groups.contains(&g))
             || guarded.contains(&pid)
             || procs.under_any(pid, &guarded)
+            || protected(procs, pid)
         {
             continue;
         }
@@ -1635,15 +1772,31 @@ fn sweep_group(
 /// is never signalled, as are the fleet's own pids and anything under them. The table is
 /// re-read before each signal, and a pid whose start time changed (reused) is never hit.
 /// `Err` when one survives: the worktree then stays.
+#[cfg(test)]
 pub async fn stop(
     them: &[Leftover],
     dir: &str,
     grace: std::time::Duration,
 ) -> Result<String, String> {
+    let no_protect = |_: &Procs, _: u32| false;
+    stop_guarded(them, dir, grace, &no_protect).await
+}
+
+/// `stop`, with `protected` naming a pid the proof outside this function may not signal (a
+/// live keep's cover, proved or undecidable). A protected named leftover refuses the whole
+/// stop before TERM; the group sweep honors it too.
+pub async fn stop_guarded(
+    them: &[Leftover],
+    dir: &str,
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
+) -> Result<String, String> {
     let dir = &real(dir);
     let still = |procs: &Procs, l: &Leftover| {
         procs.0.get(&l.pid).is_some_and(|p| {
-            p.started == l.started && p.cwd.as_deref().is_some_and(|c| inside(c, dir))
+            p.started.is_some()
+                && p.started == l.started
+                && p.cwd.as_deref().is_some_and(|c| inside(c, dir))
         })
     };
     // SAFETY: kill only sends a signal; every pid signalled just passed `still` — same
@@ -1656,7 +1809,7 @@ pub async fn stop(
     };
     // Identity for the children swept up below: cwd outside `dir` was never their proof, so
     // they are matched by pid + start alone. A zombie is already dead (an init late to reap
-    // is not "survived KILL"), and no start time means identity cannot be proved — no signal.
+    // is not "still runs"), and no start time means identity cannot be proved — no signal.
     let same = |procs: &Procs, l: &Leftover| {
         procs
             .0
@@ -1665,12 +1818,18 @@ pub async fn stop(
     };
     let now = read().await?;
     let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
+    if let Some(l) = them.iter().find(|l| protected(&now, l.pid)) {
+        return Err(format!(
+            "pid {} is covered by a keep; stopped nothing",
+            l.pid
+        ));
+    }
     let mut extra: Vec<Leftover> = Vec::new();
     let mut signalled: HashSet<u32> = HashSet::new();
     for l in &them {
         signal(l.pid, libc::SIGTERM);
     }
-    sweep_group(&now, &them, &mut extra, &mut signalled);
+    sweep_group(&now, &them, &mut extra, &mut signalled, protected);
     let deadline = std::time::Instant::now() + grace;
     let mut left = them.clone();
     let mut left_x = extra.clone();
@@ -1680,14 +1839,22 @@ pub async fn stop(
         left.retain(|l| still(&now, l));
         // A leftover still standing may have forked since the last read — its young are the
         // same leak; the one-shot snapshot that missed them is not a pardon.
-        sweep_group(&now, &left, &mut extra, &mut signalled);
+        sweep_group(&now, &left, &mut extra, &mut signalled, protected);
         left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
     }
+    let now = read().await?;
+    let mut killed: HashSet<u32> = HashSet::new();
     for l in &left {
-        signal(l.pid, libc::SIGKILL);
+        if still(&now, l) && !protected(&now, l.pid) {
+            signal(l.pid, libc::SIGKILL);
+            killed.insert(l.pid);
+        }
     }
     for l in &left_x {
-        signal(l.pid, libc::SIGKILL);
+        if same(&now, l) && !protected(&now, l.pid) {
+            signal(l.pid, libc::SIGKILL);
+            killed.insert(l.pid);
+        }
     }
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let now = read().await?;
@@ -1697,12 +1864,12 @@ pub async fn stop(
         .map(|l| l.pid)
         .or_else(|| left_x.iter().find(|l| same(&now, l)).map(|l| l.pid));
     if let Some(pid) = survived {
-        return Err(format!("pid {pid} survived KILL"));
+        return Err(format!("pid {pid} still runs"));
     }
     let said: Vec<String> = them
         .iter()
         .map(|l| {
-            if left.iter().any(|k| k.pid == l.pid) {
+            if killed.contains(&l.pid) {
                 return format!("{} KILL", l.pid);
             }
             // Same pid, same start, but no longer in `dir`: it left, no signal took it.
@@ -1711,7 +1878,7 @@ pub async fn stop(
             format!("{} {how}", l.pid)
         })
         .chain(extra.iter().map(|l| {
-            let how = if left_x.iter().any(|k| k.pid == l.pid) {
+            let how = if killed.contains(&l.pid) {
                 "KILL"
             } else {
                 "TERM"
@@ -1725,9 +1892,22 @@ pub async fn stop(
 /// Stop processes selected by a proof outside this function, identity-checked by pid and start
 /// time before every signal, plus the descendants still inside one's own process group. No
 /// start time or a zombie means no signal; one fleet-owned target means nothing is signalled.
+#[cfg(test)]
 pub async fn stop_identified(
     them: &[Leftover],
     grace: std::time::Duration,
+) -> Result<String, String> {
+    let no_protect = |_: &Procs, _: u32| false;
+    stop_identified_guarded(them, grace, &no_protect).await
+}
+
+/// `stop_identified`, with `protected` naming a pid the proof outside this function may not
+/// signal (a live keep's cover, proved or undecidable). Both the targets and the group
+/// members swept up with them honor it.
+pub async fn stop_identified_guarded(
+    them: &[Leftover],
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) -> Result<String, String> {
     if them.is_empty() {
         return Err("no processes named".into());
@@ -1753,6 +1933,15 @@ pub async fn stop_identified(
             return Err(format!("pid {} is fleet-owned; stopped nothing", l.pid));
         }
     }
+    if let Some(l) = them
+        .iter()
+        .find(|l| same(&now, l) && protected(&now, l.pid))
+    {
+        return Err(format!(
+            "pid {} is covered by a keep; stopped nothing",
+            l.pid
+        ));
+    }
     let targets: Vec<Leftover> = them.iter().filter(|l| same(&now, l)).cloned().collect();
     if targets.is_empty() {
         return Err("no proved process remains".into());
@@ -1766,7 +1955,7 @@ pub async fn stop_identified(
     let mut extra: Vec<Leftover> = Vec::new();
     let mut signalled: HashSet<u32> = HashSet::new();
     let target_refs: Vec<&Leftover> = targets.iter().collect();
-    sweep_group(&now, &target_refs, &mut extra, &mut signalled);
+    sweep_group(&now, &target_refs, &mut extra, &mut signalled, protected);
     let deadline = std::time::Instant::now() + grace;
     let mut left = targets.clone();
     let mut left_x = extra.clone();
@@ -1777,26 +1966,28 @@ pub async fn stop_identified(
         // A target still standing may have forked since the last read — its young are the same
         // leak; the one-shot snapshot that missed them is not a pardon.
         let left_refs: Vec<&Leftover> = left.iter().collect();
-        sweep_group(&now, &left_refs, &mut extra, &mut signalled);
+        sweep_group(&now, &left_refs, &mut extra, &mut signalled, protected);
         left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
     }
+    let mut killed: HashSet<u32> = HashSet::new();
     if !left.is_empty() || !left_x.is_empty() {
         let now = read().await?;
         for l in left.iter().chain(&left_x) {
-            if same(&now, l) {
+            if same(&now, l) && !protected(&now, l.pid) {
                 signal(l.pid, libc::SIGKILL);
+                killed.insert(l.pid);
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let now = read().await?;
         if let Some(l) = left.iter().chain(&left_x).find(|l| same(&now, l)) {
-            return Err(format!("pid {} survived KILL", l.pid));
+            return Err(format!("pid {} still runs", l.pid));
         }
     }
     let said: Vec<String> = targets
         .iter()
         .map(|l| {
-            let how = if left.iter().any(|x| x.pid == l.pid) {
+            let how = if killed.contains(&l.pid) {
                 "KILL"
             } else {
                 "TERM"
@@ -1804,7 +1995,7 @@ pub async fn stop_identified(
             format!("{} {how}", l.pid)
         })
         .chain(extra.iter().map(|l| {
-            let how = if left_x.iter().any(|x| x.pid == l.pid) {
+            let how = if killed.contains(&l.pid) {
                 "KILL"
             } else {
                 "TERM"
@@ -2881,10 +3072,23 @@ pub fn attributed(
 /// pid + start + pgid pinned — since a live member keeps the group id from reuse, while
 /// signalling a group id a dead leader's reuse could give a stranger would hit somebody
 /// else's work.
+#[cfg(test)]
 pub async fn stop_group(
     pgid: u32,
     started: DateTime<Utc>,
     grace: std::time::Duration,
+) -> Result<String, String> {
+    let no_protect = |_: &Procs, _: u32| false;
+    stop_group_guarded(pgid, started, grace, &no_protect).await
+}
+
+/// `stop_group`, with `protected` naming a member the proof outside this function may not
+/// signal. The group signal is indivisible, so one protected member refuses the whole group.
+pub async fn stop_group_guarded(
+    pgid: u32,
+    started: DateTime<Utc>,
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) -> Result<String, String> {
     let leader_is = || {
         Procs::read()
@@ -2900,12 +3104,18 @@ pub async fn stop_group(
     // The members standing at signal time, identity-pinned: while a member of a process
     // group lives the group exists and no new group can take its id, so a surviving member
     // — not the leader, which a TERM may take first — is what proves the group below.
-    let members: Vec<(u32, DateTime<Utc>)> = Procs::read()
+    let first = Procs::read();
+    let members: Vec<(u32, DateTime<Utc>)> = first
         .0
         .iter()
         .filter(|(_, p)| p.pgid == Some(pgid) && !p.zombie)
         .filter_map(|(&pid, p)| p.started.map(|s| (pid, s)))
         .collect();
+    if let Some((pid, _)) = members.iter().find(|(pid, _)| protected(&first, *pid)) {
+        return Err(format!(
+            "group {pgid}: pid {pid} is covered by a keep; stopped nothing"
+        ));
+    }
     // SAFETY: kill only sends a signal; the negative pid is the group itself.
     unsafe { libc::kill(-(pgid as i32), libc::SIGTERM) };
     let deadline = tokio::time::Instant::now() + grace;
@@ -2926,6 +3136,16 @@ pub async fn stop_group(
                         .get(pid)
                         .is_some_and(|p| !p.zombie && p.started == Some(*s) && p.pgid == Some(pgid))
                 });
+            let exposed = now
+                .0
+                .iter()
+                .filter(|(_, p)| p.pgid == Some(pgid) && !p.zombie)
+                .any(|(pid, _)| protected(&now, *pid));
+            if exposed {
+                return Err(format!(
+                    "group {pgid}: a member is covered by a keep; KILL not sent"
+                ));
+            }
             if ours {
                 // SAFETY: as above — a pinned survivor keeps the group the recorded one.
                 unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
@@ -3161,6 +3381,102 @@ mod tests {
         assert!(
             !keep_covers(&s, &t, "h", 61, now),
             "a reused keep pid covers nothing"
+        );
+    }
+
+    #[test]
+    fn an_empty_or_cwdless_process_table_is_no_absence_proof() {
+        assert!(!clear_safe(&Procs::default()));
+        let mut t = procs(&[(60, 1, 60, "server")]);
+        assert!(
+            !clear_safe(&t),
+            "a table whose cwds all failed to read is broken evidence"
+        );
+        t.0.get_mut(&60).unwrap().cwd = Some("/repo".into());
+        assert!(clear_safe(&t));
+    }
+
+    #[test]
+    fn a_descendant_keep_cover_with_no_live_cwd_is_unknown_not_disproved() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[(60, 1, 60, "server"), (61, 60, 60, "worker")]);
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        t.0.get_mut(&60).unwrap().cwd = Some("/repo".into());
+        let child = t.0.get_mut(&61).unwrap();
+        child.started = Some(started + chrono::Duration::minutes(1));
+        child.cwd = None;
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/repo".into()),
+            since: started,
+        });
+        assert!(
+            keep_cover_unknown(&s, &t, "h", 61, now),
+            "the unreadable cwd cannot disprove the declared descendant cover"
+        );
+        t.0.get_mut(&61).unwrap().cwd = Some("/elsewhere".into());
+        assert!(
+            !keep_cover_unknown(&s, &t, "h", 61, now),
+            "a readable cwd decides the cover instead"
+        );
+        t.0.get_mut(&61).unwrap().cwd = None;
+        t.0.get_mut(&61).unwrap().ppid = 1;
+        assert!(
+            !keep_cover_unknown(&s, &t, "h", 61, now),
+            "no descent from the kept process means no cover to doubt"
+        );
+    }
+
+    #[test]
+    fn a_stop_exempts_only_the_retiring_agents_own_cover() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[(60, 1, 60, "server"), (61, 60, 60, "worker")]);
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        t.0.get_mut(&60).unwrap().cwd = Some("/repo".into());
+        let child_started = started + chrono::Duration::minutes(1);
+        let child = t.0.get_mut(&61).unwrap();
+        child.started = Some(child_started);
+        child.cwd = Some("/repo/backend".into());
+        let keep = |pid: u32, agent: &str, started| crate::state::Kept {
+            host: "h".into(),
+            pid,
+            agent: agent.into(),
+            by: agent.into(),
+            why: "review server".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/repo".into()),
+            since: started,
+        };
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(keep(60, "agent:h/s/other", started));
+        s.insert_test_keep(keep(61, "agent:h/s/retiring", child_started));
+        assert!(
+            keep_protected_except(&s, &t, "h", 61, now, "agent:h/s/retiring"),
+            "the other owner's ancestor cover still protects it"
+        );
+        assert!(
+            keep_protected_except(&s, &t, "h", 61, now, "agent:h/s/other"),
+            "the direct keep of the owner not retiring still protects it"
+        );
+        let mut own = crate::state::State::default();
+        own.insert_test_keep(keep(61, "agent:h/s/retiring", child_started));
+        assert!(
+            !keep_protected_except(&own, &t, "h", 61, now, "agent:h/s/retiring"),
+            "the retiring agent's own keep ends with its retire"
+        );
+        assert!(
+            keep_protected_except(&own, &t, "h", 61, now, ""),
+            "a tree cleanup that retires no agent honors the same keep"
         );
     }
 
@@ -5569,6 +5885,33 @@ mod tests {
         assert!(err.contains("leader is gone"), "{err}");
     }
 
+    /// A protected member vetoes the indivisible group signal before anything is sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_group_guarded_refuses_a_protected_member() {
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new("sleep");
+        c.arg("30")
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = c.spawn().unwrap();
+        let pid = child.id();
+        let started = Procs::read().0.get(&pid).and_then(|p| p.started).unwrap();
+        let protect = |_: &Procs, p: u32| p == pid;
+        let err = stop_group_guarded(pid, started, std::time::Duration::from_secs(1), &protect)
+            .await
+            .unwrap_err();
+        assert!(err.contains("covered by a keep"), "{err}");
+        assert!(alive(pid), "the protected group was not signalled");
+        let line = stop_group(pid, started, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(line, format!("stopped group {pid} TERM"));
+        let _ = child.wait();
+    }
+
     /// A member that ignores TERM keeps its group — and the group id — alive: the KILL
     /// still lands, pinned by the members the TERM saw, never by a leader already gone.
     #[cfg(unix)]
@@ -5676,6 +6019,99 @@ mod tests {
         .unwrap();
         assert!(got.contains(&format!("{pid} TERM")), "{got}");
         assert!(!alive(pid), "sleep was stopped before its thirty seconds");
+    }
+
+    #[tokio::test]
+    async fn stop_identified_guarded_refuses_a_protected_target() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", "nohup sleep 30 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let started = Procs::read().0.get(&pid).and_then(|p| p.started);
+        let protect = |_: &Procs, p: u32| p == pid;
+        let err = stop_identified_guarded(
+            &[Leftover {
+                pid,
+                started,
+                command: "sleep".into(),
+            }],
+            std::time::Duration::from_secs(1),
+            &protect,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("covered by a keep"), "{err}");
+        assert!(alive(pid), "the protected target was not signalled");
+        let _ = stop_identified(
+            &[Leftover {
+                pid,
+                started,
+                command: "sleep".into(),
+            }],
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stop_identified_guarded_never_signals_a_protected_group_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_file = dir.path().join("child");
+        let script = format!(
+            "nohup sh -c 'sleep 30 & echo $! > {}; exec sleep 30' >/dev/null 2>&1 & echo $!",
+            child_file.display()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let mut child = 0;
+        for _ in 0..20 {
+            if let Ok(n) = std::fs::read_to_string(&child_file) {
+                child = n.trim().parse().unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_ne!(child, 0, "the group member announced itself");
+        let procs = Procs::read();
+        let started = procs.0.get(&pid).and_then(|p| p.started);
+        let protect = |_: &Procs, p: u32| p == child;
+        let line = stop_identified_guarded(
+            &[Leftover {
+                pid,
+                started,
+                command: "sh".into(),
+            }],
+            std::time::Duration::from_secs(2),
+            &protect,
+        )
+        .await
+        .unwrap();
+        let child_alive = alive(child);
+        // Clean the protected child up after observing the guard, whatever the assertions say.
+        let procs = Procs::read();
+        let child_started = procs.0.get(&child).and_then(|p| p.started);
+        let _ = stop_identified(
+            &[Leftover {
+                pid: child,
+                started: child_started,
+                command: "sleep".into(),
+            }],
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(line.contains(&format!("{pid} TERM")), "{line}");
+        assert!(!alive(pid));
+        assert!(
+            child_alive,
+            "a protected descendant inside the proved group is never signalled"
+        );
     }
 
     #[tokio::test]

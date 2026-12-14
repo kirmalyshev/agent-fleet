@@ -619,6 +619,11 @@ pub struct WorktreeProcs {
     pub pids: Vec<u32>,
     /// The directory is gone: nothing that could stop these processes knows they are there.
     pub orphaned: bool,
+    /// When the scan's process table read began. The pid list is legacy evidence with no
+    /// per-pid start times; this conservative read time is its reuse bound. Absent only in
+    /// records written before the field existed, which fail closed as kill proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<DateTime<Utc>>,
 }
 
 /// A process holds (`resource.taken`) or queues for (`resource.waiting`) a resource on its host:

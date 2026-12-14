@@ -1653,6 +1653,16 @@ fn detached_seen(
     out
 }
 
+/// Whether a scan proof still names the live process attempt. A missing or zombie process —
+/// or one whose start differs — must not emit an orphan notice while the host scan's clear is
+/// still in flight.
+fn scan_proof_attempt_live(procs: &Procs, o: &crate::state::Orphan) -> bool {
+    procs
+        .0
+        .get(&o.pid)
+        .is_some_and(|p| !p.zombie && crate::proof::same_start(o.started, p.started))
+}
+
 async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     let shells = host.pane_shells().await?;
     let procs = Procs::read();
@@ -1689,10 +1699,10 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     for o in s.orphans().filter(|o| o.host == me) {
         // The record is proof of one process attempt only: a missing, zombie or reused
         // pid is not reported from it while the host scan's clear is still in flight.
-        let p = procs.0.get(&o.pid);
-        if !p.is_some_and(|p| !p.zombie && crate::proof::same_start(o.started, p.started)) {
+        if !scan_proof_attempt_live(&procs, o) {
             continue;
         }
+        let p = procs.0.get(&o.pid);
         // A pid a live keep covers is no orphan: the kept process itself, or a descendant
         // inside its declared cwd tree that started at or after it.
         if s.covering_keep(
@@ -2238,6 +2248,37 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn an_orphan_notice_requires_the_same_live_process_attempt() {
+        let procs = table(&[(42, 1, "server", "server", 0, 5)]);
+        let started = procs.0[&42].started.unwrap();
+        let proof = |started| crate::state::Orphan {
+            host: "h".into(),
+            pid: 42,
+            cwd: Some("/w".into()),
+            why: "worktree gone".into(),
+            since: started,
+            started,
+        };
+        assert!(scan_proof_attempt_live(&procs, &proof(started)));
+        assert!(
+            !scan_proof_attempt_live(&procs, &proof(started + Duration::seconds(1))),
+            "a reused pid is not the proved attempt"
+        );
+        let mut gone = table(&[(42, 1, "server", "server", 0, 5)]);
+        gone.0.remove(&42);
+        assert!(
+            !scan_proof_attempt_live(&gone, &proof(started)),
+            "a missing process emits no notice"
+        );
+        let mut zombie = table(&[(42, 1, "server", "server", 0, 5)]);
+        zombie.0.get_mut(&42).unwrap().zombie = true;
+        assert!(
+            !scan_proof_attempt_live(&zombie, &proof(started)),
+            "a zombie emits no notice"
+        );
     }
 
     /// The pane shell (1) → the agent (10) → its tool shell (20) → `rest`.
