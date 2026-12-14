@@ -1437,6 +1437,81 @@ struct RotationStart {
     attempt: u32,
 }
 
+/// Record the replacement incarnation unless another writer already moved the rotation. A
+/// table refusal means the race is over and the next read decides; an I/O error is real.
+async fn complete_replacement_incarnation(dir: &std::path::Path, session: &str) -> Result<()> {
+    let event = rotate::RotationEvent::NewIncarnation {
+        session: session.to_string(),
+    };
+    match rotate::update_rotation(dir, &event).await {
+        Ok(_) => {
+            rotate::mark_handover_used(dir);
+            Ok(())
+        }
+        Err(e) if e.downcast_ref::<rotate::RotationRefused>().is_some() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Report the dead-child recovery this reader just wrote. Only the reader owns that
+/// transition — the host never sees the `Rotating` state again — so it must put the failure on
+/// the fleet record itself.
+async fn report_recovered_rotation(
+    ctx: &Ctx,
+    me: &Actor,
+    state: &State,
+    recovered: &rotate::RecoveredRotation,
+) {
+    if me.id == recovered.agent {
+        let failed = Known::RotateFailed(event::RotateFailed {
+            agent: recovered.agent.clone(),
+            reason: recovered.reason.clone(),
+            session: Some(recovered.session.clone()),
+            attempt: Some(recovered.attempt),
+            at_shell: Some(recovered.at_shell),
+        });
+        if let Err(w) = ctx
+            .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
+            .await
+        {
+            eprintln!("agent-fleet: rotate: write the recovered rotate.failed: {w:#}");
+        }
+    } else {
+        eprintln!(
+            "agent-fleet: rotate: recovered {}'s dead rotation as {}; this reader cannot write its rotate.failed",
+            recovered.agent, me.id
+        );
+    }
+    let how = if recovered.at_shell {
+        format!(
+            "start it with: agent-fleet coordinator claude --pane {}",
+            recovered.pane
+        )
+    } else {
+        "inspect the rotation and start it again".into()
+    };
+    let text = format!(
+        "coordinator rotation of {} attempt {} failed: {}; {}",
+        recovered.agent, recovered.attempt, recovered.reason, how
+    );
+    for to in rotate::failure_recipients(state, recovered.at_shell) {
+        let body = Known::MsgSent(MsgSent {
+            to: to.clone(),
+            kind: "BLOCKED".into(),
+            reference: "coordinator-rotate".into(),
+            text: text.clone(),
+            closes: Vec::new(),
+            group: None,
+        });
+        if let Err(w) = ctx
+            .write(Envelope::new(me.clone(), &ctx.cli.project, body))
+            .await
+        {
+            eprintln!("agent-fleet: rotate: tell {to} about the recovered rotation: {w:#}");
+        }
+    }
+}
+
 /// The checks and the first state-write of the detached finish child. Everything here happens
 /// before the attempt exists in the rotation file, so a failure has no `rotate.failed` shape:
 /// the caller reports it as a tell instead.
@@ -1453,9 +1528,29 @@ async fn rotation_start(
         bail!("{} is not up in the fleet state; not rotating", me.id);
     };
     let handover = rotate::read_handover(dir, std::time::SystemTime::now())?;
+    let before = rotate::read_rotation(dir).await?;
+    if rotate::is_replacement_incarnation(&before, &session) {
+        complete_replacement_incarnation(dir, &session).await?;
+    }
     let at_shell = rotate::pane_at_shell(sock, pane).await;
-    rotate::recover_dead_rotation(dir, at_shell).await?;
-    let current = rotate::read_rotation(dir).await?;
+    if let Some(recovered) = rotate::recover_dead_rotation(dir, at_shell).await? {
+        report_recovered_rotation(ctx, me, &state, &recovered).await;
+    }
+    let mut current = rotate::read_rotation(dir).await?;
+    let stale_incarnation = match &current {
+        rotate::Rotation::Nudged { session: old, .. }
+        | rotate::Rotation::Failed { session: old, .. } => old != &session,
+        _ => false,
+    };
+    if stale_incarnation {
+        current = rotate::update_rotation(
+            dir,
+            &rotate::RotationEvent::NewIncarnation {
+                session: session.clone(),
+            },
+        )
+        .await?;
+    }
     if let rotate::Rotation::Rotating {
         pid,
         pid_started,
@@ -1935,9 +2030,9 @@ async fn main() -> Result<()> {
                     }
                     Err(e) => e,
                 };
-                // The pane at its shell has no coordinator to read a tell: the standing leads
-                // hear of it (the log only, when none is up). Otherwise the old session still
-                // holds the role.
+                // The pane at its shell has no coordinator to read a tell now: the standing
+                // leads hear of it, and the coordinator copy waits for the next role holder.
+                // Otherwise the old session still holds the role.
                 let at_shell = e.downcast_ref::<rotate::AtShell>().is_some();
                 let reason = format!("{e:#}");
                 if let Err(w) =
@@ -1948,10 +2043,7 @@ async fn main() -> Result<()> {
                     );
                     return Err(e);
                 }
-                let to = match at_shell {
-                    true => rotate::standing_leads(&ctx.state().await?),
-                    false => vec![COORDINATOR.to_string()],
-                };
+                let to = rotate::failure_recipients(&ctx.state().await?, at_shell);
                 report(reason, to, true, at_shell).await;
                 return Err(e);
             }
@@ -1973,8 +2065,16 @@ async fn main() -> Result<()> {
                         log_path.display()
                     );
                 }
-                let at_shell = rotate::pane_at_shell(&sock, &pane).await;
-                rotate::recover_dead_rotation(&dir, at_shell).await?;
+                if let Some(current_session) = state.session_of(&me.id)
+                    && rotate::is_replacement_incarnation(&current, &current_session)
+                {
+                    complete_replacement_incarnation(&dir, &current_session).await?;
+                } else {
+                    let at_shell = rotate::pane_at_shell(&sock, &pane).await;
+                    if let Some(recovered) = rotate::recover_dead_rotation(&dir, at_shell).await? {
+                        report_recovered_rotation(&ctx, &me, &state, &recovered).await;
+                    }
+                }
                 current = rotate::read_rotation(&dir).await?;
                 if matches!(current, rotate::Rotation::Rotating { .. }) {
                     bail!(
@@ -4485,6 +4585,251 @@ mod tests {
         assert!(now - u.delivered >= host::retransmit_after(u.rings));
         // Another agent's read acks nothing of b's.
         assert!(read_acks(&s, &agent("agent:h/s/c"), "p", now).is_empty());
+    }
+
+    /// A hub, a live up root coordinator and its CLI context for rotation tests.
+    async fn rotation_rig(
+        dir: &tempfile::TempDir,
+    ) -> (Ctx, Actor, Client, tokio::task::JoinHandle<()>, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let seed = Client::new(&base, "tok".into(), data.join("spool"));
+        let c = "agent:h/s/coordinator";
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        );
+        let session = up.id.clone();
+        seed.write(&up).await.unwrap();
+        seed.write(&Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: c.into(),
+            },
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: c.into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "agent-fleet",
+            "--hub",
+            &base,
+            "--token-file",
+            token.to_str().unwrap(),
+            "--as",
+            c,
+            "--project",
+            "p",
+            "coordinator",
+            "rotate",
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: c.into(),
+        };
+        (ctx, me, seed, server, session)
+    }
+
+    /// A rotation reader that recovers a dead finish child puts that failure on the fleet
+    /// record itself. Otherwise a retry before the host's next minute would make the failure
+    /// vanish into the local file.
+    #[tokio::test]
+    async fn a_recovered_dead_rotation_is_reported_by_the_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, me, seed, server, session) = rotation_rig(&dir).await;
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
+        rotate::update_rotation(
+            &cfg,
+            &rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                agent: me.id.clone(),
+                pid: 999_999,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+            .await
+            .unwrap();
+        assert_eq!(started.attempt, 2, "the retry starts after the recovery");
+        let s = seed.state().await.unwrap();
+        assert!(
+            matches!(
+                s.rotations.get(&me.id),
+                Some(crate::state::Rotation::Failed { attempt: 1, .. })
+            ),
+            "the recovered failure folded: {:?}",
+            s.rotations
+        );
+        assert!(
+            s.msgs.values().any(|m| {
+                m.to == COORDINATOR
+                    && m.kind == "BLOCKED"
+                    && m.reference == "coordinator-rotate"
+                    && m.text.contains("attempt 1")
+                    && m.text.contains("finish process")
+            }),
+            "the recovery is told: {:?}",
+            s.msgs.values().collect::<Vec<_>>()
+        );
+        server.abort();
+    }
+
+    /// A dead finish child whose replacement is already the caller is a completed rotation,
+    /// never a recovered failure. The CLI reader applies the same incarnation proof as the host
+    /// before it may consume the dead pid.
+    #[tokio::test]
+    async fn a_dead_childs_new_incarnation_is_not_reported_as_a_failure_by_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, me, seed, server, session) = rotation_rig(&dir).await;
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
+        std::fs::write(rotate::rotating_path(&cfg), "old handover").unwrap();
+        rotate::update_rotation(
+            &cfg,
+            &rotate::RotationEvent::Start {
+                session: "old-session".into(),
+                attempt: 1,
+                agent: me.id.clone(),
+                pid: 999_999,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        for step in [
+            rotate::Step::ExitSent {
+                dialog_answered: false,
+            },
+            rotate::Step::OldGone,
+        ] {
+            rotate::update_rotation(
+                &cfg,
+                &rotate::RotationEvent::Step {
+                    attempt: 1,
+                    session: "old-session".into(),
+                    step,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+            .await
+            .unwrap();
+        assert_eq!(started.attempt, 2, "the caller asked for another rotation");
+        assert_eq!(started.session, session);
+        assert!(
+            cfg.join("coordinator-handover.md.used").exists(),
+            "the dead child's handover is consumed before the new attempt"
+        );
+        let s = seed.state().await.unwrap();
+        assert!(
+            !matches!(
+                s.rotations.get(&me.id),
+                Some(crate::state::Rotation::Failed { .. })
+            ),
+            "the successful incarnation is not failed: {:?}",
+            s.rotations
+        );
+        assert!(
+            !s.msgs
+                .values()
+                .any(|m| m.reference == "coordinator-rotate" && m.kind == "BLOCKED"),
+            "no failure tell: {:?}",
+            s.msgs.values().collect::<Vec<_>>()
+        );
+        server.abort();
+    }
+
+    /// A fresh incarnation started by hand must not wait for the host's next minute before it
+    /// can rotate: the rotation file's stale `Failed` session is reset by the same incarnation
+    /// proof the host uses.
+    #[tokio::test]
+    async fn a_new_incarnation_can_rotate_after_a_failure_without_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, me, _seed, server, session) = rotation_rig(&dir).await;
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
+        rotate::update_rotation(
+            &cfg,
+            &rotate::RotationEvent::Start {
+                session: "old-session".into(),
+                attempt: 1,
+                agent: me.id.clone(),
+                pid: 999_999,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        rotate::update_rotation(
+            &cfg,
+            &rotate::RotationEvent::Fail {
+                attempt: 1,
+                session: "old-session".into(),
+                reason: "the old session stayed".into(),
+                at_shell: false,
+                at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+            .await
+            .unwrap();
+        assert_eq!(started.session, session);
+        assert_eq!(started.attempt, 2);
+        assert!(matches!(
+            rotate::read_rotation(&cfg).await.unwrap(),
+            rotate::Rotation::Rotating { attempt: 2, .. }
+        ));
+        server.abort();
     }
 
     /// A detached finish child can fail before its attempt enters the rotation file (here:

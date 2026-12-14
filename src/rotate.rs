@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::event::{Level, MsgSent};
+use crate::event::{COORDINATOR, Level, MsgSent};
 use crate::host::{herdr_call, running_agent};
 use crate::state::State;
 use crate::stuck::read_visible;
@@ -504,9 +504,13 @@ fn write_rotation_now(cfg_dir: &Path, rotation: &Rotation) -> Result<()> {
         .with_context(|| format!("open {}", tmp.display()))?;
     f.write_all(&body)
         .with_context(|| format!("write {}", tmp.display()))?;
-    f.sync_all().ok();
+    f.sync_all()
+        .with_context(|| format!("sync {}", tmp.display()))?;
     drop(f);
     std::fs::rename(&tmp, &path).with_context(|| format!("replace {}", path.display()))?;
+    std::fs::File::open(cfg_dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("sync {}", cfg_dir.display()))?;
     Ok(())
 }
 
@@ -758,9 +762,14 @@ pub fn process_started(_pid: u32) -> Option<DateTime<Utc>> {
 /// match proves it; a mismatch disproves it. When the pid's current start cannot be read, the
 /// caller's bounded rotation lifetime is the only safe proof.
 fn holder_alive(pid: u32, started: Option<DateTime<Utc>>) -> Option<bool> {
-    // SAFETY: signal 0 only probes the process.
+    // SAFETY: signal 0 only probes the process. Only ESRCH proves it gone: EPERM says a
+    // process is there but does not say whether it is the finish child, so the start-time pin
+    // (or the bounded unknown-start rule) must decide.
     if unsafe { libc::kill(pid as i32, 0) } != 0 {
-        return Some(false);
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Some(false);
+        }
     }
     match started {
         Some(want) => process_started(pid).map(|got| got.timestamp() == want.timestamp()),
@@ -788,9 +797,38 @@ pub fn rotation_holder_alive(
     }
 }
 
+/// The dead rotation a reader moved to `Failed`. Its facts travel with the transition so the
+/// reader that owns the recovery can report the same attempt it wrote.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveredRotation {
+    pub agent: String,
+    pub attempt: u32,
+    pub session: String,
+    pub reason: String,
+    pub at_shell: bool,
+    pub pane: String,
+}
+
+/// Whether `session` is the fresh coordinator incarnation that completes `rotation`. Once the
+/// swap passed `OldGone`, a different current session of the coordinator is the success proof;
+/// a dead finish pid must never be read before this proof.
+pub fn is_replacement_incarnation(rotation: &Rotation, session: &str) -> bool {
+    matches!(
+        rotation,
+        Rotation::Rotating {
+            session: old,
+            step,
+            ..
+        } if old != session && matches!(step, Step::OldGone | Step::Starting { .. })
+    )
+}
+
 /// If the recorded finish child is gone, move `Rotating` to `Failed` through the table and put
 /// its handover back. `at_shell` says what the caller already proved about the pane.
-pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<Option<String>> {
+pub async fn recover_dead_rotation(
+    cfg_dir: &Path,
+    at_shell: bool,
+) -> Result<Option<RecoveredRotation>> {
     let now = Utc::now();
     let rotation = read_rotation(cfg_dir).await?;
     let Rotation::Rotating {
@@ -800,6 +838,7 @@ pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<Opt
         pid,
         pid_started,
         started,
+        pane,
         ..
     } = &rotation
     else {
@@ -808,15 +847,23 @@ pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<Opt
     if rotation_holder_alive(*pid, *pid_started, *started) {
         return Ok(None);
     }
+    let reason = format!("the finish process {pid} is gone before the rotation completed");
     let event = RotationEvent::ChildGone {
         attempt: *attempt,
         session: session.clone(),
-        reason: format!("the finish process {pid} is gone before the rotation completed"),
+        reason: reason.clone(),
         at_shell,
         at: now,
     };
     match fail_under_lock(cfg_dir, &event).await? {
-        Ok(_) => Ok(Some(agent.clone())),
+        Ok(_) => Ok(Some(RecoveredRotation {
+            agent: agent.clone(),
+            attempt: *attempt,
+            session: session.clone(),
+            reason,
+            at_shell,
+            pane: pane.clone(),
+        })),
         Err(_) => Ok(None),
     }
 }
@@ -1172,6 +1219,20 @@ pub fn standing_leads(s: &State) -> Vec<String> {
         .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(*id))
         .map(|(id, _)| id.clone())
         .collect()
+}
+
+/// Who hears that a rotation failed. While the old session stays, the coordinator channel is
+/// that session. Once the pane is at its shell the standing leads can act now, and the
+/// coordinator copy waits for the role's next holder so the restart instructions are not lost.
+pub fn failure_recipients(s: &State, at_shell: bool) -> Vec<String> {
+    if !at_shell {
+        return vec![COORDINATOR.into()];
+    }
+    let mut out = standing_leads(s);
+    if !out.iter().any(|to| to == COORDINATOR) {
+        out.push(COORDINATOR.into());
+    }
+    out
 }
 
 async fn swap(
@@ -1548,8 +1609,8 @@ pub const RENUDGE: chrono::Duration = chrono::Duration::hours(6);
 /// rotates; the role holder on another host is that host's business. It is due when its fresh
 /// context snapshot reached `threshold` (a session that already rotated never counts), or when
 /// it was compacted automatically `stuck::COMPACTIONS` times this incarnation and its turn is
-/// over (#458). The rotation file's `Nudged` entry for this incarnation holds it back until a
-/// later compaction or `RENUDGE`; its `Failed` entry re-arms a session the swap left in place.
+/// over (#458). The rotation file's `Nudged` or `Failed` entry for this incarnation holds it
+/// back until a later compaction or `RENUDGE`.
 pub fn due(
     state: &State,
     host: &str,
@@ -1568,7 +1629,7 @@ pub fn due(
     if matches!(rotation, Rotation::Rotating { .. }) {
         return None;
     }
-    if let Rotation::Nudged { session, at, .. } = rotation
+    if let Rotation::Nudged { session, at, .. } | Rotation::Failed { session, at, .. } = rotation
         && session == &current_session
         && now - *at < RENUDGE
         && compacted.is_none_or(|c| c.last <= *at)
@@ -2357,7 +2418,10 @@ mod tests {
             .unwrap();
         assert!(!handover_path(d.path()).exists());
         assert_eq!(
-            recover_dead_rotation(d.path(), false).await.unwrap(),
+            recover_dead_rotation(d.path(), false)
+                .await
+                .unwrap()
+                .map(|r| r.agent),
             Some("agent:h/s/coordinator".to_string())
         );
         assert_eq!(
@@ -2645,6 +2709,11 @@ mod tests {
             session: None,
         })));
         assert_eq!(standing_leads(&s), [id("lead-a")]);
+        assert_eq!(
+            failure_recipients(&s, true),
+            [id("lead-a"), COORDINATOR.to_string()]
+        );
+        assert_eq!(failure_recipients(&s, false), [COORDINATOR.to_string()]);
     }
 
     /// What claude showed live for `/exit` with a scheduled task (#398).
@@ -3574,6 +3643,7 @@ mod tests {
             due(&s, "h", d.path(), &rotating, Some(150_000), Utc::now()).is_none(),
             "the rotation is in flight"
         );
+        let failed_at = Utc::now() - chrono::Duration::minutes(1);
         let failed = next_rotation(
             &rotating,
             &RotationEvent::Fail {
@@ -3581,13 +3651,44 @@ mod tests {
                 session: session.clone(),
                 reason: "the old session never stayed at rest".into(),
                 at_shell: false,
-                at: Utc::now(),
+                at: failed_at,
             },
         )
         .unwrap();
         assert!(
+            due(&s, "h", d.path(), &failed, Some(150_000), Utc::now()).is_none(),
+            "a failure is not retried in a loop: the same session waits"
+        );
+        let later = failed_at + RENUDGE;
+        let file = context_file(d.path(), c);
+        let mut snap: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        snap["read_at"] = json!(later);
+        std::fs::write(&file, snap.to_string()).unwrap();
+        assert!(
+            due(&s, "h", d.path(), &failed, Some(150_000), later).is_some(),
+            "the rotation failed: the same session is due again after 6 h"
+        );
+        let mut compacted = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: c.into(),
+            },
+            "p",
+            Known::AgentSignal(AgentSignal {
+                agent: c.into(),
+                program: "claude".into(),
+                signal: "compacting".into(),
+                detail: None,
+            }),
+        )
+        .into_event();
+        compacted.ts = Utc::now();
+        let mut s = s;
+        s.apply(&compacted);
+        assert!(
             due(&s, "h", d.path(), &failed, Some(150_000), Utc::now()).is_some(),
-            "the rotation failed: the same session is due again"
+            "a compaction after the failure asks again at once"
         );
     }
 

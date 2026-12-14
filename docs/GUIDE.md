@@ -509,10 +509,11 @@ swap is done it becomes `coordinator-handover.md.used`. When the swap fails (the
 rests or never leaves, or the new one does not start after three tries), the handover goes back
 to `coordinator-handover.md` unless a fresher handover was written there meanwhile, a session-
 and attempt-tagged `rotate.failed` event records why (a
-`doctor` `rotate` finding until a new session of the coordinator comes up), and a `BLOCKED` tell
-to `coordinator` says why and how to restart by
-hand, with the tail of the pane's screen when the old session did not leave; a dialog still up then
-gets `esc`, so the pane takes prompts again. That tell waits for the next holder of the role.
+`doctor` `rotate` finding until a new session of the coordinator comes up), and `BLOCKED` tells
+say why and how to restart by hand, with the tail of the pane's screen when the old session did
+not leave; a dialog still up then gets `esc`, so the pane takes prompts again. While the old
+session stays, the tell goes to `coordinator`. Once the pane is at its shell, the standing leads
+are told now and the `coordinator` copy waits for the next holder of the role.
 A failure before the attempt enters the rotation file has no attempt for `rotate.failed`; it is
 still reported as a `BLOCKED` tell rather than only in the log.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as

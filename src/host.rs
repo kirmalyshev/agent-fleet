@@ -3409,11 +3409,7 @@ impl Host {
         {
             if let Ok(view) = self.view()
                 && let Some(current) = self.local_coordinator_session(&view)
-                && current != *session
-                && matches!(
-                    step,
-                    crate::rotate::Step::OldGone | crate::rotate::Step::Starting { .. }
-                )
+                && crate::rotate::is_replacement_incarnation(&local, &current)
             {
                 let event = crate::rotate::RotationEvent::NewIncarnation { session: current };
                 match crate::rotate::update_rotation(dir, &event).await {
@@ -3477,43 +3473,47 @@ impl Host {
                 return;
             }
             match crate::rotate::recover_dead_rotation(dir, at_shell).await {
-                Ok(Some(rotating_agent)) => {
-                    let reason =
-                        format!("the finish process {pid} is gone before the rotation completed");
+                Ok(Some(recovered)) => {
+                    let reason = recovered.reason.clone();
                     eprintln!("agent-fleet host: coordinator rotation recovery: {reason}");
                     // Files written before the attempt carried its agent id fall back to the
                     // current holder; new files never misattribute a role that moved meanwhile.
-                    let agent = match rotating_agent.as_str() {
+                    let agent = match recovered.agent.as_str() {
                         "" => self
                             .view()
                             .ok()
                             .and_then(|v| v.state.root_coordinator_holder().map(str::to_string)),
-                        _ => Some(rotating_agent),
+                        _ => Some(recovered.agent.clone()),
                     };
                     if let Some(agent) = agent {
                         let fact = self.presence(Known::RotateFailed(crate::event::RotateFailed {
                             agent: agent.clone(),
                             reason: reason.clone(),
-                            session: Some(session.clone()),
-                            attempt: Some(*attempt),
-                            at_shell: Some(at_shell),
+                            session: Some(recovered.session.clone()),
+                            attempt: Some(recovered.attempt),
+                            at_shell: Some(recovered.at_shell),
                         }));
                         if !self.publish(fact).await {
                             eprintln!("agent-fleet host: write rotate.failed failed");
                         }
-                        let text = format!(
-                            "coordinator rotation of {agent} attempt {attempt} failed: {reason}; inspect the rotation and start it again"
-                        );
-                        let leads = if at_shell {
-                            self.at_shell_leads(&agent)
+                        let how = if recovered.at_shell {
+                            format!(
+                                "start it with: agent-fleet coordinator claude --pane {}",
+                                recovered.pane
+                            )
                         } else {
-                            vec![COORDINATOR.into()]
+                            "inspect the rotation and start it again".into()
                         };
-                        if leads.is_empty() {
-                            eprintln!(
-                                "agent-fleet host: nobody is up to hear that the coordinator rotation failed"
-                            );
-                        }
+                        let text = format!(
+                            "coordinator rotation of {agent} attempt {} failed: {reason}; {how}",
+                            recovered.attempt
+                        );
+                        let leads = self
+                            .view()
+                            .map(|v| {
+                                crate::rotate::failure_recipients(&v.state, recovered.at_shell)
+                            })
+                            .unwrap_or_else(|_| vec![COORDINATOR.into()]);
                         for to in leads {
                             if !self
                                 .tell_ref(to, "BLOCKED", "coordinator-rotate", text.clone())
@@ -8807,6 +8807,22 @@ pub(crate) mod tests {
             ),
             "at a proved shell the seat is empty: the failure is real"
         );
+        assert!(
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(
+                    &e.body,
+                    Body::Known(Known::MsgSent(m))
+                        if m.kind == "BLOCKED"
+                            && m.to == COORDINATOR
+                            && m.text.contains("agent-fleet coordinator claude --pane w:1")
+                )),
+            "the coordinator copy carries the start command and waits for the next holder"
+        );
     }
 
     /// A dead finish child past the exit with an unreadable pane gets a bounded grace for
@@ -8994,8 +9010,8 @@ pub(crate) mod tests {
     }
 
     /// The rotation file is the nudge authority: a nudge already recorded there holds even
-    /// before its fleet event has folded, and a failure recorded there re-arms the session even
-    /// when the fleet projection has not seen the failure.
+    /// before its fleet event has folded, and a failure recorded there holds the retry until a
+    /// compaction even when the fleet projection has not seen the failure.
     #[tokio::test]
     async fn the_rotation_file_not_its_fleet_projection_gates_a_nudge() {
         let dir = tempfile::tempdir().unwrap();
@@ -9073,17 +9089,42 @@ pub(crate) mod tests {
                 session: session.clone(),
                 reason: "the old session stayed".into(),
                 at_shell: false,
-                at: Utc::now(),
+                at: Utc::now() - chrono::Duration::minutes(1),
             },
         )
         .await
         .unwrap();
         crate::rotate::retire_session(dir.path(), root);
         host.rotate_once(&mut false).await;
+        assert!(
+            rotate_nudges(&host).is_empty(),
+            "the file's failed state holds the same session back until a compaction or 6 h"
+        );
+        host.replica
+            .lock()
+            .unwrap()
+            .append(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: root.into(),
+                    },
+                    "p",
+                    Known::AgentSignal(AgentSignal {
+                        agent: root.into(),
+                        program: "claude".into(),
+                        signal: "compacting".into(),
+                        detail: None,
+                    }),
+                )
+                .into_event(),
+            )
+            .unwrap();
+        host.rotate_once(&mut false).await;
         assert_eq!(
             rotate_nudges(&host).len(),
             1,
-            "the file's failed state re-arms the same session even without a folded rotate.failed"
+            "a compaction after the failure re-arms the same session even without a folded rotate.failed"
         );
     }
 

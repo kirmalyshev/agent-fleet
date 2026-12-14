@@ -1155,9 +1155,10 @@ session, or a fact of an agent that does not hold the root-coordinator role (unl
 accepted start already proves it was the coordinator's). A failure of the current session's next
 attempt still folds when the best-effort `rotate.started` write was lost.
 A coordinator that did not rotate, or whose rotation failed and left it in place,
-is asked again after its next compaction or 6 h, whichever comes first (a rotation that failed
-with the pane at its shell leaves no coordinator to ask: its `BLOCKED` tell carries the start
-command), and the fresh session a rotation starts counts anew. The projection is evidence for
+is asked again after its next compaction or 6 h, whichever comes first. A rotation that failed
+with the pane at its shell leaves no coordinator to ask: its standing leads are told now, and
+the `BLOCKED` tell to `coordinator` carries the start command and waits for the role's next
+holder. The fresh session a rotation starts counts anew. The projection is evidence for
 `doctor` and the other machines; it is not the host's gate.
 
 The machine's own authority is `coordinator-rotation.json` in its config dir, written whole and
@@ -1172,11 +1173,15 @@ refused; when its start time could not be pinned or the live pid's start cannot 
 that ownership proof expires after the rotation's bounded waits instead of wedging forever. Once any reader proves that pid gone
 without a proof the swap succeeded, it moves the attempt to `Failed` and puts the handover back;
 the attempt's agent id, not whoever
-holds the role when recovery runs, names the failure. If the fresh coordinator is already up
-on the same host after the file reached `OldGone` or `Starting`, the host instead records the new
+holds the role when recovery runs, names the failure. The reader that makes this recovery owns
+its report: no later reader can see the dead `Rotating` state it already consumed. If the fresh
+coordinator is already up on the same host after the file reached `OldGone` or `Starting`, the
+host instead records the new
 incarnation as the rotation's success; an earlier re-up of the old session is not that proof.
-Because `OldGone` is durable before the replacement may start, herdr already seeing an agent in
-that pane is the same success even before the fresh session's `agent.up` folds. When the pane
+`coordinator rotate` applies the same incarnation proof before it may recover a dead finish
+process as a failure. Because `OldGone` is durable before the replacement may start, herdr
+already seeing an agent in that pane is the same success even before the fresh session's
+`agent.up` folds. When the pane
 cannot be read and no new incarnation proves itself, the host waits at most 10 minutes from the
 file's last step write before recovering the dead child anyway. The
 finish process's other step writes are best effort while the irreversible swap runs, but the
@@ -1187,7 +1192,7 @@ first `Start` write has no attempt to carry on `rotate.failed`; the finish child
 `WaitingRest`, `ExitSent`, `Stalled`, `OldGone` and `Starting`, with no backward or skipped move.
 The host's re-nudge gate is this file: no nudge while it is `Rotating`; a `Nudged` entry for the
 current session holds for 6 h unless a later compaction arrives; a `Failed` entry for that
-session re-arms the nudge.
+session holds the retry for the same 6 h unless a later compaction arrives.
 
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
