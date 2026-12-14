@@ -2309,6 +2309,11 @@
           "additionalProperties": false,
           "description": "The retire of the tree ended: done or refused, the tree is no longer owned by it.",
           "properties": {
+            "at": {
+              "description": "The `at` of the `worktree.retiring` this ends: the attempt. An end of any other attempt\nis refused (#505).",
+              "format": "date-time",
+              "type": "string"
+            },
             "done": {
               "description": "True: removed (`RetireDone`). False: kept (`RetireRefused`).",
               "type": "boolean"
@@ -2323,7 +2328,8 @@
           "required": [
             "host",
             "path",
-            "done"
+            "done",
+            "at"
           ],
           "type": "object"
         },
@@ -6174,6 +6180,15 @@
           },
           "default": {},
           "description": "When each agent that is not up went down (`agent.down`), kept 24 h: a tell to it goes to\nthe coordinator `GONE_AFTER` later, never on a listing flap.",
+          "type": "object"
+        },
+        "gone_trees": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "default": {},
+          "description": "When each tree was last reported gone (`worktree.gone`), by `<host>:<path>`: a\n`worktree.state` observed before it does not bring the tree back (the table's `Gone`\nrefuses a revival).",
           "type": "object"
         },
         "held_streak": {

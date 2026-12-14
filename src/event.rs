@@ -715,6 +715,9 @@ pub struct WorktreeRetireEnded {
     pub path: String,
     /// True: removed (`RetireDone`). False: kept (`RetireRefused`).
     pub done: bool,
+    /// The `at` of the `worktree.retiring` this ends: the attempt. An end of any other attempt
+    /// is refused (#505).
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

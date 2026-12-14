@@ -52,18 +52,40 @@ pub fn stale(
     }
 }
 
-/// The tree `agents` work in, as the ownership table sees it (`tree.rs`): held while one is
-/// there, else dead as of now (a branch finished by hand has no death time to wait for).
-fn owners_of(agents: &[String]) -> crate::tree::Tree {
-    if agents.is_empty() {
-        crate::tree::Tree::Dead {
-            since: chrono::Utc::now(),
-        }
-    } else {
-        crate::tree::Tree::Held {
+/// The tree at `path`, as the ownership table sees it (`tree.rs`): held while a worker is in it;
+/// else read from the spawn records that name it and the persisted retirement state, so a tree
+/// a spawn claims or boots, or a retire owns, is not dead however empty its worker list is. A
+/// tree no spawn names is the user's own: dead as of now (a branch finished by hand has no
+/// death time to wait for).
+fn tree_at(
+    s: &State,
+    host: &str,
+    path: &str,
+    agents: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+) -> crate::tree::Tree {
+    use crate::tree::Tree;
+    if !agents.is_empty() {
+        return Tree::Held {
             owners: agents.iter().cloned().collect(),
+        };
+    }
+    let mut owners: Vec<String> = Vec::new();
+    for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
+        let named = |w: Option<&str>| w.is_some_and(|w| crate::scan::real(w) == path);
+        if (named(sp.request.worktree.as_deref())
+            || named(sp.result.as_ref().and_then(|r| r.worktree.as_deref())))
+            && !owners.contains(&sp.request.agent)
+        {
+            owners.push(sp.request.agent.clone());
         }
     }
+    let derived = if owners.is_empty() {
+        Tree::Dead { since: now }
+    } else {
+        crate::tree::tree_of(s, &owners, now)
+    };
+    crate::tree::owned(s, host, path, derived)
 }
 
 /// Why the worktree at `path` must stay even when its branch is finished; `None` when it may go.
@@ -72,7 +94,7 @@ fn blocked(
     main: bool,
     here: bool,
     lock: Option<String>,
-    agents: &[String],
+    tree: &crate::tree::Tree,
     dirty: usize,
     guarded: &[String],
 ) -> Option<String> {
@@ -82,13 +104,18 @@ fn blocked(
         lock
     } else if here {
         Some("you are in it".into())
-    } else if !crate::tree::may_retire(
-        &owners_of(agents),
-        chrono::Utc::now(),
-        chrono::Duration::zero(),
-    ) {
-        let names: Vec<&str> = agents.iter().map(|a| crate::host::short(a)).collect();
-        Some(format!("{} works in it", names.join(", ")))
+    } else if !crate::tree::may_retire(tree, chrono::Utc::now(), chrono::Duration::zero()) {
+        Some(match tree {
+            crate::tree::Tree::Held { owners } => {
+                let names: Vec<&str> = owners.iter().map(|a| crate::host::short(a)).collect();
+                format!("{} works in it", names.join(", "))
+            }
+            crate::tree::Tree::Claimed { .. } | crate::tree::Tree::Booting { .. } => {
+                "a spawn claims it".into()
+            }
+            crate::tree::Tree::Retiring { .. } => "a retire owns it".into(),
+            _ => "its owner is not proven dead".into(),
+        })
     } else if dirty > 0 {
         Some(format!("{dirty} uncommitted files"))
     } else if !guarded.is_empty() {
@@ -305,11 +332,12 @@ fn scan(
         let agents = workers.get(&key).cloned().unwrap_or_default();
         let dirty =
             git(Path::new(&path), &["status", "--porcelain"]).map_or(0, |o| o.lines().count());
+        let tree = tree_at(s, host, &path, &agents, chrono::Utc::now());
         let block = blocked(
             i == 0,
             here.starts_with(&path),
             lock,
-            &agents,
+            &tree,
             dirty,
             &guarded,
         );
@@ -524,6 +552,60 @@ mod tests {
         }
     }
 
+    fn dead() -> crate::tree::Tree {
+        crate::tree::Tree::Dead {
+            since: Utc::now() - chrono::Duration::hours(2),
+        }
+    }
+
+    fn folded(bodies: Vec<crate::event::Known>) -> State {
+        use crate::event::{Actor, ActorKind, Envelope};
+        let evs: Vec<crate::event::Event> = bodies
+            .into_iter()
+            .map(|b| {
+                Envelope::new(
+                    Actor {
+                        kind: ActorKind::Host,
+                        id: "host:h".into(),
+                    },
+                    "p",
+                    b,
+                )
+                .into_event()
+            })
+            .collect();
+        State::fold(&evs)
+    }
+
+    #[test]
+    fn a_tree_a_spawn_or_a_retire_owns_is_not_removable_by_clean() {
+        use crate::event::{Known, SpawnRequested, WorktreeRetiring};
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": "/w/a"
+        }))
+        .unwrap();
+        let ask = Known::SpawnRequested(Box::new(req));
+        let removable = |s: &State, path: &str| {
+            let tree = tree_at(s, "h", path, &[], Utc::now());
+            blocked(false, false, None, &tree, 0, &[])
+        };
+        let s = folded(vec![]);
+        assert_eq!(removable(&s, "/w/a"), None, "control: nobody's tree");
+        let s = folded(vec![ask.clone()]);
+        assert_eq!(removable(&s, "/w/a").unwrap(), "a spawn claims it");
+        assert_eq!(removable(&s, "/w/other"), None, "another path");
+        let retire = Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: "/w/b".into(),
+            by: "h".into(),
+            at: Utc::now(),
+            agent: None,
+        });
+        let s = folded(vec![retire]);
+        assert_eq!(removable(&s, "/w/b").unwrap(), "a retire owns it");
+    }
+
     #[test]
     fn the_rules() {
         let prs = [
@@ -562,28 +644,28 @@ mod tests {
     #[test]
     fn what_keeps_a_worktree() {
         let none: [String; 0] = [];
-        assert_eq!(blocked(false, false, None, &none, 0, &none), None);
+        assert_eq!(blocked(false, false, None, &dead(), 0, &none), None);
         assert_eq!(
-            blocked(true, false, None, &none, 0, &none).unwrap(),
+            blocked(true, false, None, &dead(), 0, &none).unwrap(),
             "main checkout"
         );
         assert_eq!(
-            blocked(false, true, None, &none, 0, &none).unwrap(),
+            blocked(false, true, None, &dead(), 0, &none).unwrap(),
             "you are in it"
         );
         assert_eq!(
-            blocked(false, false, None, &none, 2, &none).unwrap(),
+            blocked(false, false, None, &dead(), 2, &none).unwrap(),
             "2 uncommitted files"
         );
         let lock = Some("locked".to_string());
         assert_eq!(
-            blocked(false, true, lock, &none, 2, &none).unwrap(),
+            blocked(false, true, lock, &dead(), 2, &none).unwrap(),
             "locked",
             "lock first"
         );
         let bun = ["bun".to_string()];
         assert_eq!(
-            blocked(false, false, None, &none, 0, &bun).unwrap(),
+            blocked(false, false, None, &dead(), 0, &bun).unwrap(),
             "bun runs in it (an agent's or yours)"
         );
     }
@@ -648,9 +730,8 @@ mod tests {
         assert_eq!(pids, [10]);
         assert_eq!(stop[0].command, "bun --flag");
         assert_eq!(guarded, ["agent-fleet", "cargo", "herdr", "sh", "zsh"]);
-        let none: [String; 0] = [];
         assert_eq!(
-            blocked(false, false, None, &none, 0, &guarded[1..2]).unwrap(),
+            blocked(false, false, None, &dead(), 0, &guarded[1..2]).unwrap(),
             "cargo runs in it (an agent's or yours)"
         );
     }
@@ -823,7 +904,17 @@ mod tests {
             .remove(&worktree_key("h", "/w/c-1"))
             .unwrap();
         assert_eq!(
-            blocked(false, false, None, &agents, 0, &[]).unwrap(),
+            blocked(
+                false,
+                false,
+                None,
+                &crate::tree::Tree::Held {
+                    owners: agents.iter().cloned().collect()
+                },
+                0,
+                &[]
+            )
+            .unwrap(),
             "c-1 works in it"
         );
         let s = state_with("/w/c-1", "/elsewhere");

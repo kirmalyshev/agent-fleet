@@ -3156,6 +3156,15 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
         return; // A restart is waiting: the new process runs the request.
     };
     let r = &sp.request;
+    // Nothing launches on a tree a retire owns, read from the log now, not from `state`, the
+    // snapshot this request was taken from (#505).
+    if host
+        .view()
+        .map_or(true, |v| crate::state::retire_owns(&v.state.retiring, r))
+    {
+        reject(host, id, sp, "a retire owns the tree", state).await;
+        return;
+    }
     let mut made = Made::default();
     match run_spawn(host, r, &mut made, state).await {
         Ok(done) => {
@@ -6172,6 +6181,36 @@ profile = "devin"
         execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
         assert!(stub.calls().contains(&"agent.start".to_string()));
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_spawn_on_a_tree_a_retire_owns_launches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let retire = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: wt.to_str().unwrap().into(),
+            by: "h".into(),
+            at: chrono::Utc::now(),
+            agent: None,
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&retire.into_event())
+            .unwrap();
+        let r = req(Some(wt.to_str().unwrap().into()));
+        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        let got = result(&host).unwrap();
+        assert!(!got.ok && got.error.unwrap().contains("retire"));
     }
 
     #[tokio::test]
