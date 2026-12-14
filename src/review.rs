@@ -787,6 +787,12 @@ pub async fn serve(
     }
     let now = Utc::now();
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
+        // A skip already said once says nothing new: no GitHub call for it.
+        if let Err(e) = &w
+            && warned.contains(&e.why)
+        {
+            continue;
+        }
         // A READY on a merged or closed PR owes nothing: no spawn, no tell (#610).
         let key = match &w {
             Ok(w) => Some((w.repo.clone(), w.pr)),
@@ -1049,8 +1055,6 @@ mod tests {
         );
     }
 
-    /// #569: no recorded tree to borrow (unanswered, failed, or in place in the host's own
-    /// checkout): no reviewer, and the lead hears why, since no spawn shows it.
     /// #610: a skip of a due review names its PR, so `serve` asks GitHub whether it is still
     /// open before it tells the lead: a READY on a merged or closed PR owes nothing.
     #[test]
@@ -1100,6 +1104,8 @@ mod tests {
         assert!(!checks.contains_key(&other), "a failed check is not cached");
     }
 
+    /// #569: no recorded tree to borrow (unanswered, failed, or in place in the host's own
+    /// checkout): no reviewer, and the lead hears why, since no spawn shows it.
     #[test]
     fn an_author_without_a_tree_of_its_own_gets_no_reviewer_and_its_lead_hears_why() {
         let ready = |s: &mut State| tell(s, "READY", "o/r#12", SHA);
