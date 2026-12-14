@@ -4891,6 +4891,7 @@ impl Host {
                     Err(err) => {
                         if queue && !again {
                             ring.apply(id, Move::Untyped);
+                            save_unseen(&self.cfg.data_dir, &rings, &mut saved);
                         }
                         bump(&self.n.ring_failures);
                         eprintln!("agent-fleet host: {id}: {err}; will retry");
@@ -6057,6 +6058,8 @@ pub(crate) mod tests {
         prompts: Mutex<Vec<String>>,
         /// The `target` of each `agent.read`.
         reads: Mutex<Vec<String>>,
+        /// `agent.prompt` answers with an error.
+        refuse: Mutex<bool>,
         /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
         screen: Mutex<String>,
         echo: Mutex<bool>,
@@ -6138,11 +6141,15 @@ pub(crate) mod tests {
                                 fake.screen.lock().unwrap().push_str(&format!("\n> {text}"));
                             }
                             fake.prompts.lock().unwrap().push(text);
-                            wr.write_all(
-                                reply(json!({ "agent": { "agent_status": "working" } })).as_bytes(),
-                            )
-                            .await
-                            .unwrap();
+                            let answer = if *fake.refuse.lock().unwrap() {
+                                format!(
+                                    "{}\n",
+                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
+                                )
+                            } else {
+                                reply(json!({ "agent": { "agent_status": "working" } }))
+                            };
+                            wr.write_all(answer.as_bytes()).await.unwrap();
                         }
                         "agent.rename" => {
                             let p = &req["params"];
@@ -6487,6 +6494,25 @@ pub(crate) mod tests {
         host.wake.notify_one();
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+    }
+
+    /// #504: a refused queued ring is not left on disk as typed: a restart would never ring it.
+    #[tokio::test]
+    async fn a_refused_queued_ring_is_not_saved_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
+        *fake.refuse.lock().unwrap() = true;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let saved = std::fs::read_to_string(dir.path().join(UNSEEN)).unwrap();
+        assert_eq!(saved, "{}");
     }
 
     /// #504: the program is replaced while its ring is being confirmed: the old ring proves
