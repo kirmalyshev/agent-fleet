@@ -150,16 +150,16 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
 #[serde(from = "Wire", into = "Wire")]
 pub struct Agents(BTreeMap<String, Presence>);
 
-/// What `/state` shows: three maps, as before presence was one value.
+// What `/state` shows: three maps, as before presence was one value.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 pub struct Wire {
-    #[serde(default)]
     agents: BTreeMap<String, Agent>,
     /// When each agent that is not up went down (`agent.down`), kept 24 h: a tell to it goes to
     /// the coordinator `GONE_AFTER` later, never on a listing flap.
     #[serde(default)]
     gone: BTreeMap<String, DateTime<Utc>>,
-    /// The away agents that left their pane and may return.
+    /// When each agent last left its pane without the pane closing (`agent.down` "agent left the
+    /// pane"): it is about to come back, so its spawn record outlives the usual 24 h meanwhile.
     #[serde(default)]
     left_pane: BTreeMap<String, DateTime<Utc>>,
 }
@@ -372,7 +372,7 @@ mod tests {
     }
 
     fn after(from: Option<&Presence>, m: Move) -> Option<Presence> {
-        next(from, &m).expect("legal").filter(|_| true)
+        next(from, &m).expect("legal")
     }
 
     /// Every presence with every move, against the list of the legal ones.
@@ -387,7 +387,16 @@ mod tests {
                 at: t(1),
             },
         );
-        let states = [None, is_up, away];
+        let left = after(
+            is_up.as_ref(),
+            Move::Down {
+                session: None,
+                left: true,
+                at: t(1),
+            },
+        );
+        let unseen = Some(Presence::LeftUnseen { at: t(1) });
+        let states = [None, is_up, away, left, unseen];
         let usage = Usage {
             rss_kb: None,
             cpu_pct: None,
@@ -441,7 +450,10 @@ mod tests {
                 "usage",
             ],
             &["up A", "up B", "up C", "expire late"],
+            &["up A", "up B", "up C", "expire late"],
+            &["up A", "up B", "up C", "expire late"],
         ];
+        assert_eq!(states.len(), legal.len());
         for (state, want) in states.iter().zip(legal) {
             let got: Vec<String> = moves()
                 .into_iter()

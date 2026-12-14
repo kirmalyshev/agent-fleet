@@ -5961,13 +5961,11 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "What `/state` shows: three maps, as before presence was one value.",
       "properties": {
         "agents": {
           "additionalProperties": {
             "$ref": "#/$defs/Agent"
           },
-          "default": {},
           "type": "object"
         },
         "answers": {
@@ -6157,7 +6155,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "The away agents that left their pane and may return.",
+          "description": "When each agent last left its pane without the pane closing (`agent.down` \"agent left the\npane\"): it is about to come back, so its spawn record outlives the usual 24 h meanwhile.",
           "type": "object"
         },
         "limits": {
@@ -6442,6 +6440,7 @@
       },
       "required": [
         "hosts",
+        "agents",
         "tasks",
         "blockers",
         "asks",

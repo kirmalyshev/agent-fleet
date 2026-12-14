@@ -5487,6 +5487,20 @@ mod tests {
         };
         let (first, second) = (up(), up());
         let mut s = State::fold([&first, &second]);
+        // Something a `working` report clears, so a refused one that clears it shows.
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AgentSignal(AgentSignal {
+                    agent: a.clone(),
+                    program: "claude".into(),
+                    signal: "permission".into(),
+                    detail: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.signals.is_empty());
         assert_eq!(
             s.agents[&a].session, second.id,
             "the latest agent.up opens the session"
@@ -5504,6 +5518,12 @@ mod tests {
             "the current one is folded"
         );
         assert!(s.agents[&a].worked.is_some());
+        // The same state again keeps the stretch's start.
+        let since = s.agents[&a].since;
+        let mut again = seen(&second.id, AgentState::Working);
+        again.ts = since + chrono::Duration::minutes(5);
+        s.apply(&again);
+        assert_eq!(s.agents[&a].since, since);
         // A heartbeat never brings an agent in.
         let mut gone = State::default();
         gone.apply(&seen(&second.id, AgentState::Working));
