@@ -939,14 +939,33 @@ fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<String>) {
             .map(|(_, r)| r.as_str())
     };
     let fleet_made = |path: &str| g.owners.contains_key(path) || (g.marked)(path, repo_of(path));
-    let dead = |path: &str| {
-        fleet_made(path)
-            && !g.claimed.contains(path)
-            && !is_assigned(path)
-            && g.owners
-                .get(path)
-                .is_none_or(|os| os.iter().all(|a| !g.up.contains(a)))
+    // The ground's tree (`tree.rs`): a kill is on `Dead` ground only. The ground has no clock,
+    // so a dead tree carries the earliest time: it is asked "dead?", never "dead for how long?".
+    let tree_of = |path: &str| {
+        use crate::tree::{Event, Tree};
+        if !fleet_made(path) {
+            Tree::Foreign
+        } else if g.claimed.contains(path) {
+            Tree::Claimed { spawn: path.into() }
+        } else if is_assigned(path) {
+            // A live pane's cwd is in it.
+            Tree::Held {
+                owners: std::collections::BTreeSet::from([path.to_string()]),
+            }
+        } else {
+            let mut t = Tree::Dead {
+                since: chrono::DateTime::<Utc>::MIN_UTC,
+            };
+            for a in g.owners.get(path).into_iter().flatten() {
+                if g.up.contains(a) {
+                    let up = Event::AgentUp { agent: a.clone() };
+                    t = crate::tree::next(&t, &up).unwrap_or(t);
+                }
+            }
+            t
+        }
     };
+    let dead = |path: &str| matches!(tree_of(path), crate::tree::Tree::Dead { .. });
     let retired: Vec<String> = g
         .all
         .iter()
@@ -1035,13 +1054,13 @@ struct DeadScan<'a> {
 
 /// How one tree is claimed for a guarded retire (`retire_dead`'s own trees, `reap_extras`'s
 /// attributed ones, #442): the agents owning it, the marker's name when there is one, how long
-/// every owner has provably been down against the `after` the caller requires, the earliest
+/// the tree's state (`tree::tree_of`; `Dead` only once every owner is down) against the `after` the caller requires, the earliest
 /// provable existence the `unseen` check needs, whether its name-matched sibling trees retire
 /// with it, and whether a keep still writes its work out as patches.
 struct Candidacy {
     os: Vec<String>,
     marked: Option<String>,
-    down: Duration,
+    tree: crate::tree::Tree,
     after: Duration,
     born: Option<chrono::DateTime<chrono::Utc>>,
     siblings: bool,
@@ -2469,7 +2488,8 @@ impl Host {
         });
         if let Err(why) = crate::sweep::dead_tree(
             &crate::sweep::Dead {
-                down: Some(claim.down),
+                tree: &claim.tree,
+                now: cx.now,
                 branch: branch.as_deref(),
                 tip: &tip,
                 prs: list,
@@ -2635,6 +2655,17 @@ impl Host {
             .iter()
             .filter_map(|p| tied.get(p).map(|s| s.to_string()))
             .collect();
+        // The table owns the move: a retire starts only on a dead tree, and ends in one of
+        // its two listed exits.
+        let start = crate::tree::Event::RetireStart {
+            by: self.cfg.host.clone(),
+            at: cx.now,
+            after: chrono::Duration::from_std(claim.after).unwrap_or(chrono::Duration::MAX),
+        };
+        let Some(retiring) = crate::tree::next(&claim.tree, &start) else {
+            keep(rep, Some(ahead), "its owner is not dead".into());
+            return;
+        };
         let outcome = crate::retire::guarded_panes(
             &plan,
             t,
@@ -2644,6 +2675,24 @@ impl Host {
             &self.cfg.herdr_socket,
         )
         .await;
+        let ended = match &outcome {
+            Ok((
+                crate::retire::Outcome::Retired
+                | crate::retire::Outcome::Stashed(_)
+                | crate::retire::Outcome::Gone,
+                _,
+            )) => crate::tree::Event::RetireDone { at: Utc::now() },
+            Ok((crate::retire::Outcome::Refused(why), _)) => crate::tree::Event::RetireRefused {
+                reason: why.to_string(),
+            },
+            Ok((crate::retire::Outcome::Kept, _)) => crate::tree::Event::RetireRefused {
+                reason: "kept".into(),
+            },
+            Err(e) => crate::tree::Event::RetireRefused {
+                reason: format!("{e:#}"),
+            },
+        };
+        debug_assert!(crate::tree::next(&retiring, &ended).is_some());
         match outcome {
             Ok((
                 o @ (crate::retire::Outcome::Retired | crate::retire::Outcome::Stashed(_)),
@@ -2814,9 +2863,10 @@ impl Host {
             }
             // An owner still up — or whose death nothing proves — keeps its tree silently:
             // no git, no lsof, no du on a live tree.
-            let Some(down) = crate::sweep::owners_down(&state, &os, now) else {
+            let state_of = crate::tree::tree_of(&state, &os, now);
+            if !matches!(state_of, crate::tree::Tree::Dead { .. }) {
                 continue;
-            };
+            }
             // The earliest moment the tree provably existed — the oldest claiming
             // spawn's landing (its request while in flight), or the spawn marker's
             // mtime when no spawn claims it.
@@ -2846,7 +2896,7 @@ impl Host {
             let claim = Candidacy {
                 os,
                 marked,
-                down,
+                tree: state_of,
                 after,
                 born,
                 siblings: true,
@@ -2954,11 +3004,15 @@ impl Host {
             let repo = repo.to_string_lossy().into_owned();
             // The retire itself is the down proof: `gone` already filtered the agent as
             // gone for good, so the tree's own guards alone decide.
-            let down = crate::sweep::dead_for(&state, agent, cx.now).unwrap_or(Duration::ZERO);
+            let state_of = match crate::tree::tree_of(&state, &[agent.to_string()], cx.now) {
+                t @ crate::tree::Tree::Dead { .. } => t,
+                // Nothing proves a down: the retire record is the proof, dead as of now.
+                _ => crate::tree::Tree::Dead { since: cx.now },
+            };
             let claim = Candidacy {
                 os: vec![agent.to_string()],
                 marked,
-                down,
+                tree: state_of,
                 after: Duration::ZERO,
                 born,
                 siblings: false,

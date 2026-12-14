@@ -5,9 +5,7 @@
 //! move the table does not list. `next` is pure: no I/O, no clock. The caller passes the time in
 //! the event.
 
-// Not wired into the host yet (see the PR): the callers still derive ownership their old way.
-#![allow(dead_code)]
-
+use crate::state::State;
 use chrono::{DateTime, Duration, Utc};
 use std::collections::BTreeSet;
 
@@ -66,8 +64,15 @@ pub enum Event {
         agent: String,
         at: DateTime<Utc>,
     },
+    /// `after` is how long the tree must have been dead: the caller's policy, at least
+    /// `DEAD_AFTER` unless a successful retire of the owner is the proof (`reap_extras`).
     RetireStart {
         by: String,
+        at: DateTime<Utc>,
+        after: Duration,
+    },
+    /// The spawn's agent never came up within `DEAD_AFTER` of the answer: dead since `at`.
+    BootTimeout {
         at: DateTime<Utc>,
     },
     RetireRefused {
@@ -76,6 +81,8 @@ pub enum Event {
     RetireDone {
         at: DateTime<Utc>,
     },
+    // ponytail: no writer yet; the worktree.gone writer joins when it asks the table.
+    #[allow(dead_code)]
     Missing {
         at: DateTime<Utc>,
     },
@@ -129,7 +136,8 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
                 Some(T::Held { owners })
             }
         }
-        (T::Dead { since }, E::RetireStart { by, at }) if *at - *since >= DEAD_AFTER => {
+        (T::Booting { .. }, E::BootTimeout { at }) => Some(T::Dead { since: *at }),
+        (T::Dead { since }, E::RetireStart { by, at, after }) if *at - *since >= *after => {
             Some(T::Retiring {
                 by: by.clone(),
                 since: *since,
@@ -144,6 +152,119 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
         }
         _ => None,
     }
+}
+
+/// The tree of the agents `owners` as of `now`, read from the hub's facts by folding them
+/// through `next`: an agent up holds it, a spawn claims it, a down kills it. One owner up holds
+/// the tree; with none up, one claiming or booting keeps it alive; an owner nothing remembers
+/// (no spawn, no down) is unproven and makes it `Foreign`; otherwise it is `Dead` since the
+/// latest owner's death. A claim unanswered, or a boot that never came up, for `DEAD_AFTER`
+/// counts as dead since its last activity. No owners: `Foreign`.
+pub fn tree_of(s: &State, owners: &[String], now: DateTime<Utc>) -> Tree {
+    let each: Vec<Tree> = owners.iter().map(|o| owner_tree(s, o, now)).collect();
+    let up: BTreeSet<String> = each
+        .iter()
+        .filter_map(|t| match t {
+            Tree::Held { owners } => Some(owners.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if !up.is_empty() {
+        return Tree::Held { owners: up };
+    }
+    if let Some(t) = each
+        .iter()
+        .find(|t| matches!(t, Tree::Claimed { .. } | Tree::Booting { .. }))
+    {
+        return t.clone();
+    }
+    let mut since = None;
+    for t in &each {
+        match t {
+            Tree::Dead { since: d } => since = since.max(Some(*d)),
+            _ => return Tree::Foreign,
+        }
+    }
+    since.map_or(Tree::Foreign, |since| Tree::Dead { since })
+}
+
+/// Whether a retire may start on `tree` at `now` once it has been dead `after`: the table asked.
+pub fn may_retire(tree: &Tree, now: DateTime<Utc>, after: Duration) -> bool {
+    let start = Event::RetireStart {
+        by: String::new(),
+        at: now,
+        after,
+    };
+    next(tree, &start).is_some()
+}
+
+fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
+    let me = || BTreeSet::from([agent.to_string()]);
+    if s.agents.contains_key(agent) {
+        return Tree::Held { owners: me() };
+    }
+    let spawn = s
+        .spawns
+        .iter()
+        .filter(|(_, sp)| {
+            sp.request.agent == agent || crate::spawn::short(&sp.request.agent) == agent
+        })
+        .max_by_key(|(_, sp)| sp.since);
+    let gone = s.gone.get(agent).copied();
+    let fold = |t: Tree, e: Event| next(&t, &e).unwrap_or(Tree::Foreign);
+    let Some((id, sp)) = spawn else {
+        // Down with no spawn record: it was up.
+        return gone.map_or(Tree::Foreign, |at| {
+            fold(
+                Tree::Held { owners: me() },
+                Event::AgentDown {
+                    agent: agent.into(),
+                    at,
+                },
+            )
+        });
+    };
+    let mut t = fold(Tree::Foreign, Event::SpawnRequested { spawn: id.clone() });
+    if let Some(r) = &sp.result {
+        let at = sp.answered.unwrap_or(sp.since);
+        t = fold(
+            t,
+            Event::SpawnResult {
+                spawn: id.clone(),
+                ok: r.ok,
+                at,
+            },
+        );
+    }
+    if let Some(g) = gone.filter(|g| *g >= sp.since) {
+        // It was up, then went down; a down recorded before the answer counts from the answer.
+        let at = g.max(sp.answered.unwrap_or(sp.since));
+        let down = Event::AgentDown {
+            agent: agent.into(),
+            at,
+        };
+        return fold(Tree::Held { owners: me() }, down);
+    }
+    // No down since the spawn: an unanswered claim or a boot that never came up goes stale.
+    let last = sp.answered.unwrap_or(sp.since);
+    if now - last >= DEAD_AFTER {
+        t = match t {
+            Tree::Claimed { spawn } => fold(
+                Tree::Claimed {
+                    spawn: spawn.clone(),
+                },
+                Event::SpawnResult {
+                    spawn,
+                    ok: false,
+                    at: last,
+                },
+            ),
+            Tree::Booting { .. } => fold(t, Event::BootTimeout { at: last }),
+            t => t,
+        };
+    }
+    t
 }
 
 #[cfg(test)]
@@ -175,6 +296,7 @@ mod tests {
         Event::RetireStart {
             by: by.into(),
             at: at(when),
+            after: DEAD_AFTER,
         }
     }
 
@@ -362,6 +484,7 @@ mod tests {
             },
             Event::RetireDone { at: at(1) },
             Event::Missing { at: at(1) },
+            Event::BootTimeout { at: at(1) },
         ];
         let mut moved: Vec<(&str, &str, &str)> = Vec::new();
         for t in all_states() {
@@ -378,6 +501,7 @@ mod tests {
             ("claimed", "spawn-result-failed", "dead"),
             ("claimed", "missing", "gone"),
             ("booting", "agent-up", "held"),
+            ("booting", "boot-timeout", "dead"),
             ("booting", "missing", "gone"),
             ("held", "agent-up", "held"),
             ("held", "agent-down", "dead"),
@@ -395,6 +519,121 @@ mod tests {
         moved.sort();
         expected.sort();
         assert_eq!(moved, expected);
+    }
+
+    fn spawn_of(
+        agent: &str,
+        since: DateTime<Utc>,
+        answered: Option<(bool, DateTime<Utc>)>,
+    ) -> crate::state::Spawn {
+        crate::state::Spawn {
+            request: crate::event::SpawnRequested {
+                name: "x".into(),
+                agent: agent.into(),
+                host: "h".into(),
+                session: "s".into(),
+                repo: "o/r".into(),
+                issue: None,
+                branch: "b".into(),
+                profile: "p".into(),
+                brief: "b".into(),
+                level: None,
+                lead: None,
+                worktree: None,
+                in_place: false,
+                replaces: None,
+                expect: None,
+                why: String::new(),
+            },
+            by: "agent:h/s/q".into(),
+            project: "p".into(),
+            result: answered.map(|(ok, _)| crate::event::SpawnResult {
+                agent: agent.into(),
+                ok,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+            since,
+            answered: answered.map(|(_, t)| t),
+        }
+    }
+
+    fn of(s: &crate::state::State, owners: &[&str], now: i64) -> Tree {
+        let owners: Vec<String> = owners.iter().map(|o| o.to_string()).collect();
+        tree_of(s, &owners, at(now))
+    }
+
+    #[test]
+    fn tree_of_reads_the_facts_as_the_table_would_fold_them() {
+        let mut s = crate::state::State::default();
+        // Nothing remembers it: unproven, so not dead.
+        assert_eq!(of(&s, &["a"], 10), Tree::Foreign);
+        // A fresh claim is claimed; an hour on with no answer, its claim is dead since the request.
+        s.spawns.insert("e1".into(), spawn_of("a", at(8), None));
+        assert_eq!(of(&s, &["a"], 8), claimed("e1"));
+        assert_eq!(of(&s, &["a"], 9), dead(8));
+        // Answered ok, not up: booting, then dead since the answer once it timed out.
+        s.spawns
+            .insert("e1".into(), spawn_of("a", at(0), Some((true, at(1)))));
+        assert_eq!(of(&s, &["a"], 1), Tree::Booting { spawn: "e1".into() });
+        assert_eq!(of(&s, &["a"], 5), dead(1));
+        // A failed spawn is dead since it was answered.
+        s.spawns
+            .insert("e1".into(), spawn_of("a", at(0), Some((false, at(2)))));
+        assert_eq!(of(&s, &["a"], 3), dead(2));
+        // Down after the spawn: dead since the down. A later respawn is claimed again.
+        s.gone.insert("a".into(), at(4));
+        assert_eq!(of(&s, &["a"], 6), dead(4));
+        s.spawns.insert("e2".into(), spawn_of("a", at(5), None));
+        assert_eq!(of(&s, &["a"], 5), claimed("e2"));
+    }
+
+    #[test]
+    fn tree_of_many_owners_is_held_by_any_one_up_and_dead_only_when_all_are() {
+        let mut s = crate::state::State::default();
+        s.gone.insert("a".into(), at(1));
+        s.gone.insert("b".into(), at(3));
+        assert_eq!(of(&s, &["a", "b"], 6), dead(3), "the shortest stretch");
+        assert_eq!(
+            of(&s, &["a", "c"], 6),
+            Tree::Foreign,
+            "one unproven keeps it"
+        );
+        s.agents.insert(
+            "b".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Working,
+                since: at(4),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        assert_eq!(of(&s, &["a", "b"], 6), held(&["b"]));
+    }
+
+    #[test]
+    fn a_retire_needs_the_callers_after_and_a_boot_that_never_came_up_times_out() {
+        let early = |after| Event::RetireStart {
+            by: "r".into(),
+            at: at(1),
+            after,
+        };
+        assert!(next(&dead(0), &early(DEAD_AFTER)).is_some());
+        assert!(next(&dead(0), &early(Duration::hours(6))).is_none());
+        assert!(next(&dead(1), &early(Duration::zero())).is_some());
+        assert_eq!(
+            next(
+                &Tree::Booting { spawn: "s".into() },
+                &Event::BootTimeout { at: at(3) }
+            ),
+            Some(dead(3))
+        );
     }
 
     fn label(t: &Tree) -> &'static str {
@@ -421,6 +660,7 @@ mod tests {
             Event::RetireRefused { .. } => "retire-refused",
             Event::RetireDone { .. } => "retire-done",
             Event::Missing { .. } => "missing",
+            Event::BootTimeout { .. } => "boot-timeout",
         }
     }
 }

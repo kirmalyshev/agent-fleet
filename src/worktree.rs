@@ -52,6 +52,20 @@ pub fn stale(
     }
 }
 
+/// The tree `agents` work in, as the ownership table sees it (`tree.rs`): held while one is
+/// there, else dead as of now (a branch finished by hand has no death time to wait for).
+fn owners_of(agents: &[String]) -> crate::tree::Tree {
+    if agents.is_empty() {
+        crate::tree::Tree::Dead {
+            since: chrono::Utc::now(),
+        }
+    } else {
+        crate::tree::Tree::Held {
+            owners: agents.iter().cloned().collect(),
+        }
+    }
+}
+
 /// Why the worktree at `path` must stay even when its branch is finished; `None` when it may go.
 /// `lock` is already said (`lock_note`); `guarded` are processes clean must not stop.
 fn blocked(
@@ -68,7 +82,11 @@ fn blocked(
         lock
     } else if here {
         Some("you are in it".into())
-    } else if !agents.is_empty() {
+    } else if !crate::tree::may_retire(
+        &owners_of(agents),
+        chrono::Utc::now(),
+        chrono::Duration::zero(),
+    ) {
         let names: Vec<&str> = agents.iter().map(|a| crate::host::short(a)).collect();
         Some(format!("{} works in it", names.join(", ")))
     } else if dirty > 0 {
