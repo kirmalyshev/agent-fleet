@@ -814,6 +814,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: Some("claude".into()),
                     pane: None,
@@ -929,6 +930,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/impl-1".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -1065,6 +1067,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -1118,6 +1121,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
                 pane: None,
@@ -1289,6 +1293,7 @@ mod tests {
         s.agents.insert(
             id.into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
