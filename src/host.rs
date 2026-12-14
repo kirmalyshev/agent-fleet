@@ -1046,6 +1046,8 @@ struct Candidacy {
     born: Option<chrono::DateTime<chrono::Utc>>,
     siblings: bool,
     stash_kept: bool,
+    /// A sweep under the disk floor (#577): an unreadable process keeps no tree.
+    floor: bool,
 }
 
 impl Host {
@@ -1987,6 +1989,16 @@ impl Host {
                     .flat_map(|(_, ts)| ts.iter().map(|t| crate::transcripts::encode(t))),
             )
             .collect();
+        let mut retired_tmp: Vec<PathBuf> = state
+            .spawns
+            .values()
+            .filter(|s| s.request.host == self.cfg.host)
+            .map(|s| s.request.agent.as_str())
+            .filter(|a| crate::sweep::retired(state, a))
+            .filter_map(crate::tmpdir::dir)
+            .collect();
+        retired_tmp.sort();
+        retired_tmp.dedup();
         let job = SweepJob {
             attr: sw.attr.clone(),
             told: sw.told.clone(),
@@ -2005,6 +2017,7 @@ impl Host {
             transcript_roots,
             transcript_claimed,
             short,
+            retired_tmp,
             asked,
             free_before: crate::sweep::free_by_fs(&fleet_roots, crate::sweep::real_fs),
             roots: fleet_roots,
@@ -2159,6 +2172,22 @@ impl Host {
                 }
                 _ => {}
             }
+            // Under the floor (#577): every regenerable thing goes, oldest first, no age or
+            // grace waited for, until the disk is back above it.
+            let floor = !job.short.is_empty();
+            if floor {
+                let base = crate::tmpdir::base();
+                let cands = crate::sweep::floor_candidates(
+                    cache.as_deref(),
+                    base.as_deref(),
+                    &job.retired_tmp,
+                    &crate::sweep::build_caches(),
+                );
+                let fs = |p: &Path| crate::sweep::real_fs(p).map(|(_, f, _)| f);
+                let stop = |pids: Vec<u32>| crate::sweep::stop_leaked(pids);
+                let min = crate::state::Limits::default().min_disk_free;
+                crate::sweep::relieve(cands, min, fs, probe, stop, &mut trep).await;
+            }
             let mut fresh = Vec::new();
             rep.freed += trep.freed;
             rep.removed.extend(trep.removed);
@@ -2170,6 +2199,8 @@ impl Host {
             if let Ok(c) = &job.target_cfg {
                 match c.dead_tree_after() {
                     Ok(after) => {
+                        // Under the floor a dead agent's pushed, clean tree waits no grace.
+                        let after = if floor { Duration::ZERO } else { after };
                         // Each dead agent's trees are its lead's to hear about (#456); the
                         // coordinator's share (no lead) joins the host-wide report.
                         let mut by_lead = BTreeMap::new();
@@ -2229,6 +2260,24 @@ impl Host {
             // The whole report goes to sweep-last.json (an empty one clearing the last) and to
             // an ask's answer; the tell says each kept line once (#226: a sweep every few hours
             // must not repeat them).
+            // Still under the floor with nothing regenerable left (#577): one decision card,
+            // said once per set of leftovers, never a question per path.
+            if floor {
+                let min = crate::state::Limits::default().min_disk_free;
+                let still = crate::sweep::short_filesystems(&job.roots, min, crate::sweep::real_fs);
+                if let Some(card) = crate::sweep::floor_card(&still, &rep.kept) {
+                    let mut paths: Vec<&str> = rep.kept.iter().map(|(p, ..)| p.as_str()).collect();
+                    paths.sort();
+                    let key = format!("floor card {}", paths.join(" "));
+                    if !job.told.contains(&key)
+                        && self
+                            .tell(crate::event::COORDINATOR.into(), "BLOCKED", card)
+                            .await
+                    {
+                        done.told.push(key);
+                    }
+                }
+            }
             done.report = Some(rep.text(why));
             let (tell, kept_keys) = rep.untold(&job.told);
             fresh.extend(kept_keys);
@@ -2464,9 +2513,15 @@ impl Host {
         let shell_panes: BTreeSet<u32> = tied.keys().copied().collect();
         // A same-uid unreadable pid keeps the tree only when it started at or
         // after its birth — session daemons older than it cannot have entered.
-        let unseen = claim.born.map_or(probe.unseen.len(), |b| {
-            crate::sweep::unseen_after(&cx.procs, &probe.unseen, b)
-        });
+        // Under the floor (#577) an unreadable process keeps no tree whose
+        // commits are safe: the tree is then regenerable.
+        let unseen = if claim.floor {
+            0
+        } else {
+            claim.born.map_or(probe.unseen.len(), |b| {
+                crate::sweep::unseen_after(&cx.procs, &probe.unseen, b)
+            })
+        };
         if let Err(why) = crate::sweep::dead_tree(
             &crate::sweep::Dead {
                 down: Some(claim.down),
@@ -2852,6 +2907,8 @@ impl Host {
                 born,
                 siblings: true,
                 stash_kept: false,
+                // `[sweep] dead_tree_after` is at least 1h: zero is the floor's.
+                floor: after.is_zero(),
             };
             // Its lines are its owner's lead's (#456): the first owner a spawn record names.
             let lead = claim
@@ -2964,6 +3021,7 @@ impl Host {
                 born,
                 siblings: false,
                 stash_kept: true,
+                floor: false,
             };
             self.retire_tree(rep, &mut cx, &tree, &t, &repo, &claim)
                 .await;
@@ -5409,6 +5467,8 @@ struct SweepJob {
     transcript_claimed: HashSet<String>,
     /// The fleet's filesystems under the floor when the sweep was claimed (#515).
     short: Vec<String>,
+    /// The scratch dirs of this host's retired agents: the floor pass takes them (#577).
+    retired_tmp: Vec<PathBuf>,
     /// herdr's worktree dir: no tree under it is an orphan (#226).
     not_orphans: Option<String>,
     /// Every spawn's tree, requested or made, canonical: never an orphan (#226).
