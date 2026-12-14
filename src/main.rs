@@ -14,6 +14,7 @@ mod idle;
 mod kill;
 mod merge;
 mod orphanpr;
+mod presence;
 mod proof;
 mod prs;
 mod queued;
