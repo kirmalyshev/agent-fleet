@@ -2496,6 +2496,10 @@ async fn main() -> Result<()> {
         }
         Cmd::Hook { .. } => unreachable!("handled before the context"),
         Cmd::Kill { pids, grace } => {
+            // Pin each pid's process attempt before any check reads the process table: every
+            // judgement below reads a later table, so a pid reused after this read fails the
+            // same-attempt check before TERM instead of being judged as the process it replaced.
+            let pinned = scan::Procs::read();
             let t = kill::table()?;
             let me = std::process::id();
             let host = ctx.host_name();
@@ -2526,12 +2530,11 @@ async fn main() -> Result<()> {
             };
             let table_unknown = has_covering_keep && live_table.is_none();
             let live = live_table.unwrap_or_else(scan::Procs::read);
-            // Every permission below is judged for the process this table read. The checks
-            // and the hung confirmation can take seconds; both signals still bind that same
-            // attempt, never whatever later reuses its pid.
+            // Both signals bind the attempt `pinned` read, never whatever later reuses its pid:
+            // the checks and the hung confirmation can take seconds.
             let first_started: std::collections::HashMap<u32, Option<chrono::DateTime<Utc>>> = pids
                 .iter()
-                .map(|&pid| (pid, live.0.get(&pid).and_then(|p| p.started)))
+                .map(|&pid| (pid, pinned.0.get(&pid).and_then(|p| p.started)))
                 .collect();
             // The whole-table read's cwds first; the per-pid `lsof` is only the fallback.
             let cwd_of_live = |pid: u32| {
@@ -2551,16 +2554,7 @@ async fn main() -> Result<()> {
                     let cwd =
                         cwd_of_live(pid).map(|c| c.trim_end_matches(" (deleted)").to_string());
                     let here = doctor::proof_cwd_matches(proof, cwd.as_deref());
-                    // A `proc.orphaned` record is kill permission only for its own process
-                    // attempt. A worktree group's pid list carries no start time, so its
-                    // legacy proof is bounded by the scan's process-table read time instead:
-                    // a pid reused after that scan started later than the evidence and is not its process.
-                    let attempt = match (&proof.scan_proof, proof.evidence_at) {
-                        (Some(p), _) => crate::proof::may_kill(Some(p), started).is_ok(),
-                        (None, Some(at)) => crate::proof::legacy_scan_attempt(at, started),
-                        (None, None) => false,
-                    };
-                    !keep_covered && attempt && here
+                    !keep_covered && doctor::proof_attempt(proof, started) && here
                 })
             };
             // A hung report is only a claim: any process that can read the host's token file can
@@ -2737,15 +2731,7 @@ async fn main() -> Result<()> {
                     .collect()
             };
             let same_attempt = |table: &scan::Procs, pid: u32| {
-                first_started
-                    .get(&pid)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|started| {
-                        table.0.get(&pid).is_some_and(|p| {
-                            !p.zombie && p.started.is_some() && p.started == Some(started)
-                        })
-                    })
+                scan::same_attempt(table, pid, first_started.get(&pid).copied().flatten())
             };
             let mut refused: Vec<(u32, String)> = pids
                 .iter()

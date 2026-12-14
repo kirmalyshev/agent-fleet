@@ -2,7 +2,8 @@
 //!
 //! The host, pid and process start identify one process attempt. Every write to the
 //! attempt's proof goes through [`write`]; a report without a start, an event of an older
-//! attempt, and a same-attempt event older than the state's latest write are refused.
+//! attempt, and a same-attempt event older than the state's latest write are refused. A keep
+//! is the exception to the last: an agent's write is never stale against the host's clock.
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -271,10 +272,15 @@ pub fn write(
     if !attempt_order_ok(current, attempted) {
         return None;
     }
-    if same_attempt_started(current, attempted) && current.is_some_and(|c| at < c.at) {
+    let same = same_attempt_started(current, attempted);
+    // A keep is an agent's write, stamped on another clock than the host's scan: it is never
+    // stale against one, and the record's newest accepted time never goes back.
+    let keep = matches!(input, ProofWrite::Keep { .. });
+    if same && !keep && current.is_some_and(|c| at < c.at) {
         return None;
     }
-    let same = same_attempt_started(current, attempted);
+    let at = current.map_or(at, |c| if keep { at.max(c.at) } else { at });
+    let kept = matches!(current.map(|c| &c.state), Some(ProofState::Kept(_)));
     let record = |state| ProcProof {
         host: host.into(),
         pid,
@@ -294,10 +300,11 @@ pub fn write(
             since,
             ..
         } => {
-            let claimed = matches!(
-                current.map(|c| &c.state),
-                Some(ProofState::Kept(_) | ProofState::Service(_))
-            ) && same;
+            // A standing keep wins over any start on its pid (a reused pid, or a stepped
+            // clock reading the kept process with another start); service ownership only
+            // over its own attempt.
+            let claimed =
+                kept || matches!(current.map(|c| &c.state), Some(ProofState::Service(_))) && same;
             if claimed {
                 return None;
             }
@@ -316,14 +323,13 @@ pub fn write(
                 },
             ))
         }
-        ProofWrite::Scan { why: None, .. } if same => match current.map(|c| &c.state) {
-            Some(ProofState::Orphan(_) | ProofState::ReportOnly(_)) => {
-                Some(unproved(host, pid, attempted, at))
-            }
-            Some(ProofState::Unproved { .. }) => Some(unproved(host, pid, attempted, at)),
-            _ => None,
+        // A clear of this or a newer attempt leaves a tombstone even with no record yet: a
+        // proof it superseded, folded late, must not create kill permission.
+        ProofWrite::Scan { why: None, .. } => match current.map(|c| &c.state) {
+            Some(ProofState::Kept(_) | ProofState::Service(_)) => None,
+            _ if attempted.is_none() => None,
+            _ => Some(unproved(host, pid, attempted, at)),
         },
-        ProofWrite::Scan { why: None, .. } => None,
         ProofWrite::Keep { record: k, .. } => {
             let service_claimed =
                 matches!(current.map(|c| &c.state), Some(ProofState::Service(_))) && same;
@@ -331,11 +337,7 @@ pub fn write(
         }
         ProofWrite::Service {
             record: Some(s), ..
-        } => {
-            let keep_claimed =
-                matches!(current.map(|c| &c.state), Some(ProofState::Kept(_))) && same;
-            (!keep_claimed).then(|| record(ProofState::Service(s)))
-        }
+        } => (!kept).then(|| record(ProofState::Service(s))),
         ProofWrite::Service { record: None, .. } => {
             if matches!(current.map(|c| &c.state), Some(ProofState::Service(_))) && same {
                 Some(unproved(host, pid, attempted, at))
@@ -578,9 +580,13 @@ mod tests {
             write_one(Some(&kept), scan(Some(t), None, at(3))).is_none(),
             "an orphan scan's clear is not an end to a keep claim"
         );
-        assert!(
-            write_one(Some(&orphan), scan(Some(at(10)), None, at(3))).is_none(),
-            "a clear naming a newer process attempt is not this proof's clear"
+        let superseded = write_one(Some(&orphan), scan(Some(at(10)), None, at(3))).unwrap();
+        assert_eq!(
+            superseded.state,
+            ProofState::Unproved {
+                last_started: Some(at(10))
+            },
+            "a clear naming a newer attempt ends the old proof and remembers the new attempt"
         );
         let ended = write_one(
             Some(&kept),
@@ -621,11 +627,25 @@ mod tests {
             write_one(Some(&kept), scan(Some(old), Some("worktree gone"), at(3))).is_none(),
             "the scan does not undo a live claim for the same process"
         );
-        let reused = write_one(Some(&kept), scan(Some(new), Some("worktree gone"), at(3))).unwrap();
+        assert!(
+            write_one(Some(&kept), scan(Some(new), Some("worktree gone"), at(3))).is_none(),
+            "a standing keep wins over any start on its pid: a stepped clock reads the kept \
+             process with another start, and only the host seeing it gone ends the keep"
+        );
+        let ended = write_one(
+            Some(&kept),
+            ProofWrite::EndKeep {
+                started: Some(old),
+                at: at(3),
+            },
+        )
+        .unwrap();
+        let reused =
+            write_one(Some(&ended), scan(Some(new), Some("worktree gone"), at(3))).unwrap();
         assert_eq!(
             reused.orphan().unwrap().started,
             new,
-            "the claim named the old process, not the process now holding its pid"
+            "once the keep ended, the process now holding its pid is proved on its own evidence"
         );
 
         let service = write_one(Some(&reused), service(new, at(4))).unwrap();
@@ -645,6 +665,161 @@ mod tests {
             .is_some(),
             "a newer attempt is not covered by the old service report"
         );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum K {
+        Refused,
+        Unproved,
+        Orphan,
+        ReportOnly,
+        Kept,
+        Service,
+    }
+
+    fn kind(p: Option<ProcProof>) -> K {
+        match p.map(|p| p.state) {
+            None => K::Refused,
+            Some(ProofState::Unproved { .. }) => K::Unproved,
+            Some(ProofState::Orphan(_)) => K::Orphan,
+            Some(ProofState::ReportOnly(_)) => K::ReportOnly,
+            Some(ProofState::Kept(_)) => K::Kept,
+            Some(ProofState::Service(_)) => K::Service,
+        }
+    }
+
+    /// docs/STATE-MACHINES.md "Test it": every state × every write, for the same process
+    /// attempt and for a newer one (a reused pid), against the written list of legal moves.
+    /// An older attempt's write is refused from every state.
+    #[test]
+    fn every_state_and_write_follows_the_transition_table() {
+        use K::*;
+        let t = at(0);
+        let states: Vec<(&str, Option<ProcProof>)> = vec![
+            ("none", None),
+            ("unproved", Some(unproved("h", 42, Some(t), at(1)))),
+            (
+                "orphan",
+                write_one(None, scan(Some(t), Some("worktree gone"), at(1))),
+            ),
+            (
+                "report-only",
+                write_one(None, scan(Some(t), Some(crate::scan::LIVE_WHY), at(1))),
+            ),
+            ("kept", write_one(None, keep(t, at(1)))),
+            ("service", write_one(None, service(t, at(1)))),
+        ];
+        let writes = |s: DateTime<Utc>| -> Vec<(&str, ProofWrite)> {
+            let w = at(2);
+            vec![
+                ("proof", scan(Some(s), Some("worktree gone"), w)),
+                ("report-only", scan(Some(s), Some(crate::scan::LIVE_WHY), w)),
+                ("clear", scan(Some(s), None, w)),
+                ("keep", keep(s, w)),
+                ("service", service(s, w)),
+                (
+                    "service-clear",
+                    ProofWrite::Service {
+                        record: None,
+                        clear_started: Some(s),
+                        at: w,
+                    },
+                ),
+                (
+                    "end-keep",
+                    ProofWrite::EndKeep {
+                        started: Some(s),
+                        at: w,
+                    },
+                ),
+            ]
+        };
+        // Rows: none, unproved, orphan, report-only, kept, service.
+        // Columns: proof, report-only, clear, keep, service, service-clear, end-keep.
+        let same: [[K; 7]; 6] = [
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
+            [Refused, Refused, Refused, Kept, Refused, Refused, Unproved],
+            [
+                Refused, Refused, Refused, Refused, Service, Unproved, Refused,
+            ],
+        ];
+        // A standing keep is a live claim on the pid: a newer start is a reused pid or a
+        // stepped clock, and the keep wins until its process is gone, its deadline passes
+        // or its owner retires.
+        let newer: [[K; 7]; 6] = [
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
+            [
+                Orphan, ReportOnly, Unproved, Kept, Service, Refused, Refused,
+            ],
+            [Refused, Refused, Refused, Kept, Refused, Refused, Refused],
+            [Orphan, ReportOnly, Refused, Kept, Service, Refused, Refused],
+        ];
+        for (expected, started) in [(same, t), (newer, at(1))] {
+            for (row, (sname, state)) in states.iter().enumerate() {
+                for (col, (wname, write)) in writes(started).into_iter().enumerate() {
+                    assert_eq!(
+                        kind(write_one(state.as_ref(), write)),
+                        expected[row][col],
+                        "{sname} × {wname} (started {started})"
+                    );
+                }
+            }
+        }
+        for (sname, state) in states.iter().skip(1) {
+            for (wname, write) in writes(t - chrono::Duration::minutes(1)) {
+                assert_eq!(
+                    kind(write_one(state.as_ref(), write)),
+                    Refused,
+                    "{sname} × older {wname}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_clear_folded_before_its_delayed_proof_leaves_a_tombstone_that_refuses_it() {
+        let cleared = write_one(None, scan(Some(at(10)), None, at(21))).unwrap();
+        assert!(matches!(cleared.state, ProofState::Unproved { .. }));
+        assert!(
+            write_one(
+                Some(&cleared),
+                scan(Some(at(10)), Some("worktree gone"), at(20))
+            )
+            .is_none(),
+            "the proof the clear superseded must not create kill permission"
+        );
+    }
+
+    #[test]
+    fn a_keep_is_not_stale_against_a_scan_written_on_another_clock() {
+        let proof = write_one(None, scan(Some(at(10)), Some("worktree gone"), at(30))).unwrap();
+        let kept = write_one(Some(&proof), keep(at(10), at(29))).unwrap();
+        assert!(kept.kept().is_some(), "a spooled keep still wins");
+        assert_eq!(
+            kept.at,
+            at(30),
+            "the record's newest accepted time never goes back"
+        );
+        assert_eq!(may_kill(Some(&kept), Some(at(10))), Err(KillRefusal::Kept));
     }
 
     #[test]

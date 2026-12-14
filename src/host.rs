@@ -4074,7 +4074,10 @@ impl Host {
         // reports skip it, no hot-group stop can prove it killable, and a stale record
         // clears below.
         proved.retain(|pid, _| {
-            !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, now)
+            // A standing keep record refuses any proof of its pid; publishing one each scan
+            // would only be refused again.
+            state.keep(&self.cfg.host, *pid).is_none()
+                && !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, now)
                 && !scan::keep_cover_unknown_for_automation(
                     state,
                     &procs,
@@ -4151,18 +4154,13 @@ impl Host {
                 .await;
             }
         }
-        // A keep is a claim on one process attempt: the process gone, a zombie, or its pid
-        // reused ends it. A keep written just after this table was read is not judged gone.
+        // A keep ends when its process is gone or a zombie. Another start on its pid is
+        // not proof of an end: on Linux the start is boot time plus ticks, and a stepped
+        // wall clock moves boot time, so the kept process itself reads another start. A
+        // reused pid stays kept (fail closed) until that process exits too. A keep written
+        // just after this table was read is not judged gone.
         for k in state.kepts().filter(|k| k.host == self.cfg.host) {
-            let ended = match procs.0.get(&k.pid) {
-                None => true,
-                Some(p) => {
-                    p.zombie
-                        || p.started.is_some_and(|started| {
-                            !crate::proof::same_start(k.started, Some(started))
-                        })
-                }
-            };
+            let ended = procs.0.get(&k.pid).is_none_or(|p| p.zombie);
             if ended && !scan::after_read(k.started, read_at) {
                 self.publish(self.presence(Known::ProcessUnkept(ProcessUnkept {
                     host: self.cfg.host.clone(),

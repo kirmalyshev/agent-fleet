@@ -5687,6 +5687,23 @@ mod tests {
             "a scan proof does not undo the live claim for that process"
         );
         s.apply(&scan(Some(at(4)), Some("worktree gone"), at(5)));
+        assert!(
+            s.keep("h", 42).is_some(),
+            "another start on a kept pid does not end the keep: a stepped clock reads the \
+             kept process so, and only the host seeing it gone ends the claim"
+        );
+        let mut unkept = ev(
+            ActorKind::Host,
+            Known::ProcessUnkept(ProcessUnkept {
+                host: "h".into(),
+                pid: 42,
+                started: at(0),
+            }),
+        )
+        .into_event();
+        unkept.ts = at(5);
+        s.apply(&unkept);
+        s.apply(&scan(Some(at(4)), Some("worktree gone"), at(5)));
         assert_eq!(
             s.orphan("h", 42).map(|o| o.started),
             Some(at(4)),

@@ -733,6 +733,18 @@ pub struct Killable {
     pub evidence_at: Option<DateTime<Utc>>,
 }
 
+/// Whether the live process is the attempt a kill proof names. A `proc.orphaned` record is
+/// permission only through `may_kill`. A worktree group's pid list carries no start time, so
+/// its legacy proof is bounded by the scan's process-table read time instead: a pid reused
+/// after that scan started later than the evidence and is not its process.
+pub fn proof_attempt(proof: &Killable, live_started: Option<DateTime<Utc>>) -> bool {
+    match (&proof.scan_proof, proof.evidence_at) {
+        (Some(p), _) => crate::proof::may_kill(Some(p), live_started).is_ok(),
+        (None, Some(at)) => crate::proof::legacy_scan_attempt(at, live_started),
+        (None, None) => false,
+    }
+}
+
 /// Whether the live cwd still satisfies a killable proof's cwd evidence. A legacy
 /// worktree-group proof is cwd-backed and its directory is mandatory; an explicit scan
 /// proof recorded without one is not cwd-backed, so its process-attempt identity alone is
@@ -1572,6 +1584,54 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 
 #[cfg(test)]
 mod tests {
+    /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
+    /// evidence only for a process started by its table read, and neither refuses.
+    #[test]
+    fn a_kill_proof_names_only_its_own_process_attempt() {
+        use super::*;
+        use crate::proof::{ProofWrite, write};
+        let t0: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let later = Some(t0 + chrono::Duration::seconds(1));
+        let scan = |why: &str| {
+            write(
+                "h",
+                42,
+                None,
+                ProofWrite::Scan {
+                    started: Some(t0),
+                    cwd: None,
+                    why: Some(why.into()),
+                    since: None,
+                    at: t0,
+                },
+            )
+        };
+        let proof = |scan_proof, evidence_at| Killable {
+            dir: None,
+            scan_proof,
+            evidence_at,
+        };
+        let orphan = proof(scan("worktree gone"), None);
+        assert!(proof_attempt(&orphan, Some(t0)));
+        assert!(!proof_attempt(&orphan, later), "reused pid");
+        assert!(!proof_attempt(&orphan, None), "unreadable start");
+        let stray = proof(scan(crate::scan::LIVE_WHY), Some(t0));
+        assert!(
+            !proof_attempt(&stray, Some(t0)),
+            "a report-only proof is not widened by group evidence"
+        );
+        let group = proof(None, Some(t0));
+        assert!(proof_attempt(&group, Some(t0)));
+        assert!(
+            !proof_attempt(&group, later),
+            "started after the group's scan"
+        );
+        assert!(
+            !proof_attempt(&proof(None, None), Some(t0)),
+            "no evidence time"
+        );
+    }
+
     /// #458: a failed coordinator rotation is one `rotate` finding naming why.
     #[test]
     fn a_failed_rotation_is_one_finding() {

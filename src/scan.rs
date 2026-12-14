@@ -674,6 +674,17 @@ pub struct Hold {
     pub since: DateTime<Utc>,
 }
 
+/// Whether `pid` in `table` is still the process attempt `pinned` names: the exact start,
+/// readable, and not a zombie. `kill` checks it before TERM and again before KILL.
+pub fn same_attempt(table: &Procs, pid: u32, pinned: Option<DateTime<Utc>>) -> bool {
+    pinned.is_some_and(|s| {
+        table
+            .0
+            .get(&pid)
+            .is_some_and(|p| !p.zombie && p.started == Some(s))
+    })
+}
+
 pub fn alive(pid: u32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     pid > 0
@@ -3996,6 +4007,35 @@ mod tests {
             zombie: false,
             service: None,
         }
+    }
+
+    /// `kill` binds TERM and KILL to the attempt its first table read: a reused pid, a
+    /// zombie, an unreadable start or no pinned start at all is never signalled.
+    #[test]
+    fn a_kill_signals_only_the_pinned_process_attempt() {
+        let t0: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let with = |started: Option<DateTime<Utc>>, zombie: bool| {
+            let mut p = proc(1, 0, "/w", false);
+            p.started = started;
+            p.zombie = zombie;
+            Procs(HashMap::from([(42, p)]))
+        };
+        assert!(same_attempt(&with(Some(t0), false), 42, Some(t0)));
+        let later = t0 + chrono::Duration::seconds(1);
+        assert!(
+            !same_attempt(&with(Some(later), false), 42, Some(t0)),
+            "reused pid"
+        );
+        assert!(!same_attempt(&with(Some(t0), true), 42, Some(t0)), "zombie");
+        assert!(
+            !same_attempt(&with(None, false), 42, Some(t0)),
+            "unreadable start"
+        );
+        assert!(
+            !same_attempt(&with(Some(t0), false), 42, None),
+            "nothing pinned"
+        );
+        assert!(!same_attempt(&with(Some(t0), false), 43, Some(t0)), "gone");
     }
 
     #[test]
