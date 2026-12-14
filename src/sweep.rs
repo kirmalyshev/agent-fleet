@@ -4335,8 +4335,14 @@ mod tests {
     fn under_the_floor_a_dead_tree_waits_minutes_and_unique_work_keeps_it() {
         let procs = procs_of(&[]);
         let none = BTreeSet::new();
+        let now = chrono::Utc::now();
+        let dead = |down: i64| crate::tree::Tree::Dead {
+            since: now - chrono::Duration::minutes(down),
+        };
+        let (d15, d2) = (dead(15), dead(2));
         let d = |down: u64, ahead: u64| Dead {
-            down: Some(Duration::from_secs(down * 60)),
+            tree: if down == 15 { &d15 } else { &d2 },
+            now,
             branch: Some("feat"),
             tip: "t1",
             prs: &[],
