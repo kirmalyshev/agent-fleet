@@ -3034,7 +3034,6 @@ impl Host {
             .filter(|a| a.starts_with(&prefix) && !live.contains(a))
             .collect();
         for agent in down {
-            self.lost.lock().unwrap().insert(agent.clone());
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 session: self.session_of(&agent),
                 agent,
@@ -4562,7 +4561,15 @@ impl Host {
                 e.id = dead_letter_id(&ids);
                 if self.publish(e).await {
                     for id in &ids {
-                        rings.entry(id.clone()).or_default().apply(id, Move::Hand);
+                        let ring = rings.entry(id.clone()).or_default();
+                        // Its doorbell leaves the mailbox: the digest stands for it now.
+                        if let Delivery::Mailed { file, .. } = &ring.state
+                            && let Err(err) = std::fs::remove_file(file)
+                            && err.kind() != std::io::ErrorKind::NotFound
+                        {
+                            eprintln!("agent-fleet host: {id}: mailbox: {err}");
+                        }
+                        ring.apply(id, Move::Hand);
                     }
                     eprintln!(
                         "agent-fleet host: {} relayed tells batched for the coordinator in one digest",
@@ -4644,7 +4651,7 @@ impl Host {
                     file,
                     ..
                 } = &ring.state
-                    && (*k != key || *c != cycle)
+                    && (!k.same(&key) || *c != cycle)
                     && let Err(err) = std::fs::remove_file(file)
                     && err.kind() != std::io::ErrorKind::NotFound
                 {

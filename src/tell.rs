@@ -160,6 +160,17 @@ pub struct Key {
     pub session: String,
 }
 
+impl Key {
+    /// Whether an attempt on `other` is this one. An unknown session (herdr has not said yet)
+    /// matches any: resetting on it would type a ring twice.
+    pub fn same(&self, other: &Key) -> bool {
+        self.to == other.to
+            && (self.session == other.session
+                || self.session.is_empty()
+                || other.session.is_empty())
+    }
+}
+
 /// Where this host is with ringing one tell. `cycle`: the fold's ring count the attempt answers,
 /// `None` for the first ring.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -266,7 +277,7 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
                 key: k, cycle: c, ..
             },
             E::Deliver { key, cycle, ring },
-        ) if *k == key && *c == cycle => S::Delivered {
+        ) if k.same(&key) && *c == cycle => S::Delivered {
             key,
             cycle,
             ring,
@@ -282,7 +293,7 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
                 key: k, cycle: c, ..
             },
             E::Aim { key, cycle },
-        ) if *k != key || *c != cycle => S::Pending,
+        ) if !k.same(&key) || *c != cycle => S::Pending,
         (
             S::Delivered {
                 key, cycle, ring, ..
@@ -418,6 +429,8 @@ mod tests {
             (delivered, vec![7, 8, 9, 10]),
             (S::Handed, vec![]),
         ];
+        // A session herdr has not said yet is not a new attempt.
+        assert!(next_delivery(&legal[3].0, &aim("", None)).is_none());
         for (state, ok) in legal {
             for (i, e) in events.iter().enumerate() {
                 assert_eq!(
