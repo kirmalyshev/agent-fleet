@@ -208,6 +208,8 @@ pub enum Known {
     AgentSeen(AgentSeen),
     #[serde(rename = "agent.down")]
     AgentDown(AgentDown),
+    #[serde(rename = "agent.cleared")]
+    AgentCleared(AgentCleared),
     #[serde(rename = "host.health")]
     HostHealth(Box<HostHealth>),
     #[serde(rename = "agent.usage")]
@@ -222,6 +224,10 @@ pub enum Known {
     WorktreeState(WorktreeState),
     #[serde(rename = "worktree.gone")]
     WorktreeGone(WorktreeGone),
+    #[serde(rename = "worktree.retiring")]
+    WorktreeRetiring(WorktreeRetiring),
+    #[serde(rename = "worktree.retire_ended")]
+    WorktreeRetireEnded(WorktreeRetireEnded),
     #[serde(rename = "worktree.procs")]
     WorktreeProcs(WorktreeProcs),
     #[serde(rename = "resource.taken")]
@@ -381,6 +387,15 @@ pub struct AgentRenamed {
     pub from: Option<String>,
     /// The rule that did it, e.g. `pane-name-memory`.
     pub rule: String,
+}
+
+/// The conversation that was rung is over: the program changed session in place (`/clear`) or
+/// its pane is back at a shell. No host writes it yet (#548): read first, so a hub rolled back to
+/// this version replays a log that holds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCleared {
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -690,6 +705,34 @@ pub struct WorktreeGone {
     pub path: String,
 }
 
+/// A retire owns the tree (`tree::Tree::Retiring`): until `worktree.retire_ended`, no
+/// `spawn.result` for a spawn that claims it is taken (#505).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRetiring {
+    pub host: String,
+    pub path: String,
+    /// The host that runs the retire.
+    pub by: String,
+    pub at: DateTime<Utc>,
+    /// The agent whose spawn claims the tree, when the tree is marked with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// The retire of the tree ended: done or refused, the tree is no longer owned by it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRetireEnded {
+    pub host: String,
+    pub path: String,
+    /// True: removed (`RetireDone`). False: kept (`RetireRefused`).
+    pub done: bool,
+    /// The `at` of the `worktree.retiring` this ends: the attempt. An end of any other attempt
+    /// is refused (#505).
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskCreated {
@@ -767,6 +810,10 @@ pub struct AskRaised {
     /// A link to the context needed to answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// Set on a host's escalation (#567): the stall only a person can clear, `<cause>@<host>`.
+    /// One open ask per cause; the host withdraws it when the cause clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches
@@ -788,8 +835,8 @@ pub struct AskAnswered {
 
 /// The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so
 /// unlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead
-/// chain, or the root coordinator. The hub refuses anyone else, and an ask already answered
-/// or withdrawn.
+/// chain, or the root coordinator — or, for a host's escalation, host-written. The hub refuses
+/// anyone else, and an ask already answered or withdrawn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AskWithdrawn {
@@ -1225,6 +1272,53 @@ pub struct RetireRequested {
     pub replace_lead: Option<String>,
 }
 
+/// How a retire ended. Only `retired`, `stashed` and `gone` mean the agent is retired: they
+/// alone release its tasks, drop its process keeps and ask other hosts for its trees (#507).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RetireOutcome {
+    Retired,
+    /// Retired after the uncommitted changes were saved as a patch.
+    Stashed,
+    /// `--decide keep`: nothing removed, the agent stays.
+    Kept,
+    /// The tree was already gone.
+    Gone,
+    Refused,
+    /// No host ran it within the request's age limit.
+    Expired,
+}
+
+impl RetireOutcome {
+    pub fn removed(self) -> bool {
+        matches!(self, Self::Retired | Self::Stashed | Self::Gone)
+    }
+
+    /// Whether the asker got what it asked for.
+    pub fn ok(self) -> bool {
+        !matches!(self, Self::Refused | Self::Expired)
+    }
+}
+
+impl RetireResult {
+    pub fn new(agent: String, outcome: RetireOutcome, text: String) -> Self {
+        Self {
+            agent,
+            ok: outcome.ok(),
+            outcome: Some(outcome),
+            text,
+        }
+    }
+
+    pub fn outcome(&self) -> RetireOutcome {
+        self.outcome.unwrap_or(if self.ok {
+            RetireOutcome::Retired
+        } else {
+            RetireOutcome::Refused
+        })
+    }
+}
+
 /// The `retire.requested` named by `re`, answered by the host that ran it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1232,6 +1326,9 @@ pub struct RetireResult {
     pub agent: String,
     /// False when nothing was retired: refused over uncommitted changes, or an error.
     pub ok: bool,
+    /// What became of it. Absent from an older host: `ok` then reads as retired or refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RetireOutcome>,
     /// What `agent-fleet retire` prints on that host.
     pub text: String,
 }
@@ -1397,6 +1494,7 @@ impl Known {
             Self::AgentState(_) => "agent.state",
             Self::AgentSeen(_) => "agent.seen",
             Self::AgentDown(_) => "agent.down",
+            Self::AgentCleared(_) => "agent.cleared",
             Self::HostHealth(_) => "host.health",
             Self::AgentUsage(_) => "agent.usage",
             Self::AgentRole(_) => "agent.role",
@@ -1404,6 +1502,8 @@ impl Known {
             Self::AgentQuota(_) => "agent.quota",
             Self::WorktreeState(_) => "worktree.state",
             Self::WorktreeGone(_) => "worktree.gone",
+            Self::WorktreeRetiring(_) => "worktree.retiring",
+            Self::WorktreeRetireEnded(_) => "worktree.retire_ended",
             Self::WorktreeProcs(_) => "worktree.procs",
             Self::ResourceTaken(_) => "resource.taken",
             Self::ResourceWaiting(_) => "resource.waiting",
@@ -1466,10 +1566,13 @@ impl Known {
             | Self::AgentState(_)
             | Self::AgentSeen(_)
             | Self::AgentDown(_)
+            | Self::AgentCleared(_)
             | Self::HostHealth(_)
             | Self::AgentUsage(_)
             | Self::WorktreeState(_)
             | Self::WorktreeGone(_)
+            | Self::WorktreeRetiring(_)
+            | Self::WorktreeRetireEnded(_)
             | Self::WorktreeProcs(_)
             | Self::ResourceTaken(_)
             | Self::ResourceWaiting(_)
@@ -1491,14 +1594,13 @@ impl Known {
             | Self::UpdateResult(_)
             | Self::SweepResult(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
-            Self::AskRaised(_)
-            | Self::AskWithdrawn(_)
-            | Self::Handoff(_)
+            Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
             | Self::ReviewVerdict(_)
             | Self::RotateFailed(_) => &[Agent],
-            Self::AgentSignal(_) => &[Agent, Host],
+            // A host raises and withdraws the escalation of a stall only a person can clear (#567).
+            Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
             _ => &[Agent, Host],
@@ -1692,7 +1794,14 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "{to:?} is not an agent id (agent:<host>/<session>/<name>)"
         )));
     }
-    if e.body.needs_task() && e.task.is_none() {
+    // A host's escalation is about a cause, not one task (#567), and only a host writes one.
+    let escalation = matches!(&e.body, Known::AskRaised(a) if a.cause.is_some());
+    if escalation && e.actor.kind != ActorKind::Host {
+        return Err(Reject::BadRequest(
+            "ask.raised `cause` is a host's escalation: only a host sets it".into(),
+        ));
+    }
+    if e.body.needs_task() && e.task.is_none() && !escalation {
         return Err(Reject::BadRequest(format!(
             "{} needs `task`",
             e.body.type_name()

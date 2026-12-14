@@ -73,12 +73,15 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`), session? (the `agent.up` id it belongs to) — one naming another session changes nothing; one naming none is folded (older writers) | | host |
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down; one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
+| | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell); read, not yet written or acted on (#548) | | host |
 | | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
 | | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude profiles: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse), stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
-| | `worktree.gone` | host, path | | host |
+| | `worktree.gone` | host, path (a `worktree.state` not newer than it does not bring the tree back) | | host |
+| | `worktree.retiring` | host, path, by, at, agent? (a retire owns the tree: until `worktree.retire_ended`, a successful `spawn.result` for a spawn that claims `path` or names `agent` is refused, and the host launches no spawn on it; written only by host `host`, which is `by`; `at` is the attempt) | | host |
+| | `worktree.retire_ended` | host, path, done (true: removed; false: kept), at (the `at` of the `worktree.retiring` it ends: an end of another attempt, or from another host, is refused) | | host |
 | | `worktree.procs` | host, path, procs, rss_kb, cpu_pct, names[], pids[], orphaned (each scan; `procs: 0` once when they end; Linux only — `ps` reports no working directory on macOS) | | host |
 | | `agent.quota` | host, kind, windows[] ({name, used_pct, resets_at?}), plan?, exhausted, read_at (each minute, when anything but `read_at` changes) | | host |
 | resource | `resource.taken` | host, resource, pid, cwd?, scope?, since | | host |
@@ -94,10 +97,10 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
-| question | `ask.raised` | question, options[], recommendation?, context? | task | agent |
+| question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work) | task (none on a host's escalation) | agent, host |
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
-| | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent |
+| | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
 | | `msg.delivered` | to, observed, rung?, attempts?, session? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
@@ -107,7 +110,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry | | agent, host |
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the queued spawn leaves the queue; `dropped` only from its requester, the rest only from its host | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
-| | `retire.result` | agent, ok, text — folds only from the host the request names, for the agent it names, once | re = the request | host |
+| | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
@@ -151,8 +154,12 @@ Ownership is tied to a live implementer or implementation-lead pane, not to a pa
 already gone: an `agent.down` releases that owner's open tasks in the fold and resolves the
 blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
 because that role survives the restart and its holder comes back under the same id. An explicit
-retire is different: a `retire.result` with `ok: true` releases the owner's open tasks whatever
-level it holds, and a failed or refused retire releases nothing. This release is part of the
+retire is different: a `retire.result` of `retired`, `stashed` or `gone` releases the owner's open
+tasks and drops its process keeps whatever level it holds; `kept`, `refused` and `expired` release
+nothing. A request is `requested` until its one answer closes it with that outcome. It pins the
+agent's life (the `agent.up` that began it; a re-up in the same pane keeps it) at the moment it was
+asked: a newer life, or for `idle.auto_retire` new work since, is refused by the host, and a late
+answer releases nothing of a newer life. The host answers a request older than 15 min `expired`; a session that does not run the agent does so only after 30 min. If the retire ran all the same, its `retired`, `stashed` or `gone` replaces that `expired` and releases as above. This release is part of the
 fold, not a synthetic event appended behind anyone's back. A domain-lead or root-coordinator is a
 standing lead: `agent-fleet retire` refuses one (`standing lead; leads are not retired`) wherever
 the command runs, unless `--replace-lead <reason>` says why the lead is being replaced. A standing
@@ -869,7 +876,8 @@ spawn record names it and the spawn's marker is not in its git admin dir); a pan
 no agent for must be closed by hand first.
 `agent-fleet retire <name>` for an up agent on this host whose spawn record aged out (or no
 longer proves the tree it was made: `no worktree to retire`) falls back to the worktree its first
-cwd is in, when that is a linked worktree whose spawn marker names this agent: the tree is read
+cwd is in, when that is a linked worktree whose spawn marker names this agent, or one that the
+agent's latest ok spawn received by handoff and no later spawn took on: the tree is read
 under the same locks and refusals (the agent's own claim on it aside), then the agent's pane
 closes and the tree retires; a refusal leaves the pane up and, for a request a host runs, sends
 the lead the BLOCKED. A short name that names two up agents here wants the full id. A standing
@@ -896,7 +904,7 @@ passed up its chain) and "root" is the newest up root coordinator. `SLOW` is not
 kind: the unread-report digest does not swallow it.
 
 The rest of the section is fleet-wide. Each check runs only on the host of the up root
-coordinator, so a check is sent once, and it takes the most sensitive `chain_min`, `ask_min` and
+coordinator, so a check is sent once, and it takes the most sensitive `chain_min`, `ask_min`, `escalate_min` and
 `digest_at` that any connected repository sets.
 
 - **`CHAIN`** (`ref`: the blocker id). An open `blocker.raised` on an open task that other open
@@ -908,6 +916,21 @@ coordinator, so a check is sent once, and it takes the most sensitive `chain_min
   The root gets one tell with the question, who asked, and the open tasks it holds: its own task,
   and those with a blocker whose `owner` is the ask. An ask whose asker is gone and whose task is
   not open is skipped.
+- **Escalation** (#567). A stall only a person can clear: a spawn that failed on, or an up agent
+  stopped at, a dialog the fleet never answers (Claude Code's folder trust, codex's hook review,
+  codex's model-switch picker); an agent whose program is logged out (`agent.stuck` `account`);
+  an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
+  while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
+  `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
+  `quota:<program>`). Once a card has held for `escalate_min` (default 15) the host writes one
+  `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
+  agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
+  clears it. It shows in the board's Inbox, and the root gets `DECISION` at once, not after
+  `ask_min`. A second PR the same cause blocks raises nothing; an ask answered or withdrawn
+  since the card began is not raised again while the hub keeps that record (24 h). Only a host
+  sets `cause` (400 otherwise). When nothing waits on the cause any more (the agent works or is
+  gone, a later spawn in the same repository on that host starts, the host reports the folder
+  trusted, a fallback runs, a failed spawn ages out) the host writes `ask.withdrawn`.
 - **`DIGEST`** (`ref`: `digest:<local date>`). Once a day at or after `digest_at` (default
   `08:00`, the host's local time), the root gets the text `agent-fleet digest` prints:
   - per lead, the five open tasks with the highest age / expected;

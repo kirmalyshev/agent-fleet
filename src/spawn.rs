@@ -3216,6 +3216,20 @@ async fn start_and_run(
 /// that begins meanwhile waits for this spawn and never strands its start (#503).
 pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Busy<'_>) {
     let r = &sp.request;
+    // Nothing launches on a tree a retire owns, read from the log now, not from `state`, the
+    // snapshot this request was taken from (#505). No view of the log launches nothing either.
+    match host.view() {
+        Ok(v) if retire_owns_real(&v.state, r) => {
+            reject(host, id, sp, "a retire owns the tree", state).await;
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
+            reject(host, id, sp, &format!("no view of the log: {e:#}"), state).await;
+            return;
+        }
+    }
     let mut made = Made::default();
     match run_spawn(host, r, &mut made, state).await {
         Ok(done) => {
@@ -3224,6 +3238,35 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 .clone()
                 .filter(|l| is_agent_id(l))
                 .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
+            let result = || {
+                host.presence(Known::SpawnResult(SpawnResult {
+                    agent: r.agent.clone(),
+                    ok: true,
+                    pane: Some(done.pane.clone()),
+                    worktree: Some(done.worktree.clone()),
+                    error: None,
+                }))
+                .re(id)
+            };
+            // The success counts once the fold has it. A retire that claimed the tree while this
+            // spawn ran refuses it (#505): it is sent again once that retire has ended, else the
+            // spawn is undone and answered failed, and the old agent, its tasks and the role stay.
+            host.publish(result()).await;
+            if success_refused(host, id) == Some(true)
+                && host.view().is_ok_and(|v| !retire_owns_real(&v.state, r))
+            {
+                host.publish(result()).await;
+            }
+            let landed = match success_refused(host, id) {
+                Some(false) => true,
+                Some(true) => {
+                    undo(host, r, &made).await;
+                    reject(host, id, sp, "a retire owns the tree", state).await;
+                    return;
+                }
+                // Unverified: the new agent gets its work, the old one is not closed.
+                None => false,
+            };
             if let Some(level) = r.level {
                 host.publish(host.presence(Known::AgentRole(AgentRole {
                     agent: r.agent.clone(),
@@ -3245,18 +3288,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
             for task in &tasks {
                 assign_task(host, sp, task).await;
             }
-            host.publish(
-                host.presence(Known::SpawnResult(SpawnResult {
-                    agent: r.agent.clone(),
-                    ok: true,
-                    pane: Some(done.pane),
-                    worktree: Some(done.worktree),
-                    error: None,
-                }))
-                .re(id),
-            )
-            .await;
-            if let Some(old) = &r.replaces {
+            if landed && let Some(old) = &r.replaces {
                 close_replaced(host, old).await;
                 if let Some(m) = lead.as_deref().and_then(|l| handoff_tell(r, l)) {
                     host.publish(host.presence(Known::MsgSent(m))).await;
@@ -3266,6 +3298,33 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
         Err(err) => {
             undo(host, r, &made).await;
             reject(host, id, sp, &tail(&format!("{err:#}")), state).await;
+        }
+    }
+}
+
+/// `retire_owns` with the request's tree canonical, as a retire keys its claim: a path through
+/// a symlink names the same tree.
+fn retire_owns_real(state: &State, r: &SpawnRequested) -> bool {
+    let real = SpawnRequested {
+        worktree: r.worktree.as_deref().map(crate::scan::real),
+        ..r.clone()
+    };
+    crate::state::retire_owns(&state.retiring, &real)
+}
+
+/// Whether the fold has spawn `id` but not its success: refused, as a retire that owns the tree
+/// refuses it. A request the log does not hold has nothing to refuse. No view: unknown.
+fn success_refused(host: &Host, id: &str) -> Option<bool> {
+    match host.view() {
+        Ok(v) => Some(
+            v.state
+                .spawns
+                .get(id)
+                .is_some_and(|s| !s.result.as_ref().is_some_and(|x| x.ok)),
+        ),
+        Err(e) => {
+            eprintln!("agent-fleet host: spawn {id}: its success is unverified, no view: {e:#}");
+            None
         }
     }
 }
@@ -3660,7 +3719,7 @@ async fn idle(host: &Host, state: &State) {
                         agent: agent.clone(),
                         host: host.cfg.host.clone(),
                         decide: None,
-                        rule: Some("idle.auto_retire".into()),
+                        rule: Some(crate::idle::AUTO_RETIRE_RULE.into()),
                         replace_lead: None,
                     }),
                 ))
@@ -3690,6 +3749,7 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
     let fleet = each.fold(first, |mut f, c| {
         f.chain_min = f.chain_min.min(c.chain_min);
         f.ask_min = f.ask_min.min(c.ask_min);
+        f.escalate_min = f.escalate_min.min(c.escalate_min);
         if c.digest_time() < f.digest_time() {
             f.digest_at = c.digest_at.clone();
         }
@@ -3733,6 +3793,33 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
             group: None,
         })))
         .await;
+    }
+    // #567: a stall only a person can clear raises one ask; `slow::asks` rings it next pass.
+    for step in crate::slow::escalations(state, &host.cfg.host, now, &fleet) {
+        match step {
+            crate::slow::Step::Raise {
+                cause,
+                question,
+                action,
+                ..
+            } => {
+                host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+                    question,
+                    options: Vec::new(),
+                    recommendation: Some(action),
+                    context: None,
+                    cause: Some(cause),
+                })))
+                .await;
+            }
+            crate::slow::Step::Withdraw { ask, reason } => {
+                host.publish(
+                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn { reason }))
+                        .re(ask),
+                )
+                .await;
+            }
+        }
     }
 }
 
@@ -3992,7 +4079,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut warned: HashSet<String> = HashSet::new();
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
-    let mut retire_seen: HashSet<String> = HashSet::new();
+    let mut retire_served = crate::retire::Served::default();
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
@@ -4039,7 +4126,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
                 start_and_run(&host, &id, sp, state, &run, &mut seen).await;
             }
         }
-        crate::retire::serve(&host, &mut retire_seen).await;
+        crate::retire::serve(&host, &mut retire_served).await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
         crate::merge::serve(&host, &mut merge_seen);
@@ -4904,6 +4991,7 @@ host = ["rule-a", "rule-b"]
         let now = Utc::now();
         let mut s = State::default();
         let agent = |host: &str| crate::state::Agent {
+            life: String::new(),
             host: host.into(),
             kind: Some("devin".into()),
             pane: None,
@@ -4951,6 +5039,7 @@ host = ["rule-a", "rule-b"]
             s.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: Some("devin".into()),
                     pane: None,
@@ -5143,6 +5232,7 @@ profile = ["devin", "codex", "agy"]
             s.agents.insert(
                 id.clone(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,
@@ -5400,7 +5490,11 @@ profile = ["devin", "codex", "agy"]
     struct Stub {
         calls: Mutex<Vec<(String, Value)>>,
         script: Mutex<BTreeMap<String, Vec<Value>>>,
+        /// Runs on each call's method before the reply: a test's way to change the log mid-spawn.
+        on_call: OnCall,
     }
+
+    type OnCall = Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>;
 
     impl Stub {
         async fn serve(self: Arc<Self>, l: UnixListener) {
@@ -5417,6 +5511,9 @@ profile = ["devin", "codex", "agy"]
                         .lock()
                         .unwrap()
                         .push((m.clone(), req["params"].clone()));
+                    if let Some(f) = f.on_call.lock().unwrap().as_ref() {
+                        f(&m);
+                    }
                     let reply = {
                         let mut sc = f.script.lock().unwrap();
                         // A ready claude input box: a spawn's screen reads show it unless scripted.
@@ -6250,6 +6347,7 @@ profile = "devin"
             worked: None,
             finished: None,
             session: String::new(),
+            life: String::new(),
             usage: None,
         };
         s.agents.insert(rv.into(), up);
@@ -6371,6 +6469,7 @@ profile = "devin"
     }
     fn live_agent() -> crate::state::Agent {
         crate::state::Agent {
+            life: String::new(),
             host: "h".into(),
             kind: None,
             pane: None,
@@ -6459,6 +6558,192 @@ profile = "devin"
         .await;
         assert!(stub.calls().contains(&"agent.start".to_string()));
         assert!(result(&host).unwrap().ok);
+    }
+
+    /// The claim a retire of `wt` on host `h` writes, keyed as the retire keys it: canonical.
+    fn retire_claim(host: &Host, wt: &Path) {
+        let claim = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: crate::scan::real(wt.to_str().unwrap()),
+            by: "h".into(),
+            at: chrono::Utc::now(),
+            agent: None,
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&claim.into_event())
+            .unwrap();
+    }
+
+    fn results(h: &Host) -> Vec<SpawnResult> {
+        h.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::SpawnResult(r)) => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Appends spawn request `r` to the host's replica; returns its id.
+    fn asked(host: &Host, r: &SpawnRequested) -> String {
+        let agent = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/me".into(),
+        };
+        let e = Envelope::new(agent, "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let id = e.id.clone();
+        host.replica.lock().unwrap().append(&e).unwrap();
+        id
+    }
+
+    fn answer_ok(host: &Host, id: &str, r: &SpawnRequested) {
+        let ok = host.presence(Known::SpawnResult(SpawnResult {
+            agent: r.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: r.worktree.clone(),
+            error: None,
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&ok.re(id).into_event())
+            .unwrap();
+    }
+
+    /// #505 review: a success counts as refused only when the log holds the request and not
+    /// the success: a retire's claim before the answer refuses it, one after does not.
+    #[tokio::test]
+    async fn a_success_is_refused_only_when_the_log_has_the_request_and_not_the_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let r = req(Some(wt.to_str().unwrap().into()));
+        assert_eq!(success_refused(&host, "unrecorded"), Some(false));
+        let landed = asked(&host, &r);
+        answer_ok(&host, &landed, &r);
+        retire_claim(&host, &wt);
+        assert_eq!(
+            success_refused(&host, &landed),
+            Some(false),
+            "it landed first"
+        );
+        let late = asked(&host, &r);
+        answer_ok(&host, &late, &r);
+        assert_eq!(
+            success_refused(&host, &late),
+            Some(true),
+            "the claim came first"
+        );
+    }
+
+    /// #505 review A: a retire that claims the tree while the spawn runs makes the fold refuse
+    /// its success. The spawn is then undone and answered failed, and the old agent of the
+    /// handoff is not closed.
+    #[tokio::test]
+    async fn a_retire_claim_during_the_spawn_undoes_it_and_keeps_the_old_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("workspace.create", vec![ws_created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let (h, w) = (host.clone(), wt.clone());
+        *stub.on_call.lock().unwrap() = Some(Box::new(move |m| {
+            if m == "agent.start" {
+                retire_claim(&h, &w);
+            }
+        }));
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some("agent:h/s/dv-6".into());
+        let id = asked(&host, &r);
+        execute(&host, &id, &spawn_of(r), &State::default(), busy(&host)).await;
+        let calls = stub.calls();
+        assert!(calls.contains(&"agent.start".to_string()), "{calls:?}");
+        assert!(
+            calls.contains(&"pane.close".to_string()),
+            "undone: {calls:?}"
+        );
+        assert!(
+            !calls.contains(&"agent.get".to_string()),
+            "the old agent is not closed: {calls:?}"
+        );
+        let last = results(&host).pop().unwrap();
+        assert!(!last.ok && last.error.unwrap().contains("retire"));
+    }
+
+    /// #505 review (a665b82c, 2): the retire keys its claim by the canonical path, so a request
+    /// that names the tree through a symlink is refused too.
+    #[tokio::test]
+    async fn a_spawn_through_a_symlink_to_a_tree_a_retire_owns_launches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        retire_claim(&host, &wt);
+        let r = req(Some(link.to_str().unwrap().into()));
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        let got = result(&host).unwrap();
+        assert!(!got.ok && got.error.unwrap().contains("retire"));
+    }
+
+    /// #505 review C, T9: with no view of the log the spawn launches nothing, and its answer
+    /// says so rather than blaming a retire.
+    #[tokio::test]
+    async fn a_spawn_with_no_view_of_the_log_launches_nothing_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        rusqlite::Connection::open(dir.path().join("replica.db"))
+            .unwrap()
+            .execute("DROP TABLE events", [])
+            .unwrap();
+        assert!(host.view().is_err());
+        let r = req(Some(wt.to_str().unwrap().into()));
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let line = spool
+            .lines()
+            .find(|l| l.contains("spawn.result"))
+            .expect("the answer is spooled");
+        assert!(line.contains("no view of the log"), "{line}");
+        assert!(!line.contains("a retire owns"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_spawn_on_a_tree_a_retire_owns_launches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        retire_claim(&host, &wt);
+        let r = req(Some(wt.to_str().unwrap().into()));
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        let got = result(&host).unwrap();
+        assert!(!got.ok && got.error.unwrap().contains("retire"));
     }
 
     #[tokio::test]
@@ -8120,6 +8405,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/dv-7".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -8446,6 +8732,7 @@ profile = "devin"
             state.agents.insert(
                 r.agent.clone(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: Some("devin".into()),
                     pane: None,
@@ -8766,6 +9053,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -8854,6 +9142,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/root".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -10287,6 +10576,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/dv-7".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -10330,6 +10620,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/live".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
                 pane: None,
@@ -10745,6 +11036,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -10761,6 +11053,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/l1".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -10775,6 +11068,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/l2".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -11175,6 +11469,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
@@ -11858,6 +12153,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/stray".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -11957,6 +12253,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/stray".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -12095,6 +12392,7 @@ profile = "devin"
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
                 pane: None,
