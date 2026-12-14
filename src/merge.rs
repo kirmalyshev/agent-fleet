@@ -1412,6 +1412,23 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
+/// The PR's head sha on GitHub right now.
+pub async fn head_sha(gh_bin: &str, repo: &str, pr: u64) -> Result<String> {
+    let n = pr.to_string();
+    let args = [
+        "pr",
+        "view",
+        &n,
+        "-R",
+        repo,
+        "--json",
+        "headRefOid",
+        "-q",
+        ".headRefOid",
+    ];
+    Ok(gh(gh_bin, &args, &[]).await?.trim().to_string())
+}
+
 /// Post the `VERDICT:` trail comment `agent-fleet verdict` leaves on the PR. It proves nothing —
 /// the gate reads the `review.verdict` event — so it names its writer for the humans reading it.
 /// The `VERDICT:` line stays last, as readers that still scan comments expect it.
@@ -2155,6 +2172,7 @@ esac
                 pr: 7,
                 sha: sha.into(),
                 verdict: v,
+                at_head: false,
             }),
         );
     }
@@ -2448,6 +2466,7 @@ esac
                 pr: 7,
                 sha: H.into(),
                 verdict: crate::event::Verdict::Ready,
+                at_head: false,
             }),
         );
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;

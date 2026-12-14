@@ -1481,6 +1481,9 @@ pub struct ReviewVerdict {
     /// The head sha the verdict names (7 to 40 hex digits).
     pub sha: String,
     pub verdict: Verdict,
+    /// `sha` was the PR's live head on GitHub when the verdict was written (#627).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_head: bool,
 }
 
 /// The independent reviewer's report on a PR at a sha. The PR comment is the human-readable
@@ -2228,6 +2231,7 @@ mod tests {
                     pr: 7,
                     sha: sha.into(),
                     verdict: Verdict::Ready,
+                    at_head: false,
                 }),
             ))
             .unwrap()

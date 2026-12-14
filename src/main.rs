@@ -4197,6 +4197,17 @@ async fn main() -> Result<()> {
                 bail!("{sha:?} is not the head's full sha (40 hex digits)");
             }
             let me = ctx.pane_pinned_me().await?;
+            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            // Only this side can see the live head; the fold ranks verdicts by it (#627).
+            let at_head = merge::head_sha(&gh, &repo, pr)
+                .await
+                .map(|head| head.eq_ignore_ascii_case(sha))
+                .unwrap_or_else(|e| {
+                    eprintln!(
+                        "the live head is unknown, so a kept verdict at another sha may win: {e:#}"
+                    );
+                    false
+                });
             ctx.write(Envelope::new(
                 me.clone(),
                 &ctx.cli.project,
@@ -4205,6 +4216,7 @@ async fn main() -> Result<()> {
                     pr,
                     sha: sha.clone(),
                     verdict: v,
+                    at_head,
                 }),
             ))
             .await?;
@@ -4242,7 +4254,6 @@ async fn main() -> Result<()> {
                     "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
                 ),
             }
-            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
             // The trail names only the agent's short name: the full id carries a hostname
             // this public repository must not get.
             let short = me.id.rsplit('/').next().unwrap_or(&me.id);

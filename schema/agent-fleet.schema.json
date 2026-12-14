@@ -1812,6 +1812,10 @@
           "additionalProperties": false,
           "description": "A verdict on a PR at a sha, written by `agent-fleet verdict` (which also posts the\n`VERDICT:` comment, the human-readable trail). `merge` reads this event's fold, not the\ncomment's text: every fleet agent posts under one GitHub account, so a comment's author\ncannot say whose verdict it is.",
           "properties": {
+            "at_head": {
+              "description": "`sha` was the PR's live head on GitHub when the verdict was written (#627).",
+              "type": "boolean"
+            },
             "pr": {
               "format": "uint64",
               "minimum": 0,
@@ -7145,6 +7149,9 @@
                       "format": "date-time",
                       "type": "string"
                     },
+                    "at_head": {
+                      "type": "boolean"
+                    },
                     "by": {
                       "type": "string"
                     },
@@ -7174,6 +7181,9 @@
                       "format": "date-time",
                       "type": "string"
                     },
+                    "at_head": {
+                      "type": "boolean"
+                    },
                     "by": {
                       "type": "string"
                     },
@@ -7202,6 +7212,9 @@
                     "at": {
                       "format": "date-time",
                       "type": "string"
+                    },
+                    "at_head": {
+                      "type": "boolean"
                     },
                     "by": {
                       "type": "string"
