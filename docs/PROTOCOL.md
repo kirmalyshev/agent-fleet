@@ -1868,7 +1868,7 @@ profile is pinned to another host, or when the review profile is claude and the 
 last `host.health` lists the repository in `claude_untrusted` (the fleet never answers Claude's
 trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
 it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
-missing ("no reviewer host") at once. The worker's host also logs and tells the lead `BLOCKED`
+missing ("no reviewer host") at once when it runs where it can prove that refusal (see Merging). The worker's host also logs and tells the lead `BLOCKED`
 once when the worker's repository is unknown or not connected there; `merge` keeps waiting for
 that review. It has no issue (the
 worker keeps its task) and the worker's lead as lead. An existing task, agent or spawn of that name holds off a duplicate. A
