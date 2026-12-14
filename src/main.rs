@@ -5041,6 +5041,95 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn a_tui_task_action_on_a_replaced_attempt_is_refused_and_not_spooled() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let owner = "agent:h/s/a";
+        let seed = Client::new(&base, "tok".into(), dir.path().join("seed-spool.jsonl"));
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: owner.into(),
+        };
+        let claim = || {
+            Envelope::new(
+                me.clone(),
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: owner.into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/1")
+        };
+        let first = claim();
+        seed.write_exclusive(&first).await.unwrap();
+        let release = Envelope::new(
+            me.clone(),
+            "p",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .task("task:p/1")
+        .re(&first.id);
+        seed.write_exclusive(&release).await.unwrap();
+        seed.write_exclusive(&claim()).await.unwrap();
+
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            owner.into(),
+            "--project".into(),
+            "p".into(),
+            "tui".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data.clone() },
+        };
+        // The screen showed the first claim; the cancel was confirmed after the reclaim.
+        let err = <Ctx as tui::Fleet>::task(
+            &ctx,
+            "task:p/1",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+            Some(first.id.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("older assignment"), "{err:#}");
+        let events = seed.all_events().await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::TaskState(_)))),
+            "the stale cancel did not land"
+        );
+        assert!(
+            std::fs::read_to_string(data.join("spool.jsonl"))
+                .unwrap_or_default()
+                .is_empty(),
+            "a refused ownership write is not spooled"
+        );
+        server.abort();
+    }
+
     #[test]
     fn a_finished_task_is_not_open_for_the_spawn_assignment_fallback() {
         let t0 = Utc::now();

@@ -1357,6 +1357,7 @@ fn handoff_tell_result(
     lead: &str,
     untransferred: &[String],
     tasks_known: bool,
+    landed: bool,
 ) -> Option<MsgSent> {
     let old = r.replaces.as_deref()?;
     let old = old.rsplit('/').next().unwrap_or(old);
@@ -1369,13 +1370,18 @@ fn handoff_tell_result(
         format!(
             "Its task list could not be read, so no task was moved. {old} was left running; move or release its tasks before closing it."
         )
-    } else if untransferred.is_empty() {
-        format!("It took over {old}'s work and tasks; send it what was {old}'s.")
-    } else {
+    } else if !untransferred.is_empty() {
         format!(
             "These tasks did not transfer: {}. {old} was left running; move or release them before closing it.",
             untransferred.join(", ")
         )
+    } else if !landed {
+        format!(
+            "Its start could not be verified, so {old} was left running; its tasks moved to {}. Close {old} once {} is up.",
+            r.name, r.name
+        )
+    } else {
+        format!("It took over {old}'s work and tasks; send it what was {old}'s.")
     };
     Some(MsgSent {
         to: lead.to_string(),
@@ -3362,15 +3368,15 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                     }
                 }
             }
-            // An unverified start proves nothing moved: the old agent stays, and the lead hears it.
-            let tasks_known = tasks_known && landed;
+            // The old agent closes only once the start is verified and all its work moved; else
+            // it stays, and the lead hears why.
             if let Some(old) = &r.replaces {
-                if tasks_known && untransferred.is_empty() {
+                if landed && tasks_known && untransferred.is_empty() {
                     close_replaced(host, old).await;
                 }
                 if let Some(m) = lead
                     .as_deref()
-                    .and_then(|l| handoff_tell_result(r, l, &untransferred, tasks_known))
+                    .and_then(|l| handoff_tell_result(r, l, &untransferred, tasks_known, landed))
                 {
                     host.publish(host.presence(Known::MsgSent(m))).await;
                 }
@@ -6104,7 +6110,7 @@ profile = "devin"
         assert_eq!(handoff_moves(&s, &r), ["task:r/7"], "finished");
         r.issue = None;
         assert!(handoff_moves(&s, &req(None)).is_empty(), "no handoff");
-        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true).unwrap();
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true, true).unwrap();
         assert_eq!(
             (m.to.as_str(), m.kind.as_str()),
             ("agent:h/s/me", "HANDOFF")
@@ -6113,14 +6119,23 @@ profile = "devin"
         assert!(m.text.contains("3 compactions"), "{}", m.text);
         // #477: a real handoff's why starts with the old name again: said once.
         r.why = "handoff: dv-7 → claude (3 compactions)".into();
-        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true).unwrap();
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true, true).unwrap();
         assert!(
             m.text
                 .starts_with("dv-7 → dv-7-2, profile claude (3 compactions). "),
             "{}",
             m.text
         );
-        assert!(handoff_tell_result(&req(None), "agent:h/s/me", &[], true).is_none());
+        assert!(handoff_tell_result(&req(None), "agent:h/s/me", &[], true, true).is_none());
+        // An unverified start: the tasks moved, the old agent stays, and the tell says both.
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true, false).unwrap();
+        assert!(
+            m.text.contains("could not be verified")
+                && m.text.contains("tasks moved to dv-7-2")
+                && !m.text.contains("no task was moved"),
+            "{}",
+            m.text
+        );
     }
 
     #[test]
