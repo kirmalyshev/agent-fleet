@@ -158,8 +158,8 @@ impl Mail {
 pub struct Key {
     pub to: String,
     pub session: String,
-    /// How many times the agent left its pane while this host ran. Not saved: a restarted host
-    /// counts from zero again.
+    /// How many times the agent left its pane or changed session while this host ran. Not saved:
+    /// a restarted host counts from zero again.
     #[serde(skip)]
     pub life: u64,
 }

@@ -495,7 +495,7 @@ pending wake must stay visible under its own kind.
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
 last three stay in the state for 24 h.
 
-Nothing is dropped. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
+No unread tell is silently discarded. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
 down (`agent.down`) for 10 min (a listing flap that comes back up is not), is a **dead letter**:
 the recipient's host (for an expired one, also the coordinator's host, so a tell to an agent whose
 host is gone still arrives) writes one
