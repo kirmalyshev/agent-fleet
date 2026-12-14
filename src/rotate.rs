@@ -50,6 +50,11 @@ pub enum Rotation {
     Rotating {
         attempt: u32,
         session: String,
+        /// The agent id whose rotation this is. The session alone cannot identify it once the
+        /// role has moved or the old incarnation is down. Empty only in files written before
+        /// this field existed.
+        #[serde(default)]
+        agent: String,
         pid: u32,
         pid_started: Option<DateTime<Utc>>,
         started: DateTime<Utc>,
@@ -109,6 +114,7 @@ pub enum RotationEvent {
     Start {
         session: String,
         attempt: u32,
+        agent: String,
         pid: u32,
         pid_started: Option<DateTime<Utc>>,
         started: DateTime<Utc>,
@@ -226,6 +232,7 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
             RotationEvent::Start {
                 attempt,
                 session,
+                agent,
                 pid,
                 pid_started,
                 started,
@@ -235,6 +242,7 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
         ) if *attempt == from.last_attempt() + 1 => Ok(Rotation::Rotating {
             attempt: *attempt,
             session: session.clone(),
+            agent: agent.clone(),
             pid: *pid,
             pid_started: *pid_started,
             started: *started,
@@ -252,6 +260,7 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
             RotationEvent::Start {
                 session,
                 attempt,
+                agent,
                 pid,
                 pid_started,
                 started,
@@ -261,6 +270,7 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
         ) if session == current && *attempt == from.last_attempt() + 1 => Ok(Rotation::Rotating {
             attempt: *attempt,
             session: session.clone(),
+            agent: agent.clone(),
             pid: *pid,
             pid_started: *pid_started,
             started: *started,
@@ -277,6 +287,7 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
             RotationEvent::Start {
                 session,
                 attempt,
+                agent,
                 pid,
                 pid_started,
                 started,
@@ -286,6 +297,7 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
         ) if session != rotated && *attempt == done_attempt + 1 => Ok(Rotation::Rotating {
             attempt: *attempt,
             session: session.clone(),
+            agent: agent.clone(),
             pid: *pid,
             pid_started: *pid_started,
             started: *started,
@@ -356,14 +368,17 @@ pub fn next_rotation(from: &Rotation, event: &RotationEvent) -> Result<Rotation,
             Rotation::Rotating {
                 attempt,
                 session: old_session,
+                step,
                 ..
             },
             RotationEvent::NewIncarnation { session },
-        ) if session != old_session => Ok(Rotation::Done {
-            attempt: *attempt,
-            session: old_session.clone(),
-            new_session: Some(session.clone()),
-        }),
+        ) if session != old_session && matches!(step, Step::OldGone | Step::Starting { .. }) => {
+            Ok(Rotation::Done {
+                attempt: *attempt,
+                session: old_session.clone(),
+                new_session: Some(session.clone()),
+            })
+        }
         (
             Rotation::Done {
                 attempt,
@@ -504,6 +519,69 @@ pub async fn update_rotation(cfg_dir: &Path, event: &RotationEvent) -> Result<Ro
     Ok(to)
 }
 
+/// Record a successful finish, filling the step chain first when a best-effort step write was
+/// lost. The steps are facts the swap already proved (`/exit` was sent before the old session
+/// could go, and the old session went before the new one started); writing their chain here is
+/// replay of the same attempt, never a skip of the table. An already recorded `Done` of this
+/// attempt is the same success seen twice.
+pub async fn finish_rotation(cfg_dir: &Path, attempt: u32, session: &str) -> Result<Rotation> {
+    let _held = rotation_lock(cfg_dir).await?;
+    let mut state = read_rotation_now(cfg_dir)?;
+    if matches!(
+        &state,
+        Rotation::Done {
+            attempt: have,
+            session: have_session,
+            ..
+        } if *have == attempt && have_session == session
+    ) {
+        return Ok(state);
+    }
+    if let Rotation::Rotating {
+        attempt: have,
+        session: have_session,
+        step,
+        ..
+    } = &state
+        && *have == attempt
+        && have_session == session
+    {
+        let mut missing = Vec::new();
+        match step {
+            Step::WaitingRest => {
+                missing.push(Step::ExitSent {
+                    dialog_answered: false,
+                });
+                missing.push(Step::OldGone);
+            }
+            Step::ExitSent { .. } | Step::Stalled { .. } => missing.push(Step::OldGone),
+            Step::OldGone | Step::Starting { .. } => {}
+        }
+        for step in missing {
+            state = next_rotation(
+                &state,
+                &RotationEvent::Step {
+                    attempt,
+                    session: session.to_string(),
+                    step,
+                },
+            )
+            .map_err(anyhow::Error::new)?;
+        }
+    }
+    state = next_rotation(
+        &state,
+        &RotationEvent::Finish {
+            attempt,
+            session: session.to_string(),
+            new_session: None,
+        },
+    )
+    .map_err(anyhow::Error::new)?;
+    write_rotation_now(cfg_dir, &state)?;
+    Ok(state)
+}
+
 /// Put a rotating attempt's handover back when failure recovery needs it. Never overwrite a
 /// handover the coordinator rewrote meanwhile.
 pub(crate) fn restore_handover(cfg_dir: &Path, handover: &str) -> Result<()> {
@@ -638,23 +716,41 @@ pub fn holder_alive(pid: u32, started: Option<DateTime<Utc>>) -> bool {
     }
 }
 
+/// A rotation's waits are bounded (the rest probes, `WAITS.exit`, `WAITS.gone` and the start
+/// retries) inside this margin. Past it a live pid whose start time is unknown can no longer be
+/// the finish child this file owns; treating it as alive would wedge rotation forever.
+const UNKNOWN_PID_START_CAP: chrono::Duration = chrono::Duration::hours(27);
+
+/// Whether the recorded finish child is still trusted as this rotation's owner. `pid_started`
+/// pins reuse exactly; without it, only the rotation's own bounded lifetime does.
+pub fn rotation_holder_alive(
+    pid: u32,
+    pid_started: Option<DateTime<Utc>>,
+    started: DateTime<Utc>,
+) -> bool {
+    holder_alive(pid, pid_started)
+        && (pid_started.is_some() || Utc::now() - started < UNKNOWN_PID_START_CAP)
+}
+
 /// If the recorded finish child is gone, move `Rotating` to `Failed` through the table and put
 /// its handover back. `at_shell` says what the caller already proved about the pane.
-pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<bool> {
+pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<Option<String>> {
     let now = Utc::now();
     let rotation = read_rotation(cfg_dir).await?;
     let Rotation::Rotating {
         attempt,
         session,
+        agent,
         pid,
         pid_started,
+        started,
         ..
     } = &rotation
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    if holder_alive(*pid, *pid_started) {
-        return Ok(false);
+    if rotation_holder_alive(*pid, *pid_started, *started) {
+        return Ok(None);
     }
     let event = RotationEvent::ChildGone {
         attempt: *attempt,
@@ -664,8 +760,8 @@ pub async fn recover_dead_rotation(cfg_dir: &Path, at_shell: bool) -> Result<boo
         at: now,
     };
     match fail_under_lock(cfg_dir, &event).await? {
-        Ok(_) => Ok(true),
-        Err(_) => Ok(false),
+        Ok(_) => Ok(Some(agent.clone())),
+        Err(_) => Ok(None),
     }
 }
 
@@ -758,6 +854,11 @@ pub const WAITS: Waits = Waits {
     seen: Duration::from_secs(120),
     shell: Duration::from_secs(5 * 60),
 };
+
+/// How long a host waits after the rotation file last moved past the old session's exit for a
+/// busy pane to prove itself the fresh incarnation. The finish child allows `WAITS.seen`; the
+/// wider grace covers the fleet observation and the fresh session's first role claim.
+pub const INCARNATION_GRACE: Duration = Duration::from_secs(10 * 60);
 const START_TRIES: usize = 3;
 const REST_TRIES: usize = 5;
 
@@ -1417,6 +1518,7 @@ mod tests {
         RotationEvent::Start {
             session: session.into(),
             attempt,
+            agent: "agent:h/s/coordinator".into(),
             pid: 4242,
             pid_started: Some(rt(10)),
             started: rt(10),
@@ -1791,8 +1893,29 @@ mod tests {
             &start_rotation(1, "up-1"),
         )
         .unwrap();
-        let done = next_rotation(
+        let gone = next_rotation(
             &rotating,
+            &RotationEvent::Step {
+                attempt: 1,
+                session: "up-1".into(),
+                step: Step::ExitSent {
+                    dialog_answered: false,
+                },
+            },
+        )
+        .and_then(|s| {
+            next_rotation(
+                &s,
+                &RotationEvent::Step {
+                    attempt: 1,
+                    session: "up-1".into(),
+                    step: Step::OldGone,
+                },
+            )
+        })
+        .unwrap();
+        let done = next_rotation(
+            &gone,
             &RotationEvent::NewIncarnation {
                 session: "up-2".into(),
             },
@@ -1805,6 +1928,111 @@ mod tests {
                 new_session: Some(ref s),
                 ..
             } if s == "up-2"
+        ));
+    }
+
+    /// A host restart can re-up the same claude session before the swap has proved it gone:
+    /// that new `agent.up` envelope is a heartbeat, not the rotated incarnation, and must not
+    /// complete the rotation while the finish child still waits or the exit is in flight.
+    #[test]
+    fn a_re_up_before_the_old_session_is_gone_does_not_complete_the_rotation() {
+        let rotating = next_rotation(
+            &Rotation::Idle { last_attempt: 0 },
+            &start_rotation(1, "up-1"),
+        )
+        .unwrap();
+        for step in [
+            Step::WaitingRest,
+            Step::ExitSent {
+                dialog_answered: false,
+            },
+            Step::Stalled { since: rt(20) },
+        ] {
+            let mut at_step = rotating.clone();
+            if let Rotation::Rotating { step: place, .. } = &mut at_step {
+                *place = step;
+            }
+            assert!(
+                next_rotation(
+                    &at_step,
+                    &RotationEvent::NewIncarnation {
+                        session: "up-1-reup".into(),
+                    },
+                )
+                .is_err(),
+                "{step:?} is before the old session is gone"
+            );
+        }
+        let gone = next_rotation(
+            &rotating,
+            &RotationEvent::Step {
+                attempt: 1,
+                session: "up-1".into(),
+                step: Step::ExitSent {
+                    dialog_answered: false,
+                },
+            },
+        )
+        .and_then(|s| {
+            next_rotation(
+                &s,
+                &RotationEvent::Step {
+                    attempt: 1,
+                    session: "up-1".into(),
+                    step: Step::OldGone,
+                },
+            )
+        })
+        .unwrap();
+        assert!(
+            next_rotation(
+                &gone,
+                &RotationEvent::NewIncarnation {
+                    session: "up-2".into(),
+                },
+            )
+            .is_ok(),
+            "once the old session is gone, a new incarnation is the success proof"
+        );
+    }
+
+    /// A step write is best effort while the irreversible swap runs. When one is lost, the
+    /// finish write replays the proved chain instead of leaving a successful rotation looking
+    /// like a dead child.
+    #[tokio::test]
+    async fn a_finish_replays_step_writes_the_swap_already_proved() {
+        let d = tempfile::tempdir().unwrap();
+        let started = next_rotation(
+            &Rotation::Idle { last_attempt: 0 },
+            &start_rotation(1, "up-1"),
+        )
+        .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(rotation_path(d.path()))
+            .unwrap();
+        use std::io::Write;
+        file.write_all(serde_json::to_string_pretty(&started).unwrap().as_bytes())
+            .unwrap();
+        drop(file);
+        let done = finish_rotation(d.path(), 1, "up-1").await.unwrap();
+        assert!(matches!(done, Rotation::Done { attempt: 1, .. }));
+        assert_eq!(read_rotation(d.path()).await.unwrap(), done);
+    }
+
+    /// A pid whose start time could not be pinned is trusted only inside the rotation's own
+    /// bounded lifetime: a child that outlives every wait can no longer prove rotation is in
+    /// flight.
+    #[test]
+    fn an_unpinned_holder_pid_is_not_trusted_past_the_rotation_cap() {
+        let pid = std::process::id();
+        assert!(rotation_holder_alive(pid, None, Utc::now()));
+        assert!(!rotation_holder_alive(
+            pid,
+            None,
+            Utc::now() - chrono::Duration::hours(28)
         ));
     }
 
@@ -1901,6 +2129,28 @@ mod tests {
         ));
     }
 
+    /// Files written before an attempt carried its agent id still parse; recovery falls back
+    /// only for those legacy files.
+    #[test]
+    fn a_rotation_file_without_the_attempt_agent_still_reads() {
+        let value = serde_json::json!({
+            "state": "rotating",
+            "attempt": 1,
+            "session": "up-1",
+            "pid": 4242,
+            "pid_started": null,
+            "started": rt(10),
+            "step": { "step": "waiting_rest" },
+            "handover": "open asks: none",
+            "pane": "w:1"
+        });
+        let rotation: Rotation = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            rotation,
+            Rotation::Rotating { ref agent, .. } if agent.is_empty()
+        ));
+    }
+
     /// A finish child is trusted only while its pinned pid lives. Once it is gone, recovery —
     /// not a person moving files — fails the attempt and puts its handover back.
     #[tokio::test]
@@ -1912,7 +2162,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!handover_path(d.path()).exists());
-        assert!(recover_dead_rotation(d.path(), false).await.unwrap());
+        assert_eq!(
+            recover_dead_rotation(d.path(), false).await.unwrap(),
+            Some("agent:h/s/coordinator".to_string())
+        );
         assert_eq!(
             std::fs::read_to_string(handover_path(d.path())).unwrap(),
             "open asks: none"
@@ -1921,7 +2174,7 @@ mod tests {
             read_rotation(d.path()).await.unwrap(),
             Rotation::Failed { attempt: 1, .. }
         ));
-        assert!(!recover_dead_rotation(d.path(), false).await.unwrap());
+        assert_eq!(recover_dead_rotation(d.path(), false).await.unwrap(), None);
     }
 
     #[test]

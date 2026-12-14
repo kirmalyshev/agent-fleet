@@ -126,9 +126,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, first answer per host | re = the request | host |
-| rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor, into `State.rotations` | | host |
-| | `rotate.started` | agent, session, attempt — `agent` began rotation `attempt` of `session`; attempts increase monotonically, and a start of an older attempt or another session folds nothing | | agent |
-| | `rotate.failed` | agent, reason, session?, attempt?, at_shell? — rotation `attempt` of `session` failed; the rotating coordinator writes its own, and its host may write the one failure the session cannot (the detached finish process is gone). A legacy report without `session` or `attempt` is kept in the log but folds nothing. The failure stands in `State.rotations` (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent, host |
+| rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor and only while `agent` holds the root-coordinator role, into `State.rotations` | | host |
+| | `rotate.started` | agent, session, attempt — `agent` began rotation `attempt` of `session`; attempts increase monotonically, and a start of an older attempt or another session folds nothing. The fold takes it only while `agent` holds the root-coordinator role | | agent |
+| | `rotate.failed` | agent, reason, session?, attempt?, at_shell? — rotation `attempt` of `session` failed; the rotating coordinator writes its own, and its host may write the one failure the session cannot (the detached finish process is gone). The fold takes it only while `agent` holds the root-coordinator role, or when that attempt's accepted start already proves it was the coordinator's. A legacy report without `session` or `attempt` is kept in the log but folds nothing. A session- and attempt-tagged report of the next attempt folds even when its `rotate.started` was lost. The failure stands in `State.rotations` (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent, host |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -1150,21 +1150,34 @@ into a coordinator digest: the tell rings even a busy coordinator at once, under
 
 The fleet projection is `State.rotations`: `Fresh`, `Nudged`, `Rotating` or `Failed`, one value per
 coordinator id. Every rotation event names its `agent.up` session, starts and failures name their
-attempt, and the fold's transition table refuses a move it does not list, an older attempt or
-another session. A coordinator that did not rotate, or whose rotation failed and left it in place,
+attempt, and the fold's transition table refuses a move it does not list, an older attempt, another
+session, or a fact of an agent that does not hold the root-coordinator role (unless the attempt's
+accepted start already proves it was the coordinator's). A failure of the current session's next
+attempt still folds when the best-effort `rotate.started` write was lost.
+A coordinator that did not rotate, or whose rotation failed and left it in place,
 is asked again after its next compaction or 6 h, whichever comes first (a rotation that failed
 with the pane at its shell leaves no coordinator to ask: its `BLOCKED` tell carries the start
 command), and the fresh session a rotation starts counts anew. The projection is evidence for
 `doctor` and the other machines; it is not the host's gate.
 
 The machine's own authority is `coordinator-rotation.json` in its config dir, written whole and
-renamed: `Idle`, `Nudged`, `Rotating` (with its finish process pid pinned by start time, the
-handover text and the swap step), `Done` or `Failed`. Every local writer — the host's nudge and
+renamed: `Idle`, `Nudged`, `Rotating` (with the rotating agent id, its finish process pid
+pinned by start time, the handover text and the swap step), `Done` or `Failed`. Every local
+writer — the host's nudge and
 incarnation checks, `coordinator rotate`, and the detached finish process — applies one verb
-through the same transition table under the file lock and a refusal writes nothing. While the
-recorded finish process lives, a second rotation is refused. Once any reader proves that pid gone,
-it moves the attempt to `Failed` and puts the handover back; if the fresh coordinator is already
-up, the host instead records the new incarnation as the rotation's success. The swap steps are
+through the same transition table under the file lock and a refusal writes nothing. The host moves
+the file to `Nudged` before it publishes the nudge, so a crash can delay a nudge but cannot ring
+its replacement session with it. While the recorded finish process lives, a second rotation is
+refused; when its start time could not be pinned, that ownership proof expires after the rotation's
+bounded waits instead of wedging forever. Once any reader proves that pid gone,
+it moves the attempt to `Failed` and puts the handover back; the attempt's agent id, not whoever
+holds the role when recovery runs, names the failure. If the fresh coordinator is already up
+on the same host after the file reached `OldGone` or `Starting`, the host instead records the new
+incarnation as the rotation's success; an earlier re-up of the old session is not that proof. When
+the pane is busy but no new incarnation proves itself, the host waits at most 10 minutes from the
+file's last step write before recovering the dead child anyway. The
+finish process's step writes are best effort while the irreversible swap runs, and its finish write
+replays any proved step chain they lost rather than skipping the table. The swap steps are
 `WaitingRest`, `ExitSent`, `Stalled`, `OldGone` and `Starting`, with no backward or skipped move.
 The host's re-nudge gate is this file: no nudge while it is `Rotating`; a `Nudged` entry for the
 current session holds for 6 h unless a later compaction arrives; a `Failed` entry for that

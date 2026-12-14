@@ -1608,9 +1608,12 @@ async fn main() -> Result<()> {
                 rotate::recover_dead_rotation(&dir, at_shell).await?;
                 let current = rotate::read_rotation(&dir).await?;
                 if let rotate::Rotation::Rotating {
-                    pid, pid_started, ..
+                    pid,
+                    pid_started,
+                    started,
+                    ..
                 } = &current
-                    && rotate::holder_alive(*pid, *pid_started)
+                    && rotate::rotation_holder_alive(*pid, *pid_started, *started)
                 {
                     bail!(
                         "rotation attempt {} is already in flight",
@@ -1622,6 +1625,7 @@ async fn main() -> Result<()> {
                 let start = rotate::RotationEvent::Start {
                     session: session.clone(),
                     attempt,
+                    agent: me.id.clone(),
                     pid,
                     pid_started: rotate::process_started(pid),
                     started: Utc::now(),
@@ -1697,7 +1701,10 @@ async fn main() -> Result<()> {
                     if let Err(w) =
                         rotate::fail_rotation(&dir, attempt, &session, reason.clone(), false).await
                     {
-                        eprintln!("agent-fleet: rotate: record the failure: {w:#}");
+                        eprintln!(
+                            "agent-fleet: rotate: record the failure: {w:#}; no rotate.failed is reported"
+                        );
+                        return Err(anyhow::Error::msg(reason));
                     }
                     report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
                     return Err(anyhow::Error::msg(reason));
@@ -1726,7 +1733,10 @@ async fn main() -> Result<()> {
                             rotate::fail_rotation(&dir, attempt, &session, reason.clone(), false)
                                 .await
                         {
-                            eprintln!("agent-fleet: rotate: record the failure: {w:#}");
+                            eprintln!(
+                                "agent-fleet: rotate: record the failure: {w:#}; no rotate.failed is reported"
+                            );
+                            return Err(e);
                         }
                         report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
                         return Err(e);
@@ -1791,32 +1801,43 @@ async fn main() -> Result<()> {
                 let (done, ()) = tokio::join!(swap, stalls);
                 let e = match done {
                     Ok(name) => {
-                        let event = rotate::RotationEvent::Finish {
-                            attempt,
-                            session: session.clone(),
-                            new_session: None,
-                        };
                         // The file must know the swap succeeded before this process exits:
                         // the host fails a Rotating whose finish child is gone. A refusal is
-                        // final; an I/O error is retried for a few seconds.
+                        // final; an I/O error is retried for a few seconds. Success is never
+                        // printed while the authority did not record it.
+                        let mut recorded = false;
+                        let mut record_error = None;
                         for try_ in 0..5 {
-                            match rotate::update_rotation(&dir, &event).await {
-                                Ok(_) => break,
+                            match rotate::finish_rotation(&dir, attempt, &session).await {
+                                Ok(_) => {
+                                    recorded = true;
+                                    break;
+                                }
                                 Err(e) if e.downcast_ref::<rotate::RotationRefused>().is_some() => {
                                     eprintln!(
                                         "agent-fleet: rotate: record the finished rotation: {e:#}"
                                     );
+                                    record_error = Some(e);
                                     break;
                                 }
                                 Err(e) => {
                                     eprintln!(
                                         "agent-fleet: rotate: record the finished rotation: {e:#}"
                                     );
+                                    record_error = Some(e);
                                     if try_ < 4 {
                                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                                     }
                                 }
                             }
+                        }
+                        if !recorded {
+                            let e = record_error.unwrap_or_else(|| {
+                                anyhow::Error::msg("unknown rotation write error")
+                            });
+                            return Err(e.context(
+                                "the rotation finished, but the rotation state did not record it",
+                            ));
                         }
                         println!(
                             "{}: rotated: a fresh session of {name} started in {pane}",
@@ -1834,7 +1855,10 @@ async fn main() -> Result<()> {
                 if let Err(w) =
                     rotate::fail_rotation(&dir, attempt, &session, reason.clone(), at_shell).await
                 {
-                    eprintln!("agent-fleet: rotate: record the failure: {w:#}");
+                    eprintln!(
+                        "agent-fleet: rotate: record the failure: {w:#}; no rotate.failed is reported"
+                    );
+                    return Err(e);
                 }
                 let to = match at_shell {
                     true => rotate::standing_leads(&ctx.state().await?),
@@ -1848,10 +1872,13 @@ async fn main() -> Result<()> {
             rotate::name_of(&me.id, &pane)?;
             let mut current = rotate::read_rotation(&dir).await?;
             if let rotate::Rotation::Rotating {
-                pid, pid_started, ..
+                pid,
+                pid_started,
+                started,
+                ..
             } = &current
             {
-                if rotate::holder_alive(*pid, *pid_started) {
+                if rotate::rotation_holder_alive(*pid, *pid_started, *started) {
                     bail!(
                         "rotation attempt {} is already in flight; progress in {}",
                         current.last_attempt(),

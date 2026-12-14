@@ -255,6 +255,8 @@ pub(crate) struct Host {
     draining: AtomicBool,
     /// Since when the self-update timer has seen `origin/main` ahead of this binary.
     pub(crate) behind_since: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// The rotation attempt whose dead-child incarnation wait was already logged.
+    rotation_wait_logged: Mutex<Option<u32>>,
 }
 
 /// Held while the host does work a restart would cut short.
@@ -1069,6 +1071,7 @@ impl Host {
             busy_ids: AtomicU64::new(0),
             draining: AtomicBool::new(false),
             behind_since: Mutex::default(),
+            rotation_wait_logged: Mutex::default(),
         }
     }
 
@@ -1118,6 +1121,14 @@ impl Host {
         let view = self.view().ok()?;
         let a = view.state.agents.get(agent)?;
         (!a.session.is_empty()).then(|| a.session.clone())
+    }
+
+    /// The current session of the root coordinator when that coordinator is on this host. A
+    /// machine's rotation file must never be completed or reset by the coordinator of another.
+    fn local_coordinator_session(&self, view: &View) -> Option<String> {
+        let coord = view.state.coordinator()?;
+        let agent = view.state.agents.get(coord)?;
+        (agent.host == self.cfg.host).then(|| view.state.session_of(coord))?
     }
 
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
@@ -3389,6 +3400,7 @@ impl Host {
             attempt,
             pid,
             pid_started,
+            started,
             pane,
             session,
             step,
@@ -3396,9 +3408,12 @@ impl Host {
         } = &local
         {
             if let Ok(view) = self.view()
-                && let Some(coord) = view.state.coordinator()
-                && let Some(current) = view.state.session_of(coord)
+                && let Some(current) = self.local_coordinator_session(&view)
                 && current != *session
+                && matches!(
+                    step,
+                    crate::rotate::Step::OldGone | crate::rotate::Step::Starting { .. }
+                )
             {
                 let event = crate::rotate::RotationEvent::NewIncarnation { session: current };
                 if let Err(err) = crate::rotate::update_rotation(dir, &event).await {
@@ -3406,30 +3421,50 @@ impl Host {
                 }
                 return;
             }
-            if crate::rotate::holder_alive(*pid, *pid_started) {
+            if crate::rotate::rotation_holder_alive(*pid, *pid_started, *started) {
                 return;
             }
             let at_shell = crate::rotate::pane_at_shell(&self.cfg.herdr_socket, pane).await;
             // Past the old session's exit with the pane busy, the dead child's work may
             // already be the new session starting in it: the NewIncarnation observation
             // completes the rotation, and a failure declared now would punish a success.
-            // Only a proved shell is a proved empty seat.
+            // That wait is bounded by the file's last step write; after it, a busy pane that
+            // never proved itself the coordinator is a dead rotation, not a silent wedge.
+            let last_step = std::fs::metadata(crate::rotate::rotation_path(dir))
+                .and_then(|m| m.modified())
+                .ok();
+            let grace_over = last_step.is_some_and(|at| {
+                at.elapsed().unwrap_or_default() > crate::rotate::INCARNATION_GRACE
+            });
             if matches!(
                 step,
                 crate::rotate::Step::OldGone | crate::rotate::Step::Starting { .. }
             ) && !at_shell
+                && !grace_over
             {
+                let mut logged = self.rotation_wait_logged.lock().unwrap();
+                if *logged != Some(*attempt) {
+                    eprintln!(
+                        "agent-fleet host: coordinator rotation attempt {attempt} waits for its new incarnation: finish process {pid} is gone and {pane} is busy"
+                    );
+                    *logged = Some(*attempt);
+                }
                 return;
             }
             match crate::rotate::recover_dead_rotation(dir, at_shell).await {
-                Ok(true) => {
+                Ok(Some(rotating_agent)) => {
                     let reason =
                         format!("the finish process {pid} is gone before the rotation completed");
                     eprintln!("agent-fleet host: coordinator rotation recovery: {reason}");
-                    let agent = self
-                        .view()
-                        .ok()
-                        .and_then(|v| v.state.root_coordinator_holder().map(str::to_string));
+                    // Files written before the attempt carried its agent id fall back to the
+                    // current holder; new files never misattribute a role that moved meanwhile.
+                    let agent = match rotating_agent.as_str() {
+                        "" => self
+                            .view()
+                            .ok()
+                            .and_then(|v| v.state.root_coordinator_holder().map(str::to_string)),
+                        _ => Some(rotating_agent),
+                    };
                     if let Some(agent) = agent {
                         let fact = self.presence(Known::RotateFailed(crate::event::RotateFailed {
                             agent: agent.clone(),
@@ -3465,7 +3500,7 @@ impl Host {
                     }
                     return;
                 }
-                Ok(false) => return,
+                Ok(None) => return,
                 Err(err) => {
                     eprintln!("agent-fleet host: recover the coordinator rotation: {err:#}");
                     return;
@@ -3484,8 +3519,7 @@ impl Host {
         };
         if let Some(rotated) = stale_incarnation
             && let Ok(view) = self.view()
-            && let Some(coord) = view.state.coordinator()
-            && let Some(current) = view.state.session_of(coord)
+            && let Some(current) = self.local_coordinator_session(&view)
             && current != *rotated
         {
             let event = crate::rotate::RotationEvent::NewIncarnation { session: current };
@@ -3508,32 +3542,35 @@ impl Host {
         ) else {
             return;
         };
-        if self
-            .publish(self.presence(Known::MsgSent(crate::rotate::nudge_tell(&due))))
-            .await
-        {
-            if let Some(session) = view.state.session_of(&due.agent) {
-                let fact = self.presence(Known::RotateNudged(crate::event::RotateNudged {
-                    agent: due.agent.clone(),
-                    session: session.clone(),
-                    why: due.why.clone(),
-                }));
-                if !self.publish(fact).await {
-                    eprintln!("agent-fleet host: write rotate.nudged failed");
-                }
-                let event = crate::rotate::RotationEvent::Nudge {
-                    session,
-                    at: Utc::now(),
-                    why: due.why.clone(),
-                };
-                if let Err(err) = crate::rotate::update_rotation(dir, &event).await {
-                    eprintln!("agent-fleet host: record the rotation nudge: {err:#}");
-                }
+        if let Some(session) = view.state.session_of(&due.agent) {
+            // The file is the gate against a duplicate nudge, so it moves first. A crash after
+            // it delays the nudge until RENUDGE; the inverse order can ring the next session.
+            let event = crate::rotate::RotationEvent::Nudge {
+                session: session.clone(),
+                at: Utc::now(),
+                why: due.why.clone(),
+            };
+            if let Err(err) = crate::rotate::update_rotation(dir, &event).await {
+                eprintln!("agent-fleet host: record the rotation nudge: {err:#}");
+                return;
             }
-            eprintln!(
-                "agent-fleet host: coordinator nudged to rotate: {}",
-                due.why
-            );
+            let fact = self.presence(Known::RotateNudged(crate::event::RotateNudged {
+                agent: due.agent.clone(),
+                session,
+                why: due.why.clone(),
+            }));
+            if !self.publish(fact).await {
+                eprintln!("agent-fleet host: write rotate.nudged failed");
+            }
+            if self
+                .publish(self.presence(Known::MsgSent(crate::rotate::nudge_tell(&due))))
+                .await
+            {
+                eprintln!(
+                    "agent-fleet host: coordinator nudged to rotate: {}",
+                    due.why
+                );
+            }
         }
     }
 
@@ -8234,6 +8271,112 @@ pub(crate) mod tests {
         );
     }
 
+    /// The rotation file is machine-local. A coordinator now up on another host is not the new
+    /// incarnation of this machine's nudge or swap, however new its fleet session is.
+    #[tokio::test]
+    async fn a_remote_coordinator_never_completes_this_machines_rotation_file() {
+        for rotating in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfgdir = dir.path().join("cfg");
+            std::fs::create_dir_all(&cfgdir).unwrap();
+            std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+            let (host, _fake, _) = fake_host_cfg(
+                dir.path(),
+                "working",
+                "claude",
+                ("> ", true),
+                Some(cfgdir.clone()),
+            )
+            .await;
+            let remote = "agent:remote/s/coordinator";
+            host.replica
+                .lock()
+                .unwrap()
+                .append(
+                    &Envelope::new(
+                        Actor {
+                            kind: ActorKind::Host,
+                            id: "host:remote".into(),
+                        },
+                        "p",
+                        Known::AgentUp(crate::event::AgentUp {
+                            agent: remote.into(),
+                            host: "remote".into(),
+                            kind: Some("claude".into()),
+                            state: crate::event::AgentState::Idle,
+                            pane: Some("w:1".into()),
+                        }),
+                    )
+                    .into_event(),
+                )
+                .unwrap();
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&coordinator_role(remote).into_event())
+                .unwrap();
+            let old = "the-old-local-incarnation";
+            if rotating {
+                let pid = std::process::id();
+                crate::rotate::update_rotation(
+                    &cfgdir,
+                    &crate::rotate::RotationEvent::Start {
+                        session: old.into(),
+                        attempt: 1,
+                        agent: "agent:h/s/a".into(),
+                        pid,
+                        pid_started: crate::rotate::process_started(pid),
+                        started: Utc::now(),
+                        handover: "handover".into(),
+                        pane: "w:1".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                for step in [
+                    crate::rotate::Step::ExitSent {
+                        dialog_answered: false,
+                    },
+                    crate::rotate::Step::OldGone,
+                ] {
+                    crate::rotate::update_rotation(
+                        &cfgdir,
+                        &crate::rotate::RotationEvent::Step {
+                            attempt: 1,
+                            session: old.into(),
+                            step,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            } else {
+                crate::rotate::update_rotation(
+                    &cfgdir,
+                    &crate::rotate::RotationEvent::Nudge {
+                        session: old.into(),
+                        at: Utc::now(),
+                        why: "context".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            host.rotate_once(&mut false).await;
+            let file = crate::rotate::read_rotation(&cfgdir).await.unwrap();
+            assert!(
+                matches!(
+                    file,
+                    crate::rotate::Rotation::Nudged { .. } if !rotating
+                ) || matches!(
+                    file,
+                    crate::rotate::Rotation::Rotating { .. } if rotating
+                ),
+                "the remote incarnation changed the local file: {file:?}"
+            );
+        }
+    }
+
     /// A dead finish child is not a silent lock: the host fails the attempt through the file,
     /// puts the session-and-attempt failure on the fleet record, and tells the coordinator.
     #[tokio::test]
@@ -8268,6 +8411,7 @@ pub(crate) mod tests {
             &crate::rotate::RotationEvent::Start {
                 session: session.clone(),
                 attempt: 1,
+                agent: root.into(),
                 pid: 4242,
                 pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
                 started: Utc::now(),
@@ -8364,6 +8508,7 @@ pub(crate) mod tests {
             &crate::rotate::RotationEvent::Start {
                 session: session.clone(),
                 attempt: 1,
+                agent: root.into(),
                 pid: 4242,
                 pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
                 started: Utc::now(),
@@ -8418,6 +8563,188 @@ pub(crate) mod tests {
                 crate::rotate::Rotation::Failed { attempt: 1, .. }
             ),
             "at a proved shell the seat is empty: the failure is real"
+        );
+    }
+
+    /// A dead finish child past the exit with a busy pane gets a bounded grace for the new
+    /// incarnation to appear. Past it the silence is a failed rotation recovery, not a wedge.
+    #[tokio::test]
+    async fn a_dead_finish_busy_past_the_exit_is_failed_after_the_incarnation_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                agent: root.into(),
+                pid: 4242,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        for step in [
+            crate::rotate::Step::ExitSent {
+                dialog_answered: false,
+            },
+            crate::rotate::Step::OldGone,
+            crate::rotate::Step::Starting { tries: 1 },
+        ] {
+            crate::rotate::update_rotation(
+                &cfgdir,
+                &crate::rotate::RotationEvent::Step {
+                    attempt: 1,
+                    session: session.clone(),
+                    step,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(crate::rotate::rotation_path(&cfgdir))
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now()
+                - crate::rotate::INCARNATION_GRACE
+                - Duration::from_secs(1),
+        ))
+        .unwrap();
+        host.rotate_once(&mut false).await;
+        assert!(
+            matches!(
+                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
+                crate::rotate::Rotation::Failed { attempt: 1, .. }
+            ),
+            "past the grace a dead child is recovered even though the pane is busy"
+        );
+        assert!(
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_)))),
+            "the recovery is on the fleet record"
+        );
+    }
+
+    /// Recovery reports the agent whose attempt died, not whoever holds the coordinator role
+    /// when the host notices. Even a role move in between does not lose the failure's fold:
+    /// the already accepted start is the proof that attempt was the coordinator's.
+    #[tokio::test]
+    async fn a_dead_finish_is_reported_for_the_rotating_agent_after_a_role_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        let other = "agent:h/s/other";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                agent: root.into(),
+                pid: 4242,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: root.into(),
+                    },
+                    "p",
+                    Known::RotateStarted(crate::event::RotateStarted {
+                        agent: root.into(),
+                        session: session.clone(),
+                        attempt: 1,
+                    }),
+                )
+                .into_event(),
+            )
+            .unwrap();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(other).into_event())
+            .unwrap();
+        host.rotate_once(&mut false).await;
+        let events = host.replica.lock().unwrap().all().unwrap();
+        let failed = events.iter().find_map(|e| match &e.body {
+            Body::Known(Known::RotateFailed(f)) => Some(f),
+            _ => None,
+        });
+        let failed = failed.expect("rotate.failed is on the record");
+        assert_eq!(
+            failed.agent, root,
+            "the attempt's agent, not the new holder"
+        );
+        assert!(
+            matches!(
+                crate::state::State::fold(&events).rotations[root],
+                crate::state::Rotation::Failed { attempt: 1, .. }
+            ),
+            "the correct attribution also folds after the role move"
         );
     }
 
@@ -8484,6 +8811,7 @@ pub(crate) mod tests {
             &crate::rotate::RotationEvent::Start {
                 session: session.clone(),
                 attempt: 1,
+                agent: root.into(),
                 pid: 1,
                 pid_started: None,
                 started: Utc::now(),
@@ -8558,6 +8886,7 @@ pub(crate) mod tests {
         let start = crate::rotate::RotationEvent::Start {
             session: session.clone(),
             attempt: 1,
+            agent: root.into(),
             pid,
             pid_started: crate::rotate::process_started(pid),
             started: Utc::now(),

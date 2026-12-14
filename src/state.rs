@@ -962,7 +962,7 @@ pub(crate) fn next_rotation(from: &Rotation, input: &RotationInput) -> Option<Ro
             })
         }
         (
-            Rotation::Nudged { .. },
+            Rotation::Fresh { .. } | Rotation::Nudged { .. } | Rotation::Failed { .. },
             I::Fail {
                 session,
                 attempt,
@@ -3365,7 +3365,9 @@ impl State {
                 }
             }
             Known::RotateNudged(d) => {
-                if agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}")) {
+                if agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"))
+                    && self.root_coordinator_holder() == Some(d.agent.as_str())
+                {
                     self.rotation_move(
                         &d.agent,
                         RotationInput::Nudge {
@@ -3375,9 +3377,10 @@ impl State {
                     );
                 }
             }
-            // Only the rotating coordinator's own start counts.
+            // Only the rotating root coordinator's own start counts.
             Known::RotateStarted(d) => {
-                if e.actor.id == d.agent {
+                if e.actor.id == d.agent && self.root_coordinator_holder() == Some(d.agent.as_str())
+                {
                     self.rotation_move(
                         &d.agent,
                         RotationInput::Start {
@@ -3388,25 +3391,38 @@ impl State {
                     );
                 }
             }
-            // Only the rotating coordinator's own session-and-attempt report counts. A legacy
-            // report without either is ambiguous by design — it can be the late report of an old
-            // incarnation — so the fold leaves it in the log but changes no rotation state.
+            // Only the rotating coordinator's own session-and-attempt report, or its host's,
+            // counts. A legacy report without either is ambiguous by design — it can be the late
+            // report of an old incarnation — so the fold leaves it in the log but changes no
+            // rotation state.
             Known::RotateFailed(d) => {
                 let host_report =
                     agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"));
                 if (e.actor.id == d.agent || host_report)
                     && let (Some(session), Some(attempt)) = (&d.session, d.attempt)
                 {
-                    self.rotation_move(
-                        &d.agent,
-                        RotationInput::Fail {
-                            session: session.clone(),
-                            attempt,
-                            reason: d.reason.clone(),
-                            at: ts,
-                            at_shell: d.at_shell.unwrap_or(false),
-                        },
+                    // A start already accepted while the agent held the role remains the proof
+                    // of this attempt when the role moved before the failure report landed.
+                    let rotating_proof = matches!(
+                        self.rotations.get(&d.agent),
+                        Some(Rotation::Rotating {
+                            session: current_session,
+                            attempt: current_attempt,
+                            ..
+                        }) if current_session == session && *current_attempt == attempt
                     );
+                    if self.root_coordinator_holder() == Some(d.agent.as_str()) || rotating_proof {
+                        self.rotation_move(
+                            &d.agent,
+                            RotationInput::Fail {
+                                session: session.clone(),
+                                attempt,
+                                reason: d.reason.clone(),
+                                at: ts,
+                                at_shell: d.at_shell.unwrap_or(false),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -3795,6 +3811,18 @@ mod tests {
         let first = up();
         let old_session = first.id.clone();
         s.apply(&first);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
         s.apply(&by_agent(Known::RotateStarted(RotateStarted {
             agent: c.into(),
             session: old_session.clone(),
@@ -3852,6 +3880,116 @@ mod tests {
         ));
     }
 
+    /// A rotation may start without a nudge, and `rotate.started` is best-effort: its loss must
+    /// not swallow the session-and-attempt failure that does arrive. The same holds for a retry
+    /// after an earlier failure.
+    #[test]
+    fn a_rotate_failure_without_the_lost_start_still_folds() {
+        let c = "agent:h/s/coordinator";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        let mut s = State::default();
+        s.apply(&up);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let fail = |attempt| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                Known::RotateFailed(RotateFailed {
+                    agent: c.into(),
+                    reason: "the old session stayed".into(),
+                    session: Some(session.clone()),
+                    attempt: Some(attempt),
+                    at_shell: Some(false),
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&fail(1));
+        assert!(
+            matches!(s.rotations[c], Rotation::Failed { attempt: 1, .. }),
+            "the first rotation may legally start without a nudge"
+        );
+        s.apply(&fail(2));
+        assert!(
+            matches!(s.rotations[c], Rotation::Failed { attempt: 2, .. }),
+            "a retried rotation whose start was lost is still on the record"
+        );
+    }
+
+    /// Rotation facts are the root coordinator's: the command checks the role, so the fold must
+    /// too, or any agent can mint a `doctor` rotation finding for itself.
+    #[test]
+    fn rotation_facts_of_an_agent_without_the_coordinator_role_are_refused() {
+        let c = "agent:h/s/coordinator";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        let mut s = State::default();
+        s.apply(&up);
+        let by_agent = |body: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        s.apply(&by_agent(Known::RotateStarted(RotateStarted {
+            agent: c.into(),
+            session: session.clone(),
+            attempt: 1,
+        })));
+        s.apply(&by_agent(Known::RotateFailed(RotateFailed {
+            agent: c.into(),
+            reason: "self-declared".into(),
+            session: Some(session),
+            attempt: Some(1),
+            at_shell: Some(false),
+        })));
+        assert!(
+            matches!(s.rotations[c], Rotation::Fresh { .. }),
+            "no coordinator role, no rotation state: {:?}",
+            s.rotations[c]
+        );
+    }
+
     /// The host's rotation nudge is a rotation event of the current session, not only the text
     /// of a tell. Another host's or another session's is refused.
     #[test]
@@ -3871,6 +4009,18 @@ mod tests {
         let session = up.id.clone();
         let mut s = State::default();
         s.apply(&up);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
         let nudge = |host: &str, session: &str| {
             Envelope::new(
                 Actor {

@@ -496,8 +496,12 @@ unset, claude's own default, which the operator's settings may point elsewhere. 
 unread tells belong to the name, so both carry over; the swap's progress goes to
 `coordinator-rotate.log` in the config dir. `coordinator-rotation.json` beside it is the rotation
 state machine: a second rotate is refused while its `Rotating` attempt's pinned finish process
-lives, and any reader that proves the process gone fails the attempt instead of leaving rotation
-off forever. While a rotation runs, the handover is `coordinator-handover.md.rotating`; once the
+lives (an unpinned pid is trusted only inside the rotation's bounded waits), and any reader that
+proves the process gone fails the attempt instead of leaving rotation off forever. If the pane is
+busy but the fresh coordinator does not prove itself, recovery waits at most 10 minutes from the
+last recorded swap step. A fresh session of the coordinator on another host never completes or
+resets this machine's file. While a rotation
+runs, the handover is `coordinator-handover.md.rotating`; once the
 swap is done it becomes `coordinator-handover.md.used`. When the swap fails (the session never
 rests or never leaves, or the new one does not start after three tries), the handover goes back
 to `coordinator-handover.md`, a session- and attempt-tagged `rotate.failed` event records why (a
