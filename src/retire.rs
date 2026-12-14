@@ -95,6 +95,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .arg("-C")
         .arg(dir)
         .args(args)
+        // Reads take no optional lock (an index refresh), as the sweep's do.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -140,6 +142,7 @@ fn status(wt: &Path) -> Option<String> {
         ])
         .arg(wt)
         .args(["status", "--porcelain", "--ignore-submodules=none"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -311,8 +314,7 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
                     gitdirs.insert(g, Some(d.clone()));
                 } else {
                     return Err(format!(
-                        "{} has uncommitted or untracked work: commit and push it, or add a \
-                         `retire` hook",
+                        "{} has uncommitted or untracked work: commit and push it",
                         d.display()
                     ));
                 }
@@ -362,21 +364,36 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
             continue;
         }
         let on_refs = count(g, &["rev-list", "--count", "--all", "--not", "--remotes"])?;
+        // A few of them by sha and subject, so the reader can check what would be lost.
+        let shown = git(
+            g,
+            &[
+                "log",
+                "-3",
+                "--format=%h %s",
+                "--all",
+                "--reflog",
+                "--not",
+                "--remotes",
+            ],
+        )
+        .map(|l| l.lines().collect::<Vec<_>>().join("; "))
+        .unwrap_or_default();
         let s = |n: u64| if n == 1 { "" } else { "s" };
         return Err(if on_refs == 0 {
             format!(
                 "{all} commit{} of {} only a reflog holds (made on a detached HEAD, or reset \
-                 away): put {} on a branch and push it, or, if not work, drop {} with `git -C {} \
-                 reflog expire --expire=now --all`",
+                 away): {shown}; check them (`git -C {} show <sha>`), put what you need on a \
+                 branch and push it, then drop the rest with `git -C {} reflog expire \
+                 --expire-unreachable=now --all`",
                 s(all),
                 g.display(),
-                if all == 1 { "it" } else { "them" },
-                if all == 1 { "it" } else { "them" },
+                g.display(),
                 g.display()
             )
         } else {
             format!(
-                "{on_refs} commit{} of {} on no remote: push {}, or add a `retire` hook",
+                "{on_refs} commit{} of {} on no remote: {shown}; push {}",
                 s(on_refs),
                 g.display(),
                 if on_refs == 1 { "it" } else { "them" }
@@ -640,24 +657,20 @@ pub async fn run_hook(
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE");
+            // Every removal, forced or not, deletes the repositories inside the tree: a plain
+            // `git worktree remove` takes ignored files, and a repo in an ignored dir with them.
+            if let Err(why) = repos_pushed(Path::new(wt), reviewer) {
+                bail!("`git worktree remove` would delete work in {wt}: {why}; nothing removed");
+            }
             let accepted = extra.contains(&"--decide=delete");
             let force = match submodules_pushed(Path::new(wt), reviewer) {
                 Some(true) => true,
                 None => accepted,
                 Some(false) => bail!(
-                    "{wt} has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; {}; nothing removed",
-                    repos_pushed(Path::new(wt), reviewer)
-                        .err()
-                        .unwrap_or_else(|| "push it, or add a `retire` hook".into())
+                    "{wt} has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed"
                 ),
             };
             if force {
-                // `--force` deletes every repository inside the tree, however laid out (#520).
-                if let Err(why) = repos_pushed(Path::new(wt), reviewer) {
-                    bail!(
-                        "`git worktree remove --force` would delete work in {wt}: {why}; nothing removed"
-                    );
-                }
                 cmd.arg("--force");
             }
             cmd.arg(wt);
@@ -2789,6 +2802,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_retire_hook_keeps_a_repository_an_ignored_dir_holds_with_unpushed_work() {
+        let f = fx();
+        // Plain `git worktree remove` takes ignored files with the tree, a repo among them.
+        std::fs::write(f.co.join(".git/info/exclude"), "deps/\n").unwrap();
+        let r = f.wt.join("deps/r");
+        std::fs::create_dir_all(&r).unwrap();
+        sh(&r, &["init", "-q", "-b", "main"]);
+        sh(&r, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        assert_eq!(status(&f.wt).as_deref(), Some(""), "ignored: not a change");
+        let e = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("on no remote") && e.contains("only here"), "{e}");
+        assert!(r.join(".git").is_dir());
+    }
+
+    #[tokio::test]
     async fn no_retire_hook_never_forces_past_a_deinited_submodules_commit() {
         let f = fx();
         with_submodule(&f);
@@ -3996,7 +4025,8 @@ mod tests {
         let e = guarded(&no_hook(&f), f.wt(), Some(Decide::Delete), WAIT)
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("unpushed work"), "{e:#}");
+        let e = format!("{e:#}");
+        assert!(e.contains("on no remote") && e.contains("only here"), "{e}");
         assert!(f.wt.join("new.txt").exists());
     }
 
@@ -4013,7 +4043,11 @@ mod tests {
         let e = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap_err();
         let e = format!("{e:#}");
         assert!(e.contains("only a reflog"), "{e}");
-        assert!(e.contains("reflog expire"), "names the way out: {e}");
+        assert!(
+            e.contains("reflog only") && e.contains("reflog expire --expire-unreachable=now"),
+            "names the commit and the way out: {e}"
+        );
+        assert!(!e.contains("--expire=now"), "{e}");
         assert!(f.wt.exists());
     }
 

@@ -1590,10 +1590,12 @@ scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
 processes still in the tree and unpushed submodule work, and forces only past changes
-`--decide` accepted or clean, pushed submodules, and then only when every repository `--force`
-would delete with the tree (submodules nested or deinited, any embedded `.git`) is clean with
-no commit off a remote, reflogs included; a commit only a reflog holds is named with its way
-out, a branch to push it on or `git reflog expire --expire=now --all` to drop it; the host's retire of a closed pane runs nothing). Before
+`--decide` accepted or clean, pushed submodules. Before any removal, forced or not (a plain one
+takes ignored files, and a repository in an ignored dir with them), every repository inside the
+tree (submodules nested or deinited, any embedded `.git`) must be clean with no commit off a
+remote, reflogs included; a refusal names up to three of the commits by sha and subject, and for
+commits only a reflog holds says to check them, put what is needed on a branch and push it, and
+drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing). Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says so in its result
 (`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Under the same
