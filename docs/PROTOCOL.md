@@ -98,11 +98,12 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent |
-| | `msg.delivered` | to, observed, rung?, attempts? | re = the send | host |
+| | `msg.delivered` | to, observed, rung?, attempts?, session? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | | agent, host |
-| | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names, once | re = the request | host |
+| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is answered `host restarted`, never run again; one no process started is run | re = the request | host |
+| | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry | | agent, host |
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the queued spawn leaves the queue; `dropped` only from its requester, the rest only from its host | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
@@ -342,12 +343,26 @@ first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (agent, by, why,
 until?, started, cwd?, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`,
 `tasks` (state + since, owner, lead, assigned_at?, expect?,
-blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, undelivered
-`msgs` keyed by their `msg.sent` id, delivered-but-`unread` ones (with the last delivery and
-the ring count, kept until read or handed to the coordinator), `digested` ones (relayed tells a
-coordinator digest represents, until it is read or handed over), `escalated` (tells handed back to
+blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, every
+tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated` (tells handed back to
 their sender as `UNREAD`, while queued), `gone` (when each agent not up
-went down, 24 h), `read` ones (kept 24 h after the read), the id of the `last` event folded, and the `unknown` count.
+went down, 24 h), the id of the `last` event folded, and the `unknown` count.
+
+A tell's state, with the only moves the fold makes (any other event leaves it as it is):
+
+| From | Event | To |
+|---|---|---|
+| `sent` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`at`, `rings` 1) |
+| `sent` | any other `msg.delivered` | `dropped` |
+| `delivered` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`rings` + 1) |
+| `sent`, `delivered` | a `TELL-DIGEST` naming it | `digested` (`digest`) |
+| `sent`, `delivered`, `digested` | the recipient's `msg.read`, of it or of its digest | `read` (`by`, `at`) |
+| `sent`, `delivered`, `digested` | a `DEADLETTER` naming it or its digest | `dead-lettered` (`letter`, `at`) |
+
+A `msg.delivered` counts only from the recipient's host and for the current recipient (none while
+its role is vacant). One carrying a `session` that is not the recipient's current `agent.up` (an
+older one, or the recipient is down) is refused; no host writes it yet. A digest closing a digest
+does not take it. `read`, `dead-lettered` and `dropped` are final and kept 24 h.
 
 ## Doorbells
 
@@ -478,10 +493,10 @@ diff cannot become the baseline silently. `TICK` is never folded into a coordina
 pending wake must stay visible under its own kind.
 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
-delivery>`, or `read`; the board lists unread ones the same way. Read tells stay in the state for
-24 h after the read.
+delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
+last three stay in the state for 24 h.
 
-Nothing is dropped. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
+No unread tell is silently discarded. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
 down (`agent.down`) for 10 min (a listing flap that comes back up is not), is a **dead letter**:
 the recipient's host (for an expired one, also the coordinator's host, so a tell to an agent whose
 host is gone still arrives) writes one
@@ -2075,7 +2090,7 @@ elsewhere) or unknown. From the first fetch that finds it behind until one finds
 The update is hardened:
 
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
-  off by the exit and run again from scratch. The host answers `update.result`, then stops
+  off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`, then stops
   handing out guards for new spawns and handoffs (a request that arrives later is run by the
   new process), waits until the running ones end, then exits. It waits at most 10 minutes (under the
   15 at which a spawn request is answered `expired`, so one that arrived as the drain began is
