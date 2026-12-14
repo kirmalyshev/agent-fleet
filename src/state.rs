@@ -2196,16 +2196,18 @@ impl State {
             // A down of an older session, or of an agent that is not up, changes nothing: it
             // must not release what was given to the id since (#455, #502).
             Known::AgentDown(d) => 'down: {
-                // The trees whose last worker this was start their agentless clock.
-                let worked = crate::doctor::workers(self);
                 let down = Move::Down {
                     session: d.session.as_deref(),
                     left: d.reason.as_deref() == Some("agent left the pane"),
                     at: ts,
                 };
-                if !self.agents.apply(&d.agent, down) {
+                // A refused down costs nothing: `workers` walks the fleet, under the hub lock.
+                if !self.agents.allows(&d.agent, &down) {
                     break 'down;
                 }
+                // The trees whose last worker this was start their agentless clock.
+                let worked = crate::doctor::workers(self);
+                self.agents.apply(&d.agent, down);
                 clear_asks(
                     &mut self.waiting,
                     &mut self.idle_rung,

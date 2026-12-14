@@ -18,8 +18,14 @@ pub enum Presence {
     Up(Agent),
     Away {
         since: DateTime<Utc>,
-        /// It left its pane and may return to it: its spawn record is kept.
-        returning: bool,
+        /// When it left its pane, if it did and may return: its spawn record is kept. The fold
+        /// writes `since` here; an older hub's `/state` may hold a later time.
+        left: Option<DateTime<Utc>>,
+    },
+    /// Only read from an older hub's `/state` (before #513): left its pane, never seen up. The
+    /// fold never makes it.
+    LeftUnseen {
+        at: DateTime<Utc>,
     },
 }
 
@@ -127,9 +133,13 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
         })),
         (Some(Up(a)), Move::Down { session, left, at }) if same(a, *session) => Some(Away {
             since: *at,
-            returning: *left,
+            left: left.then_some(*at),
         }),
-        (Some(Away { since, .. }), Move::Expire { now }) if *now - *since > AWAY_KEPT => None,
+        (Some(Away { since: at, .. } | Presence::LeftUnseen { at }), Move::Expire { now })
+            if *now - *at > AWAY_KEPT =>
+        {
+            None
+        }
         _ => return None,
     })
 }
@@ -160,9 +170,12 @@ impl From<Wire> for Agents {
         for (id, since) in w.gone {
             let away = Presence::Away {
                 since,
-                returning: w.left_pane.contains_key(&id),
+                left: w.left_pane.get(&id).copied(),
             };
             map.insert(id, away);
+        }
+        for (id, at) in w.left_pane {
+            map.entry(id).or_insert(Presence::LeftUnseen { at });
         }
         map.extend(w.agents.into_iter().map(|(id, a)| (id, Presence::Up(a))));
         Agents(map)
@@ -177,11 +190,14 @@ impl From<Agents> for Wire {
                 Presence::Up(a) => {
                     w.agents.insert(id, a);
                 }
-                Presence::Away { since, returning } => {
-                    if returning {
-                        w.left_pane.insert(id.clone(), since);
+                Presence::Away { since, left } => {
+                    if let Some(at) = left {
+                        w.left_pane.insert(id.clone(), at);
                     }
                     w.gone.insert(id, since);
+                }
+                Presence::LeftUnseen { at } => {
+                    w.left_pane.insert(id, at);
                 }
             }
         }
@@ -200,11 +216,16 @@ pub type Iter<'a> = std::iter::FilterMap<
 fn up<'a>((id, p): Entry<'a>) -> Option<(&'a String, &'a Agent)> {
     match p {
         Presence::Up(a) => Some((id, a)),
-        Presence::Away { .. } => None,
+        Presence::Away { .. } | Presence::LeftUnseen { .. } => None,
     }
 }
 
 impl Agents {
+    /// Whether `apply` would take the move, for a caller with work to do before it.
+    pub(crate) fn allows(&self, id: &str, m: &Move) -> bool {
+        next(self.0.get(id), m).is_some()
+    }
+
     /// Moves, or changes nothing and says so.
     pub(crate) fn apply(&mut self, id: &str, m: Move) -> bool {
         match next(self.0.get(id), &m) {
@@ -274,10 +295,7 @@ impl Agents {
     pub fn returning(&self, id: &str) -> bool {
         matches!(
             self.0.get(id),
-            Some(Presence::Away {
-                returning: true,
-                ..
-            })
+            Some(Presence::Away { left: Some(_), .. } | Presence::LeftUnseen { .. })
         )
     }
 }
@@ -305,13 +323,7 @@ impl Agents {
     }
 
     pub(crate) fn insert_away(&mut self, id: String, since: DateTime<Utc>) {
-        self.0.insert(
-            id,
-            Presence::Away {
-                since,
-                returning: false,
-            },
-        );
+        self.0.insert(id, Presence::Away { since, left: None });
     }
 
     pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut Agent> {
@@ -324,7 +336,7 @@ impl Agents {
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Agent> {
         self.0.values_mut().filter_map(|p| match p {
             Presence::Up(a) => Some(a),
-            Presence::Away { .. } => None,
+            Presence::Away { .. } | Presence::LeftUnseen { .. } => None,
         })
     }
 
@@ -438,6 +450,21 @@ mod tests {
                 .collect();
             assert_eq!(&got, want, "from {state:?}");
         }
+    }
+
+    #[test]
+    fn an_older_hubs_left_pane_reads_back_as_it_was() {
+        // Before #513 a hub could hold a `left_pane` key with no `gone`, or a later time in it.
+        let wire = serde_json::json!({
+            "agents": {},
+            "gone": { "agent:h/s/b": t(1) },
+            "left_pane": { "agent:h/s/a": t(2), "agent:h/s/b": t(3) },
+        });
+        let agents: Agents = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&agents).unwrap(), wire);
+        assert!(agents.returning("agent:h/s/a") && agents.returning("agent:h/s/b"));
+        assert_eq!(agents.away_since("agent:h/s/a"), None);
+        assert_eq!(agents.away_since("agent:h/s/b"), Some(t(1)));
     }
 
     #[test]
