@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
-    MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, RetireRequested,
-    RetireResult, SpawnQueued, SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION,
-    TaskState, TreesRequested, TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
+    MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, SpawnQueued,
+    SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION, TaskState, TreesRequested,
+    TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
 };
+pub use crate::retire_state::Retire;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
@@ -385,6 +386,10 @@ pub struct Agent {
     /// The id of the `agent.up` that opened this session: an `agent.seen` of any other is refused.
     #[serde(default)]
     pub session: String,
+    /// The id of the `agent.up` that began this incarnation. A re-up of the same pane and
+    /// program (a host restart) keeps it, unlike `session`.
+    #[serde(default)]
+    pub life: String,
 }
 
 /// An agent's declared level and the lead it reports to; `by` and `since` record the
@@ -763,19 +768,6 @@ pub struct Spawn {
     /// The answering event's `ts`; finished spawns are pruned 24 h after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DateTime<Utc>>,
-}
-
-/// A `retire.requested` and the `retire.result` that answered it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Retire {
-    pub request: RetireRequested,
-    /// Who asked (the request's actor id).
-    pub by: String,
-    pub project: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<RetireResult>,
-    /// The request's `ts`.
-    pub since: DateTime<Utc>,
 }
 
 /// A `trees.requested` and the `trees.result` that answered it.
@@ -2030,6 +2022,9 @@ impl State {
                     self.stuck.remove(&d.agent);
                     self.signals.remove(&d.agent);
                 }
+                let life = old
+                    .filter(|a| a.pane == d.pane && (d.kind.is_none() || a.kind == d.kind))
+                    .map_or_else(|| e.id.clone(), |a| a.life.clone());
                 self.agents.insert(
                     d.agent.clone(),
                     Agent {
@@ -2061,6 +2056,7 @@ impl State {
                                 .or_else(|| old.and_then(|a| a.finished))
                         },
                         usage: old.and_then(|a| a.usage.clone()),
+                        life,
                         session: e.id.clone(),
                     },
                 );
@@ -3048,31 +3044,26 @@ impl State {
                 }
             }
             Known::RetireRequested(d) => {
+                let life = self.agents.get(&d.agent).map(|a| a.life.clone());
                 self.retires.insert(
                     e.id.clone(),
-                    Retire {
-                        request: d.clone(),
-                        by: e.actor.id.clone(),
-                        project: e.project.clone(),
-                        result: None,
-                        since: ts,
-                    },
+                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life),
                 );
             }
-            // Only the host it names may answer, and only once.
             Known::RetireResult(d) => {
-                let answered = if let Some(re) = &e.re
-                    && let Some(r) = self.retires.get_mut(re)
-                    && r.result.is_none()
-                    && e.actor.id == format!("host:{}", r.request.host)
-                    && d.agent == r.request.agent
-                {
-                    r.result = Some(d.clone());
-                    true
-                } else {
-                    false
-                };
-                if answered && d.ok {
+                let life = self.agents.get(&d.agent).map(|a| a.life.as_str());
+                let release =
+                    e.re.as_ref()
+                        .and_then(|re| self.retires.get_mut(re))
+                        .is_some_and(|r| {
+                            // A late answer must not touch a newer life of the same id.
+                            let stale = r.newer_life(life)
+                                || self.spawns.values().any(|s| {
+                                    s.request.agent == r.request.agent && s.since > r.since
+                                });
+                            r.answer(&e.actor.id, d) && d.outcome().removed() && !stale
+                        });
+                if release {
                     self.release_tasks_of(&d.agent);
                     self.kept.retain(|_, k| k.agent != d.agent);
                 }
@@ -3622,6 +3613,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -3711,6 +3703,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -3783,6 +3776,7 @@ mod tests {
             }
         };
         let live = || Agent {
+            life: String::new(),
             host: "h".into(),
             kind: None,
             pane: None,
@@ -3970,6 +3964,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    life: String::new(),
                     host: "x".into(),
                     kind: None,
                     pane: None,
@@ -4070,6 +4065,7 @@ mod tests {
                 Known::RetireResult(RetireResult {
                     agent: "agent:h/s/a".into(),
                     ok: true,
+                    outcome: None,
                     text: "done".into(),
                 }),
             )
@@ -4105,6 +4101,7 @@ mod tests {
                 Known::RetireResult(RetireResult {
                     agent: "agent:h/s/b".into(),
                     ok: false,
+                    outcome: None,
                     text: "uncommitted changes".into(),
                 }),
             )
@@ -4123,6 +4120,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/impl".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -4159,6 +4157,7 @@ mod tests {
                 Known::RetireResult(RetireResult {
                     agent: "agent:h/s/impl".into(),
                     ok: true,
+                    outcome: None,
                     text: "done".into(),
                 }),
             )
@@ -4179,6 +4178,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -4240,6 +4240,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -4705,6 +4706,7 @@ mod tests {
             Known::RetireResult(RetireResult {
                 agent: agent.into(),
                 ok: true,
+                outcome: None,
                 text: "done".into(),
             })
         };
@@ -4714,7 +4716,7 @@ mod tests {
             Some("agent:h/s/b"),
             "b was not asked about"
         );
-        assert!(s.retires[&re].result.is_none());
+        assert!(s.retires[&re].open());
     }
 
     #[test]
@@ -7450,7 +7452,7 @@ mod tests {
     #[test]
     fn a_retired_owner_releases_open_tasks_but_a_refused_retire_does_not() {
         let owner = "agent:h/s/a";
-        let retire = |ok: bool| {
+        let retire = |outcome: RetireOutcome, re_up: bool| {
             let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
                 expect: None,
                 agent: owner.into(),
@@ -7478,21 +7480,44 @@ mod tests {
             let id = req.id.clone();
             let result = by(
                 "host:h",
-                Known::RetireResult(RetireResult {
-                    agent: owner.into(),
-                    ok,
-                    text: "retired".into(),
-                }),
+                Known::RetireResult(RetireResult::new(owner.into(), outcome, "t".into())),
             )
             .re(&id)
             .into_event();
-            let events: Vec<Event> = [assigned, blocker, req.into_event(), result].into();
+            let up = |pane: &str| {
+                by(
+                    "host:h",
+                    Known::AgentUp(AgentUp {
+                        agent: owner.into(),
+                        host: "h".into(),
+                        kind: None,
+                        pane: Some(pane.into()),
+                        state: AgentState::Idle,
+                    }),
+                )
+                .into_event()
+            };
+            let mut events = vec![up("p1"), assigned, blocker, req.into_event()];
+            if re_up {
+                events.push(up("p2"));
+            }
+            events.push(result);
             State::fold(&events)
         };
-        let refused = retire(false);
+        // Kept, refused and expired answers release nothing; nor does a late `retired` for
+        // a life that has since been replaced (#507).
+        for (outcome, re_up) in [
+            (RetireOutcome::Kept, false),
+            (RetireOutcome::Expired, false),
+            (RetireOutcome::Retired, true),
+        ] {
+            let s = retire(outcome, re_up);
+            assert_eq!(s.owner_of("task:p/1"), Some(owner), "{outcome:?} {re_up}");
+        }
+        let refused = retire(RetireOutcome::Refused, false);
         assert_eq!(refused.owner_of("task:p/1"), Some(owner));
         assert_eq!(refused.blockers.len(), 1);
-        let retired = retire(true);
+        let retired = retire(RetireOutcome::Retired, false);
         assert_eq!(retired.owner_of("task:p/1"), None);
         assert!(retired.blockers.is_empty());
     }
@@ -7596,6 +7621,7 @@ mod tests {
                     Known::RetireResult(RetireResult {
                         agent: owner.into(),
                         ok: true,
+                        outcome: None,
                         text: "retired".into(),
                     }),
                 )
@@ -8190,13 +8216,14 @@ mod tests {
         );
         let id = req.id.clone();
         s.apply(&req.into_event());
-        assert!(s.retires[&id].result.is_none());
+        assert!(s.retires[&id].open());
         let answer = |host: &str, ok: bool| {
             by(
                 host,
                 Known::RetireResult(RetireResult {
                     agent: "agent:kir/s/dv-1".into(),
                     ok,
+                    outcome: None,
                     text: format!("from {host}"),
                 }),
             )
@@ -8204,15 +8231,12 @@ mod tests {
             .into_event()
         };
         s.apply(&answer("host:mac", true));
-        assert!(
-            s.retires[&id].result.is_none(),
-            "another host cannot answer"
-        );
+        assert!(s.retires[&id].open(), "another host cannot answer");
         s.apply(&answer("host:kir", false));
         s.apply(&answer("host:kir", true));
-        let r = s.retires[&id].result.as_ref().unwrap();
+        let r = s.retires[&id].closed().unwrap();
         assert!(
-            !r.ok && r.text == "from host:kir",
+            r.0 == crate::event::RetireOutcome::Refused && r.1 == "from host:kir",
             "the first answer stands"
         );
     }
@@ -9027,6 +9051,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,
@@ -9202,6 +9227,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,

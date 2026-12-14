@@ -18,6 +18,7 @@ mod prs;
 mod queued;
 mod quota;
 mod retire;
+mod retire_state;
 mod review;
 mod rotate;
 mod scan;
@@ -1426,6 +1427,57 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
         _ => unreachable!(),
     }
     Ok(())
+}
+
+/// The `retire.requested` half of a retire this process runs itself, so it has a record like
+/// any other; `None` when the hub could not be told (said, and the retire still runs).
+async fn record_local(
+    ctx: &Ctx,
+    project: &str,
+    agent: &str,
+    host: &str,
+    decide: Option<retire::Decide>,
+    replace_lead: Option<String>,
+) -> Option<String> {
+    let body = Known::RetireRequested(event::RetireRequested {
+        agent: agent.to_string(),
+        host: host.to_string(),
+        decide: decide.map(|d| d.to_string()),
+        rule: Some(retire::LOCAL_RULE.into()),
+        replace_lead,
+    });
+    let written = async {
+        ctx.write(Envelope::new(ctx.me().await?, project, body))
+            .await
+    };
+    written
+        .await
+        .inspect_err(|e| eprintln!("this retire is not recorded: {e:#}"))
+        .ok()
+}
+
+/// Its answer, written as the host: this process is the host's own hand here.
+async fn record_answer(
+    ctx: &Ctx,
+    project: &str,
+    agent: &str,
+    host: &str,
+    request: Option<String>,
+    done: &retire::Done,
+) {
+    let Some(id) = request else { return };
+    let actor = event::Actor {
+        kind: event::ActorKind::Host,
+        id: format!("host:{host}"),
+    };
+    let body = Known::RetireResult(event::RetireResult::new(
+        agent.to_string(),
+        done.outcome,
+        done.text.clone(),
+    ));
+    if let Err(e) = ctx.write(Envelope::new(actor, project, body).re(&id)).await {
+        eprintln!("the retire's result is not recorded: {e:#}");
+    }
 }
 
 #[tokio::main]
@@ -3432,6 +3484,8 @@ async fn main() -> Result<()> {
                     );
                 };
                 let sock = std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from);
+                let project = &ctx.cli.project;
+                let record = record_local(&ctx, project, &u.agent, &host, *decide, None).await;
                 let done = retire::run_unrecorded(
                     &u,
                     &retire::PathArgs {
@@ -3445,6 +3499,7 @@ async fn main() -> Result<()> {
                     sock.as_deref(),
                 )
                 .await;
+                record_answer(&ctx, project, &u.agent, &host, record, &done).await;
                 if done.ok {
                     println!("{}", done.text);
                 } else {
@@ -3528,8 +3583,18 @@ async fn main() -> Result<()> {
                 data_dir: &ctx.paths.dir,
                 sock: std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
             };
+            let record = record_local(
+                &ctx,
+                &sp.project,
+                &sp.request.agent,
+                &host,
+                *decide,
+                replace_lead.clone(),
+            )
+            .await;
             let done = retire::run_here(&here).await;
-            let sweeps = if done.ok {
+            record_answer(&ctx, &sp.project, &sp.request.agent, &host, record, &done).await;
+            let sweeps = if done.outcome.removed() {
                 retire::sweep_requests(&state, &sp.request.agent, &sp.request.repo, &host, now)
             } else {
                 Vec::new()
@@ -4419,6 +4484,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,

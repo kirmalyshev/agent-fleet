@@ -540,11 +540,10 @@ fn review_due(
                 why: format!("its spawn failed{error}"),
             });
         }
-        let retired = state.retires.values().any(|r| {
-            r.result
-                .as_ref()
-                .is_some_and(|result| result.ok && result.agent == sp.request.agent)
-        });
+        let retired = state
+            .retires
+            .values()
+            .any(|r| r.removed() && r.request.agent == sp.request.agent);
         if retired {
             return Some(ReviewDue::Gone {
                 why: "its agent is retired".into(),

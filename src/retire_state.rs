@@ -1,0 +1,173 @@
+//! One retire request, from `retire.requested` to its one answer (#507).
+//!
+//! `Requested -> Closed{outcome}` once; nothing leaves `Closed`. The request pins the agent's
+//! life at the moment it was asked: an answer for a request whose agent has begun a newer life
+//! still closes the request, but touches nothing of the new one.
+
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::event::{RetireOutcome, RetireRequested, RetireResult};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum Phase {
+    /// `life`: `Agent::life` of the agent when it was asked; `None` when it was not up.
+    Requested {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        life: Option<String>,
+    },
+    Closed {
+        outcome: RetireOutcome,
+        text: String,
+    },
+}
+
+/// A `retire.requested` and what became of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Retire {
+    pub request: RetireRequested,
+    /// Who asked (the request's actor id).
+    pub by: String,
+    pub project: String,
+    /// The request's `ts`.
+    pub since: DateTime<Utc>,
+    phase: Phase,
+}
+
+impl Retire {
+    pub fn requested(
+        request: RetireRequested,
+        by: String,
+        project: String,
+        since: DateTime<Utc>,
+        life: Option<String>,
+    ) -> Self {
+        let phase = Phase::Requested { life };
+        Self {
+            request,
+            by,
+            project,
+            since,
+            phase,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn answered(mut self, outcome: RetireOutcome) -> Self {
+        let (actor, agent) = (
+            format!("host:{}", self.request.host),
+            self.request.agent.clone(),
+        );
+        assert!(self.answer(&actor, &RetireResult::new(agent, outcome, String::new())));
+        self
+    }
+
+    pub fn open(&self) -> bool {
+        matches!(self.phase, Phase::Requested { .. })
+    }
+
+    /// The answer, once there is one.
+    pub fn closed(&self) -> Option<(RetireOutcome, &str)> {
+        match &self.phase {
+            Phase::Requested { .. } => None,
+            Phase::Closed { outcome, text } => Some((*outcome, text)),
+        }
+    }
+
+    /// The agent is retired: its pane and tree are gone.
+    pub fn removed(&self) -> bool {
+        self.closed().is_some_and(|(o, _)| o.removed())
+    }
+
+    /// Whether `life`, the agent's life now, is a later one than the request was asked of.
+    pub fn newer_life(&self, life: Option<&str>) -> bool {
+        match &self.phase {
+            Phase::Requested { life: asked } => life.is_some() && life != asked.as_deref(),
+            Phase::Closed { .. } => false,
+        }
+    }
+
+    /// The only move: the host the request names answers it, once, about its agent. False
+    /// when refused; nothing changes then.
+    pub fn answer(&mut self, actor: &str, r: &RetireResult) -> bool {
+        if !self.open()
+            || actor != format!("host:{}", self.request.host)
+            || r.agent != self.request.agent
+        {
+            return false;
+        }
+        self.phase = Phase::Closed {
+            outcome: r.outcome(),
+            text: r.text.clone(),
+        };
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [RetireOutcome; 6] = [
+        RetireOutcome::Retired,
+        RetireOutcome::Stashed,
+        RetireOutcome::Kept,
+        RetireOutcome::Gone,
+        RetireOutcome::Refused,
+        RetireOutcome::Expired,
+    ];
+
+    fn asked() -> Retire {
+        Retire::requested(
+            RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/lead".into(),
+            "p".into(),
+            Utc::now(),
+            Some("up-1".into()),
+        )
+    }
+
+    fn result(agent: &str, o: RetireOutcome) -> RetireResult {
+        RetireResult::new(agent.into(), o, "t".into())
+    }
+
+    #[test]
+    fn a_request_is_answered_once_and_only_retired_stashed_and_gone_remove() {
+        for first in ALL {
+            let mut r = asked();
+            assert!(r.answer("host:h", &result("agent:h/s/a", first)));
+            assert_eq!(r.closed(), Some((first, "t")));
+            use RetireOutcome::*;
+            assert_eq!(r.removed(), matches!(first, Retired | Stashed | Gone));
+            for second in ALL {
+                assert!(!r.answer("host:h", &result("agent:h/s/a", second)));
+                assert_eq!(r.closed(), Some((first, "t")));
+            }
+        }
+    }
+
+    #[test]
+    fn another_host_or_agent_cannot_answer() {
+        let mut r = asked();
+        let ok = result("agent:h/s/a", RetireOutcome::Retired);
+        assert!(!r.answer("host:other", &ok));
+        assert!(!r.answer("host:h", &result("agent:h/s/b", RetireOutcome::Retired)));
+        assert!(r.open());
+    }
+
+    #[test]
+    fn only_another_life_is_newer() {
+        let r = asked();
+        assert!(r.newer_life(Some("up-2")));
+        assert!(!r.newer_life(Some("up-1")));
+        assert!(!r.newer_life(None));
+    }
+}

@@ -1024,6 +1024,7 @@ esac
             s.agents.insert(
                 id.to_string(),
                 Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,

@@ -686,7 +686,7 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
             && (s.gone.contains_key(l)
                 || s.retires
                     .values()
-                    .any(|r| r.request.agent == l && r.result.as_ref().is_some_and(|x| x.ok)))
+                    .any(|r| r.request.agent == l && r.removed()))
     };
     let mut seen: Vec<&str> = vec![id];
     let first = s.roles.get(id).and_then(|r| r.lead.as_deref());
@@ -1519,6 +1519,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/known".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -1557,6 +1558,7 @@ mod tests {
 
     fn agent(state: AgentState, since: DateTime<Utc>, cwd: &str, cpu: u32, rss_kb: u64) -> Agent {
         Agent {
+            life: String::new(),
             host: "h".into(),
             kind: None,
             pane: None,
@@ -2397,6 +2399,7 @@ mod tests {
         s.agents.insert(
             a.into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -3592,6 +3595,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
