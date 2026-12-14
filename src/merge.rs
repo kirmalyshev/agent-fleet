@@ -621,25 +621,31 @@ fn review_due(
             reviewer.map(|p| p.prefix.as_str()).unwrap_or_default(),
             sha8(sha)
         );
-        // The host the worker's host will choose (`review::reviewer_host`), in the PR's
-        // repository when that host serves it, else in the worker's. With none, no reviewer
-        // starts: said at once, not after the READY's hour (#487).
+        // The host the worker's host will choose (`review::reviewer_host`): the worker's own,
+        // where its tree is (#569). With none, or no tree to review in, no reviewer starts:
+        // said at once, not after the READY's hour (#487).
         let w = &worker.request;
-        let spawn_repo = state
-            .hosts
-            .get(&w.host)
-            .and_then(|h| h.repos.iter().find(|r| r.eq_ignore_ascii_case(repo)))
-            .unwrap_or(&w.repo);
-        let candidate = match crate::review::reviewer_host(
-            state,
-            (
-                reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
-                reviewer.and_then(|p| p.host.as_deref()),
-            ),
-            &w.host,
-            spawn_repo,
-            now,
-        ) {
+        let tree = worker
+            .result
+            .as_ref()
+            .is_some_and(|r| r.ok && r.worktree.is_some())
+            && !w.in_place;
+        let host = if tree {
+            crate::review::reviewer_host(
+                state,
+                (
+                    reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
+                    reviewer.and_then(|p| p.host.as_deref()),
+                ),
+                &w.host,
+                &w.repo,
+            )
+        } else {
+            Err(format!(
+                "{worker_id} has no worktree of its own to review in"
+            ))
+        };
+        let candidate = match host {
             Ok(host) => ReviewDue::Waiting {
                 agent: format!("agent:{host}/{}/{name}", w.session),
                 since: report.since,
@@ -2316,6 +2322,13 @@ esac
         sp.request.agent = worker.into();
         sp.request.profile = "devin".into();
         sp.request.why = "routed".into();
+        sp.result = Some(crate::event::SpawnResult {
+            agent: worker.into(),
+            ok: true,
+            pane: None,
+            worktree: Some("/w/dv-7".into()),
+            error: None,
+        });
         state.spawns.insert("worker".into(), sp);
         (f, state)
     }
