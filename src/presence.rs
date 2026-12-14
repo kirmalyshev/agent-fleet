@@ -495,7 +495,7 @@ mod tests {
         // Before #513 a hub could hold a `left_pane` key with no `gone`, or a later time in it.
         let wire = serde_json::json!({
             "agents": {},
-            "gone": { "agent:h/s/b": t(1) },
+            "gone": { "agent:h/s/b": t(1), "agent:h/s/closed": t(4) },
             "left_pane": { "agent:h/s/a": t(2), "agent:h/s/b": t(3) },
         });
         let agents: Agents = serde_json::from_value(wire.clone()).unwrap();
@@ -503,6 +503,9 @@ mod tests {
         assert!(agents.returning("agent:h/s/a") && agents.returning("agent:h/s/b"));
         assert_eq!(agents.away_since("agent:h/s/a"), None);
         assert_eq!(agents.away_since("agent:h/s/b"), Some(t(1)));
+        // The usual case: its pane closed, so it is gone and not returning.
+        assert_eq!(agents.away_since("agent:h/s/closed"), Some(t(4)));
+        assert!(!agents.returning("agent:h/s/closed"));
     }
 
     #[test]

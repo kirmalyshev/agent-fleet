@@ -5085,6 +5085,10 @@ mod tests {
             }),
         )
         .into_event();
+        later.ts = down.ts + chrono::Duration::hours(23);
+        s.apply(&later);
+        assert_eq!(s.agents.away_since("agent:h/s/a"), Some(down.ts));
+        assert!(s.agents.returning("agent:h/s/a"), "kept for the day");
         later.ts = down.ts + chrono::Duration::hours(25);
         s.apply(&later);
         assert_eq!(s.agents.away_since("agent:h/s/a"), None);
