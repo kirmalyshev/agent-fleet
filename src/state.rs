@@ -7,6 +7,9 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::proof::{self, ProofWrite};
+pub use crate::proof::{Kept, Orphan, ProcProof, Service};
+
 use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
     MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, SpawnQueued,
@@ -110,6 +113,10 @@ pub struct State {
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
+    /// Answers whose request has not folded yet, by that request's id: replica order is not
+    /// causal, so an early answer waits here and the request's fold applies the first valid one.
+    #[serde(default)]
+    pub early_spawn_results: BTreeMap<String, Vec<EarlySpawnResult>>,
     /// The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).
     #[serde(default)]
     pub spawn_started: BTreeMap<String, SpawnStart>,
@@ -126,19 +133,11 @@ pub struct State {
     /// Merge requests by their `merge.requested` id, kept for 24 h.
     #[serde(default)]
     pub merges: BTreeMap<String, Merge>,
-    /// The `review.verdict` kept for each `<owner/repo>#<pr>`: the accepted one, else the
-    /// newest refused one, so `merge` can name its writer.
+    /// The canonical lifecycle of each `<owner/repo>#<pr>`, from READY evidence through
+    /// independent review, verdict and merge. Terminal `Ended` refuses late events of the
+    /// merged or closed attempt.
     #[serde(default)]
-    pub verdicts: BTreeMap<String, Verdict>,
-    /// The agent whose READY tell named each `<owner/repo>#<pr>`, kept until the PR's
-    /// `merge.done`: durable proof of the implementer for the verdict fold — reports are
-    /// overwritten by the next tell, `recent_tells` ages out and finished spawns prune.
-    #[serde(default)]
-    pub pr_implementers: BTreeMap<String, String>,
-    /// Every `verdict_key` a `merge.done` ended — the PR was merged or found no longer open —
-    /// kept indefinitely like `spawned`: the digest marks an open ask naming one likely moot.
-    #[serde(default)]
-    pub done_prs: BTreeSet<String>,
+    pub prs: BTreeMap<String, crate::pr_lifecycle::PrLifecycle>,
     /// Tree sweeps a retire asked of other hosts, by their `trees.requested` id, kept for 24 h.
     #[serde(default)]
     pub sweeps: BTreeMap<String, Sweep>,
@@ -151,15 +150,11 @@ pub struct State {
     /// Agent programs outside herdr on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
-    /// Processes each host proved orphaned, keyed `<host>:<pid>`.
+    /// Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The
+    /// record is one explicit state machine: scan proof (killable or report-only), keep or
+    /// service claim, or an `Unproved` tombstone that refuses a late event of its attempt.
     #[serde(default)]
-    pub orphans: BTreeMap<String, Orphan>,
-    /// Processes an agent declared kept on purpose, keyed `<host>:<pid>`.
-    #[serde(default)]
-    pub kept: BTreeMap<String, Kept>,
-    /// Processes a service manager owns on each host, keyed `<host>:<pid>`.
-    #[serde(default)]
-    pub services: BTreeMap<String, Service>,
+    proofs: BTreeMap<String, ProcProof>,
     /// Detached groups `run --detach` started, keyed `<host>:<leader pid>` — the group id.
     #[serde(default)]
     pub detached: BTreeMap<String, Detached>,
@@ -190,14 +185,10 @@ pub struct State {
     /// `compacting`): how many, and when the latest began. Gone when the agent goes down.
     #[serde(default)]
     pub compactions: BTreeMap<String, Compactions>,
-    /// #458: when the host last nudged each up agent to rotate (a `msg.sent` of kind `ROTATE`
-    /// to it) this incarnation. Gone when the agent goes down.
+    /// Each agent's coordinator-rotation projection this incarnation. Events of an older
+    /// session or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.
     #[serde(default)]
-    pub rotate_nudged: BTreeMap<String, DateTime<Utc>>,
-    /// #458: each agent's latest `rotate.failed`, standing until a new incarnation of it comes
-    /// up (the rotation, or a start by hand, worked).
-    #[serde(default)]
-    pub rotate_failed: BTreeMap<String, RotateFailure>,
+    pub rotations: BTreeMap<String, Rotation>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -563,25 +554,397 @@ pub fn worktree_key(host: &str, path: &str) -> String {
     format!("{host}:{path}")
 }
 
+/// The open states an owned or released task can be in. `submitted` is no state of an owned
+/// task: it is what `Queued` means, so the impossible pair cannot be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenTaskState {
+    Working,
+    InputRequired,
+}
+
+/// How a task finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskOutcome {
+    Completed,
+    Failed,
+    Canceled,
+}
+
+/// Task ownership as one explicit state. The id of the `task.assigned` that opened the current
+/// or last ownership is the attempt: state and release events name it in `re`, so a late event
+/// of an older ownership cannot change the task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TaskPhase {
+    /// Submitted work nobody has claimed.
+    Queued,
+    Owned {
+        owner: String,
+        assignment: String,
+        assigned_at: DateTime<Utc>,
+        sub: OpenTaskState,
+    },
+    /// Owned once, now released or its owner ended. The sub-state is kept for the next owner.
+    Orphaned {
+        last_owner: String,
+        assignment: String,
+        sub: OpenTaskState,
+    },
+    Finished {
+        outcome: TaskOutcome,
+        /// Who owned the task when it finished; kept as history, never as a live claim.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_owner: Option<String>,
+        by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment: Option<String>,
+        /// The id of the `task.state` event that closed the task; a reclaim names it in `re`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+    },
+}
+
+fn task_compatibility_schema(schema: &mut schemars::Schema) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let Some(serde_json::Value::Object(properties)) = object.get_mut("properties") else {
+        return;
+    };
+    let mut state = schemars::schema_for!(TaskState).to_value();
+    if let Some(object) = state.as_object_mut() {
+        object.remove("$schema");
+        object.insert(
+            "description".to_string(),
+            "Compatibility view of `phase` for readers before the task phase.".into(),
+        );
+    }
+    properties.insert("state".to_string(), state);
+    properties.insert(
+        "owner".to_string(),
+        serde_json::json!({
+            "type": ["string", "null"],
+            "description": "Compatibility view of the current owner, or the owner a finished task had."
+        }),
+    );
+    properties.insert(
+        "assigned_at".to_string(),
+        serde_json::json!({
+            "format": "date-time",
+            "type": ["string", "null"],
+            "description": "Compatibility view of when the current owner's `task.assigned` was written."
+        }),
+    );
+    if let Some(serde_json::Value::Array(required)) = object.get_mut("required") {
+        required.push("state".into());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, JsonSchema)]
+#[schemars(transform = task_compatibility_schema)]
 pub struct Task {
     pub project: String,
     pub title: String,
     pub url: Option<String>,
-    pub state: TaskState,
+    phase: TaskPhase,
     pub since: DateTime<Utc>,
-    pub owner: Option<String>,
     pub lead: Option<String>,
-    /// When the current owner's `task.assigned` was written. Unlike `since`, a later task-state
-    /// change does not move it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assigned_at: Option<DateTime<Utc>>,
     /// The expected open time the current task carries; an assignment without one leaves it unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<crate::event::Expect>,
     pub blocked_by: BTreeSet<String>,
     /// Ids of `handoff` events, oldest first.
     pub handoffs: Vec<String>,
+}
+
+/// `/state` keeps the flat fields readers before `TaskPhase` needed. `phase` is authoritative
+/// for new readers; the flat fields are a compatibility view of it, so host agents and CLIs can
+/// still upgrade independently of the hub.
+impl Serialize for Task {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut out = serializer.serialize_map(None)?;
+        out.serialize_entry("project", &self.project)?;
+        out.serialize_entry("title", &self.title)?;
+        out.serialize_entry("url", &self.url)?;
+        out.serialize_entry("phase", &self.phase)?;
+        out.serialize_entry("since", &self.since)?;
+        out.serialize_entry("owner", &self.owner_or_finisher())?;
+        out.serialize_entry("lead", &self.lead)?;
+        out.serialize_entry("assigned_at", &self.assigned_at())?;
+        if let Some(expect) = &self.expect {
+            out.serialize_entry("expect", expect)?;
+        }
+        out.serialize_entry("blocked_by", &self.blocked_by)?;
+        out.serialize_entry("handoffs", &self.handoffs)?;
+        out.serialize_entry("state", &self.state())?;
+        out.end()
+    }
+}
+
+const LEGACY_ASSIGNMENT: &str = "legacy-assignment";
+const LEGACY_UNKNOWN_OWNER: &str = "unknown";
+
+/// The phase of a task in a `/state` document written before ownership became explicit. The old
+/// document had no assignment id, so the compatibility value is a marker: it is never the id of
+/// an event a new hub sequenced. A legacy `submitted` pair with an owner was already impossible;
+/// keeping it owned preserves the live claim the old document still made.
+fn legacy_task_phase(
+    state: TaskState,
+    owner: Option<String>,
+    assigned_at: Option<DateTime<Utc>>,
+    since: DateTime<Utc>,
+) -> TaskPhase {
+    let at = assigned_at.unwrap_or(since);
+    let assignment = || LEGACY_ASSIGNMENT.to_string();
+    let unknown = || LEGACY_UNKNOWN_OWNER.to_string();
+    match state {
+        TaskState::Submitted => match owner {
+            None => TaskPhase::Queued,
+            Some(owner) => TaskPhase::Owned {
+                owner,
+                assignment: assignment(),
+                assigned_at: at,
+                sub: OpenTaskState::Working,
+            },
+        },
+        TaskState::Working | TaskState::InputRequired => {
+            let sub = match state {
+                TaskState::Working => OpenTaskState::Working,
+                TaskState::InputRequired => OpenTaskState::InputRequired,
+                _ => unreachable!(),
+            };
+            match owner {
+                Some(owner) => TaskPhase::Owned {
+                    owner,
+                    assignment: assignment(),
+                    assigned_at: at,
+                    sub,
+                },
+                None => TaskPhase::Orphaned {
+                    last_owner: unknown(),
+                    assignment: assignment(),
+                    sub,
+                },
+            }
+        }
+        TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
+            let outcome = match state {
+                TaskState::Completed => TaskOutcome::Completed,
+                TaskState::Failed => TaskOutcome::Failed,
+                TaskState::Canceled => TaskOutcome::Canceled,
+                _ => unreachable!(),
+            };
+            let had_owner = owner.is_some() || assigned_at.is_some();
+            TaskPhase::Finished {
+                outcome,
+                by: owner.clone().unwrap_or_else(unknown),
+                last_owner: owner,
+                assignment: had_owner.then(assignment),
+                terminal: None,
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskJson {
+    project: String,
+    title: String,
+    url: Option<String>,
+    phase: Option<TaskPhase>,
+    state: Option<TaskState>,
+    since: DateTime<Utc>,
+    owner: Option<String>,
+    assigned_at: Option<DateTime<Utc>>,
+    lead: Option<String>,
+    expect: Option<crate::event::Expect>,
+    #[serde(default)]
+    blocked_by: BTreeSet<String>,
+    #[serde(default)]
+    handoffs: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Task {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let t = TaskJson::deserialize(deserializer)?;
+        let phase = match (t.phase, t.state) {
+            (Some(phase), _) => phase,
+            (None, Some(state)) => legacy_task_phase(state, t.owner, t.assigned_at, t.since),
+            (None, None) => return Err(serde::de::Error::missing_field("phase")),
+        };
+        Ok(Task {
+            project: t.project,
+            title: t.title,
+            url: t.url,
+            phase,
+            since: t.since,
+            lead: t.lead,
+            expect: t.expect,
+            blocked_by: t.blocked_by,
+            handoffs: t.handoffs,
+        })
+    }
+}
+
+impl Task {
+    /// The A2A lifecycle state this ownership phase presents.
+    pub fn state(&self) -> TaskState {
+        match &self.phase {
+            TaskPhase::Queued => TaskState::Submitted,
+            TaskPhase::Owned { sub, .. } | TaskPhase::Orphaned { sub, .. } => match sub {
+                OpenTaskState::Working => TaskState::Working,
+                OpenTaskState::InputRequired => TaskState::InputRequired,
+            },
+            TaskPhase::Finished { outcome, .. } => match outcome {
+                TaskOutcome::Completed => TaskState::Completed,
+                TaskOutcome::Failed => TaskState::Failed,
+                TaskOutcome::Canceled => TaskState::Canceled,
+            },
+        }
+    }
+
+    /// The current owner. A finished task has a finisher in its phase, not an owner.
+    pub fn owner(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// When the current ownership started.
+    pub fn assigned_at(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            TaskPhase::Owned { assigned_at, .. } => Some(*assigned_at),
+            _ => None,
+        }
+    }
+
+    /// The owner while the task is open, or the owner it finished with. This is the view the
+    /// fleet's finished-work logic reads; it is never a claim the hub protects.
+    pub fn owner_or_finisher(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { owner, .. } => Some(owner),
+            TaskPhase::Finished { last_owner, .. } => last_owner.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The owner now, or the owner it was last released or finished from: the exemption the
+    /// one-implementer-one-PR rule gives work already bound to this agent.
+    pub(crate) fn owner_or_last_owner(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { owner, .. } => Some(owner),
+            TaskPhase::Orphaned { last_owner, .. } => Some(last_owner),
+            TaskPhase::Finished { last_owner, .. } => last_owner.as_deref(),
+            TaskPhase::Queued => None,
+        }
+    }
+
+    /// The assignment attempt a state or release event must name in `re`. A task read from a
+    /// pre-attempt `/state` document has a compatibility marker here, not an event id; its
+    /// writer sends no `re`, exactly as a writer before attempts did.
+    pub fn attempt(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { assignment, .. } | TaskPhase::Orphaned { assignment, .. } => {
+                (assignment != LEGACY_ASSIGNMENT).then_some(assignment)
+            }
+            _ => None,
+        }
+    }
+
+    /// The terminal `task.state` a deliberate reclaim names in `re`: proof the claim was made
+    /// after the finish it reopens, not on a view from before it.
+    pub fn terminal(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Finished {
+                terminal: Some(terminal),
+                ..
+            } => Some(terminal),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn task_phase_for_test(
+    state: TaskState,
+    owner: Option<String>,
+    since: DateTime<Utc>,
+) -> TaskPhase {
+    let owned = |owner: String, sub| TaskPhase::Owned {
+        owner,
+        assignment: "test-assignment".into(),
+        assigned_at: since,
+        sub,
+    };
+    match (state, owner) {
+        (TaskState::Submitted, None) => TaskPhase::Queued,
+        (TaskState::Working, Some(owner)) => owned(owner, OpenTaskState::Working),
+        (TaskState::InputRequired, Some(owner)) => owned(owner, OpenTaskState::InputRequired),
+        (TaskState::Working, None) => TaskPhase::Orphaned {
+            last_owner: "agent:h/s/tester".into(),
+            assignment: "test-assignment".into(),
+            sub: OpenTaskState::Working,
+        },
+        (TaskState::InputRequired, None) => TaskPhase::Orphaned {
+            last_owner: "agent:h/s/tester".into(),
+            assignment: "test-assignment".into(),
+            sub: OpenTaskState::InputRequired,
+        },
+        (TaskState::Completed | TaskState::Failed | TaskState::Canceled, owner) => {
+            TaskPhase::Finished {
+                outcome: match state {
+                    TaskState::Completed => TaskOutcome::Completed,
+                    TaskState::Failed => TaskOutcome::Failed,
+                    TaskState::Canceled => TaskOutcome::Canceled,
+                    _ => unreachable!(),
+                },
+                last_owner: owner.clone(),
+                by: owner.clone().unwrap_or_else(|| "agent:h/s/tester".into()),
+                assignment: owner.map(|_| "test-assignment".into()),
+                terminal: Some("test-terminal".into()),
+            }
+        }
+        (TaskState::Submitted, Some(_)) => panic!("a submitted owner is an impossible task"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn task_for_test(
+    project: &str,
+    title: &str,
+    state: TaskState,
+    owner: Option<String>,
+    since: DateTime<Utc>,
+) -> Task {
+    Task {
+        project: project.into(),
+        title: title.into(),
+        url: None,
+        phase: task_phase_for_test(state, owner, since),
+        since,
+        lead: None,
+        expect: None,
+        blocked_by: Default::default(),
+        handoffs: vec![],
+    }
+}
+
+/// What moves a task. Ownership end is part of the same table as the events: `agent.down` and a
+/// successful retire do not write fields behind its back.
+enum TaskMove<'a> {
+    Event(&'a Event),
+    OwnerEnded(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -677,62 +1040,6 @@ pub struct Signal {
     pub since: DateTime<Utc>,
 }
 
-/// A process the host's scan proved an orphan: reparented to init or a dead group leader,
-/// its device gone, its lock's recorded owner dead, its worktree retired, gone or unheld,
-/// or a stray in a live agent's worktree (reported only — the fleet never proves that one
-/// killable).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Orphan {
-    pub host: String,
-    pub pid: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    pub why: String,
-    /// First proved.
-    pub since: DateTime<Utc>,
-    /// The proved process's start time: a keep answers only the process it named.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started: Option<DateTime<Utc>>,
-}
-
-/// A process a service manager runs: a member of a systemd `*.service` cgroup or a
-/// launchd job, or a descendant of one. Intentional, never an orphan.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Service {
-    pub host: String,
-    pub pid: u32,
-    /// The unit or label that owns it.
-    pub unit: String,
-    /// The process's start time: `service_of` matches on it so a reused pid is not
-    /// covered.
-    pub started: Option<DateTime<Utc>>,
-    /// First reported.
-    pub since: DateTime<Utc>,
-}
-
-/// A `proc.kept` fold: the declaration, who wrote it (`by` is the envelope actor — the
-/// owning agent or its lead), and when it was written.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Kept {
-    pub host: String,
-    pub pid: u32,
-    /// The agent the process belongs to; its retire ends the keep.
-    pub agent: String,
-    /// Who declared it (the event's actor id).
-    pub by: String,
-    pub why: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<DateTime<Utc>>,
-    /// The process's start time: `keep_of` matches on it so a reused pid is not covered.
-    pub started: DateTime<Utc>,
-    /// Where the process ran when declared: a descendant inside this tree, started at or
-    /// after the kept process, is covered by the same keep.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    /// When declared.
-    pub since: DateTime<Utc>,
-}
-
 /// A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —
 /// and the agent whose retire stops it. `started` pins the leader against pid reuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -797,6 +1104,17 @@ pub struct Spawn {
     /// The answering event's `ts`; finished spawns are pruned 24 h after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DateTime<Utc>>,
+}
+
+/// A `spawn.result` that folded before the request it answers. Whether its writer may answer is
+/// decidable only once the request is known, so every early answer carries writer and time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EarlySpawnResult {
+    pub result: SpawnResult,
+    /// The answering event's actor id.
+    pub by: String,
+    /// The answering event's `ts`.
+    pub at: DateTime<Utc>,
 }
 
 /// The `answered` error of a spawn that ran out of time before its host began it.
@@ -889,6 +1207,11 @@ pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
 /// host scans (`SCAN_EVERY`), so a restart or reboot gap cannot orphan what it covers.
 pub const KEEP_DOWN_GRACE: chrono::Duration = chrono::Duration::minutes(11);
 
+/// How long an `Unproved` proof tombstone is kept to refuse a late event of its attempt.
+/// Bounding it keeps one record per cleared pid from accumulating forever; kill permission
+/// still fails closed on the live process start after it prunes.
+pub const PROOF_TOMBSTONE_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Msg {
     pub from: String,
@@ -929,11 +1252,149 @@ pub struct Compactions {
     pub last: DateTime<Utc>,
 }
 
-/// #458: a failed `coordinator rotate`: why, and when.
+/// The reducer's projection of one agent's coordinator rotation. The authoritative machine is
+/// the rotating machine's `coordinator-rotation.json`; this projection folds the same attempt
+/// and session facts so a late event of an old incarnation cannot mark a fresh one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct RotateFailure {
-    pub reason: String,
-    pub at: DateTime<Utc>,
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Rotation {
+    Fresh {
+        session: String,
+        last_attempt: u32,
+    },
+    Nudged {
+        session: String,
+        last_attempt: u32,
+        at: DateTime<Utc>,
+    },
+    Rotating {
+        session: String,
+        attempt: u32,
+        started: DateTime<Utc>,
+    },
+    Failed {
+        session: String,
+        attempt: u32,
+        reason: String,
+        at: DateTime<Utc>,
+        at_shell: bool,
+    },
+}
+
+impl Rotation {
+    pub fn session(&self) -> &str {
+        match self {
+            Self::Fresh { session, .. }
+            | Self::Nudged { session, .. }
+            | Self::Rotating { session, .. }
+            | Self::Failed { session, .. } => session,
+        }
+    }
+
+    pub fn last_attempt(&self) -> u32 {
+        match self {
+            Self::Fresh { last_attempt, .. } | Self::Nudged { last_attempt, .. } => *last_attempt,
+            Self::Rotating { attempt, .. } | Self::Failed { attempt, .. } => *attempt,
+        }
+    }
+}
+
+/// One rotation fact as the fold sees it. Session and attempt guards live in the table, not at
+/// the writers' call sites.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RotationInput {
+    Nudge {
+        session: String,
+        at: DateTime<Utc>,
+    },
+    Start {
+        session: String,
+        attempt: u32,
+        at: DateTime<Utc>,
+    },
+    Fail {
+        session: String,
+        attempt: u32,
+        reason: String,
+        at: DateTime<Utc>,
+        at_shell: bool,
+    },
+    NewIncarnation {
+        session: String,
+    },
+}
+
+/// The one reducer-side rotation transition table. `None` refuses the move and the fold changes
+/// nothing, exactly as for every other late event it reads.
+pub(crate) fn next_rotation(from: &Rotation, input: &RotationInput) -> Option<Rotation> {
+    use RotationInput as I;
+    match (from, input) {
+        (_, I::NewIncarnation { session }) if session != from.session() => Some(Rotation::Fresh {
+            session: session.clone(),
+            last_attempt: from.last_attempt(),
+        }),
+        (
+            Rotation::Fresh { .. } | Rotation::Nudged { .. } | Rotation::Failed { .. },
+            I::Nudge { session, at },
+        ) if session == from.session() => Some(Rotation::Nudged {
+            session: session.clone(),
+            last_attempt: from.last_attempt(),
+            at: *at,
+        }),
+        // Any newer attempt, not only the next: a best-effort `rotate.started` or
+        // `rotate.failed` that never landed must not blind the fold for good.
+        (
+            _,
+            I::Start {
+                session,
+                attempt,
+                at,
+            },
+        ) if session == from.session() && *attempt > from.last_attempt() => {
+            Some(Rotation::Rotating {
+                session: session.clone(),
+                attempt: *attempt,
+                started: *at,
+            })
+        }
+        (
+            _,
+            I::Fail {
+                session,
+                attempt,
+                reason,
+                at,
+                at_shell,
+            },
+        ) if session == from.session() && *attempt > from.last_attempt() => {
+            Some(Rotation::Failed {
+                session: session.clone(),
+                attempt: *attempt,
+                reason: reason.clone(),
+                at: *at,
+                at_shell: *at_shell,
+            })
+        }
+        (
+            Rotation::Rotating {
+                attempt: current, ..
+            },
+            I::Fail {
+                session,
+                attempt,
+                reason,
+                at,
+                at_shell,
+            },
+        ) if session == from.session() && attempt == current => Some(Rotation::Failed {
+            session: session.clone(),
+            attempt: *attempt,
+            reason: reason.clone(),
+            at: *at,
+            at_shell: *at_shell,
+        }),
+        _ => None,
+    }
 }
 
 /// An agent's last `msg.sent`.
@@ -944,21 +1405,6 @@ pub struct Report {
     #[serde(default, rename = "ref")]
     pub reference: String,
     pub text: String,
-    pub since: DateTime<Utc>,
-}
-
-/// A `review.verdict` the fold kept for `<repo>#<pr>`: the accepted one, or a refused one
-/// kept so `merge` can name its writer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Verdict {
-    pub verdict: crate::event::Verdict,
-    /// The sha the verdict names, lowercased.
-    pub sha: String,
-    /// The event's writer.
-    pub by: String,
-    /// Why it does not count; absent: it stands (`merge` refuses with it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refused: Option<String>,
     pub since: DateTime<Utc>,
 }
 
@@ -1608,18 +2054,30 @@ impl State {
         session.is_none_or(|s| self.agents.get(agent).is_none_or(|a| a.session == s))
     }
 
+    /// Move one agent's rotation projection if the table lists the move; otherwise change
+    /// nothing. Every rotation event writer in this fold goes through here.
+    fn rotation_move(&mut self, agent: &str, input: RotationInput) {
+        if let Some(to) = self
+            .rotations
+            .get(agent)
+            .and_then(|from| next_rotation(from, &input))
+        {
+            self.rotations.insert(agent.to_string(), to);
+        }
+    }
+
     /// Why the hub refuses `task` to `agent` when `by` assigns it: one implementer, one PR
     /// (#457), unless its lead says otherwise. An implementer that already sent a `READY` this
     /// incarnation (`delivered`) gets no task it does not own, except from its lead chain or the
     /// root coordinator: whether one PR or several is faster is the lead's call (qaf456). The
-    /// hub alone decides: the fold never re-decides an assignment the hub accepted.
+    /// sequencer and the fold use this same rule.
     pub fn refuses_assignment(&self, agent: &str, task: &str, by: &str) -> Option<String> {
         let d = self.delivered.get(agent)?;
         let implementer = self
             .roles
             .get(agent)
             .is_some_and(|r| r.level == crate::event::Level::Implementer);
-        let owns = self.tasks.get(task).and_then(|t| t.owner.as_deref()) == Some(agent);
+        let owns = self.tasks.get(task).and_then(|t| t.owner_or_last_owner()) == Some(agent);
         let lead = self.chain(agent).contains(&by)
             || self
                 .roles
@@ -1651,13 +2109,336 @@ impl State {
         })
     }
 
+    /// The newest agent whose successful spawn replaced `agent`, written by the host it names.
+    /// The spawn result is the handoff point: an `agent.up` its brief reached before the spawn
+    /// then failed moves nothing.
+    fn successful_replacement_spawn_of(&self, agent: &str) -> Option<&Spawn> {
+        self.spawns
+            .values()
+            .filter(|sp| {
+                sp.request.replaces.as_deref() == Some(agent)
+                    && sp.by == format!("host:{}", sp.request.host)
+                    && sp.result.as_ref().is_some_and(|r| r.ok)
+            })
+            .max_by_key(|sp| sp.since)
+    }
+
+    fn successful_replacement_of(&self, agent: &str) -> Option<&str> {
+        self.successful_replacement_spawn_of(agent)
+            .map(|sp| sp.request.agent.as_str())
+    }
+
     /// The agent holding `task`, if the task is assigned and still open.
     pub fn owner_of(&self, task: &str) -> Option<&str> {
-        let t = self.tasks.get(task)?;
-        if t.state.is_terminal() {
+        self.tasks.get(task)?.owner()
+    }
+
+    /// Who may write an owned task's state or release it: the owner, its lead chain, or the
+    /// root coordinator. A host's special right is limited to a handoff assignment.
+    fn may_write_task(&self, actor: &str, owner: &str) -> bool {
+        actor == owner
+            || self.chain(owner).contains(&actor)
+            || self
+                .roles
+                .get(actor)
+                .is_some_and(|r| r.level == Level::RootCoordinator)
+    }
+
+    /// Whether a state or release event names the task's current ownership attempt. Events from
+    /// before attempts existed carry no `re`; for those the actor check is the only guard.
+    fn current_attempt(e: &Event, phase: &TaskPhase) -> bool {
+        let current = match phase {
+            TaskPhase::Owned { assignment, .. } | TaskPhase::Orphaned { assignment, .. } => {
+                Some(assignment.as_str())
+            }
+            _ => None,
+        };
+        e.re.as_deref().is_none_or(|re| Some(re) == current)
+    }
+
+    /// The one task-ownership transition table. `Ok` is the next phase (often unchanged);
+    /// `Err` is a move the table does not list, and the fold leaves the task exactly as it was.
+    fn next_task(&self, current: &TaskPhase, mv: TaskMove<'_>) -> Result<TaskPhase, String> {
+        self.next_task_mode(current, mv, false)
+    }
+
+    fn next_task_mode(
+        &self,
+        current: &TaskPhase,
+        mv: TaskMove<'_>,
+        strict_attempts: bool,
+    ) -> Result<TaskPhase, String> {
+        if let TaskMove::OwnerEnded(agent) = mv {
+            return Ok(match current {
+                TaskPhase::Owned {
+                    owner,
+                    assignment,
+                    sub,
+                    ..
+                } if owner == agent => TaskPhase::Orphaned {
+                    last_owner: owner.clone(),
+                    assignment: assignment.clone(),
+                    sub: *sub,
+                },
+                _ => current.clone(),
+            });
+        }
+        let TaskMove::Event(e) = mv else {
+            unreachable!()
+        };
+        let actor = e.actor.id.as_str();
+        let Body::Known(body) = &e.body else {
+            return Ok(current.clone());
+        };
+        // Ownership writes before attempts existed carry no `re`. The fold keeps those already
+        // sequenced writes under the writer rules of their time; in a modern log a missing `re`
+        // is either such history or a write the sequencer already checked. Actor and one-PR
+        // checks still apply to every modern attempt-carrying event.
+        let legacy = !strict_attempts && e.re.is_none();
+        if matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_)) {
+            let release = matches!(body, Known::TaskUnassigned(_));
+            let attempt = match current {
+                TaskPhase::Owned { assignment, .. } | TaskPhase::Orphaned { assignment, .. } => {
+                    Some(assignment.as_str())
+                }
+                _ => None,
+            };
+            if strict_attempts && e.re.is_none() && attempt.is_some_and(|a| a != LEGACY_ASSIGNMENT)
+            {
+                return Err(if release {
+                    "the release must name the current assignment".into()
+                } else {
+                    "the state change must name the current assignment".into()
+                });
+            }
+            if !Self::current_attempt(e, current) {
+                return Err(if release {
+                    "the release names an older assignment".into()
+                } else {
+                    "the state change names an older assignment".into()
+                });
+            }
+        }
+        match body {
+            Known::TaskAssigned(d) => {
+                if !legacy
+                    && let Some(why) = self.refuses_assignment(
+                        &d.agent,
+                        e.task.as_deref().unwrap_or_default(),
+                        actor,
+                    )
+                {
+                    return Err(why);
+                }
+                let owned = |sub| TaskPhase::Owned {
+                    owner: d.agent.clone(),
+                    assignment: e.id.clone(),
+                    assigned_at: e.ts,
+                    sub,
+                };
+                match current {
+                    TaskPhase::Queued => Ok(owned(OpenTaskState::Working)),
+                    TaskPhase::Orphaned {
+                        assignment,
+                        sub,
+                        last_owner,
+                    } => {
+                        if strict_attempts
+                            && assignment != LEGACY_ASSIGNMENT
+                            && self.takes_over(&d.agent, last_owner, actor)
+                            && e.re.is_none()
+                        {
+                            Err("the takeover must name the current assignment".into())
+                        } else if e.re.as_deref().is_some_and(|re| re != assignment) {
+                            Err("the claim names an older assignment".into())
+                        } else {
+                            Ok(owned(*sub))
+                        }
+                    }
+                    TaskPhase::Finished { terminal, .. } => {
+                        if self.replaced_by(&d.agent, actor).next().is_some() {
+                            Err("a handoff does not reopen a finished task".into())
+                        } else if terminal
+                            .as_deref()
+                            .is_some_and(|t| e.re.as_deref() == Some(t))
+                            || (e.re.is_none() && !strict_attempts)
+                        {
+                            Ok(owned(OpenTaskState::Working))
+                        } else {
+                            Err("the reclaim must name the terminal state it reopens".into())
+                        }
+                    }
+                    TaskPhase::Owned {
+                        owner,
+                        assignment,
+                        sub,
+                        ..
+                    } => {
+                        if !self.takes_over(&d.agent, owner, actor) {
+                            Err(format!(
+                                "{} is already assigned to {owner}",
+                                e.task.as_deref().unwrap_or("task")
+                            ))
+                        } else if strict_attempts
+                            && assignment != LEGACY_ASSIGNMENT
+                            && e.re.is_none()
+                        {
+                            Err("the takeover must name the current assignment".into())
+                        } else if e.re.as_deref().is_some_and(|re| re != assignment) {
+                            Err("the takeover names an older assignment".into())
+                        } else {
+                            Ok(owned(*sub))
+                        }
+                    }
+                }
+            }
+            Known::TaskUnassigned(_) => match current {
+                TaskPhase::Owned {
+                    owner,
+                    assignment,
+                    sub,
+                    ..
+                } => {
+                    if !legacy && !self.may_write_task(actor, owner) {
+                        Err(format!("{actor} does not own the task and is not its lead"))
+                    } else {
+                        Ok(TaskPhase::Orphaned {
+                            last_owner: owner.clone(),
+                            assignment: assignment.clone(),
+                            sub: *sub,
+                        })
+                    }
+                }
+                // Releasing what is already ownerless is idempotent: the orphan sweep writes the
+                // release before its cancel without depending on which shape the corpse has.
+                TaskPhase::Queued | TaskPhase::Orphaned { .. } => Ok(current.clone()),
+                TaskPhase::Finished { .. } => Err("a finished task has no owner to release".into()),
+            },
+            Known::TaskState(d) => {
+                let outcome = match d.state {
+                    TaskState::Completed => Some(TaskOutcome::Completed),
+                    TaskState::Failed => Some(TaskOutcome::Failed),
+                    TaskState::Canceled => Some(TaskOutcome::Canceled),
+                    _ => None,
+                };
+                match current {
+                    TaskPhase::Owned {
+                        owner,
+                        assignment,
+                        assigned_at,
+                        ..
+                    } => {
+                        if !legacy && !self.may_write_task(actor, owner) {
+                            Err(format!("{actor} does not own the task and is not its lead"))
+                        } else {
+                            let owned = |sub| TaskPhase::Owned {
+                                owner: owner.clone(),
+                                assignment: assignment.clone(),
+                                assigned_at: *assigned_at,
+                                sub,
+                            };
+                            match d.state {
+                                TaskState::Working => Ok(owned(OpenTaskState::Working)),
+                                TaskState::InputRequired => Ok(owned(OpenTaskState::InputRequired)),
+                                TaskState::Submitted => {
+                                    Err("an owned task cannot go back to submitted".into())
+                                }
+                                TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
+                                    Ok(TaskPhase::Finished {
+                                        outcome: outcome.expect("terminal state"),
+                                        last_owner: Some(owner.clone()),
+                                        by: actor.to_string(),
+                                        assignment: Some(assignment.clone()),
+                                        terminal: Some(e.id.clone()),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    TaskPhase::Orphaned {
+                        assignment,
+                        last_owner,
+                        ..
+                    } => {
+                        if let Some(outcome) = outcome {
+                            // The last owner's late finish still lands (its pane may have closed
+                            // first); nobody outside its lead chain closes the work it left.
+                            if !legacy && !self.may_write_task(actor, last_owner) {
+                                Err(format!("{actor} did not own the task and is not its lead"))
+                            } else {
+                                Ok(TaskPhase::Finished {
+                                    outcome,
+                                    last_owner: Some(last_owner.clone()),
+                                    by: actor.to_string(),
+                                    assignment: Some(assignment.clone()),
+                                    terminal: Some(e.id.clone()),
+                                })
+                            }
+                        } else {
+                            Err("an ownerless task has no owner to report progress".into())
+                        }
+                    }
+                    TaskPhase::Queued => match d.state {
+                        TaskState::Submitted => Ok(current.clone()),
+                        TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
+                            Ok(TaskPhase::Finished {
+                                outcome: outcome.expect("terminal state"),
+                                last_owner: None,
+                                by: actor.to_string(),
+                                assignment: None,
+                                terminal: Some(e.id.clone()),
+                            })
+                        }
+                        _ => Err("a queued task must be claimed before it can work".into()),
+                    },
+                    TaskPhase::Finished { .. } => {
+                        Err("a finished task changes only by a new task.assigned".into())
+                    }
+                }
+            }
+            _ => Ok(current.clone()),
+        }
+    }
+
+    /// The task move this event would make, or why it is refused. A task that does not exist
+    /// starts only at its assignment; a state, release, dependency or handoff write about one
+    /// is no sighting.
+    fn checked_task_move_mode(
+        &self,
+        e: &Event,
+        strict_attempts: bool,
+    ) -> Option<Result<TaskPhase, String>> {
+        if !matches!(
+            e.body,
+            Body::Known(
+                Known::TaskAssigned(_)
+                    | Known::TaskUnassigned(_)
+                    | Known::TaskState(_)
+                    | Known::DepAdded(_)
+                    | Known::DepRemoved(_)
+                    | Known::Handoff(_)
+            )
+        ) {
             return None;
         }
-        t.owner.as_deref()
+        let id = e.task.as_deref()?;
+        if !self.tasks.contains_key(id) && !matches!(e.body, Body::Known(Known::TaskAssigned(_))) {
+            return Some(Err(format!("no task {id}")));
+        }
+        let queued = TaskPhase::Queued;
+        let current = self.tasks.get(id).map(|t| &t.phase).unwrap_or(&queued);
+        Some(self.next_task_mode(current, TaskMove::Event(e), strict_attempts))
+    }
+
+    fn checked_task_move(&self, e: &Event) -> Option<Result<TaskPhase, String>> {
+        self.checked_task_move_mode(e, false)
+    }
+
+    /// Why the sequencer refuses this task event, when it does. The fold uses the same table and
+    /// drops the same move instead of re-deciding it differently; only sequencing is stricter
+    /// about new takeovers that omit the attempt, so a pre-attempt log still folds as written.
+    pub fn refuses_task_event(&self, e: &Event) -> Option<String> {
+        self.checked_task_move_mode(e, true)?.err()
     }
 
     /// The leads above `id`, nearest first, following declared roles; a cycle ends the walk.
@@ -1702,6 +2483,16 @@ impl State {
         self.roles
             .iter()
             .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(id))
+            .max_by_key(|(_, r)| r.since)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// The newest root-coordinator role holder, up or down. Rotation recovery needs the id even
+    /// when the failed rotation is exactly why no coordinator is up.
+    pub fn root_coordinator_holder(&self) -> Option<&str> {
+        self.roles
+            .iter()
+            .filter(|(_, r)| r.level == Level::RootCoordinator)
             .max_by_key(|(_, r)| r.since)
             .map(|(id, _)| id.as_str())
     }
@@ -1789,60 +2580,33 @@ impl State {
     }
 
     /// The agent that reported `READY` for `<repo>#<pr>`: its implementer — a plain worker,
-    /// never a lead, a root or the PR's reviewer (their READY-shaped tells announce a verdict,
-    /// they do not claim the work). `pr_implementers` holds the fold of the READY tells
-    /// themselves until `merge.done`; the scans are the fallback — reports until the sender
-    /// tells again, `recent_tells` for `LOOP_WINDOW`, `msgs` until read; a host's reviewer
-    /// spawn for the PR carries the worker in `why` ("<worker> READY <repo>#<pr> at <sha8>"),
-    /// kept with the spawn.
+    /// never a lead, a root or the PR's reviewer. The PR lifecycle binds the first candidate's
+    /// READY and keeps it until `merge.done`; ordinary later tells cannot erase it.
     pub fn implementer_of(&self, repo: &str, pr: u64) -> Option<&str> {
-        if let Some(agent) = self.pr_implementers.get(&Self::verdict_key(repo, pr))
-            && self.implementer_candidate(repo, pr, agent)
-        {
-            return Some(agent.as_str());
+        self.open_pr(repo, pr)?.implementer.as_deref()
+    }
+
+    /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
+    /// `merge.done` ends it.
+    pub fn open_pr(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::OpenPr> {
+        match self.prs.get(&Self::verdict_key(repo, pr)) {
+            Some(crate::pr_lifecycle::PrLifecycle::Open(open)) => Some(open),
+            _ => None,
         }
-        let names = |reference: &str, text: &str| {
-            crate::review::pr_of(reference, text)
-                .is_some_and(|(slug, n)| n == pr && slug.eq_ignore_ascii_case(repo))
-        };
-        let candidate = |id: &str| self.implementer_candidate(repo, pr, id);
-        self.reports
-            .iter()
-            .filter(|(id, r)| r.kind == "READY" && names(&r.reference, &r.text) && candidate(id))
-            .max_by_key(|(_, r)| r.since)
-            .map(|(id, _)| id.as_str())
-            .or_else(|| {
-                self.recent_tells
-                    .iter()
-                    .filter(|t| {
-                        t.kind == "READY" && names(&t.reference, &t.text) && candidate(&t.from)
-                    })
-                    .max_by_key(|t| t.ts)
-                    .map(|t| t.from.as_str())
-            })
-            .or_else(|| {
-                self.queued()
-                    .map(|(_, m)| &m.msg)
-                    .filter(|m| {
-                        m.kind == "READY" && names(&m.reference, &m.text) && candidate(&m.from)
-                    })
-                    .max_by_key(|m| m.since)
-                    .map(|m| m.from.as_str())
-            })
-            .or_else(|| {
-                self.spawns
-                    .values()
-                    .filter(|sp| crate::review::made(sp))
-                    .find_map(|sp| {
-                        // The worker a review spawn's `why` names readyed the PR: it is the
-                        // implementer even when the spawn made that same agent the reviewer.
-                        let (worker, rest) = sp.request.why.split_once(" READY ")?;
-                        rest.to_ascii_lowercase()
-                            .starts_with(&format!("{repo}#{pr} ").to_ascii_lowercase())
-                            .then_some(worker)
-                            .filter(|w| !self.lead_or_root(w))
-                    })
-            })
+    }
+
+    /// Whether `merge.done` ended this `<repo>#<pr>` key. Terminal lifecycle state is the only
+    /// done set: late verdicts or READYs cannot resurrect entries beside it.
+    pub fn pr_ended(&self, key: &str) -> bool {
+        matches!(
+            self.prs.get(key),
+            Some(crate::pr_lifecycle::PrLifecycle::Ended(_))
+        )
+    }
+
+    /// The canonical verdict state of `<repo>#<pr>`, while the PR lifecycle is open.
+    pub fn verdict_of(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::VerdictState> {
+        Some(&self.open_pr(repo, pr)?.verdict)
     }
 
     /// The spawn's `why` and its task's title, lower case.
@@ -1862,7 +2626,8 @@ impl State {
     fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64) -> bool {
         let text = self.spawn_text(sp);
         if crate::review::made(sp) {
-            return text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
+            return sp.result.as_ref().is_some_and(|r| r.ok)
+                && text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
         }
         let names = text
             .match_indices(&format!("#{pr}"))
@@ -1879,18 +2644,6 @@ impl State {
         self.spawns
             .values()
             .filter(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr))
-            .max_by_key(|sp| sp.since)
-    }
-
-    /// The newest reviewer spawn for `<repo>#<pr>` at `sha` (`reviews_pr`): its `why` or its
-    /// task's title also names the sha's 8-char prefix.
-    pub fn reviewer_spawn_of(&self, repo: &str, pr: u64, sha: &str) -> Option<&Spawn> {
-        let sha8 = &sha[..8.min(sha.len())].to_ascii_lowercase();
-        self.spawns
-            .values()
-            .filter(|sp| {
-                self.reviews_pr(sp, repo, pr) && self.spawn_text(sp).contains(sha8.as_str())
-            })
             .max_by_key(|sp| sp.since)
     }
 
@@ -1913,10 +2666,111 @@ impl State {
         )
     }
 
+    /// Whether `id` already held a lead or root role at `at`. A later promotion must not
+    /// authorize evidence written before it, however early the events fold.
+    fn lead_or_root_before(&self, id: &str, at: DateTime<Utc>) -> bool {
+        self.roles.get(id).is_some_and(|r| {
+            r.since <= at
+                && matches!(
+                    r.level,
+                    crate::event::Level::ImplementationLead
+                        | crate::event::Level::DomainLead
+                        | crate::event::Level::RootCoordinator
+                )
+        })
+    }
+
+    /// The lead chain as it was knowable at `at`: every role edge must already have been
+    /// declared then. A later role rewrite fails closed rather than laundering old evidence.
+    fn chain_before(&self, id: &str, at: DateTime<Utc>) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let mut next = self
+            .roles
+            .get(id)
+            .filter(|r| r.since <= at)
+            .and_then(|r| r.lead.as_deref());
+        while let Some(lead) = next {
+            if out.contains(&lead) {
+                break;
+            }
+            out.push(lead);
+            next = self
+                .roles
+                .get(lead)
+                .filter(|r| r.since <= at)
+                .and_then(|r| r.lead.as_deref());
+        }
+        out
+    }
+
+    /// Whether `sp` was already proved a reviewer spawn for `<repo>#<pr>` at `at`: its ok
+    /// answer is timestamped no later than that, and a legacy lead/root spawn's writer already
+    /// held the authorizing role then.
+    fn reviews_pr_before(&self, sp: &Spawn, repo: &str, pr: u64, at: DateTime<Utc>) -> bool {
+        let proved = sp.result.as_ref().is_some_and(|r| r.ok)
+            && sp.answered.is_some_and(|answered| answered <= at);
+        if !proved {
+            return false;
+        }
+        let text = self.spawn_text(sp);
+        if crate::review::made(sp) {
+            return text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
+        }
+        let names = text
+            .match_indices(&format!("#{pr}"))
+            .any(|(i, m)| !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
+        sp.request.profile == "reviewer"
+            && sp.request.repo.eq_ignore_ascii_case(repo)
+            && self.lead_or_root_before(&sp.by, at)
+            && names
+    }
+
+    /// The newest reviewer spawn for `<repo>#<pr>` at `sha` already proved at `at`.
+    fn reviewer_spawn_before(
+        &self,
+        repo: &str,
+        pr: u64,
+        sha: &str,
+        at: DateTime<Utc>,
+    ) -> Option<&Spawn> {
+        let sha8 = &sha[..8.min(sha.len())].to_ascii_lowercase();
+        self.spawns
+            .values()
+            .filter(|sp| {
+                self.reviews_pr_before(sp, repo, pr, at)
+                    && self.spawn_text(sp).contains(sha8.as_str())
+            })
+            .max_by_key(|sp| sp.since)
+    }
+
+    /// The profile, repository and lead evidence a worker's spawn and role currently prove for
+    /// its durable READY. The lifecycle keeps them because the spawn record prunes first.
+    fn ready_context(&self, worker: &str) -> (Option<String>, Option<String>, Option<String>) {
+        let spawn = crate::spawn::find_spawn(self, worker);
+        (
+            self.profile_of(worker).map(str::to_string),
+            spawn.map(|sp| sp.request.repo.clone()),
+            self.roles
+                .get(worker)
+                .and_then(|r| r.lead.clone())
+                .or_else(|| spawn.and_then(|sp| sp.request.lead.clone()))
+                .or_else(|| spawn.map(|sp| sp.by.clone())),
+        )
+    }
+
     /// Whether `id` may bind as `<repo>#<pr>`'s implementer: a plain worker — no lead or
     /// root role, and not the PR's reviewer (`reviews_pr`).
     fn implementer_candidate(&self, repo: &str, pr: u64, id: &str) -> bool {
-        !self.lead_or_root(id) && self.reviewer_of(repo, pr, id).is_none()
+        let lifecycle_reviewer = self.open_pr(repo, pr).is_some_and(|open| {
+            use crate::pr_lifecycle::ReviewState;
+            match &open.review {
+                ReviewState::Requested { reviewer, .. } | ReviewState::Running { reviewer, .. } => {
+                    reviewer == id
+                }
+                _ => false,
+            }
+        });
+        !self.lead_or_root(id) && !lifecycle_reviewer && self.reviewer_of(repo, pr, id).is_none()
     }
 
     /// Why a `review.verdict` written by `writer` does not count for `<repo>#<pr>` at `sha`:
@@ -1924,23 +2778,67 @@ impl State {
     /// it at this sha nor a lead or root (the implementer's chain, or a domain-lead or
     /// root-coordinator anywhere). `None` when it counts. A `CHANGES` is a veto — anyone's
     /// counts — so a refused writer can never lose the right to stop a merge.
-    fn verdict_refused(&self, writer: &str, d: &crate::event::ReviewVerdict) -> Option<String> {
+    fn verdict_refused(
+        &self,
+        writer: &str,
+        d: &crate::event::ReviewVerdict,
+        at: DateTime<Utc>,
+    ) -> Option<String> {
         if d.verdict == crate::event::Verdict::Changes {
             return None;
         }
-        if self.lead_or_root(writer) {
-            return None;
-        }
         let implementer = self.implementer_of(&d.repo, d.pr);
-        // The implementer check decides before a reviewer spawn does: a spawn that names
-        // the implementer its own reviewer is a degenerate self-review.
-        if implementer == Some(writer) {
+        let predecessor = self
+            .open_pr(&d.repo, d.pr)
+            .is_some_and(|open| open.implementer_predecessors.iter().any(|i| i == writer));
+        // The implementer check decides before rank or a reviewer spawn does: a lead who took
+        // the work over is not independent of it, and a spawn that names the implementer its own
+        // reviewer is a degenerate self-review. A handoff predecessor is still an implementer of
+        // the same work, never newly independent of it.
+        if implementer == Some(writer) || predecessor {
             return Some(format!("{writer} is {}#{}'s implementer", d.repo, d.pr));
         }
-        if self
-            .reviewer_spawn_of(&d.repo, d.pr, &d.sha)
-            .is_some_and(|sp| sp.request.agent == writer)
-            || implementer.is_some_and(|i| self.chain(i).contains(&writer))
+        if self.lead_or_root_before(writer, at) {
+            return None;
+        }
+        let spawn_proved_at_verdict = self
+            .reviewer_spawn_before(&d.repo, d.pr, &d.sha, at)
+            .is_some();
+        let lifecycle_reviewer = self.open_pr(&d.repo, d.pr).is_some_and(|open| {
+            use crate::pr_lifecycle::{ReviewState, same_sha};
+            match &open.review {
+                ReviewState::Running {
+                    sha,
+                    reviewer,
+                    since,
+                    ..
+                } => {
+                    reviewer == writer
+                        && same_sha(sha, &d.sha)
+                        && *since <= at
+                        && spawn_proved_at_verdict
+                }
+                ReviewState::Reviewed {
+                    sha,
+                    by: reviewer,
+                    at: posted,
+                    ..
+                } => {
+                    reviewer == writer
+                        && same_sha(sha, &d.sha)
+                        && *posted <= at
+                        && self
+                            .reviewer_spawn_before(&d.repo, d.pr, &d.sha, *posted)
+                            .is_some()
+                }
+                _ => false,
+            }
+        });
+        if lifecycle_reviewer
+            || self
+                .reviewer_spawn_before(&d.repo, d.pr, &d.sha, at)
+                .is_some_and(|sp| sp.request.agent == writer)
+            || implementer.is_some_and(|i| self.chain_before(i, at).contains(&writer))
         {
             return None;
         }
@@ -1966,10 +2864,11 @@ impl State {
         writer == ask.by || self.chain(&ask.by).contains(&writer) || root
     }
 
-    /// Whether `actor`, an agent of another host than the pid's, may keep it for `owner`.
-    fn may_keep_from_afar(&self, actor: &str, owner: &str) -> bool {
+    /// Whether `actor` may keep a process for `owner`, wherever either pane is.
+    fn may_keep(&self, actor: &str, owner: &str) -> bool {
         use crate::event::Level;
-        self.agents.contains_key(owner)
+        self.agents.contains_key(actor)
+            && self.agents.contains_key(owner)
             && (actor == owner
                 || self.chain(owner).contains(&actor)
                 || matches!(
@@ -1978,8 +2877,200 @@ impl State {
                 ))
     }
 
+    /// Every process-attempt proof record. The map itself stays inside the reducer so the
+    /// transition table is the only production writer.
+    pub fn proof_records(&self) -> impl Iterator<Item = &ProcProof> {
+        self.proofs.values()
+    }
+
+    /// The proof record of one `<host>:<pid>` process attempt.
+    pub fn proof(&self, host: &str, pid: u32) -> Option<&ProcProof> {
+        self.proofs.get(&format!("{host}:{pid}"))
+    }
+
+    /// The scan proof record of `<host>:<pid>`, whether killable or report-only.
+    pub fn orphan(&self, host: &str, pid: u32) -> Option<&Orphan> {
+        self.proof(host, pid).and_then(ProcProof::orphan)
+    }
+
+    /// The keep record of `<host>:<pid>`, when that is the proof state.
+    pub fn keep(&self, host: &str, pid: u32) -> Option<&Kept> {
+        self.proof(host, pid).and_then(ProcProof::kept)
+    }
+
+    /// The service record of `<host>:<pid>`, when that is the proof state.
+    pub fn service(&self, host: &str, pid: u32) -> Option<&Service> {
+        self.proof(host, pid).and_then(ProcProof::service)
+    }
+
+    /// Test fixtures may place a scan proof directly; production writes use `write_proof`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_orphan(&mut self, orphan: Orphan) {
+        let host = orphan.host.clone();
+        let pid = orphan.pid;
+        let at = orphan.since;
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host,
+                pid,
+                at,
+                state: crate::proof::ProofState::Orphan(orphan),
+            },
+        );
+    }
+
+    /// Test fixtures may place a report-only scan proof directly.
+    #[cfg(test)]
+    pub(crate) fn insert_test_report_only_orphan(&mut self, orphan: Orphan) {
+        let host = orphan.host.clone();
+        let pid = orphan.pid;
+        let at = orphan.since;
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host,
+                pid,
+                at,
+                state: crate::proof::ProofState::ReportOnly(orphan),
+            },
+        );
+    }
+
+    /// Test fixtures may place a keep directly; production writes use `write_proof`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_keep(&mut self, keep: Kept) {
+        let host = keep.host.clone();
+        let pid = keep.pid;
+        let at = keep.since;
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host,
+                pid,
+                at,
+                state: crate::proof::ProofState::Kept(keep),
+            },
+        );
+    }
+
+    /// Test fixtures may place a service directly; production writes use `write_proof`.
+    #[cfg(test)]
+    pub(crate) fn insert_test_service(&mut self, service: Service) {
+        let host = service.host.clone();
+        let pid = service.pid;
+        let at = service.since;
+        self.proofs.insert(
+            format!("{host}:{pid}"),
+            ProcProof {
+                host,
+                pid,
+                at,
+                state: crate::proof::ProofState::Service(service),
+            },
+        );
+    }
+
+    /// Remove a proof in a test fixture.
+    #[cfg(test)]
+    pub(crate) fn remove_test_proof(&mut self, host: &str, pid: u32) {
+        self.proofs.remove(&format!("{host}:{pid}"));
+    }
+
+    /// Make a scan-proof fixture report-only, as a `LIVE_WHY` scan write does.
+    #[cfg(test)]
+    pub(crate) fn make_test_orphan_report_only(&mut self, host: &str, pid: u32) {
+        if let Some(p) = self.proofs.get_mut(&format!("{host}:{pid}"))
+            && let crate::proof::ProofState::Orphan(o) = std::mem::replace(
+                &mut p.state,
+                crate::proof::ProofState::Unproved { last_started: None },
+            )
+        {
+            p.state = crate::proof::ProofState::ReportOnly(o);
+        }
+    }
+
+    /// Mutable scan-proof access for test fixtures.
+    #[cfg(test)]
+    pub(crate) fn test_orphan_mut(&mut self, host: &str, pid: u32) -> Option<&mut Orphan> {
+        self.proofs
+            .get_mut(&format!("{host}:{pid}"))
+            .and_then(ProcProof::orphan_mut)
+    }
+
+    /// Mutable keep access for test fixtures.
+    #[cfg(test)]
+    pub(crate) fn test_keep_mut(&mut self, host: &str, pid: u32) -> Option<&mut Kept> {
+        self.proofs
+            .get_mut(&format!("{host}:{pid}"))
+            .and_then(ProcProof::kept_mut)
+    }
+
+    /// Every scan proof record, whether killable or report-only. Check the containing
+    /// `ProcProof` before treating one as kill permission.
+    pub fn orphans(&self) -> impl Iterator<Item = &Orphan> {
+        self.proofs.values().filter_map(ProcProof::orphan)
+    }
+
+    /// Every scan proof and whether it is report-only, for views that print the distinction.
+    pub fn orphan_proofs(&self) -> impl Iterator<Item = (&ProcProof, &Orphan)> {
+        self.proofs
+            .values()
+            .filter_map(|p| p.orphan().map(|o| (p, o)))
+    }
+
+    /// Every live-declared keep record, active or lapsed; `keep_live` decides the clock half.
+    pub fn kepts(&self) -> impl Iterator<Item = &Kept> {
+        self.proofs.values().filter_map(ProcProof::kept)
+    }
+
+    /// Every service-ownership record.
+    pub fn services(&self) -> impl Iterator<Item = &Service> {
+        self.proofs.values().filter_map(ProcProof::service)
+    }
+
+    /// Write one process proof through the one transition table. A refused write changes
+    /// nothing, which is how the event fold refuses events it cannot prove current.
+    fn write_proof(&mut self, host: &str, pid: u32, input: ProofWrite) {
+        let key = format!("{host}:{pid}");
+        if let Some(next) = proof::write(host, pid, self.proofs.get(&key), input) {
+            self.proofs.insert(key, next);
+        }
+    }
+
+    /// End the keep covering this pid when its own deadline passed, but only for a fresh
+    /// positive report of the same attempt: that report is what the expired keep would
+    /// otherwise block. An older-attempt, missing-start or stale report is refused by the
+    /// table and must not clear the claim first. A keep lapsed only because its owner is down
+    /// is not ended here: the owner may return, and the hog stop's rule vetoes it by the record.
+    fn end_expired_keep_for_proof(
+        &mut self,
+        host: &str,
+        pid: u32,
+        write_started: Option<DateTime<Utc>>,
+        ts: DateTime<Utc>,
+    ) {
+        let lapsed = self.proof(host, pid).is_some_and(|p| {
+            p.kept().is_some_and(|k| {
+                k.until.is_some_and(|until| until <= ts)
+                    && write_started == Some(k.started)
+                    && ts >= p.at
+            })
+        });
+        if lapsed {
+            self.write_proof(
+                host,
+                pid,
+                ProofWrite::EndKeep {
+                    started: None,
+                    at: ts,
+                },
+            );
+        }
+    }
+
     /// The live keep covering `pid` on `host`, only while `started` still matches the
-    /// process it named (pid reuse ends it; `None` fails closed) and the keep itself
+    /// process it named (another start is not covered; `None` fails closed) and the keep itself
     /// holds (`keep_live`).
     pub fn keep_of(
         &self,
@@ -1988,8 +3079,8 @@ impl State {
         started: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Option<&Kept> {
-        self.kept
-            .get(&format!("{host}:{pid}"))
+        self.proof(host, pid)
+            .and_then(ProcProof::kept)
             .filter(|k| Some(k.started) == started && self.keep_live(k, now))
     }
 
@@ -2010,6 +3101,68 @@ impl State {
         }
     }
 
+    /// `covering_keep` with the caller's liveness rule: normal coverage and the wider
+    /// automatic-stop veto share the parentage, cwd and start-time proof.
+    fn covering_keeps_if(
+        &self,
+        host: &str,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        cwd: Option<&str>,
+        under: impl Fn(&Kept) -> bool,
+        live: impl Fn(&Kept) -> bool,
+    ) -> Vec<&Kept> {
+        let mut out: Vec<&Kept> = self
+            .proof(host, pid)
+            .and_then(ProcProof::kept)
+            .filter(|k| Some(k.started) == started && live(k))
+            .into_iter()
+            .collect();
+        let (Some(cwd), Some(started)) = (cwd, started) else {
+            return out;
+        };
+        out.extend(self.kepts().filter(|k| {
+            k.host == host
+                && k.pid != pid
+                && live(k)
+                && under(k)
+                && k.cwd
+                    .as_deref()
+                    .is_some_and(|d| crate::scan::inside(cwd, d))
+                && started >= k.started
+        }));
+        out
+    }
+
+    fn covering_keep_if(
+        &self,
+        host: &str,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        cwd: Option<&str>,
+        under: impl Fn(&Kept) -> bool,
+        live: impl Fn(&Kept) -> bool,
+    ) -> Option<&Kept> {
+        self.covering_keeps_if(host, pid, started, cwd, under, live)
+            .into_iter()
+            .next()
+    }
+
+    /// Every keep covering `pid` under the automatic-stop liveness rule.
+    pub fn covering_keeps_for_automation(
+        &self,
+        host: &str,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        cwd: Option<&str>,
+        under: impl Fn(&Kept) -> bool,
+        now: DateTime<Utc>,
+    ) -> Vec<&Kept> {
+        self.covering_keeps_if(host, pid, started, cwd, under, |k| {
+            k.until.is_none() || self.keep_live(k, now)
+        })
+    }
+
     /// The live keep covering `pid` on `host`: `keep_of` for the pid itself, or a keep on
     /// a process `under` reports it descended from — inside that keep's declared `cwd`
     /// tree, started at or after it (one-second start times make a child born in the same
@@ -2025,32 +3178,576 @@ impl State {
         under: impl Fn(&Kept) -> bool,
         now: DateTime<Utc>,
     ) -> Option<&Kept> {
-        if let Some(k) = self.keep_of(host, pid, started, now) {
-            return Some(k);
-        }
-        let (Some(cwd), Some(started)) = (cwd, started) else {
-            return None;
-        };
-        self.kept.values().find(|k| {
-            k.host == host
-                && k.pid != pid
-                && self.keep_live(k, now)
-                && under(k)
-                && k.cwd
-                    .as_deref()
-                    .is_some_and(|d| crate::scan::inside(cwd, d))
-                && started >= k.started
-        })
+        self.covering_keep_if(host, pid, started, cwd, under, |k| self.keep_live(k, now))
     }
 
     /// The service unit that owns `<host>:<pid>` when the record still names the live
     /// process: `started` is the process's own start and `None` fails closed, as in
     /// `keep_of`.
     pub fn service_of(&self, host: &str, pid: u32, started: Option<DateTime<Utc>>) -> Option<&str> {
-        self.services
-            .get(&format!("{host}:{pid}"))
-            .filter(|s| s.started.is_some() && s.started == started)
+        self.proof(host, pid)
+            .and_then(ProcProof::service)
+            .filter(|s| Some(s.started) == started)
             .map(|s| s.unit.as_str())
+    }
+
+    /// What the fold already holds about reviewer spawn `sp`'s agent and task: its down, its
+    /// closed task, its accepted retire. Each was a one-shot lifecycle event when it folded, so a
+    /// spawn replayed later (its READY folded late) gets them again through the same table.
+    fn reviewer_fold_evidence(&self, sp: &Spawn) -> Vec<crate::pr_lifecycle::PrEvent> {
+        use crate::pr_lifecycle::PrEvent;
+        let agent = &sp.request.agent;
+        let mut out = Vec::new();
+        if let Some(at) = self.agents.away_since(agent) {
+            out.push(PrEvent::ReviewerDown {
+                agent: agent.clone(),
+                at,
+            });
+        }
+        let task = crate::review::task_of(sp);
+        if let Some(t) = self.tasks.get(&task)
+            && t.state().is_terminal()
+        {
+            out.push(PrEvent::ReviewerTaskClosed { task, at: t.since });
+        }
+        // Only a retire asked since this spawn: an older one retired an earlier life.
+        if let Some(r) = self
+            .retires
+            .values()
+            .find(|r| r.removed() && &r.request.agent == agent && r.since >= sp.since)
+        {
+            out.push(PrEvent::ReviewerRetired {
+                agent: agent.clone(),
+                at: r.since,
+            });
+        }
+        out
+    }
+
+    /// Fold one event into the canonical PR lifecycle. The mapping from protocol events to
+    /// lifecycle inputs lives here; every state move itself is `pr_lifecycle::next`'s table.
+    fn apply_pr_lifecycle(&mut self, e: &Event, k: &Known, agent_down_counted: bool) {
+        use crate::pr_lifecycle::PrEvent;
+        let ts = e.ts;
+        let mut one: Vec<(String, PrEvent)> = Vec::new();
+        let mut all: Vec<PrEvent> = Vec::new();
+        match k {
+            Known::MsgSent(d)
+                if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY") =>
+            {
+                if let Some((slug, pr)) = crate::review::pr_of(&d.reference, &d.text) {
+                    let key = Self::verdict_key(&slug, pr);
+                    // A replaced worker's READY may fold after its successful handoff. It is
+                    // evidence for the replacement now accountable for the same work only when
+                    // its own timestamp says the predecessor wrote it before that handoff
+                    // answered; a later tell is the old attempt's evidence, not the new head.
+                    let predecessor_handoff = self
+                        .successful_replacement_spawn_of(&e.actor.id)
+                        .and_then(|sp| sp.answered);
+                    let worker = self
+                        .prs
+                        .get(&key)
+                        .and_then(|lifecycle| match lifecycle {
+                            crate::pr_lifecycle::PrLifecycle::Open(open)
+                                if open
+                                    .implementer_predecessors
+                                    .iter()
+                                    .any(|predecessor| predecessor == &e.actor.id)
+                                    && predecessor_handoff
+                                        .is_some_and(|answered| ts <= answered) =>
+                            {
+                                open.implementer.clone()
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| e.actor.id.clone());
+                    let (profile, repo, lead) = self.ready_context(&worker);
+                    one.push((
+                        key,
+                        PrEvent::Ready {
+                            worker: worker.clone(),
+                            sha: crate::review::sha_of(&d.text),
+                            implementer_candidate: self.implementer_candidate(&slug, pr, &worker),
+                            profile,
+                            repo,
+                            lead,
+                            at: ts,
+                        },
+                    ));
+                }
+            }
+            Known::SpawnRequested(d) => {
+                if e.actor.id.starts_with("host:")
+                    && let Some((worker, slug, pr, sha)) = crate::review::made_parts(&d.why)
+                    && let Some(sp) = self.spawns.get(&e.id)
+                    && crate::review::made(sp)
+                {
+                    let key = Self::verdict_key(&slug, pr);
+                    one.push((
+                        key.clone(),
+                        PrEvent::ReviewerSpawn {
+                            id: e.id.clone(),
+                            worker,
+                            sha,
+                            task: crate::review::task_of(sp),
+                            reviewer: d.agent.clone(),
+                            at: ts,
+                        },
+                    ));
+                    if let Some(result) = sp.result.clone() {
+                        one.push((
+                            key.clone(),
+                            PrEvent::ReviewerSpawnResult {
+                                spawn: e.id.clone(),
+                                ok: result.ok,
+                                error: result.error,
+                                at: sp.answered.unwrap_or(ts),
+                            },
+                        ));
+                    }
+                    for ev in self.reviewer_fold_evidence(sp) {
+                        one.push((key.clone(), ev));
+                    }
+                }
+            }
+            Known::SpawnResult(d) => {
+                if let Some(re) = &e.re
+                    && let Some(sp) = self.spawns.get(re)
+                    && sp.result.as_ref() == Some(d)
+                    && crate::review::made(sp)
+                    && let Some((worker, slug, pr, _sha)) =
+                        crate::review::made_parts(&sp.request.why)
+                {
+                    let _ = worker;
+                    one.push((
+                        Self::verdict_key(&slug, pr),
+                        PrEvent::ReviewerSpawnResult {
+                            spawn: re.clone(),
+                            ok: d.ok,
+                            error: d.error.clone(),
+                            at: ts,
+                        },
+                    ));
+                }
+            }
+            Known::ReviewPosted(d) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::ReviewPosted {
+                        sha: d.sha.clone(),
+                        findings: d.findings,
+                        by: e.actor.id.clone(),
+                        at: ts,
+                    },
+                ));
+            }
+            Known::ReviewVerdict(d) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::Verdict {
+                        sha: d.sha.clone(),
+                        verdict: d.verdict,
+                        by: e.actor.id.clone(),
+                        refused: self.verdict_refused(&e.actor.id, d, ts),
+                        at: ts,
+                    },
+                ));
+            }
+            Known::MergeRequested(d) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::MergeRequested {
+                        id: e.id.clone(),
+                        sha: d.sha.clone(),
+                        host: d.host.clone(),
+                        by: e.actor.id.clone(),
+                        at: ts,
+                    },
+                ));
+            }
+            Known::MergeResult(d) => {
+                if let Some(re) = &e.re
+                    && let Some(m) = self.merges.get(re)
+                    && m.result.as_ref() == Some(d)
+                {
+                    one.push((
+                        Self::verdict_key(&m.request.repo, m.request.pr),
+                        PrEvent::MergeResult {
+                            id: re.clone(),
+                            ok: d.ok,
+                            text: d.text.clone(),
+                            at: ts,
+                        },
+                    ));
+                }
+            }
+            Known::MergeDone(d) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::MergeDone {
+                        sha: d.sha.clone(),
+                        commit: d.commit.clone(),
+                        skip_review: d.skip_review.clone(),
+                        at: ts,
+                    },
+                ));
+            }
+            Known::TaskAssigned(d) => {
+                // A handoff's task move lands before its replacement is up (and the spawn may
+                // still fail). Only an up assignee can take the review over; a down one's first
+                // `agent.up` replays the assignment below.
+                if let Some(task) = &e.task
+                    && self.agents.contains_key(&d.agent)
+                {
+                    let replaces = self
+                        .replaced_by(&d.agent, &e.actor.id)
+                        .next()
+                        .map(str::to_string);
+                    all.push(PrEvent::ReviewerAssigned {
+                        task: task.clone(),
+                        agent: d.agent.clone(),
+                        replaces,
+                        at: ts,
+                    });
+                }
+            }
+            Known::TaskState(d) if d.state.is_terminal() => {
+                if let Some(task) = &e.task {
+                    all.push(PrEvent::ReviewerTaskClosed {
+                        task: task.clone(),
+                        at: ts,
+                    });
+                }
+            }
+            // The retire fold already judged the answer (#507): only a request that ended in a
+            // removal of this agent, not superseded by a newer life, makes its reviewer gone.
+            Known::RetireResult(d) => {
+                let accepted =
+                    e.re.as_ref()
+                        .and_then(|re| self.retires.get(re))
+                        .is_some_and(|r| r.removed() && r.request.agent == d.agent);
+                if accepted {
+                    all.push(PrEvent::ReviewerRetired {
+                        agent: d.agent.clone(),
+                        at: ts,
+                    });
+                }
+            }
+            Known::AgentDown(d) if agent_down_counted => {
+                all.push(PrEvent::ReviewerDown {
+                    agent: d.agent.clone(),
+                    at: ts,
+                });
+            }
+            Known::AgentUp(d) => {
+                all.push(PrEvent::ReviewerUp {
+                    agent: d.agent.clone(),
+                });
+                for (task, t) in &self.tasks {
+                    if t.owner() == Some(d.agent.as_str()) {
+                        let replaces = self
+                            .replaced_by(&d.agent, &e.actor.id)
+                            .next()
+                            .map(str::to_string);
+                        all.push(PrEvent::ReviewerAssigned {
+                            task: task.clone(),
+                            agent: d.agent.clone(),
+                            replaces,
+                            at: ts,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        for event in all {
+            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+                one.push((key, event.clone()));
+            }
+        }
+        for (key, event) in one {
+            let before = self.prs.get(&key).cloned().unwrap_or_default();
+            let after = crate::pr_lifecycle::next(&key, &before, &event);
+            if after != before {
+                self.prs.insert(key, after);
+            }
+        }
+        // READY can fold before the worker's spawn or role evidence that gives its durable
+        // profile, repository and lead. When that evidence lands, re-offer the same READY at the
+        // same timestamp through the table; equal-time evidence refreshes only what was missing.
+        let ready_context_evidence = matches!(
+            k,
+            Known::SpawnRequested(_)
+                | Known::SpawnResult(_)
+                | Known::AgentUp(_)
+                | Known::AgentRole(_)
+        );
+        if ready_context_evidence {
+            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+                let before = self.prs[&key].clone();
+                let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
+                    continue;
+                };
+                let Some(worker) = open.implementer.clone() else {
+                    continue;
+                };
+                let Some(evidence) = open
+                    .ready_evidence
+                    .iter()
+                    .filter(|evidence| evidence.worker == worker)
+                    .max_by_key(|evidence| evidence.at)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let (profile, repo, lead) = self.ready_context(&worker);
+                let mut enriched = evidence.clone();
+                let mut changed = false;
+                if enriched.profile.is_none() && profile.is_some() {
+                    enriched.profile = profile;
+                    changed = true;
+                }
+                if enriched.repo.is_none() && repo.is_some() {
+                    enriched.repo = repo;
+                    changed = true;
+                }
+                if enriched.lead.is_none() && lead.is_some() {
+                    enriched.lead = lead;
+                    changed = true;
+                }
+                if !changed {
+                    continue;
+                }
+                let after = crate::pr_lifecycle::next(
+                    &key,
+                    &before,
+                    &PrEvent::Ready {
+                        worker,
+                        sha: enriched.sha.clone(),
+                        implementer_candidate: enriched.implementer_candidate,
+                        profile: enriched.profile.clone(),
+                        repo: enriched.repo.clone(),
+                        lead: enriched.lead.clone(),
+                        at: enriched.at,
+                    },
+                );
+                if after != before {
+                    self.prs.insert(key, after);
+                }
+            }
+        }
+        // A handoff's evidence is several events (spawn, result, sometimes the replaced worker's
+        // READY) whose log order need not be causal. Once enough of it is present, move each
+        // implementer through the same transition table, repeating for a handoff chain. The table
+        // refuses a cycle, so this fixed point is finite.
+        let implementer_evidence = matches!(
+            k,
+            Known::SpawnResult(_)
+                | Known::ReviewPosted(_)
+                | Known::TaskAssigned(_)
+                | Known::TaskState(_)
+                | Known::RetireResult(_)
+                | Known::AgentUp(_)
+        ) || matches!(k, Known::SpawnRequested(d) if d.replaces.is_some())
+            || matches!(
+                k,
+                Known::MsgSent(d)
+                    if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
+            );
+        if implementer_evidence {
+            loop {
+                let mut moved = false;
+                for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+                    let before = self.prs[&key].clone();
+                    let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
+                        continue;
+                    };
+                    let Some(old) = open.implementer.clone() else {
+                        continue;
+                    };
+                    let Some(new) = self.successful_replacement_of(&old) else {
+                        continue;
+                    };
+                    let Some(spawn) = crate::spawn::find_spawn(self, new) else {
+                        continue;
+                    };
+                    let (profile, repo, lead) = (
+                        spawn.request.profile.clone(),
+                        spawn.request.repo.clone(),
+                        self.roles
+                            .get(new)
+                            .and_then(|r| r.lead.clone())
+                            .or_else(|| spawn.request.lead.clone())
+                            .or_else(|| Some(spawn.by.clone())),
+                    );
+                    let after = crate::pr_lifecycle::next(
+                        &key,
+                        &before,
+                        &PrEvent::ImplementerReplaced {
+                            old,
+                            new: new.to_string(),
+                            profile,
+                            repo,
+                            lead,
+                        },
+                    );
+                    if after != before {
+                        self.prs.insert(key, after);
+                        moved = true;
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+        // Reviewer spawns and their results can likewise fold before the READY that caused them.
+        // The canonical spawn table already holds both; when a due review appears, replay that
+        // evidence through the same transition table. The table refuses a spawn of an older
+        // same-sha attempt because its request predates the fresh READY.
+        let reviewer_spawn_evidence = matches!(k, Known::SpawnRequested(_) | Known::SpawnResult(_))
+            || matches!(
+                k,
+                Known::MsgSent(d)
+                    if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
+            );
+        if reviewer_spawn_evidence {
+            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+                let before = self.prs[&key].clone();
+                let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
+                    continue;
+                };
+                let crate::pr_lifecycle::ReviewState::Due {
+                    sha, worker, since, ..
+                } = &open.review
+                else {
+                    continue;
+                };
+                let mut candidates = self
+                    .spawns
+                    .iter()
+                    .filter(|(_, sp)| {
+                        crate::review::made(sp)
+                            && sp.since >= *since
+                            && crate::review::made_parts(&sp.request.why).is_some_and(
+                                |(spawn_worker, spawn_slug, spawn_pr, spawn_sha)| {
+                                    spawn_worker == *worker
+                                        && Self::verdict_key(&spawn_slug, spawn_pr) == key
+                                        && crate::pr_lifecycle::same_sha(&spawn_sha, sha)
+                                },
+                            )
+                    })
+                    .map(|(id, sp)| (id.clone(), sp.clone()))
+                    .collect::<Vec<_>>();
+                candidates.sort_by_key(|(id, sp)| (sp.since, id.clone()));
+                let mut current = before.clone();
+                for (id, sp) in candidates {
+                    let advanced = crate::pr_lifecycle::next(
+                        &key,
+                        &current,
+                        &PrEvent::ReviewerSpawn {
+                            id: id.clone(),
+                            worker: worker.clone(),
+                            sha: sha.clone(),
+                            task: crate::review::task_of(&sp),
+                            reviewer: sp.request.agent.clone(),
+                            at: sp.since,
+                        },
+                    );
+                    if advanced == current {
+                        continue;
+                    }
+                    current = advanced;
+                    if let Some(result) = sp.result.clone() {
+                        current = crate::pr_lifecycle::next(
+                            &key,
+                            &current,
+                            &PrEvent::ReviewerSpawnResult {
+                                spawn: id,
+                                ok: result.ok,
+                                error: result.error,
+                                at: sp.answered.unwrap_or(sp.since),
+                            },
+                        );
+                    }
+                    for ev in self.reviewer_fold_evidence(&sp) {
+                        current = crate::pr_lifecycle::next(&key, &current, &ev);
+                    }
+                    if !matches!(
+                        &current,
+                        crate::pr_lifecycle::PrLifecycle::Open(open)
+                            if matches!(open.review, crate::pr_lifecycle::ReviewState::Due { .. })
+                    ) {
+                        break;
+                    }
+                }
+                if current != before {
+                    self.prs.insert(key, current);
+                }
+            }
+        }
+        // Writer evidence can land after the verdict it authorizes (replica order is not causal).
+        // Re-offer a refused verdict only when this event is evidence of the writer's role,
+        // review or implementer chain and predates the verdict. A promotion or reviewer spawn
+        // made only after the verdict was written must not launder it into independent evidence.
+        let verdict_evidence = matches!(
+            k,
+            Known::AgentRole(_)
+                | Known::SpawnRequested(_)
+                | Known::SpawnResult(_)
+                | Known::TaskAssigned(_)
+                | Known::AgentUp(_)
+                | Known::ReviewPosted(_)
+        ) || matches!(
+            k,
+            Known::MsgSent(d)
+                if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY")
+        );
+        if verdict_evidence {
+            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+                let before = self.prs[&key].clone();
+                let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
+                    continue;
+                };
+                let crate::pr_lifecycle::VerdictState::Refused { sha, by, at, .. } = &open.verdict
+                else {
+                    continue;
+                };
+                if ts > *at {
+                    continue;
+                }
+                let Some((repo, pr)) = key.rsplit_once('#') else {
+                    continue;
+                };
+                let Ok(pr) = pr.parse::<u64>() else {
+                    continue;
+                };
+                let refused = self.verdict_refused(
+                    by,
+                    &crate::event::ReviewVerdict {
+                        repo: repo.to_string(),
+                        pr,
+                        sha: sha.clone(),
+                        verdict: crate::event::Verdict::Ready,
+                    },
+                    *at,
+                );
+                let after = crate::pr_lifecycle::next(
+                    &key,
+                    &before,
+                    &crate::pr_lifecycle::PrEvent::Verdict {
+                        sha: sha.clone(),
+                        verdict: crate::event::Verdict::Ready,
+                        by: by.clone(),
+                        refused,
+                        at: *at,
+                    },
+                );
+                if after != before {
+                    self.prs.insert(key, after);
+                }
+            }
+        }
     }
 
     /// An up agent's new state (`agent.state`, `agent.seen`). Only `agent.up` brings an agent
@@ -2107,6 +3804,15 @@ impl State {
             self.unknown += 1;
             return;
         };
+        // The lifecycle consumes the same agent.down the canonical reducer counts, never a
+        // late down of an older session that reducer refuses. Judge it before the match below
+        // mutates the agent table; the lifecycle fold runs after that match.
+        let agent_down_counted = matches!(
+            k,
+            Known::AgentDown(d)
+                if self.agents.contains_key(&d.agent)
+                    && self.same_session(&d.agent, d.session.as_deref())
+        );
         let ts = e.ts;
         match k {
             Known::AgentUp(d) => 'up: {
@@ -2134,9 +3840,25 @@ impl State {
                 {
                     self.delivered.insert(d.agent.clone(), was.clone());
                 }
-                // A new incarnation is the rotation (or a start by hand) that worked.
-                if old.is_none() && self.rotate_failed.get(&d.agent).is_some_and(|f| f.at <= ts) {
-                    self.rotate_failed.remove(&d.agent);
+                // A new incarnation is the rotation (or a start by hand) that worked. Even a
+                // re-up without a down is a new `agent.up` session for late-event purposes: a
+                // lost down must never wedge the rotation on the old session.
+                if self.rotations.contains_key(&d.agent) || old.is_none() {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::NewIncarnation {
+                            session: e.id.clone(),
+                        },
+                    );
+                    if !self.rotations.contains_key(&d.agent) {
+                        self.rotations.insert(
+                            d.agent.clone(),
+                            Rotation::Fresh {
+                                session: e.id.clone(),
+                                last_attempt: 0,
+                            },
+                        );
+                    }
                 }
                 if old.is_none() {
                     // A new incarnation owes nothing to a previous one's ask.
@@ -2376,7 +4098,6 @@ impl State {
                 self.told.remove(&d.agent);
                 self.delivered.remove(&d.agent);
                 self.compactions.remove(&d.agent);
-                self.rotate_nudged.remove(&d.agent);
                 self.lead_idled.remove(&d.agent);
                 // The program that was rung left: the next one has had no ring. A listing gap
                 // (`gone from herdr`) is no such proof.
@@ -2541,48 +4262,58 @@ impl State {
                 }
             }
             Known::TaskAssigned(d) => {
-                if let Some(t) = self.task_for(e) {
-                    t.owner = Some(d.agent.clone());
-                    t.assigned_at = Some(ts);
-                    if d.expect.is_some() {
-                        t.expect = d.expect;
-                    }
-                    if d.lead.is_some() {
-                        t.lead = d.lead.clone();
-                    }
-                    // Claiming a new or finished task (re)opens it, so the next claim is a 409.
-                    if t.state == TaskState::Submitted || t.state.is_terminal() {
-                        t.state = TaskState::Working;
-                        t.since = ts;
+                let id = e.task.as_deref();
+                let before = id.and_then(|id| self.tasks.get(id).map(|t| t.phase.clone()));
+                if let Some(id) = id {
+                    let existed = before.is_some();
+                    let current = before.unwrap_or(TaskPhase::Queued);
+                    if let Ok(next) = self.next_task(&current, TaskMove::Event(e))
+                        && (next != current || existed)
+                    {
+                        let t = self.task_mut(id, &e.project, ts);
+                        let before_state = t.state();
+                        if next != t.phase {
+                            t.phase = next;
+                            if t.state() != before_state {
+                                t.since = ts;
+                            }
+                        }
+                        if d.expect.is_some() {
+                            t.expect = d.expect;
+                        }
+                        if d.lead.is_some() {
+                            t.lead = d.lead.clone();
+                        }
                     }
                 }
             }
-            Known::TaskUnassigned(_) => {
-                if let Some(t) = self.task_for(e) {
-                    t.owner = None;
-                    t.assigned_at = None;
-                }
-            }
-            Known::TaskState(d) => {
-                if let Some(t) = self.task_for(e)
-                    && t.state != d.state
-                {
-                    // Reopening a finished task does not hand it back to whoever finished it.
-                    if t.state.is_terminal() && !d.state.is_terminal() {
-                        t.owner = None;
-                        t.assigned_at = None;
+            Known::TaskUnassigned(_) | Known::TaskState(_) => {
+                let id = e.task.as_deref();
+                let before = id.and_then(|id| self.tasks.get(id).map(|t| t.phase.clone()));
+                if let Some(id) = id {
+                    let existed = before.is_some();
+                    let current = before.unwrap_or(TaskPhase::Queued);
+                    if let Some(Ok(next)) = self.checked_task_move(e)
+                        && (next != current || existed)
+                    {
+                        let t = self.task_mut(id, &e.project, ts);
+                        let before_state = t.state();
+                        if next != t.phase {
+                            t.phase = next;
+                            if t.state() != before_state {
+                                t.since = ts;
+                            }
+                        }
                     }
-                    t.state = d.state;
-                    t.since = ts;
                 }
             }
             Known::DepAdded(d) => {
-                if let Some(t) = self.task_for(e) {
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
                     t.blocked_by.insert(d.on.clone());
                 }
             }
             Known::DepRemoved(d) => {
-                if let Some(t) = self.task_for(e) {
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
                     t.blocked_by.remove(&d.on);
                 }
             }
@@ -2656,10 +4387,6 @@ impl State {
                 }
             }
             Known::MsgSent(d) => {
-                if d.kind == crate::rotate::NUDGE_KIND && self.agents.contains_key(&d.to) {
-                    let t = self.rotate_nudged.entry(d.to.clone()).or_insert(ts);
-                    *t = (*t).max(ts);
-                }
                 match e.actor.kind {
                     ActorKind::Agent => {
                         let window = crate::broadcast::LOOP_WINDOW;
@@ -2675,19 +4402,6 @@ impl State {
                             text: d.text.clone(),
                             ts,
                         });
-                        // The first worker to READY a PR binds as its implementer: a lead's
-                        // or the reviewer's READY-shaped tell announces a verdict, it does not
-                        // claim the work (#434).
-                        if d.kind == "READY"
-                            && let Some((slug, n)) = crate::review::pr_of(&d.reference, &d.text)
-                        {
-                            let key = Self::verdict_key(&slug, n);
-                            if !self.pr_implementers.contains_key(&key)
-                                && self.implementer_candidate(&slug, n, &e.actor.id)
-                            {
-                                self.pr_implementers.insert(key, e.actor.id.clone());
-                            }
-                        }
                         if d.kind == "READY" && self.agents.contains_key(&e.actor.id) {
                             self.delivered
                                 .entry(e.actor.id.clone())
@@ -2898,23 +4612,26 @@ impl State {
                 }
             }
             Known::Handoff(_) => {
-                let id = e.id.clone();
-                if let Some(t) = self.task_for(e) {
-                    t.handoffs.push(id);
+                let event_id = e.id.clone();
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
+                    t.handoffs.push(event_id);
                 }
             }
             Known::SpawnRequested(d) => {
-                self.spawns.insert(
-                    e.id.clone(),
-                    Spawn {
-                        request: *d.clone(),
-                        by: e.actor.id.clone(),
-                        project: e.project.clone(),
-                        result: None,
-                        since: ts,
-                        answered: None,
-                    },
-                );
+                let spawn = Spawn {
+                    request: *d.clone(),
+                    by: e.actor.id.clone(),
+                    project: e.project.clone(),
+                    result: None,
+                    since: ts,
+                    answered: None,
+                };
+                self.spawns.insert(e.id.clone(), spawn);
+                let mut early = self.early_spawn_results.remove(&e.id).unwrap_or_default();
+                early.sort_by_key(|answer| answer.at);
+                for answer in early {
+                    self.answer_spawn(&e.id, &answer.by, &answer.result, answer.at);
+                }
             }
             Known::SpawnQueued(d) => {
                 self.queued.insert(
@@ -2965,71 +4682,99 @@ impl State {
                 }
             }
             Known::ProcessOrphaned(d) => {
-                let key = format!("{}:{}", d.host, d.pid);
-                match &d.why {
-                    Some(why) => {
-                        self.orphans.insert(
-                            key,
-                            Orphan {
-                                host: d.host.clone(),
-                                pid: d.pid,
-                                cwd: d.cwd.clone(),
-                                why: why.clone(),
-                                since: d.since.unwrap_or(ts),
-                                started: d.started,
-                            },
-                        );
-                    }
-                    None => {
-                        self.orphans.remove(&key);
-                    }
+                if d.why.is_some() {
+                    self.end_expired_keep_for_proof(&d.host, d.pid, d.started, ts);
                 }
+                self.write_proof(
+                    &d.host,
+                    d.pid,
+                    ProofWrite::Scan {
+                        started: d.started,
+                        cwd: d.cwd.clone(),
+                        why: d.why.clone(),
+                        since: d.since,
+                        at: ts,
+                    },
+                );
             }
             // Only its own host may report or clear a service's ownership.
             Known::ProcessService(d)
                 if e.actor.kind != crate::event::ActorKind::Host
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::ProcessService(d) => {
-                let key = format!("{}:{}", d.host, d.pid);
-                match &d.unit {
-                    Some(unit) => {
-                        let s = self.services.entry(key).or_insert(Service {
+                if d.unit.is_some() {
+                    self.end_expired_keep_for_proof(&d.host, d.pid, d.started, ts);
+                }
+                let record = match (&d.unit, d.started) {
+                    (Some(unit), Some(started)) => {
+                        let since = self
+                            .proof(&d.host, d.pid)
+                            .and_then(ProcProof::service)
+                            .filter(|s| s.started == started)
+                            .map_or(ts, |s| s.since);
+                        Some(Service {
                             host: d.host.clone(),
                             pid: d.pid,
                             unit: unit.clone(),
-                            started: d.started,
-                            since: ts,
-                        });
-                        s.unit = unit.clone();
-                        s.started = d.started;
+                            started,
+                            since,
+                        })
                     }
-                    None => {
-                        self.services.remove(&key);
-                    }
+                    (Some(_), None) => None,
+                    (None, _) => None,
+                };
+                if d.unit.is_none() || record.is_some() {
+                    self.write_proof(
+                        &d.host,
+                        d.pid,
+                        ProofWrite::Service {
+                            record,
+                            clear_started: d.started,
+                            at: ts,
+                        },
+                    );
                 }
             }
-            // A keep is written by an agent. One of the pid's own host folds as before. One from
-            // another host (a job its agent started there over ssh, #328) folds only with the
-            // standing `keep_owner` asks, checked here because a host's token must not silence
-            // another host's processes: the owner is up, and the writer is the owner, in the
-            // owner's lead chain, or a domain-lead or the root-coordinator.
+            // Only its own host may end a keep from the process table: it proves the attempt
+            // the keep named is gone or a zombie.
+            Known::ProcessUnkept(d)
+                if e.actor.kind != crate::event::ActorKind::Host
+                    || e.actor.id != format!("host:{}", d.host) => {}
+            Known::ProcessUnkept(d) => {
+                self.write_proof(
+                    &d.host,
+                    d.pid,
+                    ProofWrite::EndKeep {
+                        started: Some(d.started),
+                        at: ts,
+                    },
+                );
+            }
+            // A keep is written by an agent. Wherever the writer's pane is, the fold checks
+            // the standing `keep_owner` asks because a host's token must not silence processes
+            // in another agent's name: keeper and owner are up, and the writer is the owner, in
+            // the owner's lead chain, or a domain-lead or the root-coordinator.
             Known::ProcessKept(d)
                 if e.actor.kind != crate::event::ActorKind::Agent
-                    || (agent_host(&e.actor.id) != Some(d.host.as_str())
-                        && !self.may_keep_from_afar(&e.actor.id, &d.agent)) => {}
+                    || d.until.is_some_and(|until| until <= ts)
+                    || !self.may_keep(&e.actor.id, &d.agent) => {}
             Known::ProcessKept(d) => {
-                self.kept.insert(
-                    format!("{}:{}", d.host, d.pid),
-                    Kept {
-                        host: d.host.clone(),
-                        pid: d.pid,
-                        agent: d.agent.clone(),
-                        by: e.actor.id.clone(),
-                        why: d.why.clone(),
-                        until: d.until,
-                        started: d.started,
-                        cwd: d.cwd.clone(),
-                        since: ts,
+                self.write_proof(
+                    &d.host,
+                    d.pid,
+                    ProofWrite::Keep {
+                        record: Kept {
+                            host: d.host.clone(),
+                            pid: d.pid,
+                            agent: d.agent.clone(),
+                            by: e.actor.id.clone(),
+                            why: d.why.clone(),
+                            until: d.until,
+                            started: d.started,
+                            cwd: d.cwd.clone(),
+                            since: ts,
+                        },
+                        at: ts,
                     },
                 );
             }
@@ -3183,29 +4928,22 @@ impl State {
                 }
             }
             // Only the host it names may answer, for the agent it asked for, and only where the
-            // spawn table lists the move (#503).
+            // spawn table lists the move (#503). When the answer folds first, keep it: the
+            // request's own fold applies the valid ones in order.
             Known::SpawnResult(d) => {
-                let step = if d.ok {
-                    SpawnStep::Ok
-                } else if d.error.as_deref() == Some(SPAWN_EXPIRED) {
-                    SpawnStep::Expire
-                } else {
-                    SpawnStep::Fail
-                };
-                if let Some(re) = &e.re
-                    && self.spawns.get(re).is_some_and(|s| {
-                        e.actor.id == format!("host:{}", s.request.host)
-                            && d.agent == s.request.agent
-                    })
-                    && spawn_next(self.spawn_phase(re), step).is_some()
-                    && let Some(s) = self.spawns.get_mut(re)
-                    && !(d.ok && retire_owns(&self.retiring, &s.request))
-                {
-                    if d.ok {
-                        self.spawned.insert(s.request.agent.clone());
+                if let Some(re) = &e.re {
+                    if self.spawns.contains_key(re) {
+                        self.answer_spawn(re, &e.actor.id, d, ts);
+                    } else {
+                        self.early_spawn_results
+                            .entry(re.clone())
+                            .or_default()
+                            .push(EarlySpawnResult {
+                                result: d.clone(),
+                                by: e.actor.id.clone(),
+                                at: ts,
+                            });
                     }
-                    s.result = Some(d.clone());
-                    s.answered = Some(ts);
                 }
             }
             Known::RetireRequested(d) => {
@@ -3225,7 +4963,26 @@ impl State {
                         });
                 if release {
                     self.release_tasks_of(&d.agent);
-                    self.kept.retain(|_, k| k.agent != d.agent);
+                    let keys: Vec<String> = self
+                        .proofs
+                        .iter()
+                        .filter_map(|(key, p)| {
+                            p.kept().filter(|k| k.agent == d.agent).map(|_| key.clone())
+                        })
+                        .collect();
+                    for key in keys {
+                        if let Some(p) = self.proofs.get(&key) {
+                            let (host, pid) = (p.host.clone(), p.pid);
+                            self.write_proof(
+                                &host,
+                                pid,
+                                ProofWrite::EndKeep {
+                                    started: None,
+                                    at: ts,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             Known::TreesRequested(d) => {
@@ -3271,40 +5028,12 @@ impl State {
                     m.result = Some(d.clone());
                 }
             }
-            // A record in the log for the views and `stats`; its PR's verdicts are spent, and
-            // the key is kept so an open ask naming the PR can be shown likely moot.
-            Known::MergeDone(d) => {
-                let key = Self::verdict_key(&d.repo, d.pr);
-                self.verdicts.remove(&key);
-                self.pr_implementers.remove(&key);
-                self.done_prs.insert(key);
-            }
-            // The verdict is hub evidence, so its writer decides it: the reviewer the host
-            // spawned for this PR at this sha, or a lead or root counts; the PR's own
-            // implementer never does (#434). An accepted verdict replaces the kept one; a
-            // refused one stands only while nothing accepted does, so `merge` can name it.
-            Known::ReviewVerdict(d) => {
-                let key = Self::verdict_key(&d.repo, d.pr);
-                let refused = self.verdict_refused(&e.actor.id, d);
-                let replace = match (refused.is_none(), self.verdicts.get(&key)) {
-                    (true, Some(v)) => v.refused.is_some() || v.since <= ts,
-                    (true, None) => true,
-                    (false, Some(v)) => v.refused.is_some() && v.since <= ts,
-                    (false, None) => true,
-                };
-                if replace {
-                    self.verdicts.insert(
-                        key,
-                        Verdict {
-                            verdict: d.verdict,
-                            sha: d.sha.to_ascii_lowercase(),
-                            by: e.actor.id.clone(),
-                            refused,
-                            since: ts,
-                        },
-                    );
-                }
-            }
+            // `merge.done` ends the PR lifecycle in `apply_pr_lifecycle`; no flat slots remain
+            // for a late verdict or READY to resurrect.
+            Known::MergeDone(_) => {}
+            // The canonical lifecycle owns the verdict slot and its ordering. `refused` is
+            // judged here because the writer rules read roles, implementer and reviewer spawns.
+            Known::ReviewVerdict(_) => {}
             Known::UpdateRequested(d) => {
                 self.updates.insert(
                     e.id.clone(),
@@ -3345,19 +5074,71 @@ impl State {
                     u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
                 }
             }
-            // Only the rotating coordinator's own report counts.
-            Known::RotateFailed(d) => {
-                if e.actor.id == d.agent {
-                    self.rotate_failed.insert(
-                        d.agent.clone(),
-                        RotateFailure {
-                            reason: d.reason.clone(),
+            // The lifecycle fold carries review reports; no flat state keeps one.
+            Known::ReviewPosted(_) => {}
+            Known::RotateNudged(d) => {
+                if agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"))
+                    && self.root_coordinator_holder() == Some(d.agent.as_str())
+                {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::Nudge {
+                            session: d.session.clone(),
                             at: ts,
                         },
                     );
                 }
             }
+            // Only the rotating root coordinator's own start counts.
+            Known::RotateStarted(d) => {
+                if e.actor.id == d.agent && self.root_coordinator_holder() == Some(d.agent.as_str())
+                {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::Start {
+                            session: d.session.clone(),
+                            attempt: d.attempt,
+                            at: ts,
+                        },
+                    );
+                }
+            }
+            // Only the rotating coordinator's own session-and-attempt report, or its host's,
+            // counts. A legacy report without either is ambiguous by design — it can be the late
+            // report of an old incarnation — so the fold leaves it in the log but changes no
+            // rotation state.
+            Known::RotateFailed(d) => {
+                let host_report =
+                    agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"));
+                if (e.actor.id == d.agent || host_report)
+                    && let (Some(session), Some(attempt)) = (&d.session, d.attempt)
+                {
+                    // A start already accepted while the agent held the role remains the proof
+                    // of this attempt when the role moved before the failure report landed.
+                    let rotating_proof = matches!(
+                        self.rotations.get(&d.agent),
+                        Some(Rotation::Rotating {
+                            session: current_session,
+                            attempt: current_attempt,
+                            ..
+                        }) if current_session == session && *current_attempt == attempt
+                    );
+                    if self.root_coordinator_holder() == Some(d.agent.as_str()) || rotating_proof {
+                        self.rotation_move(
+                            &d.agent,
+                            RotationInput::Fail {
+                                session: session.clone(),
+                                attempt,
+                                reason: d.reason.clone(),
+                                at: ts,
+                                at_shell: d.at_shell.unwrap_or(false),
+                            },
+                        );
+                    }
+                }
+            }
         }
+        self.apply_pr_lifecycle(e, k, agent_down_counted);
         // A failure is kept while its host still runs the commit it failed on: nothing will ask
         // that host again until `origin/main` moves, and `doctor` reports it until then. That is
         // the newest update the host answered, and only if that answer failed: a later success
@@ -3395,13 +5176,46 @@ impl State {
         self.agents.expire(e.ts);
         self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
         self.detached.retain(|_, d| e.ts - d.since <= DETACHED_KEPT);
-        self.kept.retain(|_, k| k.until.is_none_or(|u| u > e.ts));
+        self.proofs.retain(|_, p| {
+            !matches!(p.state, crate::proof::ProofState::Unproved { .. })
+                || e.ts - p.at <= PROOF_TOMBSTONE_KEPT
+        });
+        let expired: Vec<(String, u32)> = self
+            .kepts()
+            .filter(|k| k.until.is_some_and(|u| u <= e.ts))
+            .map(|k| (k.host.clone(), k.pid))
+            .collect();
+        for (host, pid) in expired {
+            self.write_proof(
+                &host,
+                pid,
+                ProofWrite::EndKeep {
+                    started: None,
+                    at: e.ts,
+                },
+            );
+        }
         // The reducer has no clock: a spawn is pruned once a later event's `ts` is more than
         // SPAWN_KEPT past its answer (or its request, when it was never answered) — but never
         // while its agent is still up, so cap counting cannot lose sight of it.
         self.retires.retain(|_, r| e.ts - r.since <= SPAWN_KEPT);
-        self.merges.retain(|_, m| e.ts - m.since <= SPAWN_KEPT);
+        // An answered-ok merge can be only issued to a queue. Its request is the terminal
+        // watcher's evidence for as long as the PR lifecycle is open, however long the queue
+        // or a host outage lasts; once `merge.done` ends the lifecycle the record prunes.
+        let prs = &self.prs;
+        self.merges.retain(|_, m| {
+            e.ts - m.since <= SPAWN_KEPT
+                || (m.result.as_ref().is_some_and(|r| r.ok)
+                    && matches!(
+                        prs.get(&Self::verdict_key(&m.request.repo, m.request.pr)),
+                        Some(crate::pr_lifecycle::PrLifecycle::Open(_))
+                    ))
+        });
         self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
+        self.early_spawn_results.retain(|_, answers| {
+            answers.retain(|answer| e.ts - answer.at <= SPAWN_KEPT);
+            !answers.is_empty()
+        });
         let agents = &self.agents;
         self.spawns.retain(|_, s| {
             agents.contains_key(&s.request.agent)
@@ -3473,6 +5287,34 @@ impl State {
     }
 
     /// Where the spawn `id` stands, read from its answer and its start (#503).
+    /// Folds `by`'s answer `d` at `at` into spawn `id`: only the host it names may answer, for
+    /// the agent it asked for, only where the spawn table lists the move (#503), and never a
+    /// success for a tree a retire owns (#505).
+    fn answer_spawn(&mut self, id: &str, by: &str, d: &SpawnResult, at: DateTime<Utc>) {
+        let step = if d.ok {
+            SpawnStep::Ok
+        } else if d.error.as_deref() == Some(SPAWN_EXPIRED) {
+            SpawnStep::Expire
+        } else {
+            SpawnStep::Fail
+        };
+        if self
+            .spawns
+            .get(id)
+            .is_some_and(|s| by == format!("host:{}", s.request.host) && d.agent == s.request.agent)
+            && spawn_next(self.spawn_phase(id), step).is_some()
+            && let Some(s) = self.spawns.get_mut(id)
+            // A retire owns the tree this spawn claims: a success for it is refused (#505).
+            && !(d.ok && retire_owns(&self.retiring, &s.request))
+        {
+            if d.ok {
+                self.spawned.insert(s.request.agent.clone());
+            }
+            s.result = Some(d.clone());
+            s.answered = Some(at);
+        }
+    }
+
     pub fn spawn_phase(&self, id: &str) -> SpawnPhase {
         let Some(s) = self.spawns.get(id) else {
             return SpawnPhase::Requested;
@@ -3614,12 +5456,12 @@ impl State {
         self.tasks
             .iter()
             .filter_map(|(id, t)| {
-                if t.state.is_terminal() {
+                if t.state().is_terminal() {
                     return None;
                 }
-                let orphaned = match t.owner.as_deref() {
+                let orphaned = match t.owner() {
                     Some(owner) => !self.agents.contains_key(owner),
-                    None => t.state != TaskState::Submitted,
+                    None => t.state() != TaskState::Submitted,
                 };
                 if orphaned { Some(id.as_str()) } else { None }
             })
@@ -3650,16 +5492,20 @@ impl State {
 
     /// Release every open task `agent` owns and resolve the blockers open on those tasks.
     fn release_tasks_of(&mut self, agent: &str) {
-        let released: BTreeSet<String> = self
+        let releases: Vec<(String, TaskPhase)> = self
             .tasks
             .iter()
-            .filter(|(_, t)| !t.state.is_terminal() && t.owner.as_deref() == Some(agent))
-            .map(|(id, _)| id.clone())
+            .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(agent))
+            .filter_map(|(id, t)| {
+                self.next_task(&t.phase, TaskMove::OwnerEnded(agent))
+                    .ok()
+                    .map(|phase| (id.clone(), phase))
+            })
             .collect();
-        for id in &released {
-            if let Some(t) = self.tasks.get_mut(id) {
-                t.owner = None;
-                t.assigned_at = None;
+        let released: BTreeSet<String> = releases.iter().map(|(id, _)| id.clone()).collect();
+        for (id, phase) in releases {
+            if let Some(t) = self.tasks.get_mut(&id) {
+                t.phase = phase;
             }
         }
         if !released.is_empty() {
@@ -3671,22 +5517,16 @@ impl State {
         }
     }
 
-    fn task_for(&mut self, e: &Event) -> Option<&mut Task> {
-        let id = e.task.as_deref()?;
-        Some(self.task_mut(id, &e.project, e.ts))
-    }
-
-    /// A task first seen through an event other than `task.created` is created on the spot.
+    /// A task first seen through its creation or an ownership-changing event is created on the
+    /// spot; a write the table accepts as a no-op is not a sighting.
     fn task_mut(&mut self, id: &str, project: &str, ts: DateTime<Utc>) -> &mut Task {
         self.tasks.entry(id.to_string()).or_insert_with(|| Task {
             project: project.to_string(),
             title: id.to_string(),
             url: None,
-            state: TaskState::Submitted,
+            phase: TaskPhase::Queued,
             since: ts,
-            owner: None,
             lead: None,
-            assigned_at: None,
             expect: None,
             blocked_by: BTreeSet::new(),
             handoffs: Vec::new(),
@@ -3764,6 +5604,385 @@ mod tests {
 
     fn agent_ev(body: Known) -> Envelope<Known> {
         ev(ActorKind::Agent, body).task("task:p/1")
+    }
+
+    /// `rotate.started` and `rotate.failed` are best effort. A lost one must not blind the
+    /// fold: any newer attempt of the same incarnation is taken, and it ends an unreported
+    /// `Rotating`. Older and duplicate attempts are still refused.
+    #[test]
+    fn a_newer_attempt_folds_after_a_lost_rotation_fact() {
+        let fresh = Rotation::Fresh {
+            session: "life".into(),
+            last_attempt: 1,
+        };
+        let start = |attempt| RotationInput::Start {
+            session: "life".into(),
+            attempt,
+            at: Utc::now(),
+        };
+        let fail = |attempt| RotationInput::Fail {
+            session: "life".into(),
+            attempt,
+            reason: "x".into(),
+            at: Utc::now(),
+            at_shell: false,
+        };
+        let skipped = next_rotation(&fresh, &start(3)).expect("attempt 2's start was lost");
+        assert!(matches!(skipped, Rotation::Rotating { attempt: 3, .. }));
+        let unreported = next_rotation(&skipped, &start(4)).expect("attempt 3's failure was lost");
+        assert!(matches!(unreported, Rotation::Rotating { attempt: 4, .. }));
+        assert!(matches!(
+            next_rotation(&fresh, &fail(3)),
+            Some(Rotation::Failed { attempt: 3, .. })
+        ));
+        assert!(
+            next_rotation(&unreported, &start(3)).is_none(),
+            "older start"
+        );
+        assert!(
+            next_rotation(&unreported, &fail(3)).is_none(),
+            "older failure"
+        );
+        assert!(
+            next_rotation(&fresh, &start(1)).is_none(),
+            "repeated attempt"
+        );
+    }
+
+    /// Host and CLI reader may both report one failure, and a failure of attempt 1 may land
+    /// after attempt 2 started in the same session: neither moves the projection.
+    #[test]
+    fn a_late_or_duplicate_rotate_failure_of_an_older_attempt_is_refused() {
+        let c = "agent:h/s/coordinator";
+        let by_agent = |body: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        s.apply(&up);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let started = |attempt| {
+            by_agent(Known::RotateStarted(RotateStarted {
+                agent: c.into(),
+                session: session.clone(),
+                attempt,
+            }))
+        };
+        let failed = |attempt, reason: &str| {
+            by_agent(Known::RotateFailed(RotateFailed {
+                agent: c.into(),
+                reason: reason.into(),
+                session: Some(session.clone()),
+                attempt: Some(attempt),
+                at_shell: Some(false),
+            }))
+        };
+        s.apply(&started(1));
+        s.apply(&failed(1, "stall"));
+        let first = s.rotations[c].clone();
+        s.apply(&failed(1, "the same failure, from the other reader"));
+        assert_eq!(s.rotations[c], first, "a duplicate failure changes nothing");
+        s.apply(&started(2));
+        s.apply(&failed(1, "late"));
+        assert!(
+            matches!(s.rotations[c], Rotation::Rotating { attempt: 2, .. }),
+            "a late failure of attempt 1 leaves attempt 2: {:?}",
+            s.rotations[c]
+        );
+    }
+
+    #[test]
+    fn a_late_rotate_failure_of_the_old_session_is_refused() {
+        let c = "agent:h/s/coordinator";
+        let by_agent = |body: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        let up = || {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: c.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        let first = up();
+        let old_session = first.id.clone();
+        s.apply(&first);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&by_agent(Known::RotateStarted(RotateStarted {
+            agent: c.into(),
+            session: old_session.clone(),
+            attempt: 1,
+        })));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: c.into(),
+                    reason: Some("agent left the pane".into()),
+                    session: Some(old_session.clone()),
+                }),
+            )
+            .into_event(),
+        );
+        let second = up();
+        let new_session = second.id.clone();
+        s.apply(&second);
+        s.apply(&by_agent(Known::RotateStarted(RotateStarted {
+            agent: c.into(),
+            session: old_session.clone(),
+            attempt: 1,
+        })));
+        s.apply(&by_agent(Known::RotateFailed(RotateFailed {
+            agent: c.into(),
+            reason: "the start failed".into(),
+            session: Some(old_session.clone()),
+            attempt: Some(1),
+            at_shell: Some(true),
+        })));
+        assert_eq!(
+            s.rotations[c],
+            Rotation::Fresh {
+                session: new_session.clone(),
+                last_attempt: 1,
+            },
+            "the late start and failure did not mark the fresh session"
+        );
+        s.apply(&by_agent(Known::RotateStarted(RotateStarted {
+            agent: c.into(),
+            session: new_session.clone(),
+            attempt: 2,
+        })));
+        s.apply(&by_agent(Known::RotateFailed(RotateFailed {
+            agent: c.into(),
+            reason: "the start failed".into(),
+            session: Some(new_session),
+            attempt: Some(2),
+            at_shell: Some(true),
+        })));
+        assert!(matches!(
+            s.rotations[c],
+            Rotation::Failed { attempt: 2, .. }
+        ));
+    }
+
+    /// A rotation may start without a nudge, and `rotate.started` is best-effort: its loss must
+    /// not swallow the session-and-attempt failure that does arrive. The same holds for a retry
+    /// after an earlier failure.
+    #[test]
+    fn a_rotate_failure_without_the_lost_start_still_folds() {
+        let c = "agent:h/s/coordinator";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        let mut s = State::default();
+        s.apply(&up);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let fail = |attempt| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                Known::RotateFailed(RotateFailed {
+                    agent: c.into(),
+                    reason: "the old session stayed".into(),
+                    session: Some(session.clone()),
+                    attempt: Some(attempt),
+                    at_shell: Some(false),
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&fail(1));
+        assert!(
+            matches!(s.rotations[c], Rotation::Failed { attempt: 1, .. }),
+            "the first rotation may legally start without a nudge"
+        );
+        s.apply(&fail(2));
+        assert!(
+            matches!(s.rotations[c], Rotation::Failed { attempt: 2, .. }),
+            "a retried rotation whose start was lost is still on the record"
+        );
+    }
+
+    /// Rotation facts are the root coordinator's: the command checks the role, so the fold must
+    /// too, or any agent can mint a `doctor` rotation finding for itself.
+    #[test]
+    fn rotation_facts_of_an_agent_without_the_coordinator_role_are_refused() {
+        let c = "agent:h/s/coordinator";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        let mut s = State::default();
+        s.apply(&up);
+        let by_agent = |body: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        s.apply(&by_agent(Known::RotateStarted(RotateStarted {
+            agent: c.into(),
+            session: session.clone(),
+            attempt: 1,
+        })));
+        s.apply(&by_agent(Known::RotateFailed(RotateFailed {
+            agent: c.into(),
+            reason: "self-declared".into(),
+            session: Some(session),
+            attempt: Some(1),
+            at_shell: Some(false),
+        })));
+        assert!(
+            matches!(s.rotations[c], Rotation::Fresh { .. }),
+            "no coordinator role, no rotation state: {:?}",
+            s.rotations[c]
+        );
+    }
+
+    /// The host's rotation nudge is a rotation event of the current session, not only the text
+    /// of a tell. Another host's or another session's is refused.
+    #[test]
+    fn a_rotation_nudge_is_session_scoped_and_host_scoped() {
+        let c = "agent:h/s/coordinator";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        let mut s = State::default();
+        s.apply(&up);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let nudge = |host: &str, session: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: host.into(),
+                },
+                "p",
+                Known::RotateNudged(RotateNudged {
+                    agent: c.into(),
+                    session: session.into(),
+                    why: "context".into(),
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&nudge("host:other", &session));
+        assert!(matches!(s.rotations[c], Rotation::Fresh { .. }));
+        s.apply(&nudge("host:h", "older-session"));
+        assert!(matches!(s.rotations[c], Rotation::Fresh { .. }));
+        s.apply(&nudge("host:h", &session));
+        assert!(matches!(s.rotations[c], Rotation::Nudged { .. }));
     }
 
     #[test]
@@ -3914,6 +6133,38 @@ mod tests {
             s.spawned.contains("agent:h/s/dv-1"),
             "the correction counts as spawned"
         );
+    }
+
+    #[test]
+    fn held_early_answers_apply_in_time_order_so_a_later_ok_corrects_an_earlier_failure() {
+        let (req, re) = spawn_asked();
+        let failed = SpawnResult {
+            agent: "agent:h/s/dv-1".into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("no pane".into()),
+        };
+        let t1 = Utc::now();
+        let t2 = t1 + chrono::Duration::seconds(5);
+        let at = |mut e: Event, ts| {
+            e.ts = ts;
+            e
+        };
+        let fail = at(spawn_answer("h", &re, failed), t1);
+        let ok = at(spawn_answer("h", &re, spawn_ok("p1")), t2);
+        for answers in [[fail.clone(), ok.clone()], [ok, fail]] {
+            let mut log = answers.to_vec();
+            log.push(req.clone());
+            let s = State::fold(&log);
+            assert_eq!(s.spawn_phase(&re), SpawnPhase::Up, "{log:?}");
+            assert_eq!(s.spawns[&re].answered, Some(t2));
+            assert!(s.spawned.contains("agent:h/s/dv-1"));
+            assert!(
+                s.early_spawn_results.is_empty(),
+                "held answers are consumed"
+            );
+        }
     }
 
     #[test]
@@ -4302,6 +6553,50 @@ mod tests {
     }
 
     #[test]
+    fn a_same_host_keep_needs_a_known_up_owner_and_standing_writer() {
+        let t0 = Utc::now();
+        let keep = |pid: u32, agent: &str, by: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: by.into(),
+                },
+                "p",
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid,
+                    agent: agent.into(),
+                    why: "review server".into(),
+                    until: None,
+                    started: t0,
+                    cwd: None,
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
+        s.apply(&up_ev("agent:h/s/b"));
+        s.apply(&keep(42, "agent:h/s/a", "agent:h/s/b"));
+        assert!(
+            s.keep("h", 42).is_none(),
+            "the same host is no license to keep in another agent's name"
+        );
+        s.apply(&keep(43, "agent:h/s/ghost", "agent:h/s/a"));
+        assert!(
+            s.keep("h", 43).is_none(),
+            "the owner must be an agent the hub knows up"
+        );
+        s.apply(&keep(44, "agent:h/s/a", "agent:h/s/ghost"));
+        assert!(
+            s.keep("h", 44).is_none(),
+            "the keeper must be an agent the hub knows up"
+        );
+        s.apply(&keep(45, "agent:h/s/a", "agent:h/s/a"));
+        assert!(s.keep("h", 45).is_some());
+    }
+
+    #[test]
     fn a_keep_folds_ends_at_the_owners_retire_and_expires() {
         let t0 = Utc::now();
         let keep = |pid: u32, agent: &str, by: &str, until| {
@@ -4324,14 +6619,46 @@ mod tests {
             .into_event()
         };
         let mut s = State::default();
+        for id in [
+            "agent:h/s/a",
+            "agent:h/s/lead",
+            "agent:h/s/b",
+            "agent:h/s/impl",
+            "agent:h/s/dl",
+        ] {
+            s.apply(&up_ev(id));
+        }
+        s.roles.insert(
+            "agent:h/s/a".into(),
+            Role {
+                level: crate::event::Level::Implementer,
+                lead: Some("agent:h/s/lead".into()),
+                domain: None,
+                by: "agent:h/s/a".into(),
+                since: t0,
+            },
+        );
+        s.roles.insert(
+            "agent:h/s/dl".into(),
+            Role {
+                level: crate::event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/dl".into(),
+                since: t0,
+            },
+        );
         // an agent keeps a pid for itself, a lead for its reportee
         s.apply(&keep(42, "agent:h/s/a", "agent:h/s/a", None));
         s.apply(&keep(43, "agent:h/s/a", "agent:h/s/lead", None));
         assert_eq!(
-            (&s.kept["h:42"].agent, &s.kept["h:42"].by),
+            (
+                &s.keep("h", 42).unwrap().agent,
+                &s.keep("h", 42).unwrap().by
+            ),
             (&"agent:h/s/a".to_string(), &"agent:h/s/a".to_string())
         );
-        assert_eq!(s.kept["h:43"].by, "agent:h/s/lead");
+        assert_eq!(s.keep("h", 43).unwrap().by, "agent:h/s/lead");
         // an agent of the same instance whose pane is on another host keeps a pid here: a job
         // it started over ssh (#328), for itself, or as the root coordinator for another agent
         let up = |s: &mut State, id: &str| {
@@ -4371,13 +6698,13 @@ mod tests {
         );
         s.apply(&keep(44, "agent:x/s/a", "agent:x/s/a", None));
         s.apply(&keep(45, "agent:x/s/b", "agent:x/s/root", None));
-        assert_eq!(s.kept["h:44"].agent, "agent:x/s/a");
-        assert_eq!(s.kept["h:45"].by, "agent:x/s/root");
+        assert_eq!(s.keep("h", 44).unwrap().agent, "agent:x/s/a");
+        assert_eq!(s.keep("h", 45).unwrap().by, "agent:x/s/root");
         // but a foreign actor with no standing over the owner, or for an owner not up, folds
         // nothing: a host's token must not silence another host's processes
         s.apply(&keep(49, "agent:x/s/b", "agent:x/s/peer", None));
         s.apply(&keep(50, "agent:x/s/ghost", "agent:x/s/ghost", None));
-        assert!(!s.kept.contains_key("h:49") && !s.kept.contains_key("h:50"));
+        assert!(!s.keep("h", 49).is_some() && !s.keep("h", 50).is_some());
         for id in [
             "agent:x/s/a",
             "agent:x/s/b",
@@ -4402,7 +6729,7 @@ mod tests {
             )
             .into_event(),
         );
-        assert!(!s.kept.contains_key("h:46"));
+        assert!(!s.keep("h", 46).is_some());
         // a re-keep replaces
         s.apply(&keep(
             42,
@@ -4410,7 +6737,10 @@ mod tests {
             "agent:h/s/a",
             Some(t0 + chrono::Duration::hours(2)),
         ));
-        assert_eq!(s.kept["h:42"].until, Some(t0 + chrono::Duration::hours(2)));
+        assert_eq!(
+            s.keep("h", 42).unwrap().until,
+            Some(t0 + chrono::Duration::hours(2))
+        );
         // an expired keep is pruned by the next event
         s.apply(&keep(
             47,
@@ -4418,7 +6748,7 @@ mod tests {
             "agent:h/s/a",
             Some(t0 - chrono::Duration::minutes(1)),
         ));
-        assert!(!s.kept.contains_key("h:47"), "already past its until");
+        assert!(!s.keep("h", 47).is_some(), "already past its until");
         // the owner's retire ends its keeps
         let req = ev(
             ActorKind::Agent,
@@ -4446,14 +6776,14 @@ mod tests {
             .re(re)
             .into_event(),
         );
-        let mut left: Vec<&String> = s.kept.keys().collect();
+        let mut left: Vec<String> = s.kepts().map(|k| format!("{}:{}", k.host, k.pid)).collect();
         left.sort();
         assert_eq!(
             left,
             ["h:44", "h:45"],
             "retire ended 42 and 43, not others' keeps"
         );
-        s.kept.clear();
+        s.proofs.retain(|_, p| p.kept().is_none());
         // a refused or failed retire ends nothing
         s.apply(&keep(48, "agent:h/s/b", "agent:h/s/b", None));
         let req = ev(
@@ -4482,13 +6812,16 @@ mod tests {
             .re(re)
             .into_event(),
         );
-        assert!(s.kept.contains_key("h:48"));
+        assert!(s.keep("h", 48).is_some());
         // a keep for a pid no worktree owns folds the same: a domain-lead declares a review
         // server for a named agent; the watch skips it while it holds — an `until`-less
         // keep lasts while the owner is up
         s.apply(&keep(49, "agent:h/s/impl", "agent:h/s/dl", None));
         assert_eq!(
-            (&s.kept["h:49"].agent, &s.kept["h:49"].by),
+            (
+                &s.keep("h", 49).unwrap().agent,
+                &s.keep("h", 49).unwrap().by
+            ),
             (&"agent:h/s/impl".to_string(), &"agent:h/s/dl".to_string())
         );
         s.agents.insert(
@@ -4539,10 +6872,10 @@ mod tests {
             .into_event(),
         );
         assert!(
-            !s.kept.contains_key("h:49"),
+            !s.keep("h", 49).is_some(),
             "the named owner's retire ends it"
         );
-        assert!(s.kept.contains_key("h:48"));
+        assert!(s.keep("h", 48).is_some());
     }
 
     #[test]
@@ -4564,20 +6897,17 @@ mod tests {
                 usage: None,
             },
         );
-        s.kept.insert(
-            "h:42".into(),
-            Kept {
-                host: "h".into(),
-                pid: 42,
-                agent: "agent:h/s/a".into(),
-                by: "agent:h/s/a".into(),
-                why: "review server".into(),
-                until: None,
-                started: t0,
-                cwd: None,
-                since: t0,
-            },
-        );
+        s.insert_test_keep(Kept {
+            host: "h".into(),
+            pid: 42,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: None,
+            started: t0,
+            cwd: None,
+            since: t0,
+        });
         let now = t0 + chrono::Duration::minutes(10);
         assert!(s.keep_of("h", 42, Some(t0), now).is_some());
         assert!(
@@ -4590,7 +6920,7 @@ mod tests {
             "an unreadable start cannot prove the same process"
         );
         assert!(s.keep_of("h", 99, Some(t0), now).is_none());
-        s.kept.get_mut("h:42").unwrap().until = Some(now - chrono::Duration::minutes(1));
+        s.test_keep_mut("h", 42).unwrap().until = Some(now - chrono::Duration::minutes(1));
         assert!(s.keep_of("h", 42, Some(t0), now).is_none(), "past until");
         assert!(
             s.keep_of("h", 42, Some(t0), now - chrono::Duration::minutes(2))
@@ -4598,7 +6928,7 @@ mod tests {
         );
         // with no `until` set the keep lapses while its owner is down, and holds again
         // when the owner comes back
-        s.kept.get_mut("h:42").unwrap().until = None;
+        s.test_keep_mut("h", 42).unwrap().until = None;
         s.agents.remove("agent:h/s/a");
         assert!(
             s.keep_of("h", 42, Some(t0), now).is_none(),
@@ -4626,20 +6956,17 @@ mod tests {
                 usage: None,
             },
         );
-        s.kept.insert(
-            "h:60".into(),
-            Kept {
-                host: "h".into(),
-                pid: 60,
-                agent: "agent:h/s/a".into(),
-                by: "agent:h/s/a".into(),
-                why: "review server".into(),
-                until: None,
-                started: t0,
-                cwd: Some("/repo".into()),
-                since: t0,
-            },
-        );
+        s.insert_test_keep(Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: None,
+            started: t0,
+            cwd: Some("/repo".into()),
+            since: t0,
+        });
         let desc = |k: &Kept| k.pid == 60;
         // the kept pid itself
         assert!(
@@ -4756,6 +7083,29 @@ mod tests {
         assert!(
             s.covering_keep("h", 60, Some(t0), Some("/repo"), desc, now)
                 .is_none()
+        );
+        assert!(
+            !s.covering_keeps_for_automation("h", 60, Some(t0), Some("/repo"), desc, now)
+                .is_empty(),
+            "an automatic stop does not use the owner being down as license"
+        );
+        assert!(
+            !s.covering_keeps_for_automation(
+                "h",
+                61,
+                Some(t0 + chrono::Duration::minutes(1)),
+                Some("/repo/backend"),
+                desc,
+                now
+            )
+            .is_empty(),
+            "the stop veto covers the same declared descendants"
+        );
+        s.test_keep_mut("h", 60).unwrap().until = Some(now - chrono::Duration::minutes(1));
+        assert!(
+            s.covering_keeps_for_automation("h", 60, Some(t0), Some("/repo"), desc, now)
+                .is_empty(),
+            "an expired deadline is no stop veto"
         );
     }
 
@@ -5030,7 +7380,7 @@ mod tests {
                 cwd: Some("/w".into()),
                 why: Some("parent gone".into()),
                 since: None,
-                started: None,
+                started: Some(Utc::now()),
             })
         };
         let unmanaged = |host: &str| {
@@ -5045,10 +7395,27 @@ mod tests {
         s.apply(&from("host:h", orphan("g")).into_event());
         s.apply(&from("host:h", unmanaged("g")).into_event());
         s.apply(&from("agent:g/s/a", orphan("g")).into_event());
-        assert!(s.orphans.is_empty() && s.unmanaged.is_empty());
+        assert!(s.orphans().next().is_none() && s.unmanaged.is_empty());
         s.apply(&from("host:g", orphan("g")).into_event());
         s.apply(&from("host:g", unmanaged("g")).into_event());
-        assert!(s.orphans.contains_key("g:7") && s.unmanaged.contains_key("g:8"));
+        assert!(s.orphan("g", 7).is_some() && s.unmanaged.contains_key("g:8"));
+        let clear = |host: &str| {
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: host.into(),
+                pid: 7,
+                cwd: None,
+                why: None,
+                since: None,
+                started: None,
+            })
+        };
+        s.apply(&from("host:h", clear("g")).into_event());
+        assert!(
+            s.orphan("g", 7).is_some(),
+            "another host's clear folds nothing"
+        );
+        s.apply(&from("host:g", clear("g")).into_event());
+        assert!(s.orphan("g", 7).is_none(), "its own host clears it");
     }
 
     #[test]
@@ -5086,7 +7453,7 @@ mod tests {
         };
         s.apply(&from("host:h", answer("agent:h/s/b")).re(&re).into_event());
         assert_eq!(
-            s.tasks["task:p/1"].owner.as_deref(),
+            s.tasks["task:p/1"].owner(),
             Some("agent:h/s/b"),
             "b was not asked about"
         );
@@ -5117,7 +7484,7 @@ mod tests {
             )
             .into_event(),
         );
-        assert_eq!(s.tasks["task:p/1"].owner.as_deref(), Some("agent:h/s/n"));
+        assert_eq!(s.tasks["task:p/1"].owner(), Some("agent:h/s/n"));
         assert!(!s.agents.returning("agent:h/s/n"));
     }
 
@@ -5310,6 +7677,29 @@ mod tests {
     }
 
     #[test]
+    fn an_orphan_proof_without_the_processs_start_is_refused() {
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid: 42,
+                    cwd: Some("/w".into()),
+                    why: Some("worktree gone".into()),
+                    since: None,
+                    started: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(
+            s.orphans().next().is_none(),
+            "no process start, no proof: a reused pid must never inherit it"
+        );
+    }
+
+    #[test]
     fn an_orphan_proof_folds_and_clears() {
         let mut s = State::default();
         let t0 = Utc::now();
@@ -5326,10 +7716,10 @@ mod tests {
         )
         .into_event();
         s.apply(&seen);
-        let o = &s.orphans["h:27634"];
+        let o = &s.orphan("h", 27634).unwrap();
         assert_eq!(o.why, "sim lock owner dead");
         assert_eq!(o.since, seen.ts);
-        assert_eq!(o.started, Some(t0));
+        assert_eq!(o.started, t0);
         let clear = ev(
             ActorKind::Host,
             Known::ProcessOrphaned(ProcessOrphaned {
@@ -5343,7 +7733,430 @@ mod tests {
         )
         .into_event();
         s.apply(&clear);
-        assert!(s.orphans.is_empty());
+        assert!(s.orphans().next().is_none());
+    }
+
+    #[test]
+    fn process_proof_events_fold_as_one_attempt_state_machine() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        let scan = |started, why: Option<&str>, ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid: 42,
+                    cwd: Some("/w".into()),
+                    why: why.map(str::to_string),
+                    since: None,
+                    started,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        let keep = |started, ts| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid: 42,
+                    agent: "agent:h/s/a".into(),
+                    why: "review server".into(),
+                    until: None,
+                    started,
+                    cwd: None,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/a".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Working,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&scan(Some(at(0)), Some("worktree gone"), at(1)));
+        assert!(s.orphan("h", 42).is_some());
+        s.apply(&keep(at(0), at(2)));
+        assert!(
+            s.keep("h", 42).is_some(),
+            "a same-attempt keep claims the proof"
+        );
+        s.apply(&scan(Some(at(0)), Some("worktree gone"), at(3)));
+        assert!(
+            s.keep("h", 42).is_some(),
+            "a scan proof does not undo the live claim for that process"
+        );
+        s.apply(&scan(Some(at(4)), Some("worktree gone"), at(5)));
+        assert!(
+            s.keep("h", 42).is_some(),
+            "another start on a kept pid does not end the keep: a stepped clock reads the \
+             kept process so, and only the host seeing it gone ends the claim"
+        );
+        let mut unkept = ev(
+            ActorKind::Host,
+            Known::ProcessUnkept(ProcessUnkept {
+                host: "h".into(),
+                pid: 42,
+                started: at(0),
+            }),
+        )
+        .into_event();
+        unkept.ts = at(5);
+        s.apply(&unkept);
+        s.apply(&scan(Some(at(4)), Some("worktree gone"), at(5)));
+        assert_eq!(
+            s.orphan("h", 42).map(|o| o.started),
+            Some(at(4)),
+            "the reused pid is a new process attempt, not the claimed one"
+        );
+        s.apply(&scan(Some(at(3)), Some("parent gone"), at(6)));
+        assert_eq!(
+            s.orphan("h", 42).map(|o| o.started),
+            Some(at(4)),
+            "a late proof of the older attempt is refused"
+        );
+        s.apply(&scan(Some(at(4)), None, at(7)));
+        assert!(
+            matches!(
+                s.proof("h", 42).map(|p| &p.state),
+                Some(crate::proof::ProofState::Unproved { .. })
+            ),
+            "the scan clear ends the proof state"
+        );
+        s.apply(&scan(Some(at(3)), Some("parent gone"), at(8)));
+        assert!(
+            s.orphan("h", 42).is_none(),
+            "the tombstone refuses the ended attempt's late proof"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_keep_does_not_block_the_same_attempts_service_claim() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
+        let mut keep = ev(
+            ActorKind::Agent,
+            Known::ProcessKept(ProcessKept {
+                host: "h".into(),
+                pid: 42,
+                agent: "agent:h/s/a".into(),
+                why: "review server".into(),
+                until: Some(at(2)),
+                started: at(0),
+                cwd: None,
+            }),
+        )
+        .into_event();
+        keep.ts = at(1);
+        s.apply(&keep);
+        assert!(s.keep("h", 42).is_some());
+        let mut service = ev(
+            ActorKind::Host,
+            Known::ProcessService(ProcessService {
+                host: "h".into(),
+                pid: 42,
+                unit: Some("example.service".into()),
+                started: Some(at(0)),
+            }),
+        )
+        .into_event();
+        service.ts = at(3);
+        s.apply(&service);
+        assert!(
+            s.service("h", 42).is_some(),
+            "a keep whose deadline passed ends before the service claim folds"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_keep_does_not_block_the_same_attempts_scan_proof() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
+        let mut keep = ev(
+            ActorKind::Agent,
+            Known::ProcessKept(ProcessKept {
+                host: "h".into(),
+                pid: 42,
+                agent: "agent:h/s/a".into(),
+                why: "review server".into(),
+                until: Some(at(2)),
+                started: at(0),
+                cwd: None,
+            }),
+        )
+        .into_event();
+        keep.ts = at(1);
+        s.apply(&keep);
+        assert!(s.keep("h", 42).is_some());
+        let mut scan = ev(
+            ActorKind::Host,
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: "h".into(),
+                pid: 42,
+                cwd: Some("/w".into()),
+                why: Some("worktree gone".into()),
+                since: None,
+                started: Some(at(0)),
+            }),
+        )
+        .into_event();
+        scan.ts = at(3);
+        s.apply(&scan);
+        assert!(
+            s.orphan("h", 42).is_some(),
+            "a keep whose deadline passed ends before the same attempt's scan proof folds"
+        );
+    }
+
+    #[test]
+    fn a_host_unkeeps_only_the_process_attempt_it_names() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let keep = |started, ts| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid: 42,
+                    agent: "agent:h/s/a".into(),
+                    why: "review server".into(),
+                    until: None,
+                    started,
+                    cwd: None,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        let unkept = |started, ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::ProcessUnkept(ProcessUnkept {
+                    host: "h".into(),
+                    pid: 42,
+                    started,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
+        s.apply(&keep(at(0), at(1)));
+        s.apply(&unkept(at(1), at(2)));
+        assert!(
+            s.keep("h", 42).is_some(),
+            "another attempt's end does not clear this one"
+        );
+        let mut agent_writer = unkept(at(0), at(3));
+        agent_writer.actor.kind = ActorKind::Agent;
+        s.apply(&agent_writer);
+        assert!(
+            s.keep("h", 42).is_some(),
+            "only a host actor may end a keep from the process table"
+        );
+        let mut wrong_host = unkept(at(0), at(3));
+        wrong_host.actor.id = "host:other".into();
+        s.apply(&wrong_host);
+        assert!(s.keep("h", 42).is_some(), "only the pid's own host ends it");
+        s.apply(&unkept(at(0), at(4)));
+        assert!(
+            matches!(
+                s.proof("h", 42).map(|p| &p.state),
+                Some(crate::proof::ProofState::Unproved { .. })
+            ),
+            "the host's scan end clears the process attempt the keep named"
+        );
+    }
+
+    #[test]
+    fn a_down_lapsed_keep_is_not_ended_by_a_scan_proof() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let started = at(0);
+        let mut s = State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 42,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: None,
+            started,
+            cwd: None,
+            since: at(1),
+        });
+        s.agents.insert_away(
+            "agent:h/s/a".into(),
+            at(1) - KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
+        );
+        let mut scan = ev(
+            ActorKind::Host,
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: "h".into(),
+                pid: 42,
+                cwd: Some("/w".into()),
+                why: Some("worktree gone".into()),
+                since: None,
+                started: Some(started),
+            }),
+        )
+        .into_event();
+        scan.ts = at(2);
+        s.apply(&scan);
+        assert!(
+            s.keep("h", 42).is_some(),
+            "an owner may come back: a keep lapsed only by being down stays a record and vetoes automatic stops"
+        );
+    }
+
+    #[test]
+    fn an_invalid_scan_proof_does_not_end_a_lapsed_keep() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let started = at(0);
+        let mut s = State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 42,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: None,
+            started,
+            cwd: None,
+            since: at(1),
+        });
+        s.agents.insert_away(
+            "agent:h/s/a".into(),
+            at(1) - KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
+        );
+        let mut scan = ev(
+            ActorKind::Host,
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: "h".into(),
+                pid: 42,
+                cwd: Some("/w".into()),
+                why: Some("worktree gone".into()),
+                since: None,
+                started: None,
+            }),
+        )
+        .into_event();
+        scan.ts = at(2);
+        s.apply(&scan);
+        assert!(
+            s.keep("h", 42).is_some(),
+            "a positive proof without its process attempt must not end the keep it cannot replace"
+        );
+    }
+
+    #[test]
+    fn a_keep_whose_until_is_already_past_folds_nothing() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/a"));
+        let mut keep = ev(
+            ActorKind::Agent,
+            Known::ProcessKept(ProcessKept {
+                host: "h".into(),
+                pid: 42,
+                agent: "agent:h/s/a".into(),
+                why: "review server".into(),
+                until: Some(at(0)),
+                started: at(-1),
+                cwd: None,
+            }),
+        )
+        .into_event();
+        keep.ts = at(1);
+        s.apply(&keep);
+        assert!(
+            s.proof("h", 42).is_none(),
+            "a keep already past its deadline is not a claim"
+        );
+    }
+
+    #[test]
+    fn an_unproved_tombstone_prunes_after_a_day() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |min| t0 + chrono::Duration::minutes(min);
+        let mut s = State::default();
+        let scan = |pid, started, why: Option<&str>, ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid,
+                    cwd: Some("/w".into()),
+                    why: why.map(str::to_string),
+                    since: None,
+                    started,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        s.apply(&scan(42, Some(at(0)), Some("worktree gone"), at(1)));
+        s.apply(&scan(42, Some(at(0)), None, at(2)));
+        assert!(s.proof("h", 42).is_some(), "the clear leaves a tombstone");
+        s.apply(&scan(
+            43,
+            None,
+            None,
+            at(2) + crate::state::PROOF_TOMBSTONE_KEPT + chrono::Duration::minutes(1),
+        ));
+        assert!(
+            s.proof("h", 42).is_none(),
+            "an old tombstone does not grow the state forever"
+        );
+    }
+
+    #[test]
+    fn a_live_worktree_scan_proof_folds_report_only_not_killable() {
+        let mut s = State::default();
+        let started = Utc::now();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid: 42,
+                    cwd: Some("/w".into()),
+                    why: Some(crate::scan::LIVE_WHY.into()),
+                    since: None,
+                    started: Some(started),
+                }),
+            )
+            .into_event(),
+        );
+        let proof = s.proof("h", 42).unwrap();
+        assert!(proof.report_only());
+        assert_eq!(
+            crate::proof::may_kill(Some(proof), Some(started)),
+            Err(crate::proof::KillRefusal::ReportOnly)
+        );
     }
 
     #[test]
@@ -5369,7 +8182,7 @@ mod tests {
             Some("x.service"),
             Some(t0),
         ));
-        assert_eq!(s.services["h:100"].unit, "x.service");
+        assert_eq!(s.service("h", 100).unwrap().unit, "x.service");
         // Only the host it names may report or clear: an agent, or another host, folds
         // nothing — a token must not spare a pid another host would prove an orphan.
         s.apply(&report(
@@ -5385,8 +8198,8 @@ mod tests {
         let mut own_other = report(ActorKind::Host, "other", 102, Some("z.service"), Some(t0));
         own_other.actor.id = "host:other".into();
         s.apply(&own_other);
-        assert!(!s.services.contains_key("h:101"));
-        assert_eq!(s.services["other:102"].unit, "z.service");
+        assert!(!s.service("h", 101).is_some());
+        assert_eq!(s.service("other", 102).unwrap().unit, "z.service");
         // The record names the process it saw: a reused pid is no service's own.
         assert_eq!(s.service_of("h", 100, Some(t0)), Some("x.service"));
         assert_eq!(
@@ -5394,15 +8207,45 @@ mod tests {
             None
         );
         assert_eq!(s.service_of("h", 100, None), None);
+        // A service report that cannot name the process attempt folds nothing: it must
+        // never erase the orphan proof already standing for the pid.
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::ProcessOrphaned(ProcessOrphaned {
+                    host: "h".into(),
+                    pid: 103,
+                    cwd: Some("/w".into()),
+                    why: Some("worktree gone".into()),
+                    since: None,
+                    started: Some(t0),
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&report(
+            ActorKind::Host,
+            "h",
+            103,
+            Some("mystery.service"),
+            None,
+        ));
+        assert!(
+            s.service("h", 103).is_none()
+                && s.proof("h", 103)
+                    .and_then(ProcProof::killable_orphan)
+                    .is_some(),
+            "no start, no service claim over a killable proof"
+        );
         // A re-report renames the unit, keeping the first `since`; none clears.
         let rename = report(ActorKind::Host, "h", 100, Some("x2.service"), Some(t0));
-        let since = s.services["h:100"].since;
+        let since = s.service("h", 100).unwrap().since;
         s.apply(&rename);
-        assert_eq!(s.services["h:100"].unit, "x2.service");
-        assert_eq!(s.services["h:100"].since, since);
+        assert_eq!(s.service("h", 100).unwrap().unit, "x2.service");
+        assert_eq!(s.service("h", 100).unwrap().since, since);
         s.apply(&report(ActorKind::Host, "h", 100, None, None));
-        assert!(!s.services.contains_key("h:100"));
-        assert!(s.services.contains_key("other:102"));
+        assert!(!s.service("h", 100).is_some());
+        assert!(s.service("other", 102).is_some());
     }
 
     #[test]
@@ -5776,6 +8619,980 @@ mod tests {
             .into_event(),
         );
         assert!(!s.delivered.contains_key(a2));
+    }
+
+    #[test]
+    fn a_handoff_replacement_continues_the_prs_lifecycle_as_its_implementer() {
+        use crate::pr_lifecycle::{PrLifecycle, ReviewState};
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let new_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        let (a, a2) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |id: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{id}")),
+                }),
+            )
+            .into_event()
+        };
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": a2, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(a.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let spawn_id = spawn.id.clone();
+        let spawned = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: a2.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn_id)
+        .into_event();
+        let mut s = State::default();
+        // Even a lead that takes the work over is its implementer first: independence beats rank.
+        s.apply(&role(a2, Level::DomainLead));
+        for e in [up(a), ready_by(a, "o/r", 7, sha), spawn, up(a2), spawned] {
+            s.apply(&e);
+        }
+        assert_eq!(s.implementer_of("o/r", 7), Some(a2));
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        assert_eq!(open.ready.as_ref().map(|r| r.worker.as_str()), Some(a2));
+        let ReviewState::Due { worker, .. } = &open.review else {
+            panic!("review not due: {:?}", open.review)
+        };
+        assert_eq!(worker, a2);
+        // Its own next READY is the same implementer's evidence, not a second implementer's.
+        s.apply(&ready_by(a2, "o/r", 7, new_sha));
+        let Some(PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        assert_eq!(open.implementer.as_deref(), Some(a2));
+        assert_eq!(open.ready.as_ref().map(|r| r.sha.as_str()), Some(new_sha));
+        for writer in [a, a2] {
+            assert_eq!(
+                s.verdict_refused(writer, &ready_verdict(new_sha), Utc::now())
+                    .as_deref(),
+                Some(format!("{writer} is o/r#7's implementer").as_str()),
+                "a handoff must not launder either implementer's own verdict"
+            );
+        }
+    }
+
+    #[test]
+    fn a_handoff_refuses_a_ready_verdict_its_replacement_had_already_written() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, a2) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |id: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{id}")),
+                }),
+            )
+            .into_event()
+        };
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": a2, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(a.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let spawn_id = spawn.id.clone();
+        let spawned = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: a2.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn_id)
+        .into_event();
+        let mut s = State::default();
+        s.apply(&role_led(a, Level::Implementer, Some(a2)));
+        s.apply(&up(a));
+        s.apply(&ready_by(a, "o/r", 7, sha));
+        // Before the handoff the replacement sits in the implementer's chain, so its verdict
+        // counts. Once it takes the work over it is no longer independent of it.
+        s.apply(&verdict_by(a2, crate::event::Verdict::Ready, sha));
+        assert!(matches!(
+            s.verdict_of("o/r", 7),
+            Some(crate::pr_lifecycle::VerdictState::Ready { .. })
+        ));
+        for e in [spawn, up(a2), spawned] {
+            s.apply(&e);
+        }
+        assert_eq!(s.implementer_of("o/r", 7), Some(a2));
+        let Some(crate::pr_lifecycle::VerdictState::Refused { why, .. }) = s.verdict_of("o/r", 7)
+        else {
+            panic!(
+                "the replacement's own verdict still counts: {:?}",
+                s.verdict_of("o/r", 7)
+            )
+        };
+        assert_eq!(why, &format!("{a2} is o/r#7's implementer"));
+    }
+
+    #[test]
+    fn only_a_successful_handoff_moves_the_implementer_even_when_events_arrive_late() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, a2) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |id: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{id}")),
+                }),
+            )
+            .into_event()
+        };
+        let spawn = |a2: &str| {
+            let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "dv-7-2", "agent": a2, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+            }))
+            .unwrap();
+            req.replaces = Some(a.into());
+            ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event()
+        };
+        let result = |spawn: &Event, ok: bool| {
+            from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: a2.into(),
+                    ok,
+                    pane: ok.then(|| "w:dv-7-2".into()),
+                    worktree: None,
+                    error: (!ok).then(|| "brief did not start".into()),
+                }),
+            )
+            .re(&spawn.id)
+            .into_event()
+        };
+        // A failed handoff never moves the implementer, even if the replacement brief reached
+        // an agent.up before the failure was answered.
+        let spawn_req = spawn(a2);
+        let mut failed = State::default();
+        for e in [
+            up(a),
+            ready_by(a, "o/r", 7, sha),
+            spawn_req.clone(),
+            up(a2),
+            result(&spawn_req, false),
+        ] {
+            failed.apply(&e);
+        }
+        assert_eq!(failed.implementer_of("o/r", 7), Some(a));
+        // A READY of the replaced worker may fold after the successful handoff evidence. It is
+        // the same work: the up replacement is still the implementer it binds.
+        let spawn_req = spawn(a2);
+        let mut late = State::default();
+        for e in [spawn_req.clone(), up(a2), result(&spawn_req, true)] {
+            late.apply(&e);
+        }
+        late.apply(&ready_by(a, "o/r", 7, sha));
+        assert_eq!(late.implementer_of("o/r", 7), Some(a2));
+    }
+
+    #[test]
+    fn a_handoff_result_folded_before_its_request_still_moves_the_implementer() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, a2) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": a2, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(a.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: a2.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let mut s = State::default();
+        for e in [ready_by(a, "o/r", 7, sha), result, spawn] {
+            s.apply(&e);
+        }
+        assert_eq!(
+            s.implementer_of("o/r", 7),
+            Some(a2),
+            "the early successful handoff answer must still be evidence once its request lands"
+        );
+    }
+
+    #[test]
+    fn a_predecessors_late_ready_binds_the_replacement_with_the_replacements_context() {
+        let old_sha = "0123456789abcdef0123456789abcdef01234567";
+        let new_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        let (a, a2) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |id: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{id}")),
+                }),
+            )
+            .into_event()
+        };
+        let first_ready = ready_by(a, "o/r", 7, old_sha);
+        let late_ready = ready_by(a, "o/r", 7, new_sha);
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": a2, "host": "h", "session": "s", "repo": "o/fork",
+            "branch": "dv-7", "profile": "codex", "brief": "x", "why": "handoff",
+            "lead": "agent:h/s/lead2"
+        }))
+        .unwrap();
+        req.replaces = Some(a.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let spawned = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: a2.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let mut s = State::default();
+        for e in [up(a), first_ready, spawn, up(a2), spawned] {
+            s.apply(&e);
+        }
+        assert_eq!(s.implementer_of("o/r", 7), Some(a2));
+        s.apply(&late_ready);
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        let ready = open.ready.as_ref().expect("ready");
+        assert_eq!(ready.sha, new_sha);
+        assert_eq!(ready.worker, a2);
+        assert_eq!(ready.profile.as_deref(), Some("codex"));
+        assert_eq!(ready.repo.as_deref(), Some("o/fork"));
+        assert_eq!(ready.lead.as_deref(), Some("agent:h/s/lead2"));
+        let crate::pr_lifecycle::ReviewState::Due { sha, worker, .. } = &open.review else {
+            panic!("review not due: {:?}", open.review)
+        };
+        assert_eq!(sha, new_sha);
+        assert_eq!(worker, a2);
+    }
+
+    #[test]
+    fn a_replacements_ready_folded_before_its_handoff_is_replayed_when_the_handoff_lands() {
+        let old_sha = "0123456789abcdef0123456789abcdef01234567";
+        let new_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        let (a, a2) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": a2, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(a.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: a2.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let mut s = State::default();
+        s.apply(&ready_by(a, "o/r", 7, old_sha));
+        s.apply(&ready_by(a2, "o/r", 7, new_sha));
+        s.apply(&spawn);
+        s.apply(&result);
+        assert_eq!(s.implementer_of("o/r", 7), Some(a2));
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        let ready = open.ready.as_ref().expect("ready");
+        assert_eq!(ready.worker, a2);
+        assert_eq!(ready.sha, new_sha);
+        assert_eq!(ready.profile.as_deref(), Some("devin"));
+        assert_eq!(ready.repo.as_deref(), Some("o/r"));
+        assert_eq!(ready.lead.as_deref(), Some("host:h"));
+        assert!(
+            matches!(
+                &open.review,
+                crate::pr_lifecycle::ReviewState::Due { sha, worker, .. }
+                    if sha == new_sha && worker == a2
+            ),
+            "the replacement's earlier READY must start its own review attempt: {:?}",
+            open.review
+        );
+    }
+
+    #[test]
+    fn a_ready_folded_before_its_workers_spawn_is_enriched_when_the_spawn_lands() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7", "agent": worker, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "work",
+            "lead": "agent:h/s/lead"
+        }))
+        .unwrap();
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let mut s = State::default();
+        s.apply(&ready_by(worker, "o/r", 7, sha));
+        s.apply(&spawn);
+        let ready = &s.open_pr("o/r", 7).expect("open").ready;
+        let ready = ready.as_ref().expect("ready");
+        assert_eq!(ready.profile.as_deref(), Some("devin"));
+        assert_eq!(ready.repo.as_deref(), Some("o/r"));
+        assert_eq!(ready.lead.as_deref(), Some("agent:h/s/lead"));
+    }
+
+    #[test]
+    fn a_predecessors_ready_written_after_its_handoff_does_not_move_the_head_back() {
+        let old_sha = "0123456789abcdef0123456789abcdef01234567";
+        let new_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        let (old, new) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let t0 = Utc::now();
+        let mut first = ready_by(old, "o/r", 7, old_sha);
+        first.ts = t0;
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": new, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(old.into());
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        spawn.ts = t0 + chrono::Duration::seconds(2);
+        let mut result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: new.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        result.ts = t0 + chrono::Duration::seconds(3);
+        let mut replacement_ready = ready_by(new, "o/r", 7, new_sha);
+        replacement_ready.ts = t0 + chrono::Duration::seconds(4);
+        let mut late_old_ready = ready_by(old, "o/r", 7, old_sha);
+        late_old_ready.ts = t0 + chrono::Duration::seconds(5);
+        let mut s = State::default();
+        for e in [first, spawn, result, replacement_ready, late_old_ready] {
+            s.apply(&e);
+        }
+        let ready = s
+            .open_pr("o/r", 7)
+            .expect("open")
+            .ready
+            .as_ref()
+            .expect("ready");
+        assert_eq!(ready.worker, new);
+        assert_eq!(
+            ready.sha, new_sha,
+            "a READY the predecessor wrote after the handoff must not regress the replacement's head"
+        );
+    }
+
+    #[test]
+    fn a_reviewer_down_folded_while_the_spawn_was_due_is_kept_when_the_spawn_lands() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let t0 = Utc::now();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv7-01234567", "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "s-rv7-01234567", "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{worker} READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        spawn.ts = t0 + chrono::Duration::seconds(4);
+        let mut up = from(
+            "host:h",
+            Known::AgentUp(AgentUp {
+                agent: reviewer.into(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            }),
+        )
+        .into_event();
+        up.ts = t0 + chrono::Duration::seconds(1);
+        let session = up.id.clone();
+        let mut result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.into(),
+                ok: true,
+                pane: Some("w:s-rv7".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        result.ts = t0 + chrono::Duration::seconds(2);
+        let mut down = from(
+            "host:h",
+            Known::AgentDown(AgentDown {
+                agent: reviewer.into(),
+                reason: None,
+                session: Some(session),
+            }),
+        )
+        .into_event();
+        down.ts = t0 + chrono::Duration::seconds(3);
+        let mut ready = ready_by(worker, "o/r", 7, sha);
+        ready.ts = t0;
+        let down_at = down.ts;
+
+        let mut s = State::default();
+        for e in [ready, up, result, down, spawn] {
+            s.apply(&e);
+        }
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).expect("open").review
+        else {
+            panic!("not running: {:?}", s.open_pr("o/r", 7).unwrap().review)
+        };
+        assert_eq!(
+            *down_since,
+            Some(down_at),
+            "the reviewer down that folded before its spawn request must start the down clock"
+        );
+    }
+
+    #[test]
+    fn a_finished_review_releases_a_handoff_that_waited_for_the_reviewers_independence() {
+        let (mut s, reviewer, _) = running_review();
+        let worker = "agent:h/s/dv-7";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": reviewer, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(worker.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.clone(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        s.apply(&spawn);
+        s.apply(&result);
+        assert_eq!(
+            s.implementer_of("o/r", 7),
+            Some(worker),
+            "the active reviewer must not inherit the work it is reviewing"
+        );
+        s.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(
+            s.implementer_of("o/r", 7),
+            Some(reviewer.as_str()),
+            "once the review is finished, the waiting handoff must complete"
+        );
+    }
+
+    #[test]
+    fn a_refused_reviewer_candidate_does_not_starve_a_later_independent_spawn() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let replacement = "agent:h/s/dv-7-2";
+        let bad_reviewer = worker;
+        let good_reviewer = "agent:h/s/s-rv7-good";
+        let t0 = Utc::now();
+        let reviewer_spawn = |name: &str, reviewer: &str, seconds: i64| {
+            let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": name, "agent": reviewer, "host": "h", "session": "s",
+                "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+                "why": format!(
+                    "{replacement} READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+                )
+            }))
+            .unwrap();
+            let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+            spawn.ts = t0 + chrono::Duration::seconds(seconds);
+            spawn
+        };
+        let bad = reviewer_spawn("s-rv7-predecessor", bad_reviewer, 1);
+        let good = reviewer_spawn("s-rv7-good", good_reviewer, 2);
+        let mut ready = ready_by(worker, "o/r", 7, sha);
+        ready.ts = t0;
+
+        let mut handoff_req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": replacement, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        handoff_req.replaces = Some(worker.into());
+        let handoff = ev(
+            ActorKind::Host,
+            Known::SpawnRequested(Box::new(handoff_req)),
+        )
+        .into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: replacement.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&handoff.id)
+        .into_event();
+
+        let mut s = State::default();
+        for e in [bad, good, ready, handoff, result] {
+            s.apply(&e);
+        }
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        assert!(
+            matches!(
+                &open.review,
+                crate::pr_lifecycle::ReviewState::Requested { reviewer, .. }
+                    if reviewer == good_reviewer
+            ),
+            "the refused predecessor candidate must not starve the later independent reviewer: {:?}",
+            open.review
+        );
+    }
+
+    #[test]
+    fn a_verdict_written_before_the_reviewers_spawn_succeeded_stays_refused() {
+        use crate::pr_lifecycle::VerdictState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let t0 = Utc::now();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv7-01234567", "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "s-rv7-01234567", "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{worker} READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        spawn.ts = t0 + chrono::Duration::seconds(1);
+        let mut result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.into(),
+                ok: true,
+                pane: Some("w:s-rv7".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        result.ts = t0 + chrono::Duration::seconds(3);
+        let mut ready = ready_by(worker, "o/r", 7, sha);
+        ready.ts = t0;
+        let mut early_verdict = verdict_by(reviewer, crate::event::Verdict::Ready, sha);
+        early_verdict.ts = t0 + chrono::Duration::seconds(2);
+        let mut late_verdict = verdict_by(reviewer, crate::event::Verdict::Ready, sha);
+        late_verdict.ts = t0 + chrono::Duration::seconds(4);
+
+        let mut s = State::default();
+        // Replica order is not causal: the later result folds before the earlier verdict.
+        for e in [ready, spawn, result, early_verdict] {
+            s.apply(&e);
+        }
+        let open = s.open_pr("o/r", 7).expect("open");
+        assert!(
+            matches!(&open.verdict, VerdictState::Refused { by, .. } if by == reviewer),
+            "a verdict written before the reviewer spawn succeeded must not count: {:?}",
+            open.verdict
+        );
+        s.apply(&late_verdict);
+        let open = s.open_pr("o/r", 7).expect("open");
+        assert!(
+            matches!(&open.verdict, VerdictState::Ready { by, .. } if by == reviewer),
+            "a verdict written after the reviewer spawn succeeded must count: {:?}",
+            open.verdict
+        );
+    }
+
+    #[test]
+    fn reviewer_evidence_folded_before_its_ready_is_replayed_when_the_ready_lands() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let t0 = Utc::now();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv7-01234567", "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "s-rv7-01234567", "profile": "sonnet", "brief": "",
+            "why": format!(
+                "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        spawn.ts = t0 + chrono::Duration::seconds(1);
+        let mut result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.into(),
+                ok: true,
+                pane: Some("w:s-rv7".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        result.ts = t0 + chrono::Duration::seconds(2);
+        let mut posted = ev(
+            ActorKind::Agent,
+            Known::ReviewPosted(ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 2,
+            }),
+        );
+        posted.actor.id = reviewer.into();
+        let mut posted = posted.into_event();
+        posted.ts = t0 + chrono::Duration::seconds(3);
+        let mut ready = ready_by("agent:h/s/dv-7", "o/r", 7, sha);
+        ready.ts = t0;
+        let mut s = State::default();
+        // Replica order is not causal: the post and spawn chain can arrive before the READY.
+        for e in [posted, spawn, result, ready] {
+            s.apply(&e);
+        }
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        assert!(
+            matches!(
+                open.review,
+                crate::pr_lifecycle::ReviewState::Reviewed { findings: 2, .. }
+            ),
+            "the successful attempt's folded post must count: {:?}",
+            open.review
+        );
+    }
+
+    /// A reviewer's closed task or accepted retire that folded before its READY is one-shot
+    /// lifecycle evidence: the replay when the READY lands must apply it again, or the review
+    /// stays running forever.
+    #[test]
+    fn a_reviewers_closed_task_or_retire_folded_before_its_ready_ends_the_review() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let t0 = Utc::now();
+        let at = |mut e: Event, secs| {
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e
+        };
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv7-01234567", "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "s-rv7-01234567", "profile": "sonnet", "brief": "",
+            "why": format!(
+                "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let spawn = at(
+            ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event(),
+            1,
+        );
+        let result = at(
+            from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.into(),
+                    ok: true,
+                    pane: Some("w:s-rv7".into()),
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn.id)
+            .into_event(),
+            2,
+        );
+        let task = "task:r/s-rv7-01234567";
+        let created = at(
+            from(
+                "host:h",
+                Known::TaskCreated(TaskCreated {
+                    title: "review o/r#7 at 01234567".into(),
+                    url: None,
+                }),
+            )
+            .task(task)
+            .into_event(),
+            3,
+        );
+        let done = at(
+            from(
+                reviewer,
+                Known::TaskState(TaskStateChanged {
+                    state: crate::event::TaskState::Completed,
+                }),
+            )
+            .task(task)
+            .into_event(),
+            4,
+        );
+        let retire = at(
+            from(
+                "agent:h/s/lead",
+                Known::RetireRequested(RetireRequested {
+                    agent: reviewer.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                    replace_lead: None,
+                }),
+            )
+            .into_event(),
+            3,
+        );
+        let retired = at(
+            from(
+                "host:h",
+                Known::RetireResult(RetireResult::new(
+                    reviewer.into(),
+                    crate::event::RetireOutcome::Retired,
+                    "retired".into(),
+                )),
+            )
+            .re(&retire.id)
+            .into_event(),
+            4,
+        );
+        let ready = at(ready_by("agent:h/s/dv-7", "o/r", 7, sha), 0);
+        for (log, why) in [
+            (
+                vec![spawn.clone(), result.clone(), created, done, ready.clone()],
+                "its task is closed",
+            ),
+            (
+                vec![spawn, result, retire, retired, ready],
+                "its agent is retired",
+            ),
+        ] {
+            let s = State::fold(&log);
+            let Some(crate::pr_lifecycle::ReviewState::Gone { why: got, .. }) =
+                s.open_pr("o/r", 7).map(|o| &o.review)
+            else {
+                panic!("{why}: {:?}", s.open_pr("o/r", 7))
+            };
+            assert_eq!(got, why);
+        }
+    }
+
+    #[test]
+    fn a_spawn_result_folded_before_its_request_is_kept_for_that_request() {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "dv-1", "profile": "devin", "brief": "", "why": "work"
+        }))
+        .unwrap();
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: true,
+                pane: Some("w:dv-1".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let wrong_host = from(
+            "host:h2",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: false,
+                pane: None,
+                worktree: None,
+                error: Some("not this host's answer".into()),
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let mut s = State::default();
+        s.apply(&wrong_host);
+        s.apply(&result);
+        s.apply(&spawn);
+        assert_eq!(
+            s.spawns[&spawn.id].result.as_ref().map(|r| r.ok),
+            Some(true),
+            "a replica order that answers before the request must not drop the answer"
+        );
+    }
+
+    #[test]
+    fn a_reviewer_result_folded_before_its_request_still_runs_the_review() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let t0 = Utc::now();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv7-01234567", "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "s-rv7-01234567", "profile": "sonnet", "brief": "",
+            "why": format!(
+                "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        spawn.ts = t0 + chrono::Duration::seconds(2);
+        let mut result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.into(),
+                ok: true,
+                pane: Some("w:s-rv7".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        result.ts = t0 + chrono::Duration::seconds(1);
+        let mut ready = ready_by("agent:h/s/dv-7", "o/r", 7, sha);
+        ready.ts = t0;
+        for order in [
+            [ready.clone(), result.clone(), spawn.clone()],
+            [result, spawn, ready],
+        ] {
+            let mut s = State::default();
+            for e in order {
+                s.apply(&e);
+            }
+            let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+                panic!("no open lifecycle")
+            };
+            assert!(
+                matches!(
+                    open.review,
+                    crate::pr_lifecycle::ReviewState::Running { .. }
+                ),
+                "the early result must move the review beyond Requested: {:?}",
+                open.review
+            );
+        }
+    }
+
+    #[test]
+    fn a_finished_attempts_spawn_is_not_replayed_into_a_fresh_same_sha_ready() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let t0 = Utc::now();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv7-01234567", "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "s-rv7-01234567", "profile": "sonnet", "brief": "",
+            "why": format!(
+                "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let mut first_ready = ready_by("agent:h/s/dv-7", "o/r", 7, sha);
+        first_ready.ts = t0;
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        spawn.ts = t0 + chrono::Duration::seconds(1);
+        let mut failed = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.into(),
+                ok: false,
+                pane: None,
+                worktree: None,
+                error: Some("brief did not start".into()),
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        failed.ts = t0 + chrono::Duration::seconds(2);
+        let mut second_ready = ready_by("agent:h/s/dv-7", "o/r", 7, sha);
+        second_ready.ts = t0 + chrono::Duration::seconds(3);
+        let mut s = State::default();
+        for e in [first_ready, spawn, failed, second_ready] {
+            s.apply(&e);
+        }
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        assert!(
+            matches!(open.review, crate::pr_lifecycle::ReviewState::Due { .. }),
+            "the old attempt must not satisfy or close the new one: {:?}",
+            open.review
+        );
     }
 
     /// #470: the session a `run --detach` job started in outlives its group's record, belongs to
@@ -8206,7 +12023,7 @@ mod tests {
         .collect();
         let mut s = State::fold(&events);
         assert_eq!(s.tasks[t].title, "one");
-        assert_eq!(s.tasks[t].state, TaskState::Working);
+        assert_eq!(s.tasks[t].state(), TaskState::Working);
         assert_eq!(s.owner_of(t), Some("agent:h/s/a"));
         assert!(s.tasks[t].blocked_by.contains("task:p/0"));
 
@@ -8225,7 +12042,7 @@ mod tests {
         );
         assert_eq!(s.owner_of(t), None, "a finished task is free");
         assert_eq!(
-            s.tasks[t].owner.as_deref(),
+            s.tasks[t].owner_or_finisher(),
             Some("agent:h/s/a"),
             "history kept"
         );
@@ -8248,6 +12065,781 @@ mod tests {
         );
         s.apply(&agent_ev(Known::TaskUnassigned(TaskUnassigned { reason: None })).into_event());
         assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    fn task_ev(actor: &str, body: Known) -> Envelope<Known> {
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: actor.into(),
+            },
+            "p",
+            body,
+        )
+        .task("task:p/1")
+    }
+
+    fn assign_ev(actor: &str, agent: &str) -> Envelope<Known> {
+        task_ev(
+            actor,
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: agent.into(),
+                lead: None,
+            }),
+        )
+    }
+
+    fn handoff_req_ev(agent: &str, replaces: &str) -> Event {
+        let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a-2", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        r.replaces = Some(replaces.into());
+        ev(ActorKind::Host, Known::SpawnRequested(Box::new(r))).into_event()
+    }
+
+    #[test]
+    fn a_late_state_naming_an_old_attempt_does_not_close_the_new_owners_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let second = assign_ev(b, b).into_event();
+        // Written by the new owner, who may write the task: only the stale attempt stops it.
+        let late = task_ev(
+            b,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let s = State::fold(&[first, release, second, late]);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_late_state_of_the_same_owners_old_attempt_does_not_close_its_reclaim() {
+        let a = "agent:h/s/a";
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let reclaim_id = reclaim.id.clone();
+        let late = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let s = State::fold(&[first, release, reclaim, late]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(s.tasks["task:p/1"].attempt(), Some(reclaim_id.as_str()));
+    }
+
+    #[test]
+    fn a_stale_takeover_does_not_steal_a_reclaimed_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let handoff = handoff_req_ev(b, a);
+        let s = State::fold(&[handoff, first, release, reclaim, takeover]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+    }
+
+    #[test]
+    fn a_stale_takeover_does_not_claim_an_orphaned_task_of_a_later_attempt() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let reclaim_id = reclaim.id.clone();
+        let release_again = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&reclaim.id)
+            .into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let handoff = handoff_req_ev(b, a);
+        let s = State::fold(&[handoff, first, release, reclaim, release_again, takeover]);
+        assert_eq!(s.owner_of("task:p/1"), None);
+        assert_eq!(s.tasks["task:p/1"].attempt(), Some(reclaim_id.as_str()));
+    }
+
+    #[test]
+    fn a_takeover_that_names_the_current_assignment_moves_the_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let handoff = handoff_req_ev(b, a);
+        let s = State::fold(&[handoff, first, takeover]);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
+    }
+
+    #[test]
+    fn reclaiming_an_orphaned_task_keeps_its_open_substate_and_refreshes_the_attempt() {
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let input_required = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::InputRequired,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let reclaim_id = reclaim.id.clone();
+        let reclaim_ts = reclaim.ts;
+        let s = State::fold(&[assigned, input_required, release, reclaim]);
+        let t = &s.tasks["task:p/1"];
+        assert_eq!(t.state(), TaskState::InputRequired);
+        assert_eq!(t.attempt(), Some(reclaim_id.as_str()));
+        assert_eq!(t.assigned_at(), Some(reclaim_ts));
+    }
+
+    #[test]
+    fn the_task_transition_table_lists_every_state_event_pair() {
+        let owner = "agent:h/s/a";
+        let attempt = "attempt-1";
+        let at = Utc::now();
+        let phases = [
+            ("queued", TaskPhase::Queued),
+            (
+                "owned",
+                TaskPhase::Owned {
+                    owner: owner.into(),
+                    assignment: attempt.into(),
+                    assigned_at: at,
+                    sub: OpenTaskState::InputRequired,
+                },
+            ),
+            (
+                "orphaned",
+                TaskPhase::Orphaned {
+                    last_owner: owner.into(),
+                    assignment: attempt.into(),
+                    sub: OpenTaskState::InputRequired,
+                },
+            ),
+            (
+                "finished",
+                TaskPhase::Finished {
+                    outcome: TaskOutcome::Completed,
+                    last_owner: Some(owner.into()),
+                    by: owner.into(),
+                    assignment: Some(attempt.into()),
+                    terminal: Some("terminal-1".into()),
+                },
+            ),
+        ];
+        let moves = [
+            "assigned",
+            "unassigned",
+            "submitted",
+            "working",
+            "input-required",
+            "completed",
+            "failed",
+            "canceled",
+            "owner-ended",
+        ];
+        // Rows are the phases above, columns the moves, each written by the owner naming the
+        // current attempt (a reclaim names the terminal state), with no handoff in the context.
+        // A cell is where the move lands, or `-` for a refusal. No-op releases on ownerless
+        // tasks are listed moves: the orphan sweep writes release before its cancel without
+        // caring which ownerless shape it found.
+        let table = [
+            [
+                "owned/working",
+                "queued",
+                "queued",
+                "-",
+                "-",
+                "finished/completed",
+                "finished/failed",
+                "finished/canceled",
+                "queued",
+            ],
+            [
+                "-",
+                "orphaned/input-required",
+                "-",
+                "owned/working",
+                "owned/input-required",
+                "finished/completed",
+                "finished/failed",
+                "finished/canceled",
+                "orphaned/input-required",
+            ],
+            [
+                "owned/input-required",
+                "orphaned/input-required",
+                "-",
+                "-",
+                "-",
+                "finished/completed",
+                "finished/failed",
+                "finished/canceled",
+                "orphaned/input-required",
+            ],
+            [
+                "owned/working",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "finished/completed",
+            ],
+        ];
+        let name = |v: serde_json::Value| v.as_str().unwrap().to_string();
+        let shape = |p: Result<TaskPhase, String>| match p {
+            Err(_) => "-".to_string(),
+            Ok(TaskPhase::Queued) => "queued".into(),
+            Ok(TaskPhase::Owned { sub, .. }) => format!("owned/{}", name(serde_json::json!(sub))),
+            Ok(TaskPhase::Orphaned { sub, .. }) => {
+                format!("orphaned/{}", name(serde_json::json!(sub)))
+            }
+            Ok(TaskPhase::Finished { outcome, .. }) => {
+                format!("finished/{}", name(serde_json::json!(outcome)))
+            }
+        };
+        let s = State::default();
+        for (row, (phase_name, phase)) in phases.iter().enumerate() {
+            for (col, mv) in moves.iter().enumerate() {
+                let state = |state| Known::TaskState(TaskStateChanged { state });
+                let body = match *mv {
+                    "owner-ended" => {
+                        for strict in [false, true] {
+                            assert_eq!(
+                                shape(s.next_task_mode(phase, TaskMove::OwnerEnded(owner), strict)),
+                                table[row][col],
+                                "{phase_name} + {mv}"
+                            );
+                        }
+                        continue;
+                    }
+                    "assigned" => Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: owner.into(),
+                        lead: None,
+                    }),
+                    "unassigned" => Known::TaskUnassigned(TaskUnassigned { reason: None }),
+                    "submitted" => state(TaskState::Submitted),
+                    "working" => state(TaskState::Working),
+                    "input-required" => state(TaskState::InputRequired),
+                    "completed" => state(TaskState::Completed),
+                    "failed" => state(TaskState::Failed),
+                    "canceled" => state(TaskState::Canceled),
+                    _ => unreachable!(),
+                };
+                let mut e = task_ev(owner, body);
+                match phase {
+                    TaskPhase::Finished {
+                        terminal: Some(terminal),
+                        ..
+                    } if *mv == "assigned" => e = e.re(terminal.clone()),
+                    TaskPhase::Owned { assignment, .. }
+                    | TaskPhase::Orphaned { assignment, .. } => e = e.re(assignment.clone()),
+                    _ => {}
+                }
+                let e = e.into_event();
+                // The hub's check and the fold agree on every listed move.
+                for strict in [false, true] {
+                    assert_eq!(
+                        shape(s.next_task_mode(phase, TaskMove::Event(&e), strict)),
+                        table[row][col],
+                        "{phase_name} + {mv} (strict: {strict})"
+                    );
+                }
+            }
+        }
+
+        // Off the table: on a claimed task, a write that names no attempt or an older one, or
+        // comes from outside the owner's chain, is refused by the hub; the fold keeps a write
+        // with no `re` as history.
+        for (phase_name, phase) in &phases[1..3] {
+            for body in [
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            ] {
+                let bare = task_ev(owner, body.clone()).into_event();
+                assert!(
+                    s.next_task_mode(phase, TaskMove::Event(&bare), true)
+                        .unwrap_err()
+                        .contains("must name the current assignment"),
+                    "{phase_name}: no re"
+                );
+                assert!(
+                    s.next_task_mode(phase, TaskMove::Event(&bare), false)
+                        .is_ok(),
+                    "{phase_name}: history with no re"
+                );
+                let stale = task_ev(owner, body.clone()).re("attempt-0").into_event();
+                for strict in [false, true] {
+                    assert!(
+                        s.next_task_mode(phase, TaskMove::Event(&stale), strict)
+                            .unwrap_err()
+                            .contains("older assignment"),
+                        "{phase_name}: stale re"
+                    );
+                }
+                // Releasing what is already ownerless stays the idempotent no-op from the table.
+                let noop = matches!(phase, TaskPhase::Orphaned { .. })
+                    && matches!(body, Known::TaskUnassigned(_));
+                let foreign = task_ev("agent:h/s/z", body).re(attempt).into_event();
+                for strict in [false, true] {
+                    let next = s.next_task_mode(phase, TaskMove::Event(&foreign), strict);
+                    if noop {
+                        assert_eq!(next.as_ref(), Ok(phase), "{phase_name}: foreign no-op");
+                    } else {
+                        assert!(
+                            next.unwrap_err().contains("is not its lead"),
+                            "{phase_name}: foreign writer"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_handoff_does_not_reopen_a_finished_task_even_naming_its_terminal_state() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let done_id = done.id.clone();
+        let s = State::fold(&[handoff_req_ev(b, a), first, done]);
+        let takeover = assign_ev("host:h", b).re(&done_id);
+        let mut takeover = takeover.into_event();
+        takeover.actor.kind = ActorKind::Host;
+        assert_eq!(
+            s.refuses_task_event(&takeover).as_deref(),
+            Some("a handoff does not reopen a finished task")
+        );
+    }
+
+    #[test]
+    fn the_hub_refuses_a_takeover_of_an_orphaned_task_that_names_no_assignment() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let first_id = first.id.clone();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let s = State::fold(&[handoff_req_ev(b, a), first, release]);
+        let takeover = |re: Option<&str>| {
+            let e = assign_ev("host:h", b);
+            let mut e = match re {
+                Some(re) => e.re(re),
+                None => e,
+            }
+            .into_event();
+            e.actor.kind = ActorKind::Host;
+            e
+        };
+        assert_eq!(
+            s.refuses_task_event(&takeover(None)).as_deref(),
+            Some("the takeover must name the current assignment")
+        );
+        assert_eq!(s.refuses_task_event(&takeover(Some(&first_id))), None);
+    }
+
+    #[test]
+    fn a_foreign_state_change_does_not_close_an_owned_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let up = up_ev(a);
+        let assigned = assign_ev(a, a).into_event();
+        let foreign = task_ev(
+            b,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let s = State::fold(&[up, assigned, foreign]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_foreign_release_does_not_free_an_owned_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let assigned = assign_ev(a, a).into_event();
+        let foreign = task_ev(b, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let s = State::fold(&[assigned, foreign]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_foreign_state_change_does_not_close_an_orphaned_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let foreign = task_ev(
+            b,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let s = State::fold(&[assigned, release, foreign]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn the_last_owners_late_terminal_state_closes_an_orphaned_task() {
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let s = State::fold(&[assigned, release, done]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_task_serializes_the_legacy_fields_old_readers_need() {
+        #[derive(serde::Deserialize)]
+        struct LegacyTask {
+            state: TaskState,
+            owner: Option<String>,
+        }
+
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let s = State::fold(std::slice::from_ref(&assigned));
+        let json = serde_json::to_value(&s.tasks["task:p/1"]).unwrap();
+        assert_eq!(json["state"], "working");
+        assert_eq!(json["owner"], a);
+        assert!(json["assigned_at"].is_string());
+        assert_eq!(json["phase"]["kind"], "owned");
+        assert!(json.get("expect").is_none(), "an unset expect stays absent");
+        let legacy: LegacyTask = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.state, TaskState::Working);
+        assert_eq!(legacy.owner.as_deref(), Some(a));
+
+        // Old readers find who finished a task in `owner`; queued and released tasks have none.
+        let created = task_ev(
+            a,
+            Known::TaskCreated(TaskCreated {
+                title: "t".into(),
+                url: None,
+            }),
+        )
+        .into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let done = |re: &str| {
+            task_ev(
+                a,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .re(re)
+            .into_event()
+        };
+        for (events, state, owner) in [
+            (vec![created.clone()], "submitted", None),
+            (vec![assigned.clone(), release.clone()], "working", None),
+            (
+                vec![assigned.clone(), done(&assigned.id)],
+                "completed",
+                Some(a),
+            ),
+            (
+                vec![assigned.clone(), release, done(&assigned.id)],
+                "completed",
+                Some(a),
+            ),
+        ] {
+            let json = serde_json::to_value(&State::fold(&events).tasks["task:p/1"]).unwrap();
+            assert_eq!(json["state"], state, "{json}");
+            assert_eq!(json["owner"].as_str(), owner, "{json}");
+        }
+
+        let schema = schemars::schema_for!(Task).to_value();
+        for field in ["state", "owner", "assigned_at"] {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "schema is missing compatibility field {field}"
+            );
+        }
+        assert!(
+            schema["properties"]["state"].get("enum").is_some(),
+            "the compatibility state schema must not reference a definition Task does not have"
+        );
+    }
+
+    #[test]
+    fn a_finished_task_does_not_reopen_or_move_between_terminals_on_a_state_event() {
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let reopen = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Working,
+            }),
+        )
+        .into_event();
+        let failed = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Failed,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[assigned, done, reopen, failed]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_stale_release_does_not_free_the_new_owners_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let second = assign_ev(b, b).into_event();
+        // Written by the new owner, who may release the task: only the stale attempt stops it.
+        let stale_release = task_ev(b, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let s = State::fold(&[first, release, second, stale_release]);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
+    }
+
+    #[test]
+    fn a_task_state_written_before_phases_deserializes() {
+        let at = "2025-01-02T03:04:05Z";
+        let legacy = |state: &str, owner: serde_json::Value| {
+            serde_json::json!({
+                "project": "p",
+                "title": "t",
+                "url": null,
+                "state": state,
+                "since": at,
+                "owner": owner,
+                "lead": null,
+                "assigned_at": at,
+                "blocked_by": [],
+                "handoffs": []
+            })
+        };
+        let owned: Task =
+            serde_json::from_value(legacy("input-required", "agent:h/s/a".into())).unwrap();
+        assert_eq!(owned.state(), TaskState::InputRequired);
+        assert_eq!(owned.owner(), Some("agent:h/s/a"));
+        assert!(owned.assigned_at().is_some());
+        assert_eq!(
+            owned.attempt(),
+            None,
+            "a compatibility attempt is not an event id a writer may name"
+        );
+
+        let orphaned: Task =
+            serde_json::from_value(legacy("working", serde_json::Value::Null)).unwrap();
+        assert_eq!(orphaned.state(), TaskState::Working);
+        assert_eq!(orphaned.owner(), None);
+
+        let finished: Task =
+            serde_json::from_value(legacy("completed", "agent:h/s/a".into())).unwrap();
+        assert_eq!(finished.state(), TaskState::Completed);
+        assert_eq!(finished.owner_or_finisher(), Some("agent:h/s/a"));
+    }
+
+    #[test]
+    fn a_pre_attempt_takeover_without_re_still_folds_as_written() {
+        let old = "agent:h/s/a";
+        let new = "agent:h/s/a-2";
+        let spawn = handoff_req_ev(new, old);
+        let first = assign_ev(old, old).into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: new.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .into_event();
+        let s = State::fold(&[spawn, first, takeover]);
+        assert_eq!(s.owner_of("task:p/1"), Some(new));
+    }
+
+    #[test]
+    fn a_terminal_state_of_a_task_never_created_does_not_create_it() {
+        let done = task_ev(
+            "agent:h/s/a",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[done]);
+        assert!(!s.tasks.contains_key("task:p/1"));
+    }
+
+    #[test]
+    fn a_no_op_state_or_release_write_does_not_create_the_task() {
+        let ownerless = task_ev(
+            "agent:h/s/a",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .into_event();
+        let submitted = task_ev(
+            "agent:h/s/a",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Submitted,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[ownerless, submitted]);
+        assert!(!s.tasks.contains_key("task:p/1"));
+    }
+
+    #[test]
+    fn a_dependency_or_handoff_of_a_task_never_created_does_not_create_it() {
+        let dep = task_ev(
+            "agent:h/s/a",
+            Known::DepAdded(Dep {
+                on: "task:p/0".into(),
+            }),
+        )
+        .into_event();
+        let handoff = task_ev(
+            "agent:h/s/a",
+            Known::Handoff(Handoff {
+                to: "agent:h/s/b".into(),
+                next: "continue".into(),
+                done: None,
+                evidence: Vec::new(),
+                learned: None,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[dep.clone(), handoff.clone()]);
+        assert!(!s.tasks.contains_key("task:p/1"));
+
+        let created = task_ev(
+            "agent:h/s/a",
+            Known::TaskCreated(TaskCreated {
+                title: "created after its metadata".into(),
+                url: None,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[dep, handoff, created]);
+        assert!(s.tasks["task:p/1"].blocked_by.is_empty());
+        assert!(s.tasks["task:p/1"].handoffs.is_empty());
+    }
+
+    #[test]
+    fn a_second_assignment_is_refused_in_the_fold() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let second = assign_ev(b, b).into_event();
+        let s = State::fold(&[first, second]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
     }
 
     #[test]
@@ -8605,7 +13197,7 @@ mod tests {
             }))
             .into_event(),
         );
-        assert!(s.tasks["task:p/1"].assigned_at.is_some());
+        assert!(s.tasks["task:p/1"].assigned_at().is_some());
         s.apply(
             &ev(
                 ActorKind::Host,
@@ -8618,7 +13210,7 @@ mod tests {
             .into_event(),
         );
         assert_eq!(s.owner_of("task:p/1"), None);
-        assert_eq!(s.tasks["task:p/1"].assigned_at, None);
+        assert_eq!(s.tasks["task:p/1"].assigned_at(), None);
     }
 
     #[test]
@@ -8632,7 +13224,13 @@ mod tests {
             }))
             .into_event(),
         );
-        s.apply(&agent_ev(Known::TaskUnassigned(TaskUnassigned { reason: None })).into_event());
+        s.apply(
+            &task_ev(
+                "agent:h/s/gone",
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            )
+            .into_event(),
+        );
         assert_eq!(
             s.orphaned_tasks(),
             vec!["task:p/1"],
@@ -9086,8 +13684,97 @@ mod tests {
             }))
             .into_event(),
         );
-        assert_eq!(s.tasks["task:p/1"].state, TaskState::Working);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
         assert_eq!(s.owner_of("task:p/1"), Some("agent:h/s/b"));
+    }
+
+    #[test]
+    fn a_claim_naming_an_old_attempt_does_not_reopen_a_finished_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let stale_claim = assign_ev(b, b).re(&first.id).into_event();
+        let s = State::fold(&[first, done, stale_claim]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    #[test]
+    fn a_claim_without_the_close_does_not_reopen_a_finished_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let close = done.id.clone();
+        let s = State::fold(&[first, done]);
+
+        let stale_claim = assign_ev(b, b).into_event();
+        assert_eq!(
+            s.refuses_task_event(&stale_claim).as_deref(),
+            Some("the reclaim must name the terminal state it reopens"),
+            "a claim decided before the close must not reopen it"
+        );
+        let stale_claim = assign_ev(b, b).re("some-other-close").into_event();
+        assert_eq!(
+            s.refuses_task_event(&stale_claim).as_deref(),
+            Some("the reclaim must name the terminal state it reopens")
+        );
+
+        let reclaim = assign_ev(b, b).re(&close).into_event();
+        assert_eq!(s.refuses_task_event(&reclaim), None);
+    }
+
+    #[test]
+    fn a_pre_attempt_foreign_orphan_sweep_still_folds_as_written() {
+        let owner = "agent:h/s/a";
+        let sweeper = "agent:h/s/sweeper";
+        let assigned = assign_ev(owner, owner).into_event();
+        let release = task_ev(
+            sweeper,
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .into_event();
+        let cancel = task_ev(
+            sweeper,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[assigned, release, cancel]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Canceled);
+        assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    #[test]
+    fn a_pre_attempt_reclaim_of_a_finished_task_still_folds_as_written() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let legacy_reclaim = assign_ev(b, b).into_event();
+        let s = State::fold(&[first, done, legacy_reclaim]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
     }
 
     #[test]
@@ -9135,7 +13822,7 @@ mod tests {
     }
 
     #[test]
-    fn reopening_a_finished_task_clears_its_owner() {
+    fn a_finished_task_stays_finished_on_a_bare_state_event() {
         let mut s = State::default();
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
@@ -9157,23 +13844,28 @@ mod tests {
             }))
             .into_event(),
         );
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
         assert_eq!(
             s.owner_of("task:p/1"),
             None,
-            "the old owner is not resurrected"
+            "a finished task has no live owner"
         );
     }
 
     #[test]
     fn deps_accumulate_per_task() {
-        let events: Vec<Event> = (0..20)
-            .map(|i| {
-                agent_ev(Known::DepAdded(Dep {
-                    on: format!("task:p/{i}"),
-                }))
-                .into_event()
-            })
-            .collect();
+        let created = agent_ev(Known::TaskCreated(TaskCreated {
+            title: "t".into(),
+            url: None,
+        }))
+        .into_event();
+        let mut events = vec![created];
+        events.extend((0..20).map(|i| {
+            agent_ev(Known::DepAdded(Dep {
+                on: format!("task:p/{i}"),
+            }))
+            .into_event()
+        }));
         assert_eq!(State::fold(&events).tasks["task:p/1"].blocked_by.len(), 20);
     }
 
@@ -9273,6 +13965,75 @@ mod tests {
         assert_eq!(
             s.merges, before.merges,
             "merge.done is a record in the log only"
+        );
+    }
+
+    #[test]
+    fn an_answered_ok_merge_outlives_the_prune_while_its_pr_lifecycle_is_open() {
+        use crate::event::{MergeDone, MergeRequested, MergeResult};
+        let t0 = "2026-12-06T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut s = State::default();
+        let mut req = by(
+            "agent:mac/s/me",
+            Known::MergeRequested(MergeRequested {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: "a".repeat(40),
+                host: "box".into(),
+                allow_pin_rewind: None,
+                skip_review: None,
+            }),
+        )
+        .into_event();
+        req.ts = t0;
+        let id = req.id.clone();
+        s.apply(&req);
+        let mut result = by(
+            "host:box",
+            Known::MergeResult(MergeResult {
+                ok: true,
+                text: "merge issued".into(),
+            }),
+        )
+        .re(&id)
+        .into_event();
+        result.ts = t0 + chrono::Duration::minutes(1);
+        s.apply(&result);
+        let tick = |at: DateTime<Utc>| {
+            let mut e = by(
+                "host:box",
+                Known::MergeResult(MergeResult {
+                    ok: false,
+                    text: "unrelated".into(),
+                }),
+            )
+            .re("no-such-request")
+            .into_event();
+            e.ts = at;
+            e
+        };
+        s.apply(&tick(t0 + chrono::Duration::hours(25)));
+        assert!(
+            s.merges.contains_key(&id),
+            "an issued merge is still the watcher evidence while the PR is open"
+        );
+        let mut done = by(
+            "host:box",
+            Known::MergeDone(MergeDone {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: "a".repeat(40),
+                commit: Some("m".into()),
+                skip_review: None,
+            }),
+        )
+        .into_event();
+        done.ts = t0 + chrono::Duration::hours(26);
+        s.apply(&done);
+        s.apply(&tick(t0 + chrono::Duration::hours(51)));
+        assert!(
+            !s.merges.contains_key(&id),
+            "the terminal lifecycle no longer needs the request record"
         );
     }
 
@@ -9917,6 +14678,36 @@ mod tests {
         }
     }
 
+    /// The canonical verdict flattened for assertions that predate the lifecycle enum.
+    #[derive(Debug)]
+    struct KeptVerdict {
+        verdict: crate::event::Verdict,
+        by: String,
+        refused: Option<String>,
+    }
+
+    fn kept_verdict(s: &State) -> KeptVerdict {
+        use crate::pr_lifecycle::VerdictState;
+        match s.verdict_of("o/r", 7).expect("a verdict") {
+            VerdictState::Ready { by, .. } => KeptVerdict {
+                verdict: crate::event::Verdict::Ready,
+                by: by.clone(),
+                refused: None,
+            },
+            VerdictState::Changes { by, .. } => KeptVerdict {
+                verdict: crate::event::Verdict::Changes,
+                by: by.clone(),
+                refused: None,
+            },
+            VerdictState::Refused { by, why, .. } => KeptVerdict {
+                verdict: crate::event::Verdict::Ready,
+                by: by.clone(),
+                refused: Some(why.clone()),
+            },
+            VerdictState::None => panic!("no verdict"),
+        }
+    }
+
     #[test]
     fn an_implementer_that_spawns_a_helper_still_may_not_approve_its_own_pr() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
@@ -9935,14 +14726,14 @@ mod tests {
         ));
         assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/x"));
         assert!(
-            s.verdict_refused("agent:h/s/x", &ready_verdict(sha))
+            s.verdict_refused("agent:h/s/x", &ready_verdict(sha), Utc::now())
                 .is_some()
         );
         // Nor does its helper's later READY move the binding off it (#516's review).
         s.apply(&ready_by("agent:h/s/help", "o/r", 7, sha));
         assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/x"));
         assert!(
-            s.verdict_refused("agent:h/s/x", &ready_verdict(sha))
+            s.verdict_refused("agent:h/s/x", &ready_verdict(sha), Utc::now())
                 .is_some()
         );
     }
@@ -9979,11 +14770,11 @@ mod tests {
         ));
         s.apply(&spawn("agent:h/s/root", "opus", "v-o"));
         assert!(
-            s.verdict_refused("agent:h/s/v-x", &ready_verdict(sha))
+            s.verdict_refused("agent:h/s/v-x", &ready_verdict(sha), Utc::now())
                 .is_some()
         );
         assert!(
-            s.verdict_refused("agent:h/s/v-o", &ready_verdict(sha))
+            s.verdict_refused("agent:h/s/v-o", &ready_verdict(sha), Utc::now())
                 .is_some()
         );
         let req = spawn("agent:h/s/root", "reviewer", "v-7");
@@ -9991,7 +14782,7 @@ mod tests {
         s.apply(&req);
         // Not before the host answers it ok: a request it refused made no reviewer.
         assert!(
-            s.verdict_refused("agent:h/s/v-7", &ready_verdict(sha))
+            s.verdict_refused("agent:h/s/v-7", &ready_verdict(sha), Utc::now())
                 .is_some()
         );
         s.apply(
@@ -10009,12 +14800,12 @@ mod tests {
             .into_event(),
         );
         assert_eq!(
-            s.verdict_refused("agent:h/s/v-7", &ready_verdict(sha)),
+            s.verdict_refused("agent:h/s/v-7", &ready_verdict(sha), Utc::now()),
             None
         );
         let other = "fedcba9876543210fedcba9876543210fedcba98";
         assert!(
-            s.verdict_refused("agent:h/s/v-7", &ready_verdict(other))
+            s.verdict_refused("agent:h/s/v-7", &ready_verdict(other), Utc::now())
                 .is_some()
         );
     }
@@ -10051,7 +14842,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(v.by, "agent:h/s/dv-7");
         assert_eq!(
             v.refused.as_deref(),
@@ -10063,7 +14854,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(v.by, "agent:h/s/x");
         assert!(
             v.refused
@@ -10078,7 +14869,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!((&v.by, &v.refused), (&"agent:h/s/lead".to_string(), &None));
         // A refused verdict cannot displace the accepted one, even a newer try.
         s.apply(&verdict_by(
@@ -10086,7 +14877,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        assert_eq!(s.verdicts["o/r#7"].by, "agent:h/s/lead");
+        assert_eq!(kept_verdict(&s).by, "agent:h/s/lead");
         // A repo slug is case-insensitive: a verdict written `O/R#7` is the one `o/r#7` reads.
         s.apply(&verdict_at(
             "agent:h/s/lead",
@@ -10094,8 +14885,8 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        assert!(!s.verdicts.contains_key("O/R#7"));
-        assert_eq!(s.verdicts["o/r#7"].by, "agent:h/s/lead");
+        assert!(!s.prs.contains_key("O/R#7"));
+        assert_eq!(kept_verdict(&s).by, "agent:h/s/lead");
         // A lead's READY-shaped tell announces a verdict, it does not claim the PR's work:
         // the binding is first-worker-wins, so dv-7 stays the implementer.
         s.apply(&ready_by("agent:h/s/lead", "o/r", 7, sha));
@@ -10107,7 +14898,7 @@ mod tests {
             crate::event::Verdict::Changes,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(
             (&v.by, &v.verdict, &v.refused),
             (
@@ -10153,7 +14944,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(
             v.refused.as_deref(),
             Some("agent:h/s/dv-7 is o/r#7's implementer")
@@ -10188,11 +14979,132 @@ mod tests {
             })),
         );
         sp.actor.id = "host:h".into();
-        s.apply(&sp.into_event());
+        let sp = sp.into_event();
+        let spawn_id = sp.id.clone();
+        s.apply(&sp);
         let reviewer = format!("agent:h/s/s-rv7-{}", &sha[..8]);
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn_id)
+            .into_event(),
+        );
         s.apply(&verdict_by(&reviewer, crate::event::Verdict::Ready, sha));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!((&v.by, &v.refused), (&reviewer, &None));
+    }
+
+    #[test]
+    fn a_verdict_refused_before_its_reviewer_spawn_is_rejudged_when_the_spawn_lands() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
+        let name = format!("s-rv7-{}", &sha[..8]);
+        let reviewer = format!("agent:h/s/{name}");
+        // Replica order can put the verdict before the reviewer spawn evidence it followed.
+        let verdict = verdict_by(&reviewer, crate::event::Verdict::Ready, sha);
+        let written = verdict.ts;
+        s.apply(&verdict);
+        assert!(kept_verdict(&s).refused.is_some());
+        let mut sp = ev(
+            ActorKind::Host,
+            Known::SpawnRequested(Box::new(SpawnRequested {
+                name: name.clone(),
+                agent: reviewer.clone(),
+                host: "h".into(),
+                session: "s".into(),
+                repo: "o/r".into(),
+                issue: None,
+                branch: name,
+                profile: "sonnet".into(),
+                brief: String::new(),
+                level: None,
+                lead: None,
+                worktree: None,
+                in_place: false,
+                replaces: None,
+                expect: None,
+                why: format!(
+                    "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+                ),
+            })),
+        );
+        sp.actor.id = "host:h".into();
+        let mut sp = sp.into_event();
+        let spawn_id = sp.id.clone();
+        sp.ts = written - chrono::Duration::milliseconds(2);
+        s.apply(&sp);
+        assert!(
+            kept_verdict(&s).refused.is_some(),
+            "the request alone has not spawned the reviewer"
+        );
+        let mut result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.clone(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn_id)
+        .into_event();
+        result.ts = written - chrono::Duration::milliseconds(1);
+        s.apply(&result);
+        let v = kept_verdict(&s);
+        assert_eq!((&v.by, &v.refused), (&reviewer, &None));
+    }
+
+    #[test]
+    fn a_failed_reviewer_spawns_name_does_not_authorize_a_verdict() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (mut s, reviewer, _, spawn_id) = requested_review();
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok: false,
+                    pane: None,
+                    worktree: None,
+                    error: Some("no pane".into()),
+                }),
+            )
+            .re(&spawn_id)
+            .into_event(),
+        );
+        s.apply(&verdict_by(&reviewer, crate::event::Verdict::Ready, sha));
+        assert!(
+            kept_verdict(&s).refused.is_some(),
+            "a reviewer whose spawn failed never became independent review evidence"
+        );
+    }
+
+    #[test]
+    fn a_verdict_refused_before_a_later_promotion_stays_refused() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
+        let verdict = verdict_by("agent:h/s/x", crate::event::Verdict::Ready, sha);
+        let written = verdict.ts;
+        s.apply(&verdict);
+        assert!(kept_verdict(&s).refused.is_some());
+        let mut promotion = role("agent:h/s/x", Level::DomainLead);
+        promotion.ts = written + chrono::Duration::minutes(1);
+        s.apply(&promotion);
+        assert!(
+            kept_verdict(&s).refused.is_some(),
+            "a promotion after the verdict must not make the old verdict independent evidence"
+        );
     }
 
     #[test]
@@ -10228,7 +15140,7 @@ mod tests {
             crate::event::Verdict::Changes,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(
             (&v.by, &v.verdict, &v.refused),
             (
@@ -10256,13 +15168,13 @@ mod tests {
         );
         later.ts += chrono::Duration::hours(1);
         s.apply(&later);
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(v.verdict, crate::event::Verdict::Changes);
         // An older verdict arriving late does not move it back.
         let mut older = verdict_by("agent:h/s/lead", crate::event::Verdict::Ready, sha);
         older.ts -= chrono::Duration::hours(1);
         s.apply(&older);
-        assert_eq!(s.verdicts["o/r#7"].verdict, crate::event::Verdict::Changes);
+        assert_eq!(kept_verdict(&s).verdict, crate::event::Verdict::Changes);
         // The implementer binding lasts until the merge spends it, unlike the READY tell's
         // own report, which the sender's next tell overwrites.
         s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
@@ -10273,17 +15185,701 @@ mod tests {
         s.mail
             .retain(|_, m| !matches!(m.state(), crate::tell::MailState::Delivered { .. }));
         assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/dv-7"));
+        let mut done = agent_ev(Known::MergeDone(MergeDone {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: sha.into(),
+            commit: None,
+            skip_review: None,
+        }))
+        .into_event();
+        done.ts = later.ts + chrono::Duration::hours(1);
+        s.apply(&done);
+        assert!(matches!(
+            s.prs["o/r#7"],
+            crate::pr_lifecycle::PrLifecycle::Ended(_)
+        ));
+    }
+
+    #[test]
+    fn a_review_posted_without_its_attempt_is_not_counted() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 0,
+            }))
+            .into_event(),
+        );
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("the unordered evidence was not kept")
+        };
+        assert!(
+            matches!(open.review, crate::pr_lifecycle::ReviewState::NotRequired),
+            "a post alone is no review evidence: {:?}",
+            open.review
+        );
+        assert!(open.implementer.is_none() && open.ready.is_none());
+    }
+
+    #[test]
+    fn a_ready_tells_casing_still_counts_as_review_evidence() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut e = ev(
+            ActorKind::Agent,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "ready".into(),
+                reference: "o/r#7".into(),
+                text: format!("gates green at {sha}"),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        e.actor.id = "agent:h/s/dv-7".into();
+        let mut s = State::default();
+        s.apply(&e.into_event());
+        assert!(
+            s.open_pr("o/r", 7).is_some_and(|open| open.ready.is_some()),
+            "the pre-lifecycle review scan accepted READY case-insensitively"
+        );
+    }
+
+    #[test]
+    fn a_review_handoff_moves_to_the_replacement_only_once_it_is_up() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let first = format!("agent:h/s/s-rv7-{}", &sha[..8]);
+        let next = "agent:h/s/cx-rv7-01234567";
+        let mut s = State::default();
+        s.apply(&ready_by(worker, "o/r", 7, sha));
+        let name = format!("s-rv7-{}", &sha[..8]);
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": first, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{worker} READY o/r#7 at {}; profile devin has review = \"sonnet\"",
+                &sha[..8]
+            )
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        let task = format!("task:r/s-rv7-{}", &sha[..8]);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskCreated(TaskCreated {
+                    title: format!("review o/r#7 at {}", &sha[..8]),
+                    url: None,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: first.clone(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn_id)
+            .into_event(),
+        );
+        let replacement: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "cx-rv7-01234567", "agent": next, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "cx-rv7-01234567", "profile": "sonnet", "brief": "",
+            "replaces": first, "why": "handoff"
+        }))
+        .unwrap();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::SpawnRequested(Box::new(replacement)),
+            )
+            .into_event(),
+        );
+        // A handoff writes the task move before the replacement is up. The review must not
+        // become accountable to a pane that does not exist yet (and perhaps never will).
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: next.into(),
+                    lead: None,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        let reviewer = match &s.open_pr("o/r", 7).unwrap().review {
+            ReviewState::Running { reviewer, .. } => reviewer.clone(),
+            other => panic!("running: {other:?}"),
+        };
+        assert_eq!(reviewer, first);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: next.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                }),
+            )
+            .into_event(),
+        );
+        let reviewer = match &s.open_pr("o/r", 7).unwrap().review {
+            ReviewState::Running { reviewer, .. } => reviewer.clone(),
+            other => panic!("running: {other:?}"),
+        };
+        assert_eq!(reviewer, next);
+    }
+
+    /// A reviewer spawn folded through `spawn.requested`; its result is still open.
+    fn requested_review() -> (State, String, String, String) {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let reviewer = format!("agent:h/s/s-rv7-{}", &sha[..8]);
+        let mut s = State::default();
+        s.apply(&ready_by(worker, "o/r", 7, sha));
+        let name = format!("s-rv7-{}", &sha[..8]);
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{worker} READY o/r#7 at {}; profile devin has review = \"sonnet\"",
+                &sha[..8]
+            )
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        let task = format!("task:r/s-rv7-{}", &sha[..8]);
+        (s, reviewer, task, spawn_id)
+    }
+
+    /// A reviewer spawn folded through `spawn.result` ok.
+    fn running_review() -> (State, String, String) {
+        let (mut s, reviewer, task, spawn_id) = requested_review();
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn_id)
+            .into_event(),
+        );
+        (s, reviewer, task)
+    }
+
+    #[test]
+    fn a_failed_reviewer_spawn_moves_the_review_to_gone_and_a_late_result_does_not_reopen_it() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _, spawn_id) = requested_review();
+        let result = |ok: bool, error: Option<&str>| {
+            from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok,
+                    pane: None,
+                    worktree: None,
+                    error: error.map(str::to_string),
+                }),
+            )
+            .re(&spawn_id)
+            .into_event()
+        };
+        s.apply(&result(false, Some("no pane")));
+        let ReviewState::Gone { why, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("a failed reviewer spawn is gone: {:?}", s.open_pr("o/r", 7))
+        };
+        assert_eq!(why, "its spawn failed: no pane");
+        s.apply(&result(true, None));
+        assert!(
+            matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                ReviewState::Gone { .. }
+            ),
+            "a late ok of the failed spawn reopened the review"
+        );
+    }
+
+    #[test]
+    fn only_the_accepted_retire_of_the_reviewer_moves_the_review_to_gone() {
+        use crate::pr_lifecycle::ReviewState;
+        let (s, reviewer, _) = running_review();
+        let req = from(
+            "agent:h/s/lead",
+            Known::RetireRequested(RetireRequested {
+                agent: reviewer.clone(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let retire_id = req.id.clone();
+        let mut base = s;
+        base.apply(&req.into_event());
+        let result = |host: &str, ok: bool| {
+            from(
+                host,
+                Known::RetireResult(RetireResult::new(
+                    reviewer.clone(),
+                    if ok {
+                        crate::event::RetireOutcome::Retired
+                    } else {
+                        crate::event::RetireOutcome::Refused
+                    },
+                    "retired".into(),
+                )),
+            )
+            .re(&retire_id)
+            .into_event()
+        };
+        for (host, ok, what) in [
+            ("host:other", true, "another host's answer"),
+            ("host:h", false, "a failed retire"),
+        ] {
+            let mut s = base.clone();
+            s.apply(&result(host, ok));
+            assert!(
+                matches!(
+                    s.open_pr("o/r", 7).unwrap().review,
+                    ReviewState::Running { .. }
+                ),
+                "{what} moved the review"
+            );
+        }
+        // #507: a retire superseded by a newer life of the reviewer retires nobody.
+        let mut s = base.clone();
+        let respawn: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "x", "agent": reviewer, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "respawn"
+        }))
+        .unwrap();
+        s.apply(&from("agent:h/s/lead", Known::SpawnRequested(Box::new(respawn))).into_event());
+        s.apply(&result("host:h", true));
+        assert!(
+            matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                ReviewState::Running { .. }
+            ),
+            "a superseded retire moved the review"
+        );
+        // An expired request a removal answers after all (#507) does end it.
+        let mut s = base.clone();
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult::new(
+                    reviewer.clone(),
+                    crate::event::RetireOutcome::Expired,
+                    "expired".into(),
+                )),
+            )
+            .re(&retire_id)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Running { .. }
+        ));
+        s.apply(&result("host:h", true));
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Gone { .. }
+        ));
+        let mut s = base;
+        s.apply(&result("host:h", true));
+        let ReviewState::Gone { why, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("the accepted retire did not end the review: {s:?}")
+        };
+        assert_eq!(why, "its agent is retired");
+    }
+
+    #[test]
+    fn a_reviewer_back_up_clears_the_reviews_down_clock() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _) = running_review();
+        let up = |state: AgentState| {
+            from(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state,
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&up(AgentState::Working));
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentDown(AgentDown {
+                    agent: reviewer.clone(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert!(down_since.is_some(), "the down did not start the clock");
+        s.apply(&up(AgentState::Working));
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert_eq!(*down_since, None, "the up did not clear the clock");
+    }
+
+    #[test]
+    fn a_stale_reviewer_down_of_an_older_session_does_not_start_the_down_clock() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _) = running_review();
+        let up = from(
+            "host:h",
+            Known::AgentUp(AgentUp {
+                agent: reviewer.clone(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        s.apply(&up);
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentDown(AgentDown {
+                    agent: reviewer.clone(),
+                    reason: None,
+                    session: Some("01OLDSESSION".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert_eq!(*down_since, None, "a stale down started the review clock");
+        assert!(
+            s.agents.contains_key(&reviewer),
+            "the canonical reducer took the stale down"
+        );
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentDown(AgentDown {
+                    agent: reviewer.clone(),
+                    reason: None,
+                    session: Some(session),
+                }),
+            )
+            .into_event(),
+        );
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert!(
+            down_since.is_some(),
+            "the current session's down did not count"
+        );
+    }
+
+    #[test]
+    fn reviewer_events_move_the_review_lifecycle_and_closing_without_one_ends_it_gone() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let reviewer = format!("agent:h/s/s-rv7-{}", &sha[..8]);
+        let mut s = State::default();
+        s.apply(&ready_by(worker, "o/r", 7, sha));
+        let name = format!("s-rv7-{}", &sha[..8]);
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{worker} READY o/r#7 at {}; profile devin has review = \"sonnet\"",
+                &sha[..8]
+            )
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        let open = s.open_pr("o/r", 7).expect("an open PR lifecycle");
+        let ReviewState::Requested {
+            task,
+            reviewer: named,
+            ..
+        } = &open.review
+        else {
+            panic!(
+                "the reviewer spawn did not move the review to requested: {:?}",
+                open.review
+            )
+        };
+        assert_eq!(named, &reviewer);
+        let task = task.clone();
+        // The task writes land as serve writes them; its assignment keeps the same reviewer.
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskCreated(TaskCreated {
+                    title: format!("review o/r#7 at {}", &sha[..8]),
+                    url: None,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: reviewer.clone(),
+                    lead: Some("agent:h/s/lead".into()),
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        // Another agent's `review.posted` is not the independent reviewer's evidence.
+        s.apply(
+            &from(
+                "agent:h/s/other",
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Requested { .. }
+        ));
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn_id)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Running { .. }
+        ));
+        // Closing the task before the evidence lands is Gone; in the other ordering the
+        // reviewer posts first and the same close changes nothing.
+        let mut closed = s.clone();
+        closed.apply(
+            &from(
+                &reviewer,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        assert!(matches!(
+            closed.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Gone { .. }
+        ));
+        s.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 2,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Reviewed { findings: 2, .. }
+        ));
+        s.apply(
+            &from(
+                &reviewer,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Reviewed { findings: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn a_review_spawn_must_be_the_review_marker_spawn_for_that_worker() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for (why, what) in [
+            (
+                format!("agent:h/s/dv-7 READY o/r#7 at {}; profile devin", &sha[..8]),
+                "a spawn merely echoing the READY",
+            ),
+            (
+                format!(
+                    "agent:h/s/other READY o/r#7 at {}; profile devin has review = \"sonnet\"",
+                    &sha[..8]
+                ),
+                "a review spawn of another worker",
+            ),
+        ] {
+            let mut s = State::default();
+            s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
+            let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "s-rv7-x", "agent": "agent:h/s/s-rv7-x", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "s-rv7-x", "profile": "sonnet", "brief": "",
+                "why": why
+            }))
+            .unwrap();
+            s.apply(&ev(ActorKind::Host, Known::SpawnRequested(Box::new(request))).into_event());
+            assert!(
+                matches!(s.open_pr("o/r", 7).unwrap().review, ReviewState::Due { .. }),
+                "{what} moved the review"
+            );
+        }
+    }
+
+    #[test]
+    fn a_review_handoff_counts_only_the_replacing_spawn() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, first, task) = running_review();
+        let next = "agent:h/s/cx-rv7-01234567";
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: next.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                }),
+            )
+            .into_event(),
+        );
+        let assign = || {
+            ev(
+                ActorKind::Host,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: next.into(),
+                    lead: None,
+                }),
+            )
+            .task(&task)
+            .into_event()
+        };
+        s.apply(&assign());
+        let ReviewState::Running { reviewer, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert_eq!(
+            reviewer, &first,
+            "an up agent with no replacing spawn took the review"
+        );
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "cx-rv7-01234567", "agent": next, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "cx-rv7-01234567", "profile": "sonnet", "brief": "",
+            "replaces": first, "why": "handoff"
+        }))
+        .unwrap();
+        s.apply(&ev(ActorKind::Host, Known::SpawnRequested(Box::new(request))).into_event());
+        s.apply(&assign());
+        let ReviewState::Running { reviewer, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert_eq!(reviewer, next, "the replacing spawn did not take over");
+    }
+
+    #[test]
+    fn merge_done_ends_the_pr_lifecycle_to_late_verdicts_and_readys() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/lead", Level::DomainLead));
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
+        s.apply(&verdict_by(
+            "agent:h/s/lead",
+            crate::event::Verdict::Ready,
+            sha,
+        ));
+        // These are written before the merge but applied only after it, as spooled events can be.
+        let late_verdict = verdict_by("agent:h/s/lead", crate::event::Verdict::Changes, sha);
+        let late_ready = ready_by("agent:h/s/other", "o/r", 7, sha);
         s.apply(
             &agent_ev(Known::MergeDone(MergeDone {
                 repo: "o/r".into(),
                 pr: 7,
                 sha: sha.into(),
-                commit: None,
+                commit: Some("m1".into()),
                 skip_review: None,
             }))
             .into_event(),
         );
-        assert!(s.verdicts.is_empty() && s.pr_implementers.is_empty());
+        assert!(matches!(
+            s.prs["o/r#7"],
+            crate::pr_lifecycle::PrLifecycle::Ended(_)
+        ));
+        // Spooled events written before the merge but folded after it must not reopen the
+        // lifecycle: the verdict slot and implementer binding stay spent.
+        s.apply(&late_verdict);
+        s.apply(&late_ready);
+        assert!(
+            matches!(s.prs["o/r#7"], crate::pr_lifecycle::PrLifecycle::Ended(_)),
+            "a late verdict resurrected the lifecycle"
+        );
+        assert_eq!(s.implementer_of("o/r", 7), None);
     }
 
     #[test]
@@ -10371,6 +15967,20 @@ mod tests {
                 result()
             ]));
         }
+        // An ok that folds before its request is judged when the request lands: still refused
+        // while a retire owns the tree, taken once that retire ended.
+        assert!(!answered(vec![retiring("/w/a"), result(), request.clone()]));
+        assert!(!answered(vec![result(), retiring("/w/a"), request.clone()]));
+        assert!(answered(vec![
+            retiring("/w/a"),
+            ended(true),
+            result(),
+            request.clone()
+        ]));
+        assert!(
+            answered(vec![retiring("/w/a"), failure(), request.clone()]),
+            "an early failure is taken while the retire runs"
+        );
     }
     fn retire_ev(
         host: &str,

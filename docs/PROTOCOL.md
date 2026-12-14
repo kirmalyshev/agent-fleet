@@ -27,13 +27,14 @@ Three rules carry the design:
 ```
 
 - **Hub** (`agent-fleet hub`): appends events, folds them, serves `/state` and an SSE feed. It is the
-  single sequencer for the one exclusive operation in v1, `task.assigned`. It binds a specific
+  single sequencer for the task-ownership writes (`task.assigned`, `task.unassigned` and
+  `task.state`). It binds a specific
   address (default `127.0.0.1:7710`) and refuses `0.0.0.0` / `::`.
 - **Host agent** (`agent-fleet host`): one per machine and herdr session. It publishes presence from
   herdr's push events, reports machine load, memory and disk health, keeps a full local replica
   of the log, and delivers doorbells to its agents.
 - **CLI** (`agent-fleet …`): what agents use. Ordinary writes go to a local spool when the hub is down
-  and replay later. Exclusive writes refuse instead.
+  and replay later. Exclusive writes refuse instead; the task-ownership writes are exclusive.
 
 The hub is never on a hot path: local locks, builds and merges do not depend on it. Hub down
 means degraded visibility, not stopped work.
@@ -82,7 +83,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `worktree.gone` | host, path (a `worktree.state` not newer than it does not bring the tree back) | | host |
 | | `worktree.retiring` | host, path, by, at, agent? (a retire owns the tree: until `worktree.retire_ended`, a successful `spawn.result` for a spawn that claims `path` or names `agent` is refused, and the host launches no spawn on it; written only by host `host`, which is `by`; `at` is the attempt) | | host |
 | | `worktree.retire_ended` | host, path, done (true: removed; false: kept), at (the `at` of the `worktree.retiring` it ends: an end of another attempt, or from another host, is refused) | | host |
-| | `worktree.procs` | host, path, procs, rss_kb, cpu_pct, names[], pids[], orphaned (each scan; `procs: 0` once when they end; Linux only — `ps` reports no working directory on macOS) | | host |
+| | `worktree.procs` | host, path, procs, rss_kb, cpu_pct, names[], pids[], orphaned, read_at? (each scan; `procs: 0` once when they end; on macOS the working directories come from the scan's `lsof` read) | | host |
 | | `agent.quota` | host, kind, windows[] ({name, used_pct, resets_at?}), plan?, exhausted, read_at (each minute, when anything but `read_at` changes) | | host |
 | resource | `resource.taken` | host, resource, pid, cwd?, scope?, since | | host |
 | | `resource.waiting` | host, resource, pid, cwd?, scope?, since | | host |
@@ -91,9 +92,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | task | `task.created` | title, url? | task | agent, host |
-| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task | agent, host |
-| | `task.unassigned` | reason? | task | agent, host |
-| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) | task | agent, host |
+| | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
+| | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
+| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive** | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
@@ -106,7 +107,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | | agent, host |
 | | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is answered `host restarted`, never run again; one no process started is run | re = the request | host |
-| | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up | re = the request | host |
+| | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry | | agent, host |
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the queued spawn leaves the queue; `dropped` only from its requester, the rest only from its host | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
@@ -115,12 +116,14 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
 | | `merge.result` | ok, text | re = the request | host |
-| | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; the fold spends the PR's kept `review.verdict` and implementer binding and keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot | | agent, host |
-| | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads this, never the comment. The fold keeps the verdict for the merge only when the writer is the reviewer spawned for the PR at that sha (by the host, or by a lead or root, by level, with the `reviewer` profile in the PR's repo and a `spawn.result` ok, its why or task title naming `#<pr>` and the sha's 8-char prefix) or a lead or root (the implementer's chain included); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), folded until `merge.done` — kept with why only while nothing accepted stands, so `merge` can name its writer; a `changes` verdict is a veto and is never refused on writer grounds. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
+| | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change; a READY written after the end is evidence of a reopened PR's new attempt | | agent, host |
+| | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included), or the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule; the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work — kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. An accepted verdict at the current READY head is not displaced by a newer verdict for another sha. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
+| | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The PR lifecycle counts it only from the reviewer it names for the PR at that sha, and only once that reviewer spawn has answered ok; because replica order is not causal, the fold keeps a post that arrives before that proof and promotes it when the proof lands; `review-posted` then says the post is pending until the spawn result lands and exits 0, and exits non-zero only when the post does not count. A fresh READY starts a new attempt, which a prior attempt's post cannot satisfy. The comment remains the human-readable trail. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report; only `host:<host>` may write or clear it | | host |
-| | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — no `why` clears the report; only `host:<host>` may write or clear it. `kill` accepts the proof only while the live process's start time is the recorded `started` (to 1 s) | | host |
-| | `proc.service` | host, pid, unit?, started? — a process a service manager runs, reported only for pids an orphan proof would otherwise hold: a systemd `*.service` cgroup member (a `*.scope` — a login session, a pane — a slice or the root is never one, and whatever the scan's own unit is exempts nothing), or a `launchctl list` job (not `application.*`, not `agent-fleet.*`); service-managed is intentional, never an orphan; no `unit` clears the record; folded only from the host actor it names (`host:<host>`) | | host |
-| | `proc.kept` | host, pid, agent, why, until?, started, cwd? — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional; `cwd` is where it ran, so a descendant inside that tree started after it is covered too. For a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Folded from an agent actor of that host, or from one of another host (a job it started there over ssh, #328) only while the owner is up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing | | agent |
+| | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — one proof state keyed `<host>:<pid>`, with `started` the process-attempt id and `since` that attempt's first proof. A positive proof without `started` folds nothing; `stray in a live worktree` is the report-only state, every other proof the killable `Orphan` state. No `why` is the scan's clear: it touches no keep, nor the service state of its own attempt, and, for this or a newer attempt, leaves an `Unproved` tombstone even with no record yet, so a proof it superseded, folded late, is refused. While a keep stands, a proof of any attempt of that pid is refused. Only `host:<host>` may write or clear it. A write of an older process attempt, or a stale write of the same attempt, is refused. `kill` accepts the proof only from the `Orphan` state and only while the live process's start time is the recorded `started` exactly | | host |
+| | `proc.service` | host, pid, unit?, started? — a process a service manager runs, reported only for pids an orphan proof would otherwise hold: a systemd `*.service` cgroup member (a `*.scope` — a login session, a pane — a slice or the root is never one, and whatever the scan's own unit is exempts nothing), or a `launchctl list` job (not `application.*`, not `agent-fleet.*`); service-managed is intentional, never an orphan. It is another state of the same `<host>:<pid>` proof record; a positive report without `started` folds nothing. No `unit` clears the service state; folded only from the host actor it names (`host:<host>`) | | host |
+| | `proc.kept` | host, pid, agent, why, until?, started, cwd? — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional, another state of the same `<host>:<pid>` proof record; `cwd` is where it ran, so a descendant inside that tree started after it is covered too. For a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Wherever the writer's pane is, the fold accepts it only while writer and owner are agents the hub knows up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing. A keep is never refused as stale against a scan written on the host's clock | | agent |
+| | `proc.unkept` | host, pid, started — the host's scan ends the keep of that process attempt because the process is gone or a zombie. Another start on the kept pid is no end (a stepped wall clock moves a Linux start): a reused pid stays kept, failing closed, until its process exits too. Only `host:<host>` may write it, and a start that does not name the standing keep's attempt folds nothing | | host |
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.detached` | host, pid, agent, cmd?, started?, sid? (the job's own session, Linux: `run --detach` starts it with `setsid`, so sid == pid; kept in `State.job_sessions` past the record's clear, until the agent's `agent.down` or the host's clear with `sid`, sent once no live process holds that session and its number may be reused, or its pid already leads a process newer than the job; neither clear judges a job started after the host's process-table read; a clear with `sid` ends the session and leaves the group records alone; the same agent's later leader record, `sid == pid` and started after the session's job, takes its reused session over; another agent's record never moves a session, as its `started` is its own claim: only the host's end clear does, handing the session to the group record at that pid when it started after the ended session, #477) — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
@@ -130,7 +133,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, first answer per host | re = the request | host |
-| rotate | `rotate.failed` | agent, reason — `agent-fleet coordinator rotate` could not hand the root coordinator `agent` to a fresh session, or its old session is still in the pane past the exit wait while the swap waits on (#458); folded only from `agent` itself, into `State.rotate_failed`, which stands (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent |
+| rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor and only while `agent` holds the root-coordinator role, into `State.rotations` | | host |
+| | `rotate.started` | agent, session, attempt — `agent` began rotation `attempt` of `session`; attempts increase monotonically, and a start of an older attempt or another session folds nothing. The fold takes it only while `agent` holds the root-coordinator role | | agent |
+| | `rotate.failed` | agent, reason, session?, attempt?, at_shell? — rotation `attempt` of `session` failed; the rotating coordinator writes its own, and its host may write the one failure the session cannot (the detached finish process is gone). The fold takes it only while `agent` holds the root-coordinator role, or when that attempt's accepted start already proves it was the coordinator's. A legacy report without `session` or `attempt` is kept in the log but folds nothing. A session- and attempt-tagged report of any newer attempt folds even when its `rotate.started` was lost. The failure stands in `State.rotations` (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent, host |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -150,9 +155,44 @@ that does not exist (400). The fold takes the ask off the open asks and keeps it
 reason and the writer, for 24 h.
 
 Task states follow the A2A task lifecycle names, so tools that know A2A read them as-is.
+Ownership is one explicit phase in the fold, not a state field beside an owner field: `queued`;
+`owned` (owner, the `task.assigned` id that opened the ownership, when it opened, and the open
+sub-state `working`/`input-required`); `orphaned` (last owner, that assignment id and the open
+sub-state); or `finished` (outcome, closer, the terminal `task.state` id, and the assignment and
+last owner it closed with, when it had any). A finished task has no live owner; the finisher is
+history readers may show, never a claim the sequencer protects.
+
+The sequencer and the fold use one transition table. A task exists from its `task.created`, or
+from the `task.assigned` that first sights it; a state or release write before either is refused.
+Dependency and handoff writes are not sightings either: they apply only to a task that exists.
+A claim moves `queued` or `orphaned` to `owned` with a new attempt; a claim of `finished` is an
+explicit reclaim and reopens it as `working`, except that a handoff takeover never reopens a
+finished task. The reclaim names the terminal `task.state` it reopens in `re`: a claim written
+before that close but sequenced after it is refused, not silently made the new owner. A second
+claim of an `owned` task is refused except the handoff takeover. The owner, an agent on its lead
+chain or the root coordinator may write `working`/`input-required`, a terminal state, or a
+release for an owned task. Those `task.state` and `task.unassigned` writes name the current
+assignment id in `re`, and a handoff takeover names the assignment it takes over; a write naming
+an older attempt is refused. Events written before attempts existed carry no `re`; the fold
+skips the actor and one-PR checks for that history, but the table's other refusals apply to it
+too, so a refold drops a terminal after a terminal, a bare reopen, progress on a queued or
+released task, and a write about a task that was never created. The sequencer refuses a new
+write that omits the attempt once the assignment is a logged event. `submitted` on an owned task, a bare non-terminal state on a
+finished task, and terminal after terminal are refused. A terminal state by the last owner, its
+lead chain or the root coordinator closes an orphaned task; any other progress on one is refused.
+A terminal state closes a still queued task (there is no owner to protect).
+
+Attempts are a rolling-upgrade migration, not a second ordering system. Writers that read the
+hub's `/state` and send the current attempt or terminal id can run against an old hub, which
+accepts `re` without enforcing it; therefore writers and host daemons upgrade before the hub.
+Once the hub upgrades it refolds the whole log: pre-upgrade writes that carried no `re` keep the
+order they were originally sequenced in, while their assignment and terminal event ids become the
+attempts new writers must name. A hub-first upgrade makes old writers unable to release or finish
+tasks those writers already own and is not a supported order.
+
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
-already gone: an `agent.down` releases that owner's open tasks in the fold and resolves the
-blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
+already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold and
+resolves the blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
 because that role survives the restart and its holder comes back under the same id. An explicit
 retire is different: a `retire.result` of `retired`, `stashed` or `gone` releases the owner's open
 tasks and drops its process keeps whatever level it holds; `kept`, `refused` and `expired` release
@@ -170,10 +210,14 @@ the replacement's reason as `replace_lead`.
 `agent-fleet task rm --orphaned` is the coded backlog sweep for logs written before that rule:
 for every open task whose owner is gone, and every ownerless open task past `submitted`, it
 writes the existing events — `task.unassigned` with reason `retired`, `task.state` (`canceled`),
-and a `blocker.resolved` for each blocker open on the task. A `submitted` task with no owner is
-queued work that no agent has started, not a corpse, and survives the sweep. Tasks of live
-domain leads and the live root are outside the sweep by definition; tasks of leads retired long
-ago are not exempt. The sweep reads the hub itself and refuses rather than choose a bulk cancel
+and a `blocker.resolved` for each blocker open on the task. The task writes carry the current
+assignment id in `re`. A `submitted` task with no owner is queued work that no agent has
+started, not a corpse, and survives the sweep. Tasks of live domain leads and the live root
+are outside the sweep by definition; tasks of leads retired long ago are not exempt. The
+ownership table still decides what the sweep's actor may write: one still owned by a down lead
+takes its owner, its chain or the root coordinator, and an orphaned one its last owner, that
+chain or the root. One refused task does not stop the rest; the sweep reports every task it
+could not write. The sweep reads the hub itself and refuses rather than choose a bulk cancel
 from a stale replica or spool it for later. Running it again is a no-op.
 
 `agent.role` declares an agent's level of responsibility — `root-coordinator`, then `domain-lead`,
@@ -215,33 +259,53 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   (`{ask, answer, approve?}`) is `400` for an unknown ask or an empty answer, `403` for an ask
   outside the Inbox, and `409` for one already answered. Clients apply the same rules before sending,
   so an invalid event is refused locally and never spooled.
-- **Exclusive assignment.** `task.assigned` for a task that already has an owner and is not
-  finished (`completed`, `failed`, `canceled`) is `409`. The check and the append happen under
-  one lock. Release with `task.unassigned` or finish the task to free it. Claiming a finished
-  task reopens it (`working`), so it is exclusive again. Reopening it through `task.state`
-  clears the old owner. A handoff is the one move (#474): the host of a `spawn.requested` with
-  `replaces` may assign the replaced agent's task to that spawn's agent; nobody else may, and
-  not to another agent, and never a finished task (#477): only the lead or a plain claim reopens one.
+- **Exclusive assignment and ownership writes.** `task.assigned` for a task that already has
+  an owner is `409`. The check and the append happen under one lock. Release with
+  `task.unassigned` or finish the task to free it. Claiming a finished task is an explicit
+  reclaim naming the terminal `task.state` it reopens in `re`: it reopens the task (`working`),
+  so it is exclusive again. A bare `task.state` never reopens one. A handoff is the one takeover
+  (#474): the host of a `spawn.requested` with `replaces` may assign the replaced agent's task to
+  that spawn's agent; nobody else may, and not to another agent, and never a finished task (#477):
+  only the lead or a plain claim reopens one. The takeover names the assignment it acts on in
+  `re`. `task.state` and `task.unassigned` go through the same table: they must name the current
+  assignment in `re` and come from the owner, its lead chain or the root coordinator, or the
+  write is `409`. The fold applies the same table to what is already in the log, except that
+  pre-attempt writes are kept in their historical order, and leaves a refused move unchanged.
 - **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host assigns
   the replaced agent's open tasks as they stand once the spawn is done (one it finished or
-  released meanwhile stays so), and the spawn's own task when it is open and unowned then (even
-  one released meanwhile: it is the spawn's), to the new agent, so they stay owned after the old
-  one's `agent.down`, and tells the lead `HANDOFF` (`ref` the new name): `<old> → <new>, profile
-  <profile> (<why>)`, so review tells and FIX requests go to the new agent.
+  released before that read stays so), and the spawn's own task when it is open and unowned then
+  (even one released meanwhile: it is the spawn's), to the new agent, so they stay owned after
+  the old one's `agent.down`. Each takeover names the attempt it acts on. When the hub refuses
+  that attempt as stale, the host re-reads the hub and retries once against the authoritative
+  attempt if the task is still the replaced agent's open work (or an orphan whose last owner is
+  the replaced agent). A task that still cannot move is named in the lead's `HANDOFF` tell
+  (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host cannot read the
+  task list, no task moves and the tell says so. The replaced agent's pane and workspace are
+  closed only when its start is verified and every task moved, so review tells and FIX requests
+  go to the right agent.
+  The PR lifecycle's implementer binding moves at that successful spawn too — never at a mere `agent.up` a failed
+  handoff may have reached first — so even the replaced worker's late `READY` binds the
+  replacement; the predecessor remains an implementer of the same work for verdict independence.
+  If the replacement is still that work's active reviewer, the move is refused for independence
+  and the same successful-spawn evidence is re-offered when the review finishes or its reviewer is
+  replaced. A replacement's `READY` that folded before the successful handoff is kept as durable
+  evidence and replayed through the same transition when the handoff lands, with the handoff's
+  profile, repository and lead filling what the early fold could not yet know.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
-  continues that PR, #477, and the handoff's host may still move the predecessor's work to it) is `409`, unless it already owns the task or the assigner is on its lead chain or
-  the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
+  continues that PR, #477, and the handoff's host may still move the predecessor's work to it)
+  is `409`, unless it owns the task or was its last owner, or the assigner is on its lead chain
+  or the root coordinator: whether one PR or several is faster is the lead's call. So the implementer
   claims no new work itself and no other agent gives it any. A task done or a tell sent without a
-  `READY` binds nothing, and only `implementer` is bound. Only the hub refuses: the fold keeps
-  every assignment the hub accepted, older logs included.
+  `READY` binds nothing, and only `implementer` is bound. The sequencer and the fold use the
+  same rule.
 - **Idempotent append.** An event whose `id` is already in the log is acknowledged as
   `{"duplicate": true}` and not appended again, before any other check, so replaying an
   accepted event never fails, even after the rules tighten.
-- **A readable log.** The hub refuses to start on a log holding events it cannot fold: that
-  means the binary and the log drifted apart, and a skipped `task.assigned` would let a task be
-  granted twice.
+- **A readable log.** The hub refuses to start on a log holding events it cannot parse or fold:
+  that means the binary and the log drifted apart. A task event the ownership table refuses is
+  not a parse failure; it folds as no change, exactly as the sequencer would have refused it.
 - **Bearer token.** Every endpoint needs `Authorization: Bearer <token>`; a missing or unknown
   token is `401`. The hub creates a random shared token file (mode 0600) on first start;
   clients read the same file.
@@ -337,18 +401,25 @@ ULID that arrives late is still returned after the cursor, so a follower never m
 `GET /state` returns `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
 keyed by agent id, `spawns` (the request, who asked, the result) keyed by `spawn.requested` id
 — kept for 24 h after its answer (or its request, when unanswered), and never while the agent
-is still up — `spawned` (every agent a spawn answered `ok`, the compact indefinite proof cache
+is still up — `early_spawn_results` (answers whose request has not folded yet, kept the same 24 h)
+— `spawned` (every agent a spawn answered `ok`, the compact indefinite proof cache
 attribution uses after the full spawn record prunes), `updates` (who asked, each host's
 `update.result`) keyed by `update.requested` id,
 kept for 24 h — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
 by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
-when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (agent, by, why,
-until?, started, cwd?, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`,
-`tasks` (state + since, owner, lead, assigned_at?, expect?,
-blocked_by, handoffs), open `blockers` and `asks` (with their context link) keyed by their raising event id, every
-tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated` (tells handed back to
-their sender as `UNREAD`, while queued), `gone` (when each agent not up
+when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `proofs` (one
+process-attempt state — killable or report-only scan proof, keep or service claim, or the
+unproved tombstone; every scan or claim state carries the attempt's mandatory `started`, and
+a tombstone prunes 24 h after its last accepted write so cleared pids do not accumulate forever)
+keyed by `<host>:<pid>`,
+`tasks` (`phase` — queued; owned with owner/assignment/assigned_at/sub-state; orphaned with
+last owner/assignment/sub-state; or finished with outcome/by/terminal plus the assignment and
+last owner it had, when it had them — plus since, lead, expect?, blocked_by, handoffs; each task
+also carries the flat `state`, `owner` and `assigned_at` compatibility view readers before
+`phase` needed), open `blockers` and `asks` (with their context link) keyed by their raising
+event id, every tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated`
+(tells handed back to their sender as `UNREAD`, while queued), `gone` (when each agent not up
 went down, 24 h), the id of the `last` event folded, and the `unknown` count.
 
 A tell's state, with the only moves the fold makes (any other event leaves it as it is):
@@ -680,7 +751,12 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   databases, test suites. Processes whose working directory is in a worktree, outside every
   agent's tree, are grouped per worktree (`worktree.procs`). A process still running in a
   *deleted* directory beside the worktrees is an orphan: nothing that could stop it knows it is
-  there. An ssh ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
+  there. A deleted-directory group also drops any pid a live keep covers (the live parentage
+  walk proves the cover), or may cover while the pid's own cwd is unreadable, so the record's
+  kill line never contradicts the keep. An empty process table, or one with no working
+  directories at all, is no evidence: the scan stops rather than clearing proofs, keeps,
+  detached-job records or sessions from it. An ssh
+  ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
   ControlPersist backgrounds it; or an `ssh -M`) and what runs under it are never orphans:
   every later ssh/git call rides its socket. Nor is a crashpad handler (Chrome's or an Electron
   app's `chrome_crashpad_handler`), which detaches to init on purpose, while the browser it was
@@ -712,7 +788,7 @@ how many worktrees may hold any of a set of resources at once.
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
-| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself). A proof a still-live `proc.kept` on the same pid answers is no finding and no killable pid — a covered descendant's record stands until the host's scan clears it |
+| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself). A keep or service claim is a different state of the same proof record, never a second record beside it; a covered descendant's scan record stands until the host's scan clears it |
 | `kept` | a `proc.kept` still holding (an `until` keep to its deadline, an `until`-less one while its owner is up or only briefly down), with the pid, its `why`, the owner — and the writer when it was the owner's lead or the lead naming an owner for an unowned pid — and `until` when set; or a `proc.service` ownership, shown `service <unit>`; either carries no kill hint |
 | `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan and no member is named by a `proc.kept` record — one lapsed only by its owner being down never licences a stop — it carries the kill command, and once the host stopped one it stays visible for an hour |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
@@ -982,7 +1058,8 @@ the host re-reads it each minute.
   in the INFO tell to the coordinator and in `report` of `sweep-last.json` (rewritten at every sweep). Low disk by this
   knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
   cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
-  their gates do not queue on a shared target's lock): a directory four to six levels under
+  their gates do not queue on a shared target's lock; one target per worktree, never one for
+  two: a shared one runs one tree's test binary in another, #590): a directory four to six levels under
   Claude's per-uid scratch root (`/tmp/claude-<uid>`), so inside a scratchpad and never a
   scratchpad itself, holding cargo's `CACHEDIR.TAG` line and the `.rustc_info.json` only a
   target root has (never cargo's registry or git cache), untouched for 1 h and that nothing has
@@ -1162,7 +1239,9 @@ a failed ack shows a tell twice, never zero times. With none, a hub that does no
 herdr, for a Claude Code subagent (its hook input has `agent_id`), for a pane whose agent is not
 `claude` (Devin keeps `hook mail`: both would show a tell twice) or on any error it prints nothing
 and exits 0, never 2: it never blocks a tool. A check that found nothing is not repeated for that
-pane for 2 s (`unread.checked.<pane>` in the data dir). The host still types its doorbell into the
+pane for 2 s (`unread.checked.<pane>` in the data dir). Outside Claude Code (`CLAUDECODE` unset:
+a Devin that reads the same settings) it returns before it asks herdr or the hub, so a Devin's tool
+call costs only the process start. The host still types its doorbell into the
 busy `claude`, which reads it at the turn boundary: it points at tells already read, and
 `agent-fleet read` finds nothing. A `claude -p` the agent itself starts in its own pane is
 indistinguishable from it and would take the tells. Codex and Antigravity (`agy`) expose no
@@ -1189,21 +1268,67 @@ unless set) and its snapshot is fresh (written in the last 10 minutes) and at or
 threshold, or (#458) when it was compacted automatically 3 times this incarnation (the #457 count,
 `State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
-rotate`. The fold keeps when it was last sent (`State.rotate_nudged`, cleared on the agent's
-`agent.down`): a coordinator that did not rotate, or whose rotation failed and left it in place,
-is asked again after its next compaction or 6 h, whichever comes first (a rotation that failed
-with the pane at its shell leaves no coordinator to ask: its `BLOCKED` tell carries the start
-command), and the fresh session a rotation starts counts
-anew. No nudge goes while a rotation is in flight (`coordinator-handover.md.rotating` exists). `ROTATE` is never folded into a
-coordinator digest: the tell rings even a busy coordinator at once, under its own id.
+rotate`; the host writes the session-scoped `rotate.nudged` fact with it. `ROTATE` is never folded
+into a coordinator digest: the tell rings even a busy coordinator at once, under its own id.
+
+The fleet projection is `State.rotations`: `Fresh`, `Nudged`, `Rotating` or `Failed`, one value per
+coordinator id. Every rotation event names its `agent.up` session. Starts and failures name their
+attempt, and the fold's transition table refuses a move it does not list, an older or repeated
+attempt, another session, or a fact of an agent that does not hold the root-coordinator role (unless the
+attempt's accepted start already proves it was the coordinator's). Any newer attempt of the same
+session folds, so a lost best-effort `rotate.started` or `rotate.failed` never blinds the
+projection. When the local file has failed an attempt that the projection still holds as
+`Rotating`, the host publishes that `rotate.failed` again and repeats its `BLOCKED` tell.
+A coordinator that did not rotate, or whose rotation failed and left it in place,
+is asked again after its next compaction or 6 h, whichever comes first. A rotation that failed
+with the pane at its shell leaves no coordinator to ask: its standing leads are told now, and
+the `BLOCKED` tell to `coordinator` carries the start command and waits for the role's next
+holder. The fresh session a rotation starts counts anew. The projection is evidence for
+`doctor` and the other machines; it is not the host's gate.
+
+The machine's own authority is `coordinator-rotation.json` in its config dir, written whole and
+renamed: `Idle`, `Nudged`, `Rotating` (with the rotating agent id, its finish process pid
+pinned by start time, the handover text and the swap step), `Done` or `Failed`. Every local
+writer — the host's nudge and
+incarnation checks, `coordinator rotate`, and the detached finish process — applies one verb
+through the same transition table under the file lock and a refusal writes nothing. The host moves
+the file to `Nudged` before it publishes the nudge, so a crash can delay a nudge but cannot ring
+its replacement session with it. While the recorded finish process lives, a second rotation is
+refused; when its start time could not be pinned or the live pid's start cannot be read,
+that ownership proof expires after the rotation's bounded waits instead of wedging forever. Once any reader proves that pid gone
+without a proof the swap succeeded, it moves the attempt to `Failed` and puts the handover back;
+the attempt's agent id, not whoever
+holds the role when recovery runs, names the failure. The reader that makes this recovery owns
+its report: no later reader can see the dead `Rotating` state it already consumed. If the fresh
+coordinator is already up on the same host after the file reached `OldGone` or `Starting`, the
+host instead records the new
+incarnation as the rotation's success; an earlier re-up of the old session is not that proof.
+`coordinator rotate` applies the same incarnation proof before it may recover a dead finish
+process as a failure. Because `OldGone` is durable before the replacement may start, herdr
+already seeing an agent in that pane is the same success even before the fresh session's
+`agent.up` folds. `coordinator rotate` refuses, asking to run again, when it cannot read that pane
+past `OldGone`, rather than recover the attempt as failed. When the pane
+cannot be read and no new incarnation proves itself, the host waits at most 10 minutes from the
+file's last step write before recovering the dead child anyway. The
+finish process's other step writes are best effort while the irreversible swap runs, but the
+replacement never starts before `OldGone` is durable in the file; its finish write replays any
+other proved step chain the best-effort writes lost rather than skipping the table. If the finish process's own start fails after the host already recorded
+the attempt `Done` from a new session in the pane, no failure is declared: the role's holder gets
+a `BLOCKED` note to check the pane, never the standing leads. A failure before that
+first `Start` write has no attempt to carry on `rotate.failed`; the finish child reports it as a
+`BLOCKED` tell to `coordinator` instead of leaving it only in the rotation log. The swap steps are
+`WaitingRest`, `ExitSent`, `Stalled`, `OldGone` and `Starting`, with no backward or skipped move.
+The host's re-nudge gate is this file: no nudge while it is `Rotating`; a `Nudged` entry for the
+current session holds for 6 h unless a later compaction arrives; a `Failed` entry for that
+session holds the retry for the same 6 h unless a later compaction arrives.
+
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
 `claude-rotate-nudged.json` in the data dir, whose sessions never count against the threshold
-again unless that rotation failed (`State.rotate_failed`) and the session is still the
-coordinator. A nudge belongs to the session that rotates: it is never
-retransmitted into the fresh session under the same name, and the old session's snapshot, which
-stays until the fresh session's first statusline, never nudges the fresh one. Other unread
-tells carry over.
+again unless the machine's rotation file is `Failed` for that session and the session is still
+the coordinator. A nudge belongs to the session that rotates: it is never retransmitted
+into the fresh session under the same name, and the old session's snapshot, which stays until the
+fresh session's first statusline, never nudges the fresh one. Other unread tells carry over.
 
 ## Killing processes
 
@@ -1226,7 +1351,17 @@ refuses, killing nothing, when any pid is:
 
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
-main checkout) (on Linux, still in that directory). It kills an orphan (parent pid 1,
+main checkout), still in that directory where the proof is cwd-backed; a cwd that cannot
+be re-read disproves nothing and refuses. The worktree group's pid list is legacy
+cwd-backed proof bounded by its `read_at`, the scan's conservative process-table read time —
+a process started after it may be a reuse, not the process the scan grouped; where the same `<host>:<pid>` has an explicit proof record,
+that record's state wins: report-only, a keep that still holds, service or unproved refuses,
+and an orphan proof must also match the live process start. A live keep covering the pid in the process
+table `kill` just read refuses either proof, even in the scan-latency window before the host
+clears it; while a cwd-declared keep stands, an unreadable process table or target cwd refuses
+too, because the missing cwd cannot disprove the cover. The identity the checks read is bound
+by pid and exact start time: a process that is gone, a zombie or whose pid was reused takes
+neither TERM nor the later KILL. It kills an orphan (parent pid 1,
 `systemd` or `launchd`) whose working directory is inside the caller's worktree, and every
 descendant of that orphan with it, unless the orphan's path is also inside a worktree
 recorded for another agent. The caller's worktree is the one from its most recent `spawn.result`
@@ -1487,13 +1622,17 @@ login shell or a `tmux`/`screen` server. Everything else attribution names is sp
 only. The marks make `kill` work the same way: a process
 marked for the caller — its own detached job, or a leftover of a tree it runs from — is
 killable by it wherever the mark places no recorded worktree (#224, #143).
-A process a `proc.kept` still covers — the pid's start time still the one it declared, and
-the keep holding — carries no proof at all: the scan reports nothing for it, a stale
-record clears, and no hot group can stop through it. A descendant of the kept process,
-inside its declared `cwd` tree and started at or after it, is covered the same — only the
-scan, walking real parentage, clears its record; where only the records are read —
-`doctor`'s findings, `proc`'s verdict — a keep answers for the pid it names alone, so a
-reparented stray that shares the tree but not the parentage keeps proving. Nor does a process with a live
+A process a `proc.kept` covers — the pid's start time still the one it declared — carries
+no scan proof at all. Proof, report-only visibility, keep and service ownership are states of
+one record keyed `<host>:<pid>`; `started` is the attempt id. A scan proof without it folds
+nothing, a live claim wins over a scan proof of the same attempt, a proof of a newer attempt
+is a new process rather than a write against the old one, and an older attempt's late event
+is refused. A scan clear ends only a scan-proof state, a keep's end only the keep state, and
+a service clear only the service state. A descendant of the kept process, inside its declared
+`cwd` tree and started at or after it, is covered the same — only the scan, walking real
+parentage, clears its record; where only the records are read — `doctor`'s findings,
+`proc`'s verdict — a keep answers for the pid it names alone, so a reparented stray that
+shares the tree but not the parentage keeps proving. Nor does a process with a live
 `agent-fleet` process at or under it, or anything under such a process: a shell backgrounded
 around `agent-fleet merge … | tail` waits on it; once that child exits, the other proofs apply
 again (#377). `agent-fleet keep <pid> --why
@@ -1503,11 +1642,14 @@ process runs in, or its lead (for a process no worktree owns: the caller itself,
 agents the hub knows up, on any host: an agent whose pane is on another host keeps, on this
 one, the job it started here over ssh. An id the hub does not know is refused. The write uses
 this host's token: a host-scoped token (`agent:<host>`) posts only as this host's agents, so a
-keep for an agent of another host needs a token that may post as it. The keep ends when `until` passes, when the pid is reused,
-or when the owning agent retires, and one without an `until` also lapses once the owning
+keep for an agent of another host needs a token that may post as it. The keep ends when `until` passes, when the owning agent retires, or when the host's scan
+finds the process gone or a zombie (`proc.unkept`; a process started after the scan's table
+read is not judged gone; another start on the pid is not an end, so a reused pid stays kept
+until its process exits), and one without an `until` also lapses once the owning
 agent has been down for `KEEP_DOWN_GRACE` — a little over two scans, so a restart or a
-reboot gap is no proof — holding again if the agent comes back — and `ps`, `doctor` (a `kept` finding) and `agent-fleet
-proc` show it while it holds.
+reboot gap is no proof — holding again if the agent comes back. That lapse is not an end:
+the record still blocks scan proof and any automatic stop, because the owner may return.
+`ps`, `doctor` (a `kept` finding) and `agent-fleet proc` show it while it holds.
 
 `agent-fleet run --detach <cmd>…` is how an agent starts a job that must outlive its shell
 (a build that runs for hours). The job is spawned in its own session, so its own process group, with
@@ -1632,9 +1774,7 @@ dead lock owner also lists the simulators booted on the host, which may keep its
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings
 (subject `<host>:<pid>`), `agent-fleet kill` accepts its pids as above, and `agent-fleet proc
 <pid>` prints what the log says of a pid on this host: `hung`, `kept` (a `proc.kept` on
-the pid itself still holding — a stale orphan record under it reads `kept` until the
-scan clears it —
-or a `proc.service` ownership, shown `service <unit>`),
+the pid itself still holding, or a `proc.service` ownership, shown `service <unit>`),
 `orphan`, `waiting`, `no report` or `gone`. Apart from a hog group whose every member is a proved orphan and none still named by a `proc.kept` record, nothing is killed
 automatically.
 
@@ -1644,7 +1784,12 @@ The fleet starts agents itself. A `fleet.toml` says how (`docs/fleet.example.tom
 commented reference, and the template `agent-fleet init` writes): a `session` (absent: the herdr session the CLI runs
 in, from `HERDR_SESSION`), a `base` ref (default `origin/main`), a
 `brief` template next to the file with `@@KEY@@` placeholders, an optional `ready` script run
-inside a new worktree before the agent starts, an optional `retire` script (same path rules; the
+inside a new worktree before the agent starts (absent: the new tree's own
+`.agent-fleet/ready.sh`, run as the host user with the tree as `$1` only when it is the copy
+committed on `origin/HEAD`, the trust rule of a repo's `[sweep] clean`; a copy that differs or is
+not committed there is logged and skipped, and a run that fails fails the spawn. So a repository
+brings its hook to a fleet.toml several repositories share, and a `ready` in fleet.toml replaces
+it), an optional `retire` script (same path rules; the
 scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
@@ -1670,7 +1815,11 @@ daemon keeps the tree as its cwd but is never a leftover, and the panes it holds
 swept), an ssh ControlMaster or its ProxyCommand (a `git push` in the tree can leave one
 there), a live browser's crashpad handler, under a live parent the fleet cannot name (an ssh shell, an editor), in another
 agent's tree or the caller's own is never stopped, and a descendant that left the leftover's
-group — a setsid'd daemon — is a tree of its own. With no `retire` hook to judge it a tree
+group — a setsid'd daemon — is a tree of its own. Nor is a process another agent's keep
+covers under the automatic-stop rule, proved or undecidable from an unreadable cwd; because a
+detached job's group signal is indivisible, one covered member refuses the whole group. Only
+the retire of the owning agent itself exempts that agent's keeps, which the successful retire
+ends; a tree cleanup retires no agent and honors them. With no `retire` hook to judge it a tree
 still held by one of these is refused as before.
 A hook or command that outlives its time limit (the `ready` and `retire` scripts, the sweep,
 a tool call the host checks) is killed with its whole process group — its grandchildren go
@@ -1699,36 +1848,37 @@ generic one. The host reads both from the connected checkout's base branch (`ori
 has no fleet.toml it reads the working tree's (or the machine's), and logs once when the checkout
 has a fleet.toml of its own. The spawn still reads the reviewer profile from the working tree, so a
 base-branch `review` whose profile the working tree lacks is ignored and logged once until the
-checkout is pulled. When an agent spawned on this host and session from such a profile sends a `READY` tell (its
-last `msg.sent`, the reducer's `reports`, which keeps the tell's `ref`) naming `<owner/repo>#<pr>`
-(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the host
-writes, once: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
+checkout is pulled. When an agent spawned on this host and session from such a profile sends a `READY` tell naming `<owner/repo>#<pr>`
+(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. Before spawning for one, and before telling the lead why it cannot, the host asks GitHub whether the PR is still open (one fresh positive answer lasts a minute, a negative one an hour; a failed check does nothing this tick): a READY of a PR merged or closed outside `agent-fleet merge` owes no review, so it neither resurrects a reviewer nor tells anyone (#610). While the lifecycle still owes the reviewer, the host
+writes the attempt: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
 and `task.assigned` to the reviewer with the worker's lead as lead. There is no new worktree
 for review (#569): a claude author reviews its own PR with review subagents in its own session,
-and a reviewer spawn is only for an author that cannot run them. The spawn is for
-`<review prefix>rv<pr>-<sha8>` of the review profile, in the worker's repository, on the
+and a reviewer spawn is only for an author that cannot run them. The first attempt's spawn is for
+`<review prefix>rv<pr>-<sha8>` of the review profile (a re-asked one at the same sha appends `-r2`,
+then `-r3` and so on, so a finished attempt's agent and task ids are never reused), in the worker's repository, on the
 worker's host, with `worktree` set to the tree the worker's spawn was answered `ok` with and
 `branch` the worker's: the reviewer opens in the author's tree, as a handoff does, and reuses its
 build. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
 the PR is in another repository than the worker's (a submodule's: the worker's tree does not hold
-its commit), when the worker has no tree of its own (its spawn unanswered, failed, or `in_place`), when the review
+its commit), when the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), when the review
 profile is pinned to another host, or when the review profile is claude and the worker host's
 last `host.health` lists the repository in `claude_untrusted` (the fleet never answers Claude's
 trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
 it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
-missing ("no reviewer host") at once rather than waiting the READY's hour. It has no issue (the
-worker keeps its task) and the worker's lead as lead. A `READY` older than
-1 h starts nothing; an existing task, agent or spawn of that name holds off a second one, so a
-new `READY` at the same sha does nothing and one at a new sha starts a new reviewer. A `READY`
+missing ("no reviewer host") at once. The worker's host also logs and tells the lead `BLOCKED`
+once when the worker's repository is unknown or not connected there; `merge` keeps waiting for
+that review. It has no issue (the
+worker keeps its task) and the worker's lead as lead. An existing task, agent or spawn of that name holds off a duplicate. A
+new `READY` at the same sha does nothing while that review is still due, requested or running; once it is posted or gone, a fresh `READY` asks the next attempt, and a `READY` at a new sha always starts a new reviewer. A `READY`
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
-spawn the hub refused is asked again next tick. The generic
+spawn the hub refused is asked again next tick, and a spawn whose task write did not land has only that deterministic task and assignment retried. Since replica order is not causal, a reviewer spawn or result that folds before its READY is replayed from the canonical spawn table when the READY lands, and a result that folds before its request applies when that request lands; one written before a fresh same-sha READY remains the prior attempt's evidence. Replayed spawns are tried in request order, so one the independence rule refuses does not starve a later independent spawn. The reviewer is independent of the work: the current implementer and every replaced predecessor are refused as reviewers, and a handoff that would make the active reviewer the implementer does not move the work. The generic
 brief has the reviewer check that `git rev-parse HEAD` is the sha (else post a `not reviewed`
 PR comment with no `REVIEW:` line, tell the lead `BLOCKED` and stop with its task open, so the
 merge gate keeps waiting for the lead), review the commit (`git diff`, `git show <sha>:<path>`)
 and build or test only while `git status --porcelain` is empty, post ONE PR comment whose last
 line is `REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, never check out,
-commit, stash, reset or edit anything in the tree, then `task done` its task and tell the lead
-`DONE`; `auto_retire` then retires it (every task it owns ended). A repository's `review_brief`
+commit, stash, reset or edit anything in the tree, write `review.posted` with `agent-fleet review-posted <owner/repo>#<pr> <sha> <n>`, then `task done` its task and tell the lead
+`DONE`; the host appends that evidence command to a custom `review_brief` too. `auto_retire` then retires it (every task it owns ended). A repository's `review_brief`
 runs in the author's tree too, so it must not check out, switch or reset either. The tree is the
 author's, never the reviewer's (`review::borrowed`: the host-made reviewer spawn with
 `worktree` set, or a handoff of one, followed back through `replaces`): retiring the reviewer
@@ -1738,8 +1888,8 @@ the tree from its request until an `agent.down` after its answer. `doctor` does 
 author and its reviewer in one tree as `duplicate`. Brief tokens:
 `@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin`: the PR is always in the worker's repository) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
 still gives the deciding verdict (`agent-fleet verdict`, or the reviewer's own); `merge` reads
-it from the hub's `review.verdict` fold, never from the comment, and waits for the reviewer's
-own `REVIEW` before merging. No `review` key, nothing
+the verdict and the independent-review state from the PR lifecycle, never from comments or the
+last-report projection, and waits for the reviewer's own `review.posted` before merging. No `review` key, nothing
 changes.
 
 A rule's `profile` is one name or a list (`profile = ["devin", "codex", "agy"]`). With a list, `spawn`
@@ -1944,8 +2094,11 @@ for working|blocked (15 s; `done` is where the agent rested before the brief) on
 re-send — never twice to an agent that started working. On success the host
 writes `agent.role` (level, lead from the request) and `task.assigned` for the spawn's task —
 `task:<repo name>/<issue>`, or `task:<repo name>/<name>` with no issue; none for a handoff with
-no issue — (a 409 is not a failure), answers `spawn.result`, and closes a
-`replaces` agent's pane and workspace — never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
+no issue. An ordinary spawn's assignment conflict is not a failure: the agent already has its
+brief. A handoff's failed takeover is retried once against the hub's authoritative attempt, and
+when it still does not move the task the `HANDOFF` tell says so and the replaced agent stays up;
+then the host answers `spawn.result` and closes a fully replaced agent's pane and workspace —
+never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
 the agent's lead (the coordinator when neither is an agent). An agent that never reaches `working`
 sends the requester `SPAWN-FAILED` and the lead `NEVER_STARTED` (one message when they are the same
 agent). `retire` runs (5 min) when an agent's
@@ -2022,8 +2175,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    who gave it. `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes the
    event and posts the `VERDICT:` comment, which is the human-readable trail only: every agent
    posts under one GitHub account, so a comment's author cannot say whose verdict it is. The
-   fold counts a verdict from the reviewer spawned for the PR at that sha (by the host, or by
-   a lead or root with the `reviewer` profile) or from a lead or root (the implementer's chain included), never from the PR's own implementer — a
+   fold counts a verdict from the reviewer successfully spawned for the PR at that sha (by the host, or by
+   a lead or root with the `reviewer` profile) or from a lead or root (the implementer's chain included), never from the PR's own implementer (the binding moves with a handoff, and replaced predecessors
+   remain implementers of the same work) — a
    refused verdict is kept with why, and `merge` refuses naming its writer, as it does a kept
    `changes`, no verdict at all, or a hub it cannot read. A READY at another sha still counts —
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
@@ -2032,21 +2186,25 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    content. Up to 50 merges, proved in this machine's checkout (step 8's); anything else
    refuses.
 5. When the worker's profile names `review`, the independent review at the READY's sha must be
-   accounted for before the merge. It is due when the hub has a `review::serve` spawn whose task
-   title or spawn `why` names `<owner/repo>#<pr>` and the sha's 8-char prefix, or when a fresh
-   READY (under 1 h) at that sha from such a worker is there before its reviewer spawn. A PR
-   comment by an owner, member or collaborator whose last line is `REVIEW: <sha or prefix>
-   <n> findings` satisfies it, and merge prints `review at <sha8>: <n> findings`. A reviewer gone
-   without one does not block: its spawn failed, its agent was retired, its agent is down and not
-   back for `GONE_AFTER` (10 min; any `agent.down`, such as a closed pane nobody retired or a
-   herdr outage) while no replacement that is up holds its task (a handoff), or its task is terminal,
-   or (a fresh READY with no spawn yet) no host may take its claude reviewer ("no reviewer
-   host", see Reviewer at READY); merge prints `review missing at <sha8>` with why. Otherwise the merge refuses, naming the
-   reviewer agent and how long it has run. `--skip-review=<reason>` overrides; the reason is
-   printed, carried on `merge.requested`/`merge.done`, and posted on the PR once the merge is
-   issued. When the hub itself is unreadable the merge refuses (`cannot read the hub to check
-   the due review; retry or --skip-review <reason>`); the skip overrides that too. A carried
-   READY (step 4's) uses the sha the READY named, not the new merge head.
+   accounted for in the PR lifecycle before the merge. The lifecycle enters that evidence on the
+   READY itself, so a later ordinary tell, an `agent.down` or the passage of time cannot erase it.
+   A `review.posted` at that sha from the reviewer the lifecycle names satisfies it, and merge
+   prints `review at <sha8>: <n> findings`. A reviewer gone without one does not block: its spawn
+   failed, its agent was retired, its agent is down and not back for `GONE_AFTER` (10 min; any
+   `agent.down` the fold counts, such as a closed pane nobody retired or a herdr outage), its
+   host's `host.health` is silent past the same window, its worker's host has no live
+   `host.health` with which it could still write the spawn, or its task is terminal;
+   when no reviewer spawn exists yet and no host may take its claude reviewer, merge computes the
+   same refusal ("no reviewer host", see Reviewer at READY). Merge prints `review missing at
+   <sha8>` with why. Otherwise the merge refuses, naming the reviewer agent and how long it has
+   run; while no reviewer spawn is written yet it says so instead, with the time since the READY
+   and the worker host that owes the spawn (whose log and the lead's `BLOCKED` say why it cannot). A handoff's task assignee takes the review over only when its spawn names the reviewer it
+   replaces and that replacement is up. `--skip-review=<reason>`
+   overrides; the reason is printed, carried on `merge.requested`/`merge.done`, and posted on the
+   PR once the merge is issued. When the hub itself is unreadable the merge refuses (`cannot read
+   the hub to check the due review; retry or --skip-review <reason>`); the skip overrides that too.
+   A carried READY (step 4's) uses the sha the READY named unless a newer worker READY has
+   since reset the review due; then that newest READY's review gates the merge.
 6. Every submodule pin the PR moves (a `Subproject commit` change in its file list) moves forward
    from the base branch's: GitHub's compare says the PR's pin is `ahead` of (or `identical` to) the
    base's. A pin off GitHub, missing on the base branch, or one compare cannot prove is refused
@@ -2067,10 +2225,17 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    own process group; exit 0 passes, 60 min kills the group. Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
    one must pass; anything else refuses.
-9. The head and the verdict are read again — the verdict from a fresh hub read, so a push or a
-   verdict written during the gate refuses — then `gh pr merge --squash --match-head-commit
-   <head>`, never `--admin`, and `merge.done`.
-   Not seen `MERGED` within 15 s (a merge queue): reported as issued, `commit` absent.
+9. The head, the verdict and the independent-review evidence are read again — the latter two
+   from a fresh hub read, so a push, a verdict or a fresh READY written during the gate refuses —
+   then `gh pr merge --squash --match-head-commit
+   <head>`, never `--admin`. Once the PR is seen `MERGED`, or a repeated request finds it already
+   merged at that head, the runner writes `merge.done`. Not seen `MERGED` within 15 s (a merge
+   queue): reported as issued, `commit` absent, and no `merge.done` is written — the merge is not
+   terminal yet, so the verdict is not spent early. For a merge run by its `[merge] host`, that
+   host keeps watching the answered request and writes `merge.done` when GitHub makes the PR
+   merged or closed; it logs a `gh` error once until it changes, and a `merge.done` it could not
+   write is written again on its next read. For a merge run by hand no host watches it: the command says so, and a later
+   `agent-fleet merge <owner/repo>#<pr> <sha>` that finds it merged records the end.
 
 ## Self-update
 

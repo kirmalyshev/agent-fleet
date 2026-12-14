@@ -298,6 +298,8 @@ pub enum Known {
     MergeDone(MergeDone),
     #[serde(rename = "review.verdict")]
     ReviewVerdict(ReviewVerdict),
+    #[serde(rename = "review.posted")]
+    ReviewPosted(ReviewPosted),
     #[serde(rename = "agent.unmanaged")]
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
@@ -306,6 +308,8 @@ pub enum Known {
     ProcessService(ProcessService),
     #[serde(rename = "proc.kept")]
     ProcessKept(ProcessKept),
+    #[serde(rename = "proc.unkept")]
+    ProcessUnkept(ProcessUnkept),
     #[serde(rename = "proc.detached")]
     ProcessDetached(ProcessDetached),
     #[serde(rename = "proc.hog")]
@@ -324,17 +328,52 @@ pub enum Known {
     SweepRequested(SweepRequested),
     #[serde(rename = "sweep.result")]
     SweepResult(SweepResult),
+    #[serde(rename = "rotate.nudged")]
+    RotateNudged(RotateNudged),
+    #[serde(rename = "rotate.started")]
+    RotateStarted(RotateStarted),
     #[serde(rename = "rotate.failed")]
     RotateFailed(RotateFailed),
 }
 
+/// The host asked the root coordinator `agent` to rotate its `session` (an `agent.up` id), for
+/// `why`. The tell carries the instructions; this event carries the session-scoped fact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateNudged {
+    pub agent: String,
+    pub session: String,
+    pub why: String,
+}
+
+/// `agent` started rotation `attempt` of its `session`. Attempts increase monotonically for an
+/// agent id; events of an older one or another session are refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateStarted {
+    pub agent: String,
+    pub session: String,
+    pub attempt: u32,
+}
+
 /// #458: `agent-fleet coordinator rotate` failed to hand the root coordinator `agent` to a fresh
-/// session, for `reason`. Written by the rotation, under the rotating coordinator's id.
+/// session, for `reason`. The rotating coordinator writes its own; its host writes the one
+/// failure the session cannot, a detached finish process already gone. `session` and `attempt`
+/// name the rotation they belong to; older writers omit them and the fold treats their reports
+/// as legacy, never as facts about a newer session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RotateFailed {
     pub agent: String,
     pub reason: String,
+    /// The session (`agent.up` id) whose rotation failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Whether the old session had already left the pane, so no coordinator is necessarily up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_shell: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -633,6 +672,11 @@ pub struct WorktreeProcs {
     pub pids: Vec<u32>,
     /// The directory is gone: nothing that could stop these processes knows they are there.
     pub orphaned: bool,
+    /// When the scan's process table read began. The pid list is legacy evidence with no
+    /// per-pid start times; this conservative read time is its reuse bound. Absent only in
+    /// records written before the field existed, which fail closed as kill proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<DateTime<Utc>>,
 }
 
 /// A process holds (`resource.taken`) or queues for (`resource.waiting`) a resource on its host:
@@ -945,8 +989,8 @@ pub struct ProcessHung {
 
 /// A process on the writer's host doctor proved an orphan: reparented to init with its
 /// device gone, a lock's recorded owner dead, or a reparented leftover of a retired,
-/// deleted or unheld worktree. `why`/`cwd`/`since` absent clears it — the process is gone
-/// or somebody's parent chain claimed it.
+/// deleted or unheld worktree. `why` absent clears it — the process is gone or somebody's
+/// parent chain claimed it. A positive proof without `started` folds nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessOrphaned {
@@ -964,8 +1008,8 @@ pub struct ProcessOrphaned {
     /// When the proof first held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
-    /// The proved process's start time: a keep answers only the process it named, and a
-    /// descendant cover reads the start order from it.
+    /// The proved process's start time: the process-attempt id. A positive proof without it
+    /// folds nothing, and a kill matches the live process against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
 }
@@ -975,7 +1019,7 @@ pub struct ProcessOrphaned {
 /// or a job `launchctl list` names on macOS. Reported only for pids an orphan proof
 /// would otherwise hold. Service-managed is intentional: the watch never proves it an
 /// orphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process
-/// is gone or its cgroup moved.
+/// is gone or its cgroup moved. A positive report without `started` folds nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessService {
@@ -990,8 +1034,8 @@ pub struct ProcessService {
 }
 
 /// An agent's declaration that a process on `host` it runs on purpose is not an orphan:
-/// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid
-/// is reused (`started` no longer matches), the owning `agent` retires, or — with no `until`
+/// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the
+/// process exits (`proc.unkept`), the owning `agent` retires, or — with no `until`
 /// set — the owning agent stays down past a restart's length. A descendant inside the
 /// declared `cwd` tree, started at or after the kept process, shares the cover. Written by the owning agent or its lead — or,
 /// for a process no worktree owns, by the agent named in `--for` itself, a domain-lead or
@@ -1006,7 +1050,7 @@ pub struct ProcessKept {
     pub agent: String,
     /// Why it runs on purpose, e.g. `"serving the review build"`.
     pub why: String,
-    /// When the keep lapses on its own; absent means until retire or pid reuse.
+    /// When the keep lapses on its own; absent means until retire or the process exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: the keep dies with the process it named.
@@ -1015,6 +1059,18 @@ pub struct ProcessKept {
     /// after the kept process, is covered by the same keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+}
+
+/// The host's scan ends a keep because the process attempt it names is gone or a zombie;
+/// another start on the pid is no end (a stepped clock moves a Linux start). Only the keep's own host writes it; a start that does not name the
+/// standing keep's attempt folds nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessUnkept {
+    pub host: String,
+    pub pid: u32,
+    /// The process start time of the attempt whose keep ends.
+    pub started: DateTime<Utc>,
 }
 
 /// A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,
@@ -1427,6 +1483,20 @@ pub struct ReviewVerdict {
     pub verdict: Verdict,
 }
 
+/// The independent reviewer's report on a PR at a sha. The PR comment is the human-readable
+/// trail; this event is the durable evidence the merge gate reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPosted {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The reviewed head sha (7 to 40 hex digits).
+    pub sha: String,
+    /// The findings count the review comment's last line carries.
+    pub findings: u64,
+}
+
 /// `agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and
 /// restart when the pulled commits change the binary; a host's own timer asks only itself, with
 /// `host`.
@@ -1538,10 +1608,12 @@ impl Known {
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
+            Self::ReviewPosted(_) => "review.posted",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
             Self::ProcessKept(_) => "proc.kept",
+            Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
@@ -1551,6 +1623,8 @@ impl Known {
             Self::UpdateResult(_) => "update.result",
             Self::SweepRequested(_) => "sweep.requested",
             Self::SweepResult(_) => "sweep.result",
+            Self::RotateNudged(_) => "rotate.nudged",
+            Self::RotateStarted(_) => "rotate.started",
             Self::RotateFailed(_) => "rotate.failed",
         }
     }
@@ -1580,6 +1654,7 @@ impl Known {
             | Self::AgentUnmanaged(_)
             | Self::ProcessOrphaned(_)
             | Self::ProcessService(_)
+            | Self::ProcessUnkept(_)
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
             | Self::AgentStuck(_) => &[Host],
@@ -1597,7 +1672,12 @@ impl Known {
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
             | Self::ReviewVerdict(_)
-            | Self::RotateFailed(_) => &[Agent],
+            | Self::ReviewPosted(_)
+            | Self::RotateStarted(_) => &[Agent],
+            Self::RotateNudged(_) => &[Host],
+            // The rotating session reports its own failures; its host may report the one
+            // failure the session cannot — the detached finish process is already gone.
+            Self::RotateFailed(_) => &[Agent, Host],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
@@ -1766,6 +1846,25 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         return Err(Reject::BadRequest(
             "project and actor.id must be set".into(),
         ));
+    }
+    let evidence_sha = match &e.body {
+        Known::ReviewVerdict(v) => Some((e.body.type_name(), v.sha.as_str())),
+        Known::ReviewPosted(r) => Some((e.body.type_name(), r.sha.as_str())),
+        _ => None,
+    };
+    if let Some((kind, sha)) = evidence_sha
+        && !(7..=40).contains(&sha.len())
+    {
+        return Err(Reject::BadRequest(format!(
+            "{kind} sha {sha:?} is not 7 to 40 hex digits"
+        )));
+    }
+    if let Some((kind, sha)) = evidence_sha
+        && !sha.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(Reject::BadRequest(format!(
+            "{kind} sha {sha:?} is not 7 to 40 hex digits"
+        )));
     }
     let recipients: Vec<&String> = match &e.body {
         Known::MsgSent(m) if m.to == COORDINATOR => vec![],
@@ -2096,6 +2195,48 @@ mod tests {
             matches!(parse_strict(&v), Err(Reject::BadRequest(_))),
             "oversized"
         );
+    }
+
+    #[test]
+    fn review_evidence_shas_are_seven_to_forty_hex_digits_on_the_wire() {
+        let posted = |sha: &str| {
+            serde_json::to_value(Envelope::new(
+                agent(),
+                "p",
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            ))
+            .unwrap()
+        };
+        for sha in ["", "abc123", "zzzzzzz"] {
+            assert!(
+                matches!(parse_strict(&posted(sha)), Err(Reject::BadRequest(_))),
+                "review.posted sha {sha:?} was accepted"
+            );
+        }
+        assert!(parse_strict(&posted("abcdef1")).is_ok());
+        let verdict = |sha: &str| {
+            serde_json::to_value(Envelope::new(
+                agent(),
+                "p",
+                Known::ReviewVerdict(ReviewVerdict {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    verdict: Verdict::Ready,
+                }),
+            ))
+            .unwrap()
+        };
+        assert!(matches!(
+            parse_strict(&verdict("")),
+            Err(Reject::BadRequest(_))
+        ));
+        assert!(parse_strict(&verdict("abcdef1")).is_ok());
     }
 
     #[test]

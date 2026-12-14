@@ -267,8 +267,7 @@ HOSTS
         let _ = write!(out, "\n{:<20} PLAN    WINDOWS\n{q}", "QUOTA");
     }
     let kept: Vec<String> = s
-        .kept
-        .values()
+        .kepts()
         .filter(|k| s.keep_live(k, now))
         .map(|k| {
             let mut l = format!("{}:{}  {} — {}", k.host, k.pid, k.why, k.agent);
@@ -281,8 +280,7 @@ HOSTS
             l
         })
         .chain(
-            s.services
-                .values()
+            s.services()
                 .map(|v| format!("{}:{}  service {}", v.host, v.pid, v.unit)),
         )
         .collect();
@@ -404,7 +402,7 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
     for (id, t) in s
         .tasks
         .iter()
-        .filter(|(_, t)| all || !t.state.is_terminal())
+        .filter(|(_, t)| all || !t.state().is_terminal())
     {
         let blocked = if t.blocked_by.is_empty() {
             String::new()
@@ -417,9 +415,9 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
         let _ = writeln!(
             out,
             "{id:<28} {:<15} {:>7}  {:<36} {}{blocked}",
-            state_name(t.state),
+            state_name(t.state()),
             ago(now, t.since),
-            t.owner.as_deref().unwrap_or("-"),
+            t.owner_or_finisher().unwrap_or("-"),
             t.title
         );
     }
@@ -452,10 +450,10 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     let _ = writeln!(
         out,
         "  state     {} for {}",
-        state_name(t.state),
+        state_name(t.state()),
         ago(now, t.since)
     );
-    let _ = writeln!(out, "  owner     {}", t.owner.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "  owner     {}", t.owner_or_finisher().unwrap_or("-"));
     if let Some(l) = &t.lead {
         let _ = writeln!(out, "  lead      {l}");
     }
@@ -508,7 +506,10 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
     let _ = writeln!(
         out,
         "\n== tasks ({} open)",
-        s.tasks.values().filter(|t| !t.state.is_terminal()).count()
+        s.tasks
+            .values()
+            .filter(|t| !t.state().is_terminal())
+            .count()
     );
     out.push_str(&tasks(s, false, now));
     let _ = writeln!(out, "\n== blockers ({})", s.blockers.len());
@@ -1019,36 +1020,28 @@ mod tests {
     fn ps_shows_kept_processes_with_their_reason_and_end() {
         let now = Utc::now();
         let mut s = State::default();
-        s.kept.insert(
-            "h:55".into(),
-            crate::state::Kept {
-                host: "h".into(),
-                pid: 55,
-                agent: "agent:h/s/a".into(),
-                by: "agent:h/s/a".into(),
-                why: "serving the review build".into(),
-                until: Some(now + chrono::Duration::hours(2)),
-                started: now - chrono::Duration::minutes(5),
-                cwd: None,
-                since: now - chrono::Duration::minutes(5),
-            },
-        );
-        s.kept.insert(
-            "h:56".into(),
-            crate::state::Kept {
-                until: Some(now - chrono::Duration::minutes(1)),
-                ..s.kept["h:55"].clone()
-            },
-        );
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 55,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "serving the review build".into(),
+            until: Some(now + chrono::Duration::hours(2)),
+            started: now - chrono::Duration::minutes(5),
+            cwd: None,
+            since: now - chrono::Duration::minutes(5),
+        });
+        s.insert_test_keep(crate::state::Kept {
+            pid: 56,
+            until: Some(now - chrono::Duration::minutes(1)),
+            ..s.keep("h", 55).unwrap().clone()
+        });
         // a keep without an `until` lasts while its owner is up
-        s.kept.insert(
-            "h:57".into(),
-            crate::state::Kept {
-                pid: 57,
-                until: None,
-                ..s.kept["h:55"].clone()
-            },
-        );
+        s.insert_test_keep(crate::state::Kept {
+            pid: 57,
+            until: None,
+            ..s.keep("h", 55).unwrap().clone()
+        });
         let out = ps(&s, now, &Default::default());
         assert!(out.contains("KEPT"), "{out}");
         let row = out.lines().find(|l| l.contains("h:55")).unwrap_or("?");
