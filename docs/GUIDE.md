@@ -488,18 +488,21 @@ the handover. If claude answers `/exit` with its "Background work is running" di
 task or a background job is alive; its footer's case varies by claude version), rotate picks
 option 1, exit and stop tasks: the tick probe runs outside the session, so there is no in-session
 schedule to rebuild. An old session still in the pane an hour after `/exit` with no dialog up is
-reported at once (a `rotate.failed` and a `BLOCKED` tell to the standing leads), and the swap
-waits up to 24 h more: when that session leaves, the new one starts, as rotate exists to make
-sure a coordinator runs. `[coordinator] model` in the machine's fleet.toml is the model every
-coordinator session starts on (`--model`, by hand or by a rotation); unset, claude's own default,
-which the operator's settings may point elsewhere. The role and the unread
-tells belong to the name, so both carry over; the swap's
-progress goes to `coordinator-rotate.log` in the config dir. While a rotation runs, the handover
-is `coordinator-handover.md.rotating` and a second rotate is refused; once the swap is done it
-becomes `coordinator-handover.md.used`. When the swap fails (the session never rests or never
-leaves, or the new one does not start after three tries), the handover goes back to
-`coordinator-handover.md`, a `rotate.failed` event records why (a `doctor` `rotate` finding until
-a new session of the coordinator comes up), and a `BLOCKED` tell to `coordinator` says why and how to restart by
+reported at once (a `BLOCKED` tell to the standing leads; the rotation is still in flight, so no
+`rotate.failed`), and the swap waits up to 24 h more: when that session leaves, the new one
+starts, as rotate exists to make sure a coordinator runs. `[coordinator] model` in the machine's
+fleet.toml is the model every coordinator session starts on (`--model`, by hand or by a rotation);
+unset, claude's own default, which the operator's settings may point elsewhere. The role and the
+unread tells belong to the name, so both carry over; the swap's progress goes to
+`coordinator-rotate.log` in the config dir. `coordinator-rotation.json` beside it is the rotation
+state machine: a second rotate is refused while its `Rotating` attempt's pinned finish process
+lives, and any reader that proves the process gone fails the attempt instead of leaving rotation
+off forever. While a rotation runs, the handover is `coordinator-handover.md.rotating`; once the
+swap is done it becomes `coordinator-handover.md.used`. When the swap fails (the session never
+rests or never leaves, or the new one does not start after three tries), the handover goes back
+to `coordinator-handover.md`, a session- and attempt-tagged `rotate.failed` event records why (a
+`doctor` `rotate` finding until a new session of the coordinator comes up), and a `BLOCKED` tell
+to `coordinator` says why and how to restart by
 hand, with the tail of the pane's screen when the old session did not leave; a dialog still up then
 gets `esc`, so the pane takes prompts again. That tell waits for the next holder of the role.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as

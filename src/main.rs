@@ -1597,38 +1597,69 @@ async fn main() -> Result<()> {
             let log_path = dir.join("coordinator-rotate.log");
             let me = ctx.me().await?;
             if let Some(pane) = finish {
-                let lock = rotate::rotating_path(&dir);
-                let prep = || -> Result<(&str, Vec<String>)> {
-                    let handover = std::fs::read_to_string(&lock)
-                        .with_context(|| format!("read {}", lock.display()))?;
-                    let name = rotate::name_of(&me.id, pane)?;
-                    let prompt =
-                        rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
-                    // Its own file: a `coordinator claude` meanwhile must not drop the handover
-                    // from the command a failure reports.
-                    let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
-                    let argv = setup::coordinator_argv(
-                        "claude",
-                        &file,
-                        Some((pane, name)),
-                        rotate::ROTATED_OPENING,
-                        setup::coordinator_model(&dir)?.as_deref(),
-                    )?;
-                    Ok((name, argv))
-                };
                 eprintln!("{now}: rotating {} in {pane}", me.id);
+                let state = ctx.state().await?;
+                let Some(session) = state.session_of(&me.id) else {
+                    bail!("{} is not up in the fleet state; not rotating", me.id);
+                };
+                let handover = rotate::read_handover(&dir, std::time::SystemTime::now())?;
+                let at_shell = rotate::pane_at_shell(&sock, pane).await;
+                rotate::recover_dead_rotation(&dir, at_shell).await?;
+                let current = rotate::read_rotation(&dir).await?;
+                if let rotate::Rotation::Rotating {
+                    pid, pid_started, ..
+                } = &current
+                    && rotate::holder_alive(*pid, *pid_started)
+                {
+                    bail!(
+                        "rotation attempt {} is already in flight",
+                        current.last_attempt()
+                    );
+                }
+                let attempt = current.last_attempt() + 1;
+                let pid = std::process::id();
+                let start = rotate::RotationEvent::Start {
+                    session: session.clone(),
+                    attempt,
+                    pid,
+                    pid_started: rotate::process_started(pid),
+                    started: Utc::now(),
+                    handover: handover.clone(),
+                    pane: pane.clone(),
+                };
+                if let Err(e) = rotate::update_rotation(&dir, &start).await {
+                    bail!("the rotation state refused this attempt: {e:#}");
+                }
+                let started = Known::RotateStarted(event::RotateStarted {
+                    agent: me.id.clone(),
+                    session: session.clone(),
+                    attempt,
+                });
+                if let Err(e) = ctx
+                    .write(Envelope::new(me.clone(), &ctx.cli.project, started))
+                    .await
+                {
+                    eprintln!("agent-fleet: rotate: write rotate.started: {e:#}");
+                }
+
                 // #458: on the record, for `doctor` and the host's next nudge; told to `to`.
-                let report = async |reason: String, to: Vec<String>, over: bool| {
+                // A stall is a step of Rotating, not a failure: only `over` writes rotate.failed.
+                let report = async |reason: String, to: Vec<String>, over: bool, at_shell: bool| {
                     eprintln!("agent-fleet: rotate: {reason}");
-                    let failed = Known::RotateFailed(event::RotateFailed {
-                        agent: me.id.clone(),
-                        reason: reason.clone(),
-                    });
-                    if let Err(w) = ctx
-                        .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
-                        .await
-                    {
-                        eprintln!("agent-fleet: rotate: write rotate.failed: {w:#}");
+                    if over {
+                        let failed = Known::RotateFailed(event::RotateFailed {
+                            agent: me.id.clone(),
+                            reason: reason.clone(),
+                            session: Some(session.clone()),
+                            attempt: Some(attempt),
+                            at_shell: Some(at_shell),
+                        });
+                        if let Err(w) = ctx
+                            .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
+                            .await
+                        {
+                            eprintln!("agent-fleet: rotate: write rotate.failed: {w:#}");
+                        }
                     }
                     let text = match over {
                         true => format!(
@@ -1658,44 +1689,115 @@ async fn main() -> Result<()> {
                         }
                     }
                 };
-                let done = match prep() {
-                    Ok((name, argv)) => {
-                        // A session stuck past the exit wait cannot read a tell: the standing
-                        // leads hear of it while the swap waits on.
-                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                        let swap = async move {
-                            rotate::finish(
-                                &sock,
-                                pane,
-                                name,
-                                &argv,
-                                &lock,
-                                &rotate::WAITS,
-                                Some(&tx),
-                            )
-                            .await
-                        };
-                        let stalls = async {
-                            while let Some(why) = rx.recv().await {
-                                let leads = match ctx.state().await {
-                                    Ok(s) => rotate::standing_leads(&s),
-                                    Err(_) => Vec::new(),
-                                };
-                                report(why, leads, false).await;
-                            }
-                        };
-                        let (done, ()) = tokio::join!(swap, stalls);
-                        done.map(|()| name)
+
+                let backup = rotate::rotating_path(&dir);
+                if let Err(e) = std::fs::rename(rotate::handover_path(&dir), &backup) {
+                    let reason = format!("move the handover aside for the rotation: {e}");
+                    if let Err(w) =
+                        rotate::fail_rotation(&dir, attempt, &session, reason.clone(), false).await
+                    {
+                        eprintln!("agent-fleet: rotate: record the failure: {w:#}");
                     }
+                    report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
+                    return Err(anyhow::Error::msg(reason));
+                }
+                let prep = || -> Result<(String, Vec<String>)> {
+                    let name = rotate::name_of(&me.id, pane)?.to_string();
+                    let prompt =
+                        rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
+                    // Its own file: a `coordinator claude` meanwhile must not drop the handover
+                    // from the command a failure reports.
+                    let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
+                    let argv = setup::coordinator_argv(
+                        "claude",
+                        &file,
+                        Some((pane, &name)),
+                        rotate::ROTATED_OPENING,
+                        setup::coordinator_model(&dir)?.as_deref(),
+                    )?;
+                    Ok((name, argv))
+                };
+                let (name, argv) = match prep() {
+                    Ok(prepared) => prepared,
                     Err(e) => {
-                        if let Err(r) = std::fs::rename(&lock, rotate::handover_path(&dir)) {
-                            eprintln!("agent-fleet: rotate: move {} back: {r}", lock.display());
+                        let reason = format!("{e:#}");
+                        if let Err(w) =
+                            rotate::fail_rotation(&dir, attempt, &session, reason.clone(), false)
+                                .await
+                        {
+                            eprintln!("agent-fleet: rotate: record the failure: {w:#}");
                         }
-                        Err(e)
+                        report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
+                        return Err(e);
                     }
                 };
+
+                // The nudge is this session's: acked once the rotation state owns the attempt,
+                // never typed into the next one, and its snapshot never nudges that one (#414).
+                rotate::retire_session(&ctx.paths.dir, &me.id);
+                for ack in rotate_acks(&state, &me, &ctx.cli.project, Utc::now()) {
+                    if let Err(e) = ctx.write(ack).await {
+                        eprintln!("agent-fleet: rotate: ack the ROTATE nudge: {e:#}");
+                    }
+                }
+
+                let (late_tx, mut late_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<rotate::Step>();
+                let step_dir = dir.clone();
+                let step_session = session.clone();
+                let step_writer = tokio::spawn(async move {
+                    while let Some(step) = step_rx.recv().await {
+                        let event = rotate::RotationEvent::Step {
+                            attempt,
+                            session: step_session.clone(),
+                            step,
+                        };
+                        if let Err(e) = rotate::update_rotation(&step_dir, &event).await {
+                            eprintln!("agent-fleet: rotate: write rotation step: {e:#}");
+                        }
+                    }
+                });
+                let swap = async move {
+                    let done = rotate::finish_watched(
+                        &sock,
+                        pane,
+                        &name,
+                        &argv,
+                        &backup,
+                        &rotate::WAITS,
+                        rotate::FinishWatch {
+                            late: Some(&late_tx),
+                            steps: Some(&step_tx),
+                        },
+                    )
+                    .await;
+                    drop(step_tx);
+                    drop(late_tx);
+                    if let Err(e) = step_writer.await {
+                        eprintln!("agent-fleet: rotate: rotation step writer: {e:#}");
+                    }
+                    done.map(|()| name)
+                };
+                let stalls = async {
+                    while let Some(why) = late_rx.recv().await {
+                        let leads = match ctx.state().await {
+                            Ok(s) => rotate::standing_leads(&s),
+                            Err(_) => Vec::new(),
+                        };
+                        report(why, leads, false, false).await;
+                    }
+                };
+                let (done, ()) = tokio::join!(swap, stalls);
                 let e = match done {
                     Ok(name) => {
+                        let event = rotate::RotationEvent::Finish {
+                            attempt,
+                            session: session.clone(),
+                            new_session: None,
+                        };
+                        if let Err(e) = rotate::update_rotation(&dir, &event).await {
+                            eprintln!("agent-fleet: rotate: record the finished rotation: {e:#}");
+                        }
                         println!(
                             "{}: rotated: a fresh session of {name} started in {pane}",
                             Utc::now()
@@ -1707,18 +1809,46 @@ async fn main() -> Result<()> {
                 // The pane at its shell has no coordinator to read a tell: the standing leads
                 // hear of it (the log only, when none is up). Otherwise the old session still
                 // holds the role.
-                let to = match e.downcast_ref::<rotate::AtShell>() {
-                    Some(_) => rotate::standing_leads(&ctx.state().await?),
-                    None => vec![COORDINATOR.to_string()],
+                let at_shell = e.downcast_ref::<rotate::AtShell>().is_some();
+                let reason = format!("{e:#}");
+                if let Err(w) =
+                    rotate::fail_rotation(&dir, attempt, &session, reason.clone(), at_shell).await
+                {
+                    eprintln!("agent-fleet: rotate: record the failure: {w:#}");
+                }
+                let to = match at_shell {
+                    true => rotate::standing_leads(&ctx.state().await?),
+                    false => vec![COORDINATOR.to_string()],
                 };
-                report(format!("{e:#}"), to, true).await;
+                report(reason, to, true, at_shell).await;
                 return Err(e);
             }
             let state = ctx.state().await?;
             rotate::refuse_unless_coordinator(&state, &me.id)?;
             rotate::name_of(&me.id, &pane)?;
+            let mut current = rotate::read_rotation(&dir).await?;
+            if let rotate::Rotation::Rotating {
+                pid, pid_started, ..
+            } = &current
+            {
+                if rotate::holder_alive(*pid, *pid_started) {
+                    bail!(
+                        "rotation attempt {} is already in flight; progress in {}",
+                        current.last_attempt(),
+                        log_path.display()
+                    );
+                }
+                let at_shell = rotate::pane_at_shell(&sock, &pane).await;
+                rotate::recover_dead_rotation(&dir, at_shell).await?;
+                current = rotate::read_rotation(&dir).await?;
+                if matches!(current, rotate::Rotation::Rotating { .. }) {
+                    bail!(
+                        "a rotation is still in flight; progress in {}",
+                        log_path.display()
+                    );
+                }
+            }
             rotate::read_handover(&dir, std::time::SystemTime::now())?;
-            let lock = rotate::take_handover(&dir, &log_path)?;
             let log = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1735,16 +1865,7 @@ async fn main() -> Result<()> {
                 .process_group(0)
                 .spawn();
             if let Err(e) = child {
-                std::fs::rename(&lock, rotate::handover_path(&dir))?;
                 return Err(anyhow::Error::new(e).context("start the rotation"));
-            }
-            // The nudge is this session's: acked now, never typed into the next one, and its
-            // snapshot never nudges that one (#414).
-            rotate::retire_session(&ctx.paths.dir, &me.id);
-            for ack in rotate_acks(&state, &me, &ctx.cli.project, Utc::now()) {
-                if let Err(e) = ctx.write(ack).await {
-                    eprintln!("agent-fleet: rotate: ack the ROTATE nudge: {e:#}");
-                }
             }
             println!(
                 "rotating {}: end this turn now. Once you are idle you get /exit and a fresh session starts in {pane} with the handover; progress in {}, a failure comes back as a tell",

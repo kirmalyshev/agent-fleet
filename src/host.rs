@@ -1700,20 +1700,24 @@ impl Host {
     }
 
     /// One tell from the host (#424): `to` is an agent id or the coordinator.
-    async fn tell(&self, to: String, kind: &str, text: String) -> bool {
+    async fn tell_ref(&self, to: String, kind: &str, reference: &str, text: String) -> bool {
         let m = Known::MsgSent(crate::event::MsgSent {
             to,
             kind: kind.into(),
-            reference: "disk-sweep".into(),
+            reference: reference.into(),
             text,
             closes: Vec::new(),
             group: None,
         });
         let sent = self.publish(self.presence(m)).await;
         if !sent {
-            eprintln!("agent-fleet host: the disk sweep's {kind} tell was not sent");
+            eprintln!("agent-fleet host: the {reference} {kind} tell was not sent");
         }
         sent
+    }
+
+    async fn tell(&self, to: String, kind: &str, text: String) -> bool {
+        self.tell_ref(to, kind, "disk-sweep", text).await
     }
 
     /// Attribute extra trees to agents (inline: in memory plus one git call per cwd), then hand
@@ -3374,14 +3378,119 @@ impl Host {
                 None
             }
         };
-        if crate::rotate::rotating_path(dir).exists() {
-            return;
+        let mut local = match crate::rotate::read_rotation(dir).await {
+            Ok(local) => local,
+            Err(err) => {
+                eprintln!("agent-fleet host: read the coordinator rotation: {err:#}");
+                return;
+            }
+        };
+        if let crate::rotate::Rotation::Rotating {
+            attempt,
+            pid,
+            pid_started,
+            pane,
+            session,
+            ..
+        } = &local
+        {
+            if let Ok(view) = self.view()
+                && let Some(coord) = view.state.coordinator()
+                && let Some(current) = view.state.session_of(coord)
+                && current != *session
+            {
+                let event = crate::rotate::RotationEvent::NewIncarnation { session: current };
+                if let Err(err) = crate::rotate::update_rotation(dir, &event).await {
+                    eprintln!("agent-fleet host: record the rotated coordinator: {err:#}");
+                }
+                return;
+            }
+            if crate::rotate::holder_alive(*pid, *pid_started) {
+                return;
+            }
+            let at_shell = crate::rotate::pane_at_shell(&self.cfg.herdr_socket, pane).await;
+            match crate::rotate::recover_dead_rotation(dir, at_shell).await {
+                Ok(true) => {
+                    let reason =
+                        format!("the finish process {pid} is gone before the rotation completed");
+                    eprintln!("agent-fleet host: coordinator rotation recovery: {reason}");
+                    let agent = self
+                        .view()
+                        .ok()
+                        .and_then(|v| v.state.root_coordinator_holder().map(str::to_string));
+                    if let Some(agent) = agent {
+                        let fact = self.presence(Known::RotateFailed(crate::event::RotateFailed {
+                            agent: agent.clone(),
+                            reason: reason.clone(),
+                            session: Some(session.clone()),
+                            attempt: Some(*attempt),
+                            at_shell: Some(at_shell),
+                        }));
+                        if !self.publish(fact).await {
+                            eprintln!("agent-fleet host: write rotate.failed failed");
+                        }
+                        let text = format!(
+                            "coordinator rotation of {agent} attempt {attempt} failed: {reason}; inspect the rotation and start it again"
+                        );
+                        let leads = if at_shell {
+                            self.at_shell_leads(&agent)
+                        } else {
+                            vec![COORDINATOR.into()]
+                        };
+                        if leads.is_empty() {
+                            eprintln!(
+                                "agent-fleet host: nobody is up to hear that the coordinator rotation failed"
+                            );
+                        }
+                        for to in leads {
+                            if !self
+                                .tell_ref(to, "BLOCKED", "coordinator-rotate", text.clone())
+                                .await
+                            {
+                                eprintln!("agent-fleet host: the rotation failure was not told");
+                            }
+                        }
+                    }
+                    return;
+                }
+                Ok(false) => return,
+                Err(err) => {
+                    eprintln!("agent-fleet host: recover the coordinator rotation: {err:#}");
+                    return;
+                }
+            }
+        }
+        let stale_incarnation = match &local {
+            crate::rotate::Rotation::Nudged { session, .. }
+            | crate::rotate::Rotation::Failed { session, .. }
+            | crate::rotate::Rotation::Done {
+                session,
+                new_session: None,
+                ..
+            } => Some(session.clone()),
+            _ => None,
+        };
+        if let Some(rotated) = stale_incarnation
+            && let Ok(view) = self.view()
+            && let Some(coord) = view.state.coordinator()
+            && let Some(current) = view.state.session_of(coord)
+            && current != *rotated
+        {
+            let event = crate::rotate::RotationEvent::NewIncarnation { session: current };
+            match crate::rotate::update_rotation(dir, &event).await {
+                Ok(new) => local = new,
+                Err(err) => {
+                    eprintln!("agent-fleet host: reset the stale coordinator rotation: {err:#}");
+                    return;
+                }
+            }
         }
         let Ok(view) = self.view() else { return };
         let Some(due) = crate::rotate::due(
             &view.state,
             &self.cfg.host,
             &self.cfg.data_dir,
+            &local,
             threshold,
             Utc::now(),
         ) else {
@@ -3391,6 +3500,24 @@ impl Host {
             .publish(self.presence(Known::MsgSent(crate::rotate::nudge_tell(&due))))
             .await
         {
+            if let Some(session) = view.state.session_of(&due.agent) {
+                let fact = self.presence(Known::RotateNudged(crate::event::RotateNudged {
+                    agent: due.agent.clone(),
+                    session: session.clone(),
+                    why: due.why.clone(),
+                }));
+                if !self.publish(fact).await {
+                    eprintln!("agent-fleet host: write rotate.nudged failed");
+                }
+                let event = crate::rotate::RotationEvent::Nudge {
+                    session,
+                    at: Utc::now(),
+                    why: due.why.clone(),
+                };
+                if let Err(err) = crate::rotate::update_rotation(dir, &event).await {
+                    eprintln!("agent-fleet host: record the rotation nudge: {err:#}");
+                }
+            }
             eprintln!(
                 "agent-fleet host: coordinator nudged to rotate: {}",
                 due.why
@@ -8056,7 +8183,233 @@ pub(crate) mod tests {
         );
     }
 
-    /// #458: a rotation in flight (its handover taken as the lock) is never nudged again.
+    /// A nudge belongs to the incarnation it named. When a fresh coordinator is already up,
+    /// the host moves the stale local nudge through `NewIncarnation` before it ever acts on it.
+    #[tokio::test]
+    async fn a_new_incarnation_resets_a_stale_rotation_nudge() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Nudge {
+                session: "the-old-incarnation".into(),
+                at: Utc::now(),
+                why: "context".into(),
+            },
+        )
+        .await
+        .unwrap();
+        host.rotate_once(&mut false).await;
+        assert_eq!(
+            crate::rotate::read_rotation(&cfgdir).await.unwrap(),
+            crate::rotate::Rotation::Idle { last_attempt: 0 }
+        );
+    }
+
+    /// A dead finish child is not a silent lock: the host fails the attempt through the file,
+    /// puts the session-and-attempt failure on the fleet record, and tells the coordinator.
+    #[tokio::test]
+    async fn a_dead_finish_child_is_recovered_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                pid: 4242,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: root.into(),
+                    },
+                    "p",
+                    Known::RotateStarted(crate::event::RotateStarted {
+                        agent: root.into(),
+                        session: session.clone(),
+                        attempt: 1,
+                    }),
+                )
+                .into_event(),
+            )
+            .unwrap();
+        host.rotate_once(&mut false).await;
+        assert!(matches!(
+            crate::rotate::read_rotation(&cfgdir).await.unwrap(),
+            crate::rotate::Rotation::Failed { attempt: 1, .. }
+        ));
+        let events = host.replica.lock().unwrap().all().unwrap();
+        let failed = events.iter().find_map(|e| match &e.body {
+            Body::Known(Known::RotateFailed(f)) => Some(f),
+            _ => None,
+        });
+        let failed = failed.expect("rotate.failed is on the record");
+        assert_eq!(failed.agent, root);
+        assert_eq!(failed.session.as_deref(), Some(session.as_str()));
+        assert_eq!(failed.attempt, Some(1));
+        assert_eq!(failed.at_shell, Some(false));
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.body,
+                Body::Known(Known::MsgSent(m))
+                    if m.kind == "BLOCKED" && m.text.contains("attempt 1") && m.to == COORDINATOR
+            )),
+            "the coordinator is told"
+        );
+        assert!(
+            matches!(
+                crate::state::State::fold(&events).rotations[root],
+                crate::state::Rotation::Failed { attempt: 1, .. }
+            ),
+            "the host-written failure folds"
+        );
+    }
+
+    /// The rotation file is the nudge authority: a nudge already recorded there holds even
+    /// before its fleet event has folded, and a failure recorded there re-arms the session even
+    /// when the fleet projection has not seen the failure.
+    #[tokio::test]
+    async fn the_rotation_file_not_its_fleet_projection_gates_a_nudge() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(
+            cfgdir.join("fleet.toml"),
+            "[coordinator]\nrotate_at_tokens = 150000\n",
+        )
+        .unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::store_context(
+            dir.path(),
+            root,
+            &json!({
+                "session_id": session.clone(),
+                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
+            }),
+        );
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Nudge {
+                session: session.clone(),
+                at: Utc::now(),
+                why: "context".into(),
+            },
+        )
+        .await
+        .unwrap();
+        host.rotate_once(&mut false).await;
+        assert!(
+            rotate_nudges(&host).is_empty(),
+            "the file's nudged state holds even without a folded rotate.nudged"
+        );
+
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                pid: 1,
+                pid_started: None,
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Fail {
+                attempt: 1,
+                session: session.clone(),
+                reason: "the old session stayed".into(),
+                at_shell: false,
+                at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+        crate::rotate::retire_session(dir.path(), root);
+        host.rotate_once(&mut false).await;
+        assert_eq!(
+            rotate_nudges(&host).len(),
+            1,
+            "the file's failed state re-arms the same session even without a folded rotate.failed"
+        );
+    }
+
+    /// #458: a rotation in flight is never nudged again.
     #[tokio::test]
     async fn no_rotation_nudge_while_a_rotation_is_in_flight() {
         let dir = tempfile::tempdir().unwrap();
@@ -8081,21 +8434,89 @@ pub(crate) mod tests {
             .unwrap()
             .append(&coordinator_role(root).into_event())
             .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
         crate::rotate::store_context(
             dir.path(),
             root,
             &json!({
-                "session_id": "sess-1",
+                "session_id": session,
                 "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
             }),
         );
-        let lock = crate::rotate::rotating_path(&cfgdir);
-        std::fs::write(&lock, "handover").unwrap();
+        let pid = std::process::id();
+        let start = crate::rotate::RotationEvent::Start {
+            session: session.clone(),
+            attempt: 1,
+            pid,
+            pid_started: crate::rotate::process_started(pid),
+            started: Utc::now(),
+            handover: "handover".into(),
+            pane: "w:1".into(),
+        };
+        crate::rotate::update_rotation(&cfgdir, &start)
+            .await
+            .unwrap();
         host.rotate_once(&mut false).await;
         assert!(rotate_nudges(&host).is_empty(), "a rotation is in flight");
-        std::fs::remove_file(&lock).unwrap();
+        for step in [
+            crate::rotate::Step::ExitSent {
+                dialog_answered: false,
+            },
+            crate::rotate::Step::OldGone,
+        ] {
+            crate::rotate::update_rotation(
+                &cfgdir,
+                &crate::rotate::RotationEvent::Step {
+                    attempt: 1,
+                    session: session.clone(),
+                    step,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Finish {
+                attempt: 1,
+                session: session.clone(),
+                new_session: Some("sess-2".into()),
+            },
+        )
+        .await
+        .unwrap();
+        host.agent_up(
+            "w:1",
+            &json!({ "name": "a", "agent": "claude", "agent_status": "working" }),
+        )
+        .await;
+        let fresh = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::store_context(
+            dir.path(),
+            root,
+            &json!({
+                "session_id": fresh,
+                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
+            }),
+        );
         host.rotate_once(&mut false).await;
-        assert_eq!(rotate_nudges(&host).len(), 1);
+        assert_eq!(
+            rotate_nudges(&host).len(),
+            1,
+            "the fresh session may be due on its own context"
+        );
     }
 
     #[tokio::test]

@@ -190,14 +190,10 @@ pub struct State {
     /// `compacting`): how many, and when the latest began. Gone when the agent goes down.
     #[serde(default)]
     pub compactions: BTreeMap<String, Compactions>,
-    /// #458: when the host last nudged each up agent to rotate (a `msg.sent` of kind `ROTATE`
-    /// to it) this incarnation. Gone when the agent goes down.
+    /// Each agent's coordinator-rotation projection this incarnation. Events of an older
+    /// session or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.
     #[serde(default)]
-    pub rotate_nudged: BTreeMap<String, DateTime<Utc>>,
-    /// #458: each agent's latest `rotate.failed`, standing until a new incarnation of it comes
-    /// up (the rotation, or a start by hand, worked).
-    #[serde(default)]
-    pub rotate_failed: BTreeMap<String, RotateFailure>,
+    pub rotations: BTreeMap<String, Rotation>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -862,11 +858,147 @@ pub struct Compactions {
     pub last: DateTime<Utc>,
 }
 
-/// #458: a failed `coordinator rotate`: why, and when.
+/// The reducer's projection of one agent's coordinator rotation. The authoritative machine is
+/// the rotating machine's `coordinator-rotation.json`; this projection folds the same attempt
+/// and session facts so a late event of an old incarnation cannot mark a fresh one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct RotateFailure {
-    pub reason: String,
-    pub at: DateTime<Utc>,
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Rotation {
+    Fresh {
+        session: String,
+        last_attempt: u32,
+    },
+    Nudged {
+        session: String,
+        last_attempt: u32,
+        at: DateTime<Utc>,
+    },
+    Rotating {
+        session: String,
+        attempt: u32,
+        started: DateTime<Utc>,
+    },
+    Failed {
+        session: String,
+        attempt: u32,
+        reason: String,
+        at: DateTime<Utc>,
+        at_shell: bool,
+    },
+}
+
+impl Rotation {
+    pub fn session(&self) -> &str {
+        match self {
+            Self::Fresh { session, .. }
+            | Self::Nudged { session, .. }
+            | Self::Rotating { session, .. }
+            | Self::Failed { session, .. } => session,
+        }
+    }
+
+    pub fn last_attempt(&self) -> u32 {
+        match self {
+            Self::Fresh { last_attempt, .. } | Self::Nudged { last_attempt, .. } => *last_attempt,
+            Self::Rotating { attempt, .. } | Self::Failed { attempt, .. } => *attempt,
+        }
+    }
+}
+
+/// One rotation fact as the fold sees it. Session and attempt guards live in the table, not at
+/// the writers' call sites.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RotationInput {
+    Nudge {
+        session: String,
+        at: DateTime<Utc>,
+    },
+    Start {
+        session: String,
+        attempt: u32,
+        at: DateTime<Utc>,
+    },
+    Fail {
+        session: String,
+        attempt: u32,
+        reason: String,
+        at: DateTime<Utc>,
+        at_shell: bool,
+    },
+    NewIncarnation {
+        session: String,
+    },
+}
+
+/// The one reducer-side rotation transition table. `None` refuses the move and the fold changes
+/// nothing, exactly as for every other late event it reads.
+pub(crate) fn next_rotation(from: &Rotation, input: &RotationInput) -> Option<Rotation> {
+    use RotationInput as I;
+    match (from, input) {
+        (_, I::NewIncarnation { session }) if session != from.session() => Some(Rotation::Fresh {
+            session: session.clone(),
+            last_attempt: from.last_attempt(),
+        }),
+        (
+            Rotation::Fresh { .. } | Rotation::Nudged { .. } | Rotation::Failed { .. },
+            I::Nudge { session, at },
+        ) if session == from.session() => Some(Rotation::Nudged {
+            session: session.clone(),
+            last_attempt: from.last_attempt(),
+            at: *at,
+        }),
+        (
+            Rotation::Fresh { .. } | Rotation::Nudged { .. } | Rotation::Failed { .. },
+            I::Start {
+                session,
+                attempt,
+                at,
+            },
+        ) if session == from.session() && *attempt == from.last_attempt() + 1 => {
+            Some(Rotation::Rotating {
+                session: session.clone(),
+                attempt: *attempt,
+                started: *at,
+            })
+        }
+        (
+            Rotation::Nudged { .. },
+            I::Fail {
+                session,
+                attempt,
+                reason,
+                at,
+                at_shell,
+            },
+        ) if session == from.session() && *attempt == from.last_attempt() + 1 => {
+            Some(Rotation::Failed {
+                session: session.clone(),
+                attempt: *attempt,
+                reason: reason.clone(),
+                at: *at,
+                at_shell: *at_shell,
+            })
+        }
+        (
+            Rotation::Rotating {
+                attempt: current, ..
+            },
+            I::Fail {
+                session,
+                attempt,
+                reason,
+                at,
+                at_shell,
+            },
+        ) if session == from.session() && attempt == current => Some(Rotation::Failed {
+            session: session.clone(),
+            attempt: *attempt,
+            reason: reason.clone(),
+            at: *at,
+            at_shell: *at_shell,
+        }),
+        _ => None,
+    }
 }
 
 /// An agent's last `msg.sent`.
@@ -1511,6 +1643,18 @@ impl State {
         session.is_none_or(|s| self.agents.get(agent).is_none_or(|a| a.session == s))
     }
 
+    /// Move one agent's rotation projection if the table lists the move; otherwise change
+    /// nothing. Every rotation event writer in this fold goes through here.
+    fn rotation_move(&mut self, agent: &str, input: RotationInput) {
+        if let Some(to) = self
+            .rotations
+            .get(agent)
+            .and_then(|from| next_rotation(from, &input))
+        {
+            self.rotations.insert(agent.to_string(), to);
+        }
+    }
+
     /// Why the hub refuses `task` to `agent` when `by` assigns it: one implementer, one PR
     /// (#457), unless its lead says otherwise. An implementer that already sent a `READY` this
     /// incarnation (`delivered`) gets no task it does not own, except from its lead chain or the
@@ -1605,6 +1749,16 @@ impl State {
         self.roles
             .iter()
             .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(*id))
+            .max_by_key(|(_, r)| r.since)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// The newest root-coordinator role holder, up or down. Rotation recovery needs the id even
+    /// when the failed rotation is exactly why no coordinator is up.
+    pub fn root_coordinator_holder(&self) -> Option<&str> {
+        self.roles
+            .iter()
+            .filter(|(_, r)| r.level == Level::RootCoordinator)
             .max_by_key(|(_, r)| r.since)
             .map(|(id, _)| id.as_str())
     }
@@ -1993,7 +2147,7 @@ impl State {
                 self.left_pane.remove(&d.agent);
                 // A re-up (host or herdr restart) keeps what the entry already knows: the last
                 // working time, the current stretch when the state did not change, the usage.
-                let old = self.agents.get(&d.agent);
+                let old = self.agents.get(&d.agent).cloned();
                 // A handoff's replacement continues its predecessor's PR: that `READY` binds it
                 // too (#477).
                 if old.is_none()
@@ -2006,10 +2160,25 @@ impl State {
                 {
                     self.delivered.insert(d.agent.clone(), was.clone());
                 }
-                let old = self.agents.get(&d.agent);
-                // A new incarnation is the rotation (or a start by hand) that worked.
-                if old.is_none() && self.rotate_failed.get(&d.agent).is_some_and(|f| f.at <= ts) {
-                    self.rotate_failed.remove(&d.agent);
+                let old = old.clone();
+                // A new incarnation is the rotation (or a start by hand) that worked. Even a
+                // re-up without a down is a new `agent.up` session for late-event purposes.
+                if self.rotations.contains_key(&d.agent) || old.is_none() {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::NewIncarnation {
+                            session: e.id.clone(),
+                        },
+                    );
+                    if !self.rotations.contains_key(&d.agent) {
+                        self.rotations.insert(
+                            d.agent.clone(),
+                            Rotation::Fresh {
+                                session: e.id.clone(),
+                                last_attempt: 0,
+                            },
+                        );
+                    }
                 }
                 if old.is_none() {
                     // A new incarnation owes nothing to a previous one's ask.
@@ -2020,13 +2189,16 @@ impl State {
                         &d.agent,
                     );
                 }
-                if old.is_some_and(|a| a.state != d.state) {
+                if old.as_ref().is_some_and(|a| a.state != d.state) {
                     self.held_streak.remove(&d.agent);
                 }
                 // Another pane or program: the previous one's stuck episode and hook signal end
                 // with it (#455). A host restart re-ups the same program in the same pane, whose
                 // account stop or quota wait still stands; a down already cleared both.
-                if old.is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind)) {
+                if old
+                    .as_ref()
+                    .is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind))
+                {
                     self.stuck.remove(&d.agent);
                     self.signals.remove(&d.agent);
                 }
@@ -2034,10 +2206,13 @@ impl State {
                     d.agent.clone(),
                     Agent {
                         host: d.host.clone(),
-                        kind: d.kind.clone().or_else(|| old.and_then(|a| a.kind.clone())),
+                        kind: d
+                            .kind
+                            .clone()
+                            .or_else(|| old.as_ref().and_then(|a| a.kind.clone())),
                         pane: d.pane.clone(),
                         state: d.state,
-                        since: match old {
+                        since: match old.as_ref() {
                             Some(a) if a.state == d.state => a.since,
                             _ => ts,
                         },
@@ -2052,15 +2227,15 @@ impl State {
                                 );
                                 ts
                             })
-                            .or_else(|| old.and_then(|a| a.worked)),
+                            .or_else(|| old.as_ref().and_then(|a| a.worked)),
                         finished: if d.state == AgentState::Working {
                             None
                         } else {
                             (d.state == AgentState::Done)
                                 .then_some(ts)
-                                .or_else(|| old.and_then(|a| a.finished))
+                                .or_else(|| old.as_ref().and_then(|a| a.finished))
                         },
-                        usage: old.and_then(|a| a.usage.clone()),
+                        usage: old.as_ref().and_then(|a| a.usage.clone()),
                         session: e.id.clone(),
                     },
                 );
@@ -2229,7 +2404,6 @@ impl State {
                 self.told.remove(&d.agent);
                 self.delivered.remove(&d.agent);
                 self.compactions.remove(&d.agent);
-                self.rotate_nudged.remove(&d.agent);
                 self.lead_idled.remove(&d.agent);
                 if d.reason.as_deref() == Some("agent left the pane") {
                     self.left_pane.insert(d.agent.clone(), ts);
@@ -2509,10 +2683,6 @@ impl State {
                 }
             }
             Known::MsgSent(d) => {
-                if d.kind == crate::rotate::NUDGE_KIND && self.agents.contains_key(&d.to) {
-                    let t = self.rotate_nudged.entry(d.to.clone()).or_insert(ts);
-                    *t = (*t).max(ts);
-                }
                 match e.actor.kind {
                     ActorKind::Agent => {
                         let window = crate::broadcast::LOOP_WINDOW;
@@ -3194,14 +3364,47 @@ impl State {
                     u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
                 }
             }
-            // Only the rotating coordinator's own report counts.
-            Known::RotateFailed(d) => {
+            Known::RotateNudged(d) => {
+                if agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}")) {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::Nudge {
+                            session: d.session.clone(),
+                            at: ts,
+                        },
+                    );
+                }
+            }
+            // Only the rotating coordinator's own start counts.
+            Known::RotateStarted(d) => {
                 if e.actor.id == d.agent {
-                    self.rotate_failed.insert(
-                        d.agent.clone(),
-                        RotateFailure {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::Start {
+                            session: d.session.clone(),
+                            attempt: d.attempt,
+                            at: ts,
+                        },
+                    );
+                }
+            }
+            // Only the rotating coordinator's own session-and-attempt report counts. A legacy
+            // report without either is ambiguous by design — it can be the late report of an old
+            // incarnation — so the fold leaves it in the log but changes no rotation state.
+            Known::RotateFailed(d) => {
+                let host_report =
+                    agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"));
+                if (e.actor.id == d.agent || host_report)
+                    && let (Some(session), Some(attempt)) = (&d.session, d.attempt)
+                {
+                    self.rotation_move(
+                        &d.agent,
+                        RotationInput::Fail {
+                            session: session.clone(),
+                            attempt,
                             reason: d.reason.clone(),
                             at: ts,
+                            at_shell: d.at_shell.unwrap_or(false),
                         },
                     );
                 }
@@ -3557,6 +3760,138 @@ mod tests {
 
     fn agent_ev(body: Known) -> Envelope<Known> {
         ev(ActorKind::Agent, body).task("task:p/1")
+    }
+
+    /// The rotation projection is one session-scoped state: a failure of the old incarnation
+    /// that lands after the fresh `agent.up` is late and changes nothing.
+    #[test]
+    fn a_late_rotate_failure_of_the_old_session_is_refused() {
+        let c = "agent:h/s/coordinator";
+        let by_agent = |body: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        let up = || {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: c.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        let first = up();
+        let old_session = first.id.clone();
+        s.apply(&first);
+        s.apply(&by_agent(Known::RotateStarted(RotateStarted {
+            agent: c.into(),
+            session: old_session.clone(),
+            attempt: 1,
+        })));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: c.into(),
+                    reason: Some("agent left the pane".into()),
+                    session: Some(old_session.clone()),
+                }),
+            )
+            .into_event(),
+        );
+        let second = up();
+        let new_session = second.id.clone();
+        s.apply(&second);
+        s.apply(&by_agent(Known::RotateStarted(RotateStarted {
+            agent: c.into(),
+            session: old_session.clone(),
+            attempt: 1,
+        })));
+        s.apply(&by_agent(Known::RotateFailed(RotateFailed {
+            agent: c.into(),
+            reason: "the start failed".into(),
+            session: Some(old_session.clone()),
+            attempt: Some(1),
+            at_shell: Some(true),
+        })));
+        assert_eq!(
+            s.rotations[c],
+            Rotation::Fresh {
+                session: new_session.clone(),
+                last_attempt: 1,
+            },
+            "the late start and failure did not mark the fresh session"
+        );
+        s.apply(&by_agent(Known::RotateStarted(RotateStarted {
+            agent: c.into(),
+            session: new_session.clone(),
+            attempt: 2,
+        })));
+        s.apply(&by_agent(Known::RotateFailed(RotateFailed {
+            agent: c.into(),
+            reason: "the start failed".into(),
+            session: Some(new_session),
+            attempt: Some(2),
+            at_shell: Some(true),
+        })));
+        assert!(matches!(
+            s.rotations[c],
+            Rotation::Failed { attempt: 2, .. }
+        ));
+    }
+
+    /// The host's rotation nudge is a rotation event of the current session, not only the text
+    /// of a tell. Another host's or another session's is refused.
+    #[test]
+    fn a_rotation_nudge_is_session_scoped_and_host_scoped() {
+        let c = "agent:h/s/coordinator";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let session = up.id.clone();
+        let mut s = State::default();
+        s.apply(&up);
+        let nudge = |host: &str, session: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: host.into(),
+                },
+                "p",
+                Known::RotateNudged(RotateNudged {
+                    agent: c.into(),
+                    session: session.into(),
+                    why: "context".into(),
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&nudge("host:other", &session));
+        assert!(matches!(s.rotations[c], Rotation::Fresh { .. }));
+        s.apply(&nudge("host:h", "older-session"));
+        assert!(matches!(s.rotations[c], Rotation::Fresh { .. }));
+        s.apply(&nudge("host:h", &session));
+        assert!(matches!(s.rotations[c], Rotation::Nudged { .. }));
     }
 
     #[test]

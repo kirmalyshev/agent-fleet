@@ -126,7 +126,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, first answer per host | re = the request | host |
-| rotate | `rotate.failed` | agent, reason — `agent-fleet coordinator rotate` could not hand the root coordinator `agent` to a fresh session, or its old session is still in the pane past the exit wait while the swap waits on (#458); folded only from `agent` itself, into `State.rotate_failed`, which stands (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent |
+| rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor, into `State.rotations` | | host |
+| | `rotate.started` | agent, session, attempt — `agent` began rotation `attempt` of `session`; attempts increase monotonically, and a start of an older attempt or another session folds nothing | | agent |
+| | `rotate.failed` | agent, reason, session?, attempt?, at_shell? — rotation `attempt` of `session` failed; the rotating coordinator writes its own, and its host may write the one failure the session cannot (the detached finish process is gone). A legacy report without `session` or `attempt` is kept in the log but folds nothing. The failure stands in `State.rotations` (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent, host |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -1143,21 +1145,38 @@ unless set) and its snapshot is fresh (written in the last 10 minutes) and at or
 threshold, or (#458) when it was compacted automatically 3 times this incarnation (the #457 count,
 `State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
-rotate`. The fold keeps when it was last sent (`State.rotate_nudged`, cleared on the agent's
-`agent.down`): a coordinator that did not rotate, or whose rotation failed and left it in place,
+rotate`; the host writes the session-scoped `rotate.nudged` fact with it. `ROTATE` is never folded
+into a coordinator digest: the tell rings even a busy coordinator at once, under its own id.
+
+The fleet projection is `State.rotations`: `Fresh`, `Nudged`, `Rotating` or `Failed`, one value per
+coordinator id. Every rotation event names its `agent.up` session, starts and failures name their
+attempt, and the fold's transition table refuses a move it does not list, an older attempt or
+another session. A coordinator that did not rotate, or whose rotation failed and left it in place,
 is asked again after its next compaction or 6 h, whichever comes first (a rotation that failed
 with the pane at its shell leaves no coordinator to ask: its `BLOCKED` tell carries the start
-command), and the fresh session a rotation starts counts
-anew. No nudge goes while a rotation is in flight (`coordinator-handover.md.rotating` exists). `ROTATE` is never folded into a
-coordinator digest: the tell rings even a busy coordinator at once, under its own id.
+command), and the fresh session a rotation starts counts anew. The projection is evidence for
+`doctor` and the other machines; it is not the host's gate.
+
+The machine's own authority is `coordinator-rotation.json` in its config dir, written whole and
+renamed: `Idle`, `Nudged`, `Rotating` (with its finish process pid pinned by start time, the
+handover text and the swap step), `Done` or `Failed`. Every local writer — the host's nudge and
+incarnation checks, `coordinator rotate`, and the detached finish process — applies one verb
+through the same transition table under the file lock and a refusal writes nothing. While the
+recorded finish process lives, a second rotation is refused. Once any reader proves that pid gone,
+it moves the attempt to `Failed` and puts the handover back; if the fresh coordinator is already
+up, the host instead records the new incarnation as the rotation's success. The swap steps are
+`WaitingRest`, `ExitSent`, `Stalled`, `OldGone` and `Starting`, with no backward or skipped move.
+The host's re-nudge gate is this file: no nudge while it is `Rotating`; a `Nudged` entry for the
+current session holds for 6 h unless a later compaction arrives; a `Failed` entry for that
+session re-arms the nudge.
+
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
 `claude-rotate-nudged.json` in the data dir, whose sessions never count against the threshold
-again unless that rotation failed (`State.rotate_failed`) and the session is still the
-coordinator. A nudge belongs to the session that rotates: it is never
-retransmitted into the fresh session under the same name, and the old session's snapshot, which
-stays until the fresh session's first statusline, never nudges the fresh one. Other unread
-tells carry over.
+again unless the machine's rotation file is `Failed` for that session and the session is still
+the coordinator. A nudge belongs to the session that rotates: it is never retransmitted
+into the fresh session under the same name, and the old session's snapshot, which stays until the
+fresh session's first statusline, never nudges the fresh one. Other unread tells carry over.
 
 ## Killing processes
 
