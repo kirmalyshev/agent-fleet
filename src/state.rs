@@ -5281,17 +5281,22 @@ impl State {
             else {
                 break;
             };
-            spellings.extend(
-                [
-                    prev.request.worktree.as_deref(),
-                    prev.result
-                        .as_ref()
-                        .filter(|r| r.ok)
-                        .and_then(|r| r.worktree.as_deref()),
-                ]
-                .into_iter()
-                .flatten(),
-            );
+            let prev_spellings: HashSet<&str> = [
+                prev.request.worktree.as_deref(),
+                prev.result
+                    .as_ref()
+                    .filter(|r| r.ok)
+                    .and_then(|r| r.worktree.as_deref()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            // A replacement hands over the tree its request names. Without a shared spelling this
+            // is not that chain: importing the record would mark an unrelated tree as fleet-made.
+            if spellings.is_disjoint(&prev_spellings) {
+                break;
+            }
+            spellings.extend(prev_spellings);
             at = prev;
         }
         let made = self.spawns.values().any(|s| {
@@ -5299,7 +5304,7 @@ impl State {
                 && !s.request.in_place
                 && ok(s).as_deref().is_some_and(|w| spellings.contains(w))
         });
-        let held = self.held_by_another(agent, mine.since, |w| w == tree);
+        let held = self.held_by_another(agent, mine.since, |w| spellings.contains(w));
         (made && !held).then(|| (mine.request.repo.clone(), tree, mine.request.issue))
     }
     /// Whether another agent holds a tree `agent` got by its spawn of `since`: up in it now,

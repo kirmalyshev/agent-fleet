@@ -6631,6 +6631,43 @@ profile = "devin"
     }
 
     #[test]
+    fn a_holder_outside_the_handoff_chain_counts_across_a_change_in_answer_spelling() {
+        let mut second = req(Some("/linked/wt".into()));
+        second.replaces = Some("agent:h/s/dv".into());
+        let mut s = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/linked/wt", 0),
+            answered(second, "agent:h/s/s", "/real/wt", 10),
+            answered(
+                req(Some("/linked/wt".into())),
+                "agent:h/s/x",
+                "/linked/wt",
+                20,
+            ),
+        ]);
+        s.agents.insert("agent:h/s/x".into(), live_agent());
+        assert_eq!(
+            s.retire_target("agent:h/s/s", "h"),
+            None,
+            "the holder outside the chain still spells the tree as its pre-fix answer did"
+        );
+    }
+
+    #[test]
+    fn a_handoff_cannot_import_an_unrelated_made_tree_through_replaces() {
+        let mut victim = req(Some("/victim".into()));
+        victim.replaces = Some("agent:h/s/maker".into());
+        let s = state_with(vec![
+            answered(req(None), "agent:h/s/maker", "/made", 0),
+            answered(victim, "agent:h/s/v", "/victim", 10),
+        ]);
+        assert_eq!(
+            s.retire_target("agent:h/s/v", "h"),
+            None,
+            "naming a replaced agent does not make its tree the victim tree"
+        );
+    }
+
+    #[test]
     fn retire_target_skips_a_tree_handed_to_a_newer_agent_and_follows_a_handoff_to_its_end() {
         let s = state_with(vec![
             answered(req(None), "agent:h/s/dv", "/w", 0),
