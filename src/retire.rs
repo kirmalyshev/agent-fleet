@@ -2810,6 +2810,10 @@ mod tests {
         assert!(unrecorded(&s, id, "h").unwrap().is_some());
         s.spawns.get_mut("e2").unwrap().result = None;
         assert!(unrecorded(&s, id, "h").unwrap().is_none());
+        // One that succeeded took the tree with it: it is no longer this agent's.
+        let ok = s.spawns["e1"].result.clone();
+        s.spawns.get_mut("e2").unwrap().result = ok;
+        assert!(unrecorded(&s, id, "h").unwrap().is_none());
         s.spawns.remove("e2");
         // Without the handoff the marker's name still has to match.
         s.spawns.get_mut("e1").unwrap().request.replaces = None;
@@ -3203,6 +3207,69 @@ profile = "p"
             "{closed:?}"
         );
         assert!(calls.lock().unwrap().is_empty() && f.wt.exists());
+    }
+
+    #[test]
+    fn a_spawn_since_the_ask_spares_the_agent_unless_it_failed() {
+        for (ok, removed) in [(None, false), (Some(true), false), (Some(false), true)] {
+            let f = fx();
+            let id = "agent:h/s/t-1";
+            let (mut s, mut sp) = spawned_in(&f, id);
+            let now = chrono::Utc::now();
+            // The agent's own spawn is older than the request; the one under test is newer.
+            s.spawns.get_mut("e1").unwrap().since = now - chrono::Duration::hours(1);
+            let r = Retire::requested(
+                crate::event::RetireRequested {
+                    agent: id.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                    replace_lead: None,
+                },
+                "host:h".into(),
+                "p".into(),
+                now - chrono::Duration::minutes(5),
+                None,
+            );
+            sp.since = now;
+            match ok {
+                Some(ok) => sp.result.as_mut().unwrap().ok = ok,
+                None => sp.result = None,
+            }
+            s.spawns.insert("e2".into(), sp);
+            s.retires.insert("r".into(), r);
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let answer = RetireResult::new(id.into(), RetireOutcome::Retired, String::new());
+            let e = Envelope::new(actor, "p", crate::event::Known::RetireResult(answer)).re("r");
+            s.apply(&e.into_event());
+            assert_eq!(s.retires["r"].removed(), removed, "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn a_re_up_in_the_same_pane_keeps_the_agents_life() {
+        let mut s = crate::state::State::default();
+        let up = || {
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let body = crate::event::Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: Some("p1".into()),
+            });
+            Envelope::new(actor, "p", body).into_event()
+        };
+        let first = up();
+        s.apply(&first);
+        s.apply(&up());
+        assert_eq!(s.agents["agent:h/s/a"].life, first.id);
     }
 
     #[tokio::test]
