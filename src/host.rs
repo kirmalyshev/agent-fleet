@@ -1731,7 +1731,21 @@ impl Host {
             && let Some(job) = sw.job.take()
         {
             match job.await {
-                Ok(done) => sw.apply(done, &self.cfg.data_dir),
+                Ok(mut done) => {
+                    for id in std::mem::take(&mut done.asked) {
+                        let body = Known::SweepResult(crate::event::SweepResult {
+                            host: self.cfg.host.clone(),
+                            report: done.answer.clone(),
+                        });
+                        // ponytail: a lost answer is not resent; the asker times out and the
+                        // report stands in sweep-last.json. Resend if that bites.
+                        if !self.publish(self.presence(body).re(&id)).await {
+                            eprintln!("agent-fleet host: sweep.result {id}: not published");
+                        }
+                        sw.sent.insert(id);
+                    }
+                    sw.apply(done, &self.cfg.data_dir)
+                }
                 Err(e) => eprintln!("agent-fleet host: disk sweep task: {e}"),
             }
         }
@@ -1879,7 +1893,22 @@ impl Host {
             .filter(|r| r.result.as_ref().is_some_and(|x| x.ok))
             .map(|r| r.since.timestamp())
             .max();
-        let why = sw.schedule.due(disk, retired, now, &self.cfg.data_dir);
+        // `agent-fleet sweep` asks: run now, whatever the timers say (#226).
+        let asked = crate::sweep::asked_of(state, &self.cfg.host, Utc::now(), &sw.sent);
+        // A broken [sweep] keeps the slowest interval, as it keeps no eager default.
+        let every = target_cfg
+            .as_ref()
+            .ok()
+            .and_then(|c| c.every().ok())
+            .unwrap_or(crate::sweep::DAILY);
+        let why = sw.schedule.due(
+            disk,
+            retired,
+            !asked.is_empty(),
+            every,
+            now,
+            &self.cfg.data_dir,
+        );
         if gone.is_empty() && why.is_none() {
             return;
         }
@@ -1976,6 +2005,9 @@ impl Host {
             transcript_roots,
             transcript_claimed,
             short,
+            asked,
+            free_before: crate::sweep::free_by_fs(&fleet_roots, crate::sweep::real_fs),
+            roots: fleet_roots,
             // herdr's and every spawn's trees are never orphans, however their HEAD stands:
             // a lead's tree may be detached (#226).
             not_orphans: herdr_root,
@@ -2205,6 +2237,16 @@ impl Host {
             {
                 done.told.extend(fresh);
             }
+        }
+        if !job.asked.is_empty() {
+            let after = crate::sweep::free_by_fs(&job.roots, crate::sweep::real_fs);
+            let mut answer = done.report.clone().unwrap_or_default();
+            for l in crate::sweep::free_lines(&job.free_before, &after) {
+                answer.push('\n');
+                answer.push_str(&l);
+            }
+            done.answer = answer;
+            done.asked = job.asked;
         }
         done
     }
@@ -5274,6 +5316,8 @@ struct Sweeps {
     job: Option<tokio::task::JoinHandle<SweepDone>>,
     /// The running repo-clean task, at most one and never inside `job` (#430).
     clean_job: Option<tokio::task::JoinHandle<Option<String>>>,
+    /// `sweep.requested` ids this process answered, ahead of the hub's state (#226).
+    sent: HashSet<String>,
 }
 
 /// One recipient's share of the dead-tree sweep: its lines, and the keys that mark its kept
@@ -5348,6 +5392,11 @@ struct SweepJob {
     not_orphans: Option<String>,
     /// Every spawn's tree, requested or made, canonical: never an orphan (#226).
     spawn_trees: HashSet<String>,
+    /// The `sweep.requested` ids this sweep answers (#226), and the fleet's filesystems' free
+    /// space before it, by root, to say what it freed on each.
+    asked: Vec<String>,
+    roots: Vec<PathBuf>,
+    free_before: Vec<(PathBuf, u64, u64)>,
 }
 
 /// What a sweep task found, applied by the next scan.
@@ -5359,6 +5408,9 @@ struct SweepDone {
     told: Vec<String>,
     /// The orphan and target-cache sweep's report, kept in `sweep-last.json`.
     report: Option<String>,
+    /// The asks it answers and their answer: the report and the free space per filesystem.
+    asked: Vec<String>,
+    answer: String,
 }
 
 impl Sweeps {
@@ -5370,6 +5422,7 @@ impl Sweeps {
             dirty: false,
             job: None,
             clean_job: None,
+            sent: HashSet::new(),
         }
     }
 
@@ -9142,6 +9195,69 @@ pub(crate) mod tests {
                 .any(|p| p.contains("live-wt") || p.contains("lead-wt")),
             "a live owner or a lead is skipped without a line: {rep:?}"
         );
+    }
+
+    /// #226: a `sweep.requested` for this host runs a sweep at once, past the interval, and the
+    /// finished sweep answers it with its report and the free space per filesystem, once.
+    #[tokio::test]
+    async fn an_asked_sweep_runs_at_once_and_answers_the_ask_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // A broken [sweep] skips the cache and scratch sweeps: no repos, nothing real is read.
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir(&cfg).unwrap();
+        std::fs::write(cfg.join("fleet.toml"), "[sweep]\nevery = \"soon\"\n").unwrap();
+        let (host, _fake, _) =
+            fake_host_cfg(dir.path(), "idle", "claude", ("", false), Some(cfg)).await;
+        std::fs::write(
+            dir.path().join("sweep-last.json"),
+            json!({ "daily": Utc::now().timestamp() }).to_string(),
+        )
+        .unwrap();
+        let none = BTreeMap::new();
+        let mut sw = Sweeps::load(dir.path());
+        let mut state = crate::state::State::default();
+        host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
+            .await;
+        assert!(sw.job.is_none(), "nothing due, nobody asked");
+        let ask = |h: &str| crate::state::DiskSweep {
+            by: "agent:h/s/a".into(),
+            since: Utc::now(),
+            host: Some(h.into()),
+            results: BTreeMap::new(),
+        };
+        state.disk_sweeps.insert("theirs".into(), ask("other"));
+        host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
+            .await;
+        assert!(sw.job.is_none(), "another host's ask");
+        state.disk_sweeps.insert("ask-1".into(), ask("h"));
+        host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
+            .await;
+        assert!(sw.job.is_some(), "asked: a sweep at once");
+        for _ in 0..500 {
+            if sw.job.as_ref().is_some_and(|j| j.is_finished()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
+            .await;
+        assert!(sw.sent.contains("ask-1"));
+        assert!(
+            sw.job.is_none(),
+            "answered here: not run again before the hub says so"
+        );
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let answers: Vec<&str> = spool
+            .lines()
+            .filter(|l| l.contains("sweep.result"))
+            .collect();
+        assert_eq!(answers.len(), 1, "{spool}");
+        let a = answers[0];
+        assert!(
+            a.contains("ask-1") && a.contains("disk sweep (asked)"),
+            "{a}"
+        );
+        assert!(a.contains("free on "), "the free space per filesystem: {a}");
     }
 
     /// #442, the attribution half: a linked worktree of a connected repo whose directory
