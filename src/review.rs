@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
@@ -168,6 +168,10 @@ impl From<String> for Skip {
 pub struct Want {
     pub task: String,
     pub title: String,
+    /// The pull request under review, checked still open before its reviewer is spawned: a
+    /// durable READY of a PR closed outside `agent-fleet merge` must not resurrect one.
+    pub repo: String,
+    pub pr: u64,
     pub request: SpawnRequested,
 }
 
@@ -480,6 +484,8 @@ After posting the review comment and before closing the task, record its evidenc
     Ok(Want {
         title: format!("review {slug}#{pr} at {sha8}"),
         task,
+        repo: slug.to_string(),
+        pr,
         request: SpawnRequested {
             branch: name.clone(),
             name,
@@ -622,11 +628,47 @@ fn missing_tasks(
     out
 }
 
+/// Whether GitHub still has `<owner/repo>#<pr>` open. `AGENT_FLEET_GH` names the binary, as in
+/// the rest of the fleet; an unreadable PR is no proof either way and is retried next tick.
+async fn pr_open(repo: &str, pr: u64) -> Result<bool> {
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    pr_open_with(&gh, repo, pr).await
+}
+
+async fn pr_open_with(gh: &str, repo: &str, pr: u64) -> Result<bool> {
+    let n = pr.to_string();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(gh)
+            .args(["pr", "view", &n, "-R", repo, "--json", "state"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .with_context(|| format!("gh pr view {n} -R {repo}: timed out"))?
+    .with_context(|| format!("run gh pr view {n} -R {repo}"))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "gh pr view {n} -R {repo}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("gh pr view: bad JSON")?;
+    Ok(v["state"].as_str() == Some("OPEN"))
+}
+
 /// The host's tick: reads each connected repository's fleet.toml, then writes each due
 /// reviewer's spawn, then its task and the task's assignment. A spawn the hub did not take is
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
 /// problem to one log line.
-pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
+pub async fn serve(
+    host: &Host,
+    state: &State,
+    warned: &mut HashSet<String>,
+    open_checks: &mut BTreeMap<(String, u64), (bool, DateTime<Utc>)>,
+) {
     let mut warn = |msg: String| {
         let new = warned.insert(msg.clone());
         if new {
@@ -679,6 +721,42 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
                 continue;
             }
         };
+        let key = (w.repo.clone(), w.pr);
+        let cached = open_checks.get(&key).and_then(|(open, at)| {
+            let keep = if *open {
+                Duration::minutes(1)
+            } else {
+                Duration::hours(1)
+            };
+            (now - *at < keep).then_some(*open)
+        });
+        let open = match cached {
+            Some(open) => Some(open),
+            None => match pr_open(&w.repo, w.pr).await {
+                Ok(open) => {
+                    open_checks.insert(key, (open, now));
+                    Some(open)
+                }
+                Err(e) => {
+                    warn(format!(
+                        "{}#{} could not be checked open ({e:#}): no reviewer this tick",
+                        w.repo, w.pr
+                    ));
+                    None
+                }
+            },
+        };
+        match open {
+            Some(true) => {}
+            Some(false) => {
+                warn(format!(
+                    "{}#{} is no longer open: no reviewer is spawned for its durable READY",
+                    w.repo, w.pr
+                ));
+                continue;
+            }
+            None => continue,
+        }
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let (agent, lead, why) = (
@@ -754,6 +832,29 @@ mod tests {
     use crate::event::{Actor, ActorKind, AgentState, AgentUp, Envelope, MsgSent};
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[tokio::test]
+    async fn a_durable_readys_pr_is_spawned_for_only_while_github_says_it_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        for (state, open) in [("OPEN", true), ("MERGED", false), ("CLOSED", false)] {
+            let gh = dir.path().join(format!("gh-{state}"));
+            std::fs::write(
+                &gh,
+                format!("#!/bin/sh\nprintf '{{\"state\":\"{state}\"}}\\n'\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert_eq!(
+                pr_open_with(gh.to_str().unwrap(), "o/r", 7).await.unwrap(),
+                open,
+                "{state}"
+            );
+        }
+    }
     const TOML: &str = "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n";
 
     fn repos(toml: &str, brief: Option<&str>) -> BTreeMap<String, Repo> {

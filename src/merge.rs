@@ -454,6 +454,7 @@ fn reviewer_candidate(
     sha: &str,
     worker: &str,
     since: DateTime<Utc>,
+    worker_repo: Option<&str>,
     reviewer_profile: &str,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
@@ -473,12 +474,28 @@ fn reviewer_candidate(
             why: format!("the worker id {worker} does not name its host and session"),
         };
     };
-    let spawn_repo = state
-        .hosts
-        .get(worker_host)
-        .and_then(|h| h.repos.iter().find(|r| r.eq_ignore_ascii_case(repo)))
-        .map(String::as_str)
-        .unwrap_or(repo);
+    let host = state.hosts.get(worker_host);
+    let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
+    // A missing record may be a host that has just started and not reported yet. Past one liveness
+    // window, though, there is no writer left that can owe this spawn.
+    let missing = host.is_none() && now - since > crate::doctor::HOST_LIVE;
+    if stale || missing {
+        return ReviewDue::Gone {
+            sha: sha.into(),
+            why: format!(
+                "the worker host {worker_host} is not live, so it cannot write this reviewer spawn"
+            ),
+        };
+    }
+    // review::want puts the reviewer in the PR's repository only when that checkout has the
+    // reviewer profile; otherwise it uses the worker's repository and fetches the PR there.
+    let pr_repo = host.and_then(|h| h.repos.iter().find(|r| r.eq_ignore_ascii_case(repo)));
+    let spawn_repo = match (pr_repo, worker_repo) {
+        (Some(pr_repo), _) if cfg.profiles.contains_key(reviewer_profile) => pr_repo.as_str(),
+        (_, Some(worker_repo)) => worker_repo,
+        (Some(pr_repo), None) => pr_repo.as_str(),
+        (None, None) => repo,
+    };
     match crate::review::reviewer_host(
         state,
         (
@@ -527,6 +544,7 @@ fn review_due(
             &ready.sha,
             &ready.worker,
             ready.at,
+            ready.repo.as_deref(),
             reviewer_profile,
             cfg,
             now,
@@ -1957,6 +1975,14 @@ esac
                 answered: None,
             },
         );
+        state.hosts.insert(
+            "h".into(),
+            serde_json::from_value(json!({
+                "disk_free": 1, "disk_total": 1, "agents": 1, "repos": ["o/r"],
+                "ts": chrono::Utc::now(),
+            }))
+            .unwrap(),
+        );
         state.agents.insert(
             worker.into(),
             crate::state::Agent {
@@ -2374,6 +2400,22 @@ esac
             }))
             .unwrap(),
         );
+        let replacement: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "cx-rv7-01234567", "agent": next, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "cx-rv7-01234567", "profile": "sonnet", "brief": "",
+            "replaces": "agent:h/s/s-rv7-01234567", "why": "handoff"
+        }))
+        .unwrap();
+        let spawn = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            crate::event::Known::SpawnRequested(Box::new(replacement)),
+        )
+        .into_event();
+        state.apply(&spawn);
         let assignment = crate::event::Envelope::new(
             crate::event::Actor {
                 kind: crate::event::ActorKind::Host,
@@ -2501,6 +2543,62 @@ esac
             "{said:?}"
         );
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    #[test]
+    fn a_due_review_falls_back_to_the_workers_repo_when_the_pr_repo_lacks_the_reviewer_profile() {
+        let mut state = worker_ready(H);
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/worker".into());
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+            "claude_untrusted": ["o/r"], "ts": chrono::Utc::now(),
+        });
+        state
+            .hosts
+            .insert("h".into(), serde_json::from_value(host).unwrap());
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "review::want places the reviewer in the worker's repo here"
+        );
+    }
+
+    #[test]
+    fn a_due_review_whose_worker_host_is_stale_is_missing_not_waiting_forever() {
+        let mut state = worker_ready(H);
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+            "ts": chrono::Utc::now() - chrono::Duration::minutes(11),
+        });
+        state
+            .hosts
+            .insert("h".into(), serde_json::from_value(host).unwrap());
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "a dead worker host cannot ever write this reviewer"
+        );
     }
 
     #[tokio::test]

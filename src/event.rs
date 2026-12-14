@@ -1664,6 +1664,25 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "project and actor.id must be set".into(),
         ));
     }
+    let evidence_sha = match &e.body {
+        Known::ReviewVerdict(v) => Some((e.body.type_name(), v.sha.as_str())),
+        Known::ReviewPosted(r) => Some((e.body.type_name(), r.sha.as_str())),
+        _ => None,
+    };
+    if let Some((kind, sha)) = evidence_sha
+        && !(7..=40).contains(&sha.len())
+    {
+        return Err(Reject::BadRequest(format!(
+            "{kind} sha {sha:?} is not 7 to 40 hex digits"
+        )));
+    }
+    if let Some((kind, sha)) = evidence_sha
+        && !sha.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(Reject::BadRequest(format!(
+            "{kind} sha {sha:?} is not 7 to 40 hex digits"
+        )));
+    }
     let recipients: Vec<&String> = match &e.body {
         Known::MsgSent(m) if m.to == COORDINATOR => vec![],
         Known::MsgSent(m) => vec![&m.to],
@@ -1985,6 +2004,48 @@ mod tests {
             matches!(parse_strict(&v), Err(Reject::BadRequest(_))),
             "oversized"
         );
+    }
+
+    #[test]
+    fn review_evidence_shas_are_seven_to_forty_hex_digits_on_the_wire() {
+        let posted = |sha: &str| {
+            serde_json::to_value(Envelope::new(
+                agent(),
+                "p",
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            ))
+            .unwrap()
+        };
+        for sha in ["", "abc123", "zzzzzzz"] {
+            assert!(
+                matches!(parse_strict(&posted(sha)), Err(Reject::BadRequest(_))),
+                "review.posted sha {sha:?} was accepted"
+            );
+        }
+        assert!(parse_strict(&posted("abcdef1")).is_ok());
+        let verdict = |sha: &str| {
+            serde_json::to_value(Envelope::new(
+                agent(),
+                "p",
+                Known::ReviewVerdict(ReviewVerdict {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    verdict: Verdict::Ready,
+                }),
+            ))
+            .unwrap()
+        };
+        assert!(matches!(
+            parse_strict(&verdict("")),
+            Err(Reject::BadRequest(_))
+        ));
+        assert!(parse_strict(&verdict("abcdef1")).is_ok());
     }
 
     #[test]

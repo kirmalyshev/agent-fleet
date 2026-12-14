@@ -1963,6 +1963,7 @@ impl State {
                 if e.actor.id.starts_with("host:")
                     && let Some((worker, slug, pr, sha)) = crate::review::made_parts(&d.why)
                     && let Some(sp) = self.spawns.get(&e.id)
+                    && crate::review::made(sp)
                 {
                     one.push((
                         Self::verdict_key(&slug, pr),
@@ -1981,6 +1982,7 @@ impl State {
                 if let Some(re) = &e.re
                     && let Some(sp) = self.spawns.get(re)
                     && sp.result.as_ref() == Some(d)
+                    && crate::review::made(sp)
                     && let Some((worker, slug, pr, _sha)) =
                         crate::review::made_parts(&sp.request.why)
                 {
@@ -2065,9 +2067,14 @@ impl State {
                 if let Some(task) = &e.task
                     && self.agents.contains_key(&d.agent)
                 {
+                    let replaces = self
+                        .replaced_by(&d.agent, &e.actor.id)
+                        .next()
+                        .map(str::to_string);
                     all.push(PrEvent::ReviewerAssigned {
                         task: task.clone(),
                         agent: d.agent.clone(),
+                        replaces,
                         at: ts,
                     });
                 }
@@ -2104,9 +2111,14 @@ impl State {
                 });
                 for (task, t) in &self.tasks {
                     if t.owner.as_deref() == Some(d.agent.as_str()) {
+                        let replaces = self
+                            .replaced_by(&d.agent, &e.actor.id)
+                            .next()
+                            .map(str::to_string);
                         all.push(PrEvent::ReviewerAssigned {
                             task: task.clone(),
                             agent: d.agent.clone(),
+                            replaces,
                             at: ts,
                         });
                     }
@@ -9540,6 +9552,19 @@ mod tests {
             .re(&spawn_id)
             .into_event(),
         );
+        let replacement: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "cx-rv7-01234567", "agent": next, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "cx-rv7-01234567", "profile": "sonnet", "brief": "",
+            "replaces": first, "why": "handoff"
+        }))
+        .unwrap();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::SpawnRequested(Box::new(replacement)),
+            )
+            .into_event(),
+        );
         // A handoff writes the task move before the replacement is up. The review must not
         // become accountable to a pane that does not exist yet (and perhaps never will).
         s.apply(
@@ -9577,6 +9602,174 @@ mod tests {
             other => panic!("running: {other:?}"),
         };
         assert_eq!(reviewer, next);
+    }
+
+    /// A reviewer spawn folded through `spawn.requested`; its result is still open.
+    fn requested_review() -> (State, String, String, String) {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let reviewer = format!("agent:h/s/s-rv7-{}", &sha[..8]);
+        let mut s = State::default();
+        s.apply(&ready_by(worker, "o/r", 7, sha));
+        let name = format!("s-rv7-{}", &sha[..8]);
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{worker} READY o/r#7 at {}; profile devin has review = \"sonnet\"",
+                &sha[..8]
+            )
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        let task = format!("task:r/s-rv7-{}", &sha[..8]);
+        (s, reviewer, task, spawn_id)
+    }
+
+    /// A reviewer spawn folded through `spawn.result` ok.
+    fn running_review() -> (State, String, String) {
+        let (mut s, reviewer, task, spawn_id) = requested_review();
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn_id)
+            .into_event(),
+        );
+        (s, reviewer, task)
+    }
+
+    #[test]
+    fn a_failed_reviewer_spawn_moves_the_review_to_gone_and_a_late_result_does_not_reopen_it() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _, spawn_id) = requested_review();
+        let result = |ok: bool, error: Option<&str>| {
+            from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok,
+                    pane: None,
+                    worktree: None,
+                    error: error.map(str::to_string),
+                }),
+            )
+            .re(&spawn_id)
+            .into_event()
+        };
+        s.apply(&result(false, Some("no pane")));
+        let ReviewState::Gone { why, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("a failed reviewer spawn is gone: {:?}", s.open_pr("o/r", 7))
+        };
+        assert_eq!(why, "its spawn failed: no pane");
+        s.apply(&result(true, None));
+        assert!(
+            matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                ReviewState::Gone { .. }
+            ),
+            "a late ok of the failed spawn reopened the review"
+        );
+    }
+
+    #[test]
+    fn only_the_accepted_retire_of_the_reviewer_moves_the_review_to_gone() {
+        use crate::pr_lifecycle::ReviewState;
+        let (s, reviewer, _) = running_review();
+        let req = from(
+            "agent:h/s/lead",
+            Known::RetireRequested(RetireRequested {
+                agent: reviewer.clone(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let retire_id = req.id.clone();
+        let mut base = s;
+        base.apply(&req.into_event());
+        let result = |host: &str, ok: bool| {
+            from(
+                host,
+                Known::RetireResult(RetireResult {
+                    agent: reviewer.clone(),
+                    ok,
+                    text: "retired".into(),
+                }),
+            )
+            .re(&retire_id)
+            .into_event()
+        };
+        for (host, ok, what) in [
+            ("host:other", true, "another host's answer"),
+            ("host:h", false, "a failed retire"),
+        ] {
+            let mut s = base.clone();
+            s.apply(&result(host, ok));
+            assert!(
+                matches!(
+                    s.open_pr("o/r", 7).unwrap().review,
+                    ReviewState::Running { .. }
+                ),
+                "{what} moved the review"
+            );
+        }
+        let mut s = base;
+        s.apply(&result("host:h", true));
+        let ReviewState::Gone { why, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("the accepted retire did not end the review: {s:?}")
+        };
+        assert_eq!(why, "its agent is retired");
+    }
+
+    #[test]
+    fn a_reviewer_back_up_clears_the_reviews_down_clock() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _) = running_review();
+        let up = |state: AgentState| {
+            from(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state,
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&up(AgentState::Working));
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentDown(AgentDown {
+                    agent: reviewer.clone(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert!(down_since.is_some(), "the down did not start the clock");
+        s.apply(&up(AgentState::Working));
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert_eq!(*down_since, None, "the up did not clear the clock");
     }
 
     #[test]
@@ -9720,6 +9913,91 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             ReviewState::Reviewed { findings: 2, .. }
         ));
+    }
+
+    #[test]
+    fn a_review_spawn_must_be_the_review_marker_spawn_for_that_worker() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for (why, what) in [
+            (
+                format!("agent:h/s/dv-7 READY o/r#7 at {}; profile devin", &sha[..8]),
+                "a spawn merely echoing the READY",
+            ),
+            (
+                format!(
+                    "agent:h/s/other READY o/r#7 at {}; profile devin has review = \"sonnet\"",
+                    &sha[..8]
+                ),
+                "a review spawn of another worker",
+            ),
+        ] {
+            let mut s = State::default();
+            s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
+            let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "s-rv7-x", "agent": "agent:h/s/s-rv7-x", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "s-rv7-x", "profile": "sonnet", "brief": "",
+                "why": why
+            }))
+            .unwrap();
+            s.apply(&ev(ActorKind::Host, Known::SpawnRequested(Box::new(request))).into_event());
+            assert!(
+                matches!(s.open_pr("o/r", 7).unwrap().review, ReviewState::Due { .. }),
+                "{what} moved the review"
+            );
+        }
+    }
+
+    #[test]
+    fn a_review_handoff_counts_only_the_replacing_spawn() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, first, task) = running_review();
+        let next = "agent:h/s/cx-rv7-01234567";
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: next.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                }),
+            )
+            .into_event(),
+        );
+        let assign = || {
+            ev(
+                ActorKind::Host,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: next.into(),
+                    lead: None,
+                }),
+            )
+            .task(&task)
+            .into_event()
+        };
+        s.apply(&assign());
+        let ReviewState::Running { reviewer, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert_eq!(
+            reviewer, &first,
+            "an up agent with no replacing spawn took the review"
+        );
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "cx-rv7-01234567", "agent": next, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "cx-rv7-01234567", "profile": "sonnet", "brief": "",
+            "replaces": first, "why": "handoff"
+        }))
+        .unwrap();
+        s.apply(&ev(ActorKind::Host, Known::SpawnRequested(Box::new(request))).into_event());
+        s.apply(&assign());
+        let ReviewState::Running { reviewer, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert_eq!(reviewer, next, "the replacing spawn did not take over");
     }
 
     #[test]

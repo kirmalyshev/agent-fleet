@@ -113,7 +113,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle. The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and late READY, review or verdict events of the ended attempt fold to no change | | agent, host |
 | | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha, a lead or root (the implementer's chain included), or the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule; the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind) — kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. An accepted verdict at the current READY head is not displaced by a newer verdict for another sha. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
-| | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The PR lifecycle counts it only from the reviewer it names for the PR at that sha; the comment remains the human-readable trail. In a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
+| | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The PR lifecycle counts it only from the reviewer it names for the PR at that sha; the comment remains the human-readable trail. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report; only `host:<host>` may write or clear it | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — no `why` clears the report; only `host:<host>` may write or clear it. `kill` accepts the proof only while the live process's start time is the recorded `started` (to 1 s) | | host |
 | | `proc.service` | host, pid, unit?, started? — a process a service manager runs, reported only for pids an orphan proof would otherwise hold: a systemd `*.service` cgroup member (a `*.scope` — a login session, a pane — a slice or the root is never one, and whatever the scan's own unit is exempts nothing), or a `launchctl list` job (not `application.*`, not `agent-fleet.*`); service-managed is intentional, never an orphan; no `unit` clears the record; folded only from the host actor it names (`host:<host>`) | | host |
@@ -1655,8 +1655,8 @@ has no fleet.toml it reads the working tree's (or the machine's), and logs once 
 has a fleet.toml of its own. The spawn still reads the reviewer profile from the working tree, so a
 base-branch `review` whose profile the working tree lacks is ignored and logged once until the
 checkout is pulled. When an agent spawned on this host and session from such a profile sends a `READY` tell naming `<owner/repo>#<pr>`
-(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. While the lifecycle still owes the reviewer, the host
-writes, once: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
+(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. Before spawning for one, the host asks GitHub whether the PR is still open (one fresh positive answer lasts a minute, a negative one an hour): a READY of a PR merged or closed outside `agent-fleet merge` does not resurrect a reviewer. While the lifecycle still owes the reviewer, the host
+writes the attempt: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
 and `task.assigned` to the reviewer with the worker's lead as lead. The first attempt's spawn is for
 `<review prefix>rv<pr>-<sha8>` of the review profile (a re-asked one at the same sha appends `-r2`,
 then `-r3` and so on, so a finished attempt's agent and task ids are never reused), on that profile's `host` pin or the worker's
@@ -1983,11 +1983,13 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    A `review.posted` at that sha from the reviewer the lifecycle names satisfies it, and merge
    prints `review at <sha8>: <n> findings`. A reviewer gone without one does not block: its spawn
    failed, its agent was retired, its agent is down and not back for `GONE_AFTER` (10 min; any
-   `agent.down`, such as a closed pane nobody retired or a herdr outage), or its task is terminal;
+   `agent.down`, such as a closed pane nobody retired or a herdr outage), its worker's host has no
+   live `host.health` with which it could still write the spawn, or its task is terminal;
    when no reviewer spawn exists yet and no host may take its claude reviewer, merge computes the
    same refusal ("no reviewer host", see Reviewer at READY). Merge prints `review missing at
    <sha8>` with why. Otherwise the merge refuses, naming the reviewer agent and how long it has
-   run. A handoff's task assignee takes the review over once that replacement is up. `--skip-review=<reason>`
+   run. A handoff's task assignee takes the review over only when its spawn names the reviewer it
+   replaces and that replacement is up. `--skip-review=<reason>`
    overrides; the reason is printed, carried on `merge.requested`/`merge.done`, and posted on the
    PR once the merge is issued. When the hub itself is unreadable the merge refuses (`cannot read
    the hub to check the due review; retry or --skip-review <reason>`); the skip overrides that too.

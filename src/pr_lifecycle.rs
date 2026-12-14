@@ -122,6 +122,15 @@ impl ReviewState {
             | Self::Gone { sha, .. } => Some(sha),
         }
     }
+
+    fn worker(&self) -> Option<&str> {
+        match self {
+            Self::Due { worker, .. }
+            | Self::Requested { worker, .. }
+            | Self::Running { worker, .. } => Some(worker),
+            _ => None,
+        }
+    }
 }
 
 /// The verdict evidence. A refused verdict can only be a READY verdict: CHANGES is a veto and
@@ -284,6 +293,8 @@ pub enum PrEvent {
     ReviewerAssigned {
         task: String,
         agent: String,
+        /// The agent this assignee's spawn replaces, when it is a handoff replacement.
+        replaces: Option<String>,
         at: DateTime<Utc>,
     },
     ReviewerUp {
@@ -294,6 +305,9 @@ pub enum PrEvent {
 /// Whether two sha strings name the same commit, allowing the short sha a reviewer spawn
 /// carries to match the READY's full sha.
 pub(crate) fn same_sha(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
     let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
     a.starts_with(&b) || b.starts_with(&a)
 }
@@ -303,15 +317,25 @@ fn review_matches(review: &ReviewState, sha: &str) -> bool {
 }
 
 fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
-    if let VerdictState::Ready { sha, by, at } = verdict.clone()
-        && by == worker
-    {
-        *verdict = VerdictState::Refused {
-            sha,
-            why: format!("{worker} is {key}'s implementer"),
-            by,
-            at,
-        };
+    let implementer = || format!("{worker} is {key}'s implementer");
+    match verdict.clone() {
+        VerdictState::Ready { sha, by, at } if by == worker => {
+            *verdict = VerdictState::Refused {
+                sha,
+                why: implementer(),
+                by,
+                at,
+            };
+        }
+        VerdictState::Refused { sha, by, at, .. } if by == worker => {
+            *verdict = VerdictState::Refused {
+                sha,
+                why: implementer(),
+                by,
+                at,
+            };
+        }
+        _ => {}
     }
 }
 
@@ -377,7 +401,10 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                         | ReviewState::Gone { .. } => true,
                         ReviewState::Due { .. }
                         | ReviewState::Requested { .. }
-                        | ReviewState::Running { .. } => !review_matches(&open.review, &sha),
+                        | ReviewState::Running { .. } => {
+                            !(review_matches(&open.review, &sha)
+                                && open.review.worker() == Some(worker.as_str()))
+                        }
                     };
                     if reopen {
                         open.review = ReviewState::Due {
@@ -405,11 +432,21 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 .review
                 .sha()
                 .is_some_and(|current| !same_sha(current, &sha));
-            if !conflicts
-                && matches!(
-                    open.review,
-                    ReviewState::NotRequired | ReviewState::Due { .. }
-                )
+            let worker_matches = match &open.review {
+                ReviewState::Due {
+                    worker: current, ..
+                } => current == worker,
+                _ => false,
+            };
+            let ready_allows = open
+                .ready
+                .as_ref()
+                .is_some_and(|ready| ready.worker == *worker && same_sha(&ready.sha, &sha));
+            if reviewer != worker
+                && worker_matches
+                && ready_allows
+                && !conflicts
+                && matches!(open.review, ReviewState::Due { .. })
             {
                 open.review = ReviewState::Requested {
                     sha,
@@ -642,28 +679,43 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             } = &mut open.review
                 && reviewer == agent
             {
-                *down_since = Some(*at);
+                down_since.get_or_insert(*at);
             }
         }
-        PrEvent::ReviewerAssigned { task, agent, at } => match &mut open.review {
+        PrEvent::ReviewerAssigned {
+            task,
+            agent,
+            replaces,
+            at,
+        } => match &mut open.review {
             ReviewState::Requested {
                 task: current,
+                worker,
                 reviewer,
                 since,
                 down_since,
                 ..
-            } if current == task && reviewer != agent => {
+            } if current == task
+                && agent != worker
+                && reviewer != agent
+                && replaces.as_deref() == Some(reviewer.as_str()) =>
+            {
                 *reviewer = agent.clone();
                 *since = *at;
                 *down_since = None;
             }
             ReviewState::Running {
                 task: current,
+                worker,
                 reviewer,
                 since,
                 down_since,
                 ..
-            } if current == task && reviewer != agent => {
+            } if current == task
+                && agent != worker
+                && reviewer != agent
+                && replaces.as_deref() == Some(reviewer.as_str()) =>
+            {
                 *reviewer = agent.clone();
                 *since = *at;
                 *down_since = None;
@@ -783,6 +835,62 @@ mod tests {
     }
 
     #[test]
+    fn binding_the_writer_as_implementer_refines_an_earlier_refusals_why() {
+        let mut s = PrLifecycle::default();
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::Verdict {
+                sha: SHA.into(),
+                verdict: crate::event::Verdict::Ready,
+                by: "agent:h/s/dv".into(),
+                refused: Some("agent:h/s/dv is no reviewer, lead or root for o/r#7".into()),
+                at: at(1),
+            },
+        );
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 2, true));
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        let VerdictState::Refused { why, .. } = &open.verdict else {
+            panic!("not refused: {:?}", open.verdict)
+        };
+        assert_eq!(why, "agent:h/s/dv is o/r#7's implementer");
+    }
+
+    #[test]
+    fn a_reviewer_spawn_needs_the_due_ready_it_answers() {
+        let spawn = |worker: &str, sha: &str| PrEvent::ReviewerSpawn {
+            id: "sp".into(),
+            worker: worker.into(),
+            sha: sha.into(),
+            task: "task:r/s-rv".into(),
+            reviewer: "agent:h/s/rv".into(),
+            at: at(2),
+        };
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &spawn("agent:h/s/dv", SHA));
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::NotRequired),
+            "a spawn with no READY created review evidence"
+        );
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next("o/r#7", &s, &spawn("agent:h/s/other", SHA));
+        s = next("o/r#7", &s, &spawn("agent:h/s/dv", OTHER));
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Due { .. }),
+            "a spawn of another worker or sha moved the due review: {:?}",
+            open.review
+        );
+    }
+
+    #[test]
     fn a_review_handoff_clears_the_old_reviewers_down_clock() {
         let mut s = PrLifecycle::default();
         s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
@@ -822,6 +930,7 @@ mod tests {
             &PrEvent::ReviewerAssigned {
                 task: "task:r/s-rv".into(),
                 agent: "agent:h/s/rv2".into(),
+                replaces: Some("agent:h/s/rv".into()),
                 at: at(5),
             },
         );
@@ -840,6 +949,41 @@ mod tests {
         assert_eq!(reviewer, "agent:h/s/rv2");
         assert_eq!(*since, at(5));
         assert_eq!(*down_since, None);
+    }
+
+    #[test]
+    fn a_review_handoff_never_launders_the_pr_workers_own_review() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp".into(),
+                worker: "agent:h/s/dv".into(),
+                sha: SHA.into(),
+                task: "task:r/s-rv".into(),
+                reviewer: "agent:h/s/rv".into(),
+                at: at(2),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerAssigned {
+                task: "task:r/s-rv".into(),
+                agent: "agent:h/s/dv".into(),
+                replaces: Some("agent:h/s/rv".into()),
+                at: at(3),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        let ReviewState::Requested { reviewer, .. } = &open.review else {
+            panic!("not requested")
+        };
+        assert_eq!(reviewer, "agent:h/s/rv");
     }
 
     #[test]

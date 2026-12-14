@@ -3917,6 +3917,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
     let mut review_warned: HashSet<String> = HashSet::new();
+    let mut review_open_checks = std::collections::BTreeMap::new();
     let mut chores_seen = crate::chores::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
     loop {
@@ -3962,7 +3963,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         still_waiting(&host, state).await;
         idle(&host, state).await;
         slow(&host, state, events).await;
-        crate::review::serve(&host, state, &mut review_warned).await;
+        crate::review::serve(&host, state, &mut review_warned, &mut review_open_checks).await;
         crate::chores::serve(&host, state, &mut chores_seen).await;
         crate::queued::serve(&host, state, &mut queued_seen).await;
     }
