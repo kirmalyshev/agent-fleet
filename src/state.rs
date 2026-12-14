@@ -14672,7 +14672,7 @@ mod tests {
                 pr: 7,
                 sha: sha.into(),
                 verdict,
-                at_head: false,
+                at_head: None,
             }),
         );
         e.actor.id = agent.into();
@@ -14685,7 +14685,7 @@ mod tests {
             pr: 7,
             sha: sha.into(),
             verdict: crate::event::Verdict::Ready,
-            at_head: false,
+            at_head: None,
         }
     }
 
@@ -14704,7 +14704,7 @@ mod tests {
         let crate::event::Body::Known(Known::ReviewVerdict(d)) = &mut e.body else {
             panic!("not a verdict")
         };
-        d.at_head = true;
+        d.at_head = Some(true);
         s.apply(&e);
         assert!(matches!(
             s.verdict_of("o/r", 7),

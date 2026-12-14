@@ -1432,9 +1432,9 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `sha` is the PR's head on GitHub right now. A failed, hung or empty lookup is `false`
-/// with a warning: it must never keep a verdict, above all a veto, from being written.
-pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> bool {
+/// Whether `sha` is the PR's head on GitHub right now. `None`, with a warning, when the lookup
+/// failed, hung or answered nothing: it must never keep a verdict, above all a veto, out.
+pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Option<bool> {
     let n = pr.to_string();
     let args = [
         "pr",
@@ -1448,19 +1448,17 @@ pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> bool 
         ".headRefOid",
     ];
     let head =
-        tokio::time::timeout(std::time::Duration::from_secs(15), gh(gh_bin, &args, &[])).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), gh(gh_bin, &args, &[])).await;
     let why = match head {
-        Ok(Ok(head)) if head.trim().is_empty() => "gh answered no head sha".to_string(),
-        Ok(Ok(head)) if head.trim().eq_ignore_ascii_case(sha) => return true,
-        Ok(Ok(head)) => {
-            eprintln!("{sha} is not the live head ({})", head.trim());
-            return false;
+        Ok(Ok(head)) if !head.trim().is_empty() => {
+            return Some(head.trim().eq_ignore_ascii_case(sha));
         }
+        Ok(Ok(_)) => "gh answered no head sha".to_string(),
         Ok(Err(e)) => format!("{e:#}"),
         Err(_) => "gh pr view timed out".to_string(),
     };
-    eprintln!("the live head is unknown, so a kept verdict at another sha may win: {why}");
-    false
+    eprintln!("agent-fleet hub: the live head of {repo}#{pr} is unknown: {why}");
+    None
 }
 
 /// Post the `VERDICT:` trail comment `agent-fleet verdict` leaves on the PR. It proves nothing —
@@ -2206,7 +2204,7 @@ esac
                 pr: 7,
                 sha: sha.into(),
                 verdict: v,
-                at_head: false,
+                at_head: None,
             }),
         );
     }
@@ -2467,10 +2465,16 @@ esac
             p.to_str().unwrap().to_string()
         };
         let answers = gh("ok", "echo abc123");
-        assert!(is_live_head(&answers, "o/r", 7, "ABC123").await);
-        assert!(!is_live_head(&answers, "o/r", 7, "def456").await);
-        assert!(!is_live_head(&gh("empty", "true"), "o/r", 7, "").await);
-        assert!(!is_live_head(&gh("fails", "exit 1"), "o/r", 7, "abc123").await);
+        assert_eq!(is_live_head(&answers, "o/r", 7, "ABC123").await, Some(true));
+        assert_eq!(
+            is_live_head(&answers, "o/r", 7, "def456").await,
+            Some(false)
+        );
+        assert_eq!(is_live_head(&gh("empty", "true"), "o/r", 7, "").await, None);
+        assert_eq!(
+            is_live_head(&gh("fails", "exit 1"), "o/r", 7, "abc123").await,
+            None
+        );
     }
 
     #[tokio::test]
@@ -2517,7 +2521,7 @@ esac
                 pr: 7,
                 sha: H.into(),
                 verdict: crate::event::Verdict::Ready,
-                at_head: false,
+                at_head: None,
             }),
         );
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;

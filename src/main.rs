@@ -4197,32 +4197,18 @@ async fn main() -> Result<()> {
                 bail!("{sha:?} is not the head's full sha (40 hex digits)");
             }
             let me = ctx.pane_pinned_me().await?;
-            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-            // Only this side can see the live head; the fold ranks verdicts by it (#627).
-            let at_head = merge::is_live_head(&gh, &repo, pr, sha).await;
-            let event = |at_head| {
-                Envelope::new(
-                    me.clone(),
-                    &ctx.cli.project,
-                    Known::ReviewVerdict(event::ReviewVerdict {
-                        repo: repo.clone(),
-                        pr,
-                        sha: sha.clone(),
-                        verdict: v,
-                        at_head,
-                    }),
-                )
-            };
-            if let Err(e) = ctx.write(event(at_head)).await {
-                let old_hub = e
-                    .downcast_ref::<client::Refused>()
-                    .is_some_and(|r| r.message.contains("at_head"));
-                if !old_hub {
-                    return Err(e);
-                }
-                eprintln!("the hub is older than this binary, upgrade it; writing without at_head");
-                ctx.write(event(false)).await?;
-            }
+            ctx.write(Envelope::new(
+                me.clone(),
+                &ctx.cli.project,
+                Known::ReviewVerdict(event::ReviewVerdict {
+                    repo: repo.clone(),
+                    pr,
+                    sha: sha.clone(),
+                    verdict: v,
+                    at_head: None,
+                }),
+            ))
+            .await?;
             // The fold judges the writer, so a verdict is only a verdict when the fold keeps
             // it — a refused one's comment is never posted, and a kept refused record names
             // its reason.
@@ -4257,6 +4243,7 @@ async fn main() -> Result<()> {
                     "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
                 ),
             }
+            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
             // The trail names only the agent's short name: the full id carries a hostname
             // this public repository must not get.
             let short = me.id.rsplit('/').next().unwrap_or(&me.id);

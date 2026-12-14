@@ -766,12 +766,38 @@ fn read_error(e: anyhow::Error) -> Response {
     error(status, &e.to_string())
 }
 
+/// A `review.verdict`'s `at_head` is the hub's own observation of the PR: whatever the writer
+/// claimed is dropped, so a stale or forged claim cannot outrank a kept verdict (#627).
+async fn stamp_at_head(gh: &str, raw: &mut Value) {
+    if raw["type"].as_str() != Some("review.verdict") {
+        return;
+    }
+    let Some(data) = raw.get_mut("data").and_then(Value::as_object_mut) else {
+        return;
+    };
+    data.remove("at_head");
+    let (Some(repo), Some(pr), Some(sha)) = (
+        data.get("repo").and_then(Value::as_str),
+        data.get("pr").and_then(Value::as_u64),
+        data.get("sha").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    if let Some(at_head) = crate::merge::is_live_head(gh, repo, pr, sha).await {
+        data.insert("at_head".into(), at_head.into());
+    }
+}
+
 async fn post_event(
     AxState(hub): AxState<Shared>,
     Extension(scope): Extension<Scope>,
     Json(raw): Json<Value>,
 ) -> Response {
     let started = Instant::now();
+    let mut raw = raw;
+    // Before the lock: `gh` is a network call.
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    stamp_at_head(&gh, &mut raw).await;
     let mut h = hub.lock().unwrap();
     let result = h.submit_as(&raw, &scope);
     let outcome = match &result {
@@ -1204,6 +1230,29 @@ mod tests {
         fn submit(&mut self, raw: &Value) -> Result<Accepted, Reject> {
             self.submit_as(raw, &Scope::Shared(Arc::default()))
         }
+    }
+
+    #[tokio::test]
+    async fn a_clients_at_head_claim_is_replaced_by_the_hubs_observation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\necho abc123\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = gh.to_str().unwrap();
+        let claim = |sha: &str| {
+            json!({"type": "review.verdict",
+                "data": {"repo": "o/r", "pr": 7, "sha": sha, "at_head": true}})
+        };
+        let mut stale = claim("def456");
+        stamp_at_head(gh, &mut stale).await;
+        assert_eq!(stale["data"]["at_head"], false);
+        let mut live = claim("abc123");
+        stamp_at_head(gh, &mut live).await;
+        assert_eq!(live["data"]["at_head"], true);
+        let mut blind = claim("abc123");
+        stamp_at_head("/nonexistent/gh", &mut blind).await;
+        assert_eq!(blind["data"].get("at_head"), None);
     }
 
     /// A note from `actor` (`host:<h>` or `agent:<h>/…`): both kinds may write `msg.sent`.
