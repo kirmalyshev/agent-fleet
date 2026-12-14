@@ -1830,17 +1830,28 @@ async fn main() -> Result<()> {
                 }
 
                 let (late_tx, mut late_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<rotate::Step>();
+                let (step_tx, mut step_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<rotate::StepWrite>();
                 let step_dir = dir.clone();
                 let step_session = session.clone();
                 let step_writer = tokio::spawn(async move {
-                    while let Some(step) = step_rx.recv().await {
-                        let event = rotate::RotationEvent::Step {
-                            attempt,
-                            session: step_session.clone(),
-                            step,
+                    while let Some((step, ack)) = step_rx.recv().await {
+                        let written = match step {
+                            rotate::Step::OldGone => {
+                                rotate::record_old_gone(&step_dir, attempt, &step_session).await
+                            }
+                            _ => {
+                                let event = rotate::RotationEvent::Step {
+                                    attempt,
+                                    session: step_session.clone(),
+                                    step,
+                                };
+                                rotate::update_rotation(&step_dir, &event).await.map(|_| ())
+                            }
                         };
-                        if let Err(e) = rotate::update_rotation(&step_dir, &event).await {
+                        if let Some(ack) = ack {
+                            let _ = ack.send(written.map_err(|e| format!("{e:#}")));
+                        } else if let Err(e) = written {
                             eprintln!("agent-fleet: rotate: write rotation step: {e:#}");
                         }
                     }

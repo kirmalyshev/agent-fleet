@@ -1168,16 +1168,20 @@ incarnation checks, `coordinator rotate`, and the detached finish process — ap
 through the same transition table under the file lock and a refusal writes nothing. The host moves
 the file to `Nudged` before it publishes the nudge, so a crash can delay a nudge but cannot ring
 its replacement session with it. While the recorded finish process lives, a second rotation is
-refused; when its start time could not be pinned, that ownership proof expires after the rotation's
-bounded waits instead of wedging forever. Once any reader proves that pid gone,
-it moves the attempt to `Failed` and puts the handover back; the attempt's agent id, not whoever
+refused; when its start time could not be pinned or the live pid's start cannot be read,
+that ownership proof expires after the rotation's bounded waits instead of wedging forever. Once any reader proves that pid gone
+without a proof the swap succeeded, it moves the attempt to `Failed` and puts the handover back;
+the attempt's agent id, not whoever
 holds the role when recovery runs, names the failure. If the fresh coordinator is already up
 on the same host after the file reached `OldGone` or `Starting`, the host instead records the new
-incarnation as the rotation's success; an earlier re-up of the old session is not that proof. When
-the pane is busy but no new incarnation proves itself, the host waits at most 10 minutes from the
+incarnation as the rotation's success; an earlier re-up of the old session is not that proof.
+Because `OldGone` is durable before the replacement may start, herdr already seeing an agent in
+that pane is the same success even before the fresh session's `agent.up` folds. When the pane
+cannot be read and no new incarnation proves itself, the host waits at most 10 minutes from the
 file's last step write before recovering the dead child anyway. The
-finish process's step writes are best effort while the irreversible swap runs, and its finish write
-replays any proved step chain they lost rather than skipping the table. A failure before that
+finish process's other step writes are best effort while the irreversible swap runs, but the
+replacement never starts before `OldGone` is durable in the file; its finish write replays any
+other proved step chain the best-effort writes lost rather than skipping the table. A failure before that
 first `Start` write has no attempt to carry on `rotate.failed`; the finish child reports it as a
 `BLOCKED` tell to `coordinator` instead of leaving it only in the rotation log. The swap steps are
 `WaitingRest`, `ExitSent`, `Stalled`, `OldGone` and `Starting`, with no backward or skipped move.

@@ -3416,19 +3416,44 @@ impl Host {
                 )
             {
                 let event = crate::rotate::RotationEvent::NewIncarnation { session: current };
-                if let Err(err) = crate::rotate::update_rotation(dir, &event).await {
-                    eprintln!("agent-fleet host: record the rotated coordinator: {err:#}");
+                match crate::rotate::update_rotation(dir, &event).await {
+                    Ok(_) => crate::rotate::mark_handover_used(dir),
+                    Err(err) => {
+                        eprintln!("agent-fleet host: record the rotated coordinator: {err:#}")
+                    }
                 }
                 return;
             }
             if crate::rotate::rotation_holder_alive(*pid, *pid_started, *started) {
                 return;
             }
+            // `OldGone` is durable before the replacement may start. Once it is recorded, an
+            // agent in that pane is the replacement even when its `agent.up` has not folded yet.
+            if matches!(
+                step,
+                crate::rotate::Step::OldGone | crate::rotate::Step::Starting { .. }
+            ) && matches!(
+                crate::rotate::holds_agent(&self.cfg.herdr_socket, pane).await,
+                Ok(true)
+            ) {
+                let event = crate::rotate::RotationEvent::Finish {
+                    attempt: *attempt,
+                    session: session.clone(),
+                    new_session: None,
+                };
+                match crate::rotate::update_rotation(dir, &event).await {
+                    Ok(_) => crate::rotate::mark_handover_used(dir),
+                    Err(err) => eprintln!(
+                        "agent-fleet host: record the finished coordinator rotation: {err:#}"
+                    ),
+                }
+                return;
+            }
             let at_shell = crate::rotate::pane_at_shell(&self.cfg.herdr_socket, pane).await;
-            // Past the old session's exit with the pane busy, the dead child's work may
-            // already be the new session starting in it: the NewIncarnation observation
+            // Past the old session's exit with the pane unreadable, the dead child's work
+            // may already be the new session starting in it: the NewIncarnation observation
             // completes the rotation, and a failure declared now would punish a success.
-            // That wait is bounded by the file's last step write; after it, a busy pane that
+            // That wait is bounded by the file's last step write; after it, a pane that
             // never proved itself the coordinator is a dead rotation, not a silent wedge.
             let last_step = std::fs::metadata(crate::rotate::rotation_path(dir))
                 .and_then(|m| m.modified())
@@ -3445,7 +3470,7 @@ impl Host {
                 let mut logged = self.rotation_wait_logged.lock().unwrap();
                 if *logged != Some(*attempt) {
                     eprintln!(
-                        "agent-fleet host: coordinator rotation attempt {attempt} waits for its new incarnation: finish process {pid} is gone and {pane} is busy"
+                        "agent-fleet host: coordinator rotation attempt {attempt} waits for its new incarnation: finish process {pid} is gone and {pane} cannot be read"
                     );
                     *logged = Some(*attempt);
                 }
@@ -6066,6 +6091,8 @@ pub(crate) mod tests {
         /// The agent left: `agent.get` describes the named pane at its shell, as herdr 0.9.5
         /// does (#402).
         left: Mutex<bool>,
+        /// `agent.get` fails, as when herdr cannot read the pane.
+        blind: Mutex<bool>,
         /// pane → `shell_pid` for `pane.process_info`.
         shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -6104,6 +6131,18 @@ pub(crate) mod tests {
                             .await
                             .unwrap();
                             fake.subs.lock().await.push(wr);
+                        }
+                        "agent.get" if *fake.blind.lock().unwrap() => {
+                            wr.write_all(
+                                format!(
+                                    "{}\n",
+                                    json!({ "id": "fleet", "error": {
+                                        "code": "unreadable", "message": "the pane cannot be read" } })
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
                         }
                         "agent.get" if *fake.left.lock().unwrap() => {
                             wr.write_all(reply(serde_json::from_str(AT_SHELL).unwrap()).as_bytes())
@@ -8377,6 +8416,208 @@ pub(crate) mod tests {
         }
     }
 
+    /// The recovery that proves a dead finish child did its work: a fresh local incarnation
+    /// after `OldGone` completes the attempt instead of publishing a false failure.
+    #[tokio::test]
+    async fn a_local_new_incarnation_completes_a_dead_childs_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let old_session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: old_session.clone(),
+                attempt: 1,
+                agent: root.into(),
+                pid: 4242,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        for step in [
+            crate::rotate::Step::ExitSent {
+                dialog_answered: false,
+            },
+            crate::rotate::Step::OldGone,
+        ] {
+            crate::rotate::update_rotation(
+                &cfgdir,
+                &crate::rotate::RotationEvent::Step {
+                    attempt: 1,
+                    session: old_session.clone(),
+                    step,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: root.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: crate::event::AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        let new_session = up.id.clone();
+        host.replica.lock().unwrap().append(&up).unwrap();
+        std::fs::write(crate::rotate::rotating_path(&cfgdir), "handover").unwrap();
+        host.rotate_once(&mut false).await;
+        assert!(
+            matches!(
+                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
+                crate::rotate::Rotation::Done {
+                    attempt: 1,
+                    new_session: Some(got),
+                    ..
+                } if got == new_session
+            ),
+            "the local incarnation completes the rotation"
+        );
+        assert!(
+            !crate::rotate::rotating_path(&cfgdir).exists()
+                && cfgdir.join("coordinator-handover.md.used").exists(),
+            "the dead child's handover is marked used"
+        );
+        assert!(
+            !host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_)))),
+            "no false rotate.failed"
+        );
+    }
+
+    /// `OldGone` is proof the agent now in the pane is not the session being rotated away. A
+    /// dead child whose replacement herdr already sees is a success even before that agent's
+    /// `agent.up` has folded into the fleet replica.
+    #[tokio::test]
+    async fn a_dead_childs_agent_in_the_pane_completes_without_waiting_for_fleet_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let old_session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: old_session.clone(),
+                attempt: 1,
+                agent: root.into(),
+                pid: 4242,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        for step in [
+            crate::rotate::Step::ExitSent {
+                dialog_answered: false,
+            },
+            crate::rotate::Step::OldGone,
+        ] {
+            crate::rotate::update_rotation(
+                &cfgdir,
+                &crate::rotate::RotationEvent::Step {
+                    attempt: 1,
+                    session: old_session.clone(),
+                    step,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        std::fs::write(crate::rotate::rotating_path(&cfgdir), "handover").unwrap();
+        host.rotate_once(&mut false).await;
+        assert!(
+            matches!(
+                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
+                crate::rotate::Rotation::Done {
+                    attempt: 1,
+                    new_session: None,
+                    ..
+                }
+            ),
+            "herdr's agent in the pane is the success proof"
+        );
+        assert!(
+            !crate::rotate::rotating_path(&cfgdir).exists()
+                && cfgdir.join("coordinator-handover.md.used").exists(),
+            "the dead child's handover is marked used"
+        );
+        assert!(
+            !host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_)))),
+            "no false rotate.failed"
+        );
+    }
+
     /// A dead finish child is not a silent lock: the host fails the attempt through the file,
     /// puts the session-and-attempt failure on the fleet record, and tells the coordinator.
     #[tokio::test]
@@ -8473,7 +8714,7 @@ pub(crate) mod tests {
     }
 
     /// The swap's step is the witness of how far a dead finish child got. Past the old
-    /// session's exit with the pane busy, the new session is most likely starting in it:
+    /// session's exit with the pane unreadable, the new session may be starting in it:
     /// the host waits for the new incarnation instead of punishing a success. At a proved
     /// shell the seat is empty and the failure is real.
     #[tokio::test]
@@ -8490,6 +8731,7 @@ pub(crate) mod tests {
             Some(cfgdir.clone()),
         )
         .await;
+        *fake.blind.lock().unwrap() = true;
         let root = "agent:h/s/a";
         host.replica
             .lock()
@@ -8556,6 +8798,7 @@ pub(crate) mod tests {
             "no rotate.failed for a rotation that may have succeeded"
         );
         *fake.left.lock().unwrap() = true;
+        *fake.blind.lock().unwrap() = false;
         host.rotate_once(&mut false).await;
         assert!(
             matches!(
@@ -8566,15 +8809,16 @@ pub(crate) mod tests {
         );
     }
 
-    /// A dead finish child past the exit with a busy pane gets a bounded grace for the new
-    /// incarnation to appear. Past it the silence is a failed rotation recovery, not a wedge.
+    /// A dead finish child past the exit with an unreadable pane gets a bounded grace for
+    /// the new incarnation to appear. Past it the silence is a failed rotation recovery,
+    /// not a wedge.
     #[tokio::test]
-    async fn a_dead_finish_busy_past_the_exit_is_failed_after_the_incarnation_grace() {
+    async fn a_dead_finish_unreadable_past_the_exit_is_failed_after_the_incarnation_grace() {
         let dir = tempfile::tempdir().unwrap();
         let cfgdir = dir.path().join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
         std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, _fake, _) = fake_host_cfg(
+        let (host, fake, _) = fake_host_cfg(
             dir.path(),
             "working",
             "claude",
@@ -8582,6 +8826,7 @@ pub(crate) mod tests {
             Some(cfgdir.clone()),
         )
         .await;
+        *fake.blind.lock().unwrap() = true;
         let root = "agent:h/s/a";
         host.replica
             .lock()
@@ -8644,7 +8889,7 @@ pub(crate) mod tests {
                 crate::rotate::read_rotation(&cfgdir).await.unwrap(),
                 crate::rotate::Rotation::Failed { attempt: 1, .. }
             ),
-            "past the grace a dead child is recovered even though the pane is busy"
+            "past the grace a dead child is recovered even though the pane is unreadable"
         );
         assert!(
             host.replica

@@ -582,6 +582,56 @@ pub async fn finish_rotation(cfg_dir: &Path, attempt: u32, session: &str) -> Res
     Ok(state)
 }
 
+/// Record `OldGone` before the replacement may start, replaying any earlier fact the swap
+/// already proved but a best-effort write lost. An already recorded `OldGone` or `Starting` is
+/// the same fact seen twice; anything else is a refusal, because another writer owns the attempt.
+pub async fn record_old_gone(cfg_dir: &Path, attempt: u32, session: &str) -> Result<()> {
+    let _held = rotation_lock(cfg_dir).await?;
+    let mut state = read_rotation_now(cfg_dir)?;
+    if let Rotation::Rotating {
+        attempt: have,
+        session: have_session,
+        step,
+        ..
+    } = &state
+        && *have == attempt
+        && have_session == session
+    {
+        if matches!(step, Step::OldGone | Step::Starting { .. }) {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        if matches!(step, Step::WaitingRest) {
+            missing.push(Step::ExitSent {
+                dialog_answered: false,
+            });
+        }
+        missing.push(Step::OldGone);
+        for step in missing {
+            state = next_rotation(
+                &state,
+                &RotationEvent::Step {
+                    attempt,
+                    session: session.to_string(),
+                    step,
+                },
+            )
+            .map_err(anyhow::Error::new)?;
+        }
+        write_rotation_now(cfg_dir, &state)?;
+        return Ok(());
+    }
+    let event = RotationEvent::Step {
+        attempt,
+        session: session.to_string(),
+        step: Step::OldGone,
+    };
+    match next_rotation(&state, &event) {
+        Err(e) => Err(anyhow::Error::new(e)),
+        Ok(_) => bail!("the rotation state changed while the old session was recorded gone"),
+    }
+}
+
 /// Put a rotating attempt's handover back when failure recovery needs it. Never overwrite a
 /// handover the coordinator rewrote meanwhile.
 pub(crate) fn restore_handover(cfg_dir: &Path, handover: &str) -> Result<()> {
@@ -704,15 +754,17 @@ pub fn process_started(_pid: u32) -> Option<DateTime<Utc>> {
     None
 }
 
-/// Whether the recorded finish child is the process that still owns `pid`.
-pub fn holder_alive(pid: u32, started: Option<DateTime<Utc>>) -> bool {
+/// Whether the recorded finish child is the process that still owns `pid`. An exact start-time
+/// match proves it; a mismatch disproves it. When the pid's current start cannot be read, the
+/// caller's bounded rotation lifetime is the only safe proof.
+fn holder_alive(pid: u32, started: Option<DateTime<Utc>>) -> Option<bool> {
     // SAFETY: signal 0 only probes the process.
     if unsafe { libc::kill(pid as i32, 0) } != 0 {
-        return false;
+        return Some(false);
     }
     match started {
-        Some(want) => process_started(pid).is_none_or(|got| got.timestamp() == want.timestamp()),
-        None => true,
+        Some(want) => process_started(pid).map(|got| got.timestamp() == want.timestamp()),
+        None => None,
     }
 }
 
@@ -722,14 +774,18 @@ pub fn holder_alive(pid: u32, started: Option<DateTime<Utc>>) -> bool {
 const UNKNOWN_PID_START_CAP: chrono::Duration = chrono::Duration::hours(27);
 
 /// Whether the recorded finish child is still trusted as this rotation's owner. `pid_started`
-/// pins reuse exactly; without it, only the rotation's own bounded lifetime does.
+/// pins reuse exactly when the current start can be read; when it cannot — or no start was
+/// pinned — only the rotation's own bounded lifetime trusts the pid. Otherwise an unreadable
+/// start time would wedge rotation behind a pid that can never be disproved.
 pub fn rotation_holder_alive(
     pid: u32,
     pid_started: Option<DateTime<Utc>>,
     started: DateTime<Utc>,
 ) -> bool {
-    holder_alive(pid, pid_started)
-        && (pid_started.is_some() || Utc::now() - started < UNKNOWN_PID_START_CAP)
+    match holder_alive(pid, pid_started) {
+        Some(alive) => alive,
+        None => Utc::now() - started < UNKNOWN_PID_START_CAP,
+    }
 }
 
 /// If the recorded finish child is gone, move `Rotating` to `Failed` through the table and put
@@ -829,6 +885,23 @@ pub fn rotating_path(cfg_dir: &Path) -> PathBuf {
     cfg_dir.join(format!("{HANDOVER}.rotating"))
 }
 
+/// Mark a finished rotation's handover consumed. Missing means the finish child already did it;
+/// anything still there is renamed whole, never edited.
+pub fn mark_handover_used(cfg_dir: &Path) {
+    let backup = rotating_path(cfg_dir);
+    if !backup.exists() {
+        return;
+    }
+    let used = backup.with_extension("used");
+    if let Err(e) = std::fs::rename(&backup, &used) {
+        eprintln!(
+            "agent-fleet: rotate: move {} to {}: {e}",
+            backup.display(),
+            used.display()
+        );
+    }
+}
+
 /// How long each step of the swap may take.
 pub struct Waits {
     /// For the old session to leave the pane after `/exit`. Long: a doorbell's turn can still
@@ -855,9 +928,10 @@ pub const WAITS: Waits = Waits {
     shell: Duration::from_secs(5 * 60),
 };
 
-/// How long a host waits after the rotation file last moved past the old session's exit for a
-/// busy pane to prove itself the fresh incarnation. The finish child allows `WAITS.seen`; the
-/// wider grace covers the fleet observation and the fresh session's first role claim.
+/// How long a host waits after the rotation file last moved past the old session's exit for
+/// an unproven pane to prove itself the fresh incarnation. The finish child allows
+/// `WAITS.seen`; the wider grace covers the fleet observation and the fresh session's first
+/// role claim.
 pub const INCARNATION_GRACE: Duration = Duration::from_secs(10 * 60);
 const START_TRIES: usize = 3;
 const REST_TRIES: usize = 5;
@@ -893,11 +967,19 @@ pub async fn finish(
 #[derive(Clone, Copy, Default)]
 pub struct FinishWatch<'a> {
     pub late: Option<&'a tokio::sync::mpsc::UnboundedSender<String>>,
-    pub steps: Option<&'a tokio::sync::mpsc::UnboundedSender<Step>>,
+    pub steps: Option<&'a tokio::sync::mpsc::UnboundedSender<StepWrite>>,
 }
 
-/// `finish`, plus the swap's step moves for the rotation state file. Sending one is best effort:
-/// the swap itself never fails because accounting did.
+/// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
+/// start the replacement until that fact is durable, or recovery cannot tell the replacement
+/// from the old session still holding the pane.
+pub type StepWrite = (
+    Step,
+    Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+);
+
+/// `finish`, plus the swap's step moves for the rotation state file. The ordinary moves are
+/// best effort; `OldGone` is acknowledged before the replacement may start.
 pub async fn finish_watched(
     sock: &Path,
     pane: &str,
@@ -908,24 +990,68 @@ pub async fn finish_watched(
     watch: FinishWatch<'_>,
 ) -> Result<()> {
     let done = swap(sock, pane, name, start, w, watch.late, watch.steps).await;
-    let back = match &done {
-        Ok(()) => backup.with_extension("used"),
-        Err(_) => backup.with_extension(""),
-    };
-    if let Err(e) = std::fs::rename(backup, &back) {
-        eprintln!(
-            "agent-fleet: rotate: move {} to {}: {e}",
-            backup.display(),
-            back.display()
-        );
+    match &done {
+        Ok(()) if backup.exists() => {
+            let back = backup.with_extension("used");
+            if let Err(e) = std::fs::rename(backup, &back) {
+                eprintln!(
+                    "agent-fleet: rotate: move {} to {}: {e}",
+                    backup.display(),
+                    back.display()
+                );
+            }
+        }
+        Ok(()) => {}
+        Err(_) => {
+            // Restore without clobbering: the old session can rewrite its handover during the
+            // swap's long waits, and that fresher text is the one a retry must use.
+            match std::fs::read_to_string(backup) {
+                Ok(text) => {
+                    let dir = backup.parent().unwrap_or_else(|| Path::new("."));
+                    match restore_handover(dir, &text) {
+                        Ok(()) => {
+                            if let Err(e) = std::fs::remove_file(backup) {
+                                eprintln!(
+                                    "agent-fleet: rotate: remove the restored handover backup {}: {e}",
+                                    backup.display()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("agent-fleet: rotate: restore the handover: {e:#}")
+                        }
+                    }
+                }
+                Err(e) => eprintln!(
+                    "agent-fleet: rotate: read the handover backup {}: {e}",
+                    backup.display()
+                ),
+            }
+        }
     }
     done
 }
 
-fn tell_step(tx: Option<&tokio::sync::mpsc::UnboundedSender<Step>>, step: Step) {
+fn tell_step(tx: Option<&tokio::sync::mpsc::UnboundedSender<StepWrite>>, step: Step) {
     if let Some(tx) = tx {
-        let _ = tx.send(step);
+        let _ = tx.send((step, None));
     }
+}
+
+/// Record a fact the irreversible part of the swap depends on, waiting for the writer's answer.
+/// Without a writer (the unit-test-only `finish` path) there is no rotation file to protect.
+async fn tell_step_proved(
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<StepWrite>>,
+    step: Step,
+) -> Result<()> {
+    let Some(tx) = tx else { return Ok(()) };
+    let (done, wait) = tokio::sync::oneshot::channel();
+    if tx.send((step, Some(done))).is_err() {
+        bail!("record that the old session is gone: the rotation step writer is gone");
+    }
+    wait.await
+        .context("record that the old session is gone: the rotation step writer is gone")?
+        .map_err(|e| anyhow::Error::msg(format!("record that the old session is gone: {e}")))
 }
 
 /// Wait for the old session to leave `pane` after `/exit`, answering claude's "Background work
@@ -937,7 +1063,7 @@ async fn leave(
     pane: &str,
     w: &Waits,
     late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
-    steps: Option<&tokio::sync::mpsc::UnboundedSender<Step>>,
+    steps: Option<&tokio::sync::mpsc::UnboundedSender<StepWrite>>,
 ) -> Result<()> {
     let begun = tokio::time::Instant::now();
     let (deadline, cap) = (begun + w.exit, begun + w.exit + w.gone);
@@ -1055,7 +1181,7 @@ async fn swap(
     start: &[String],
     w: &Waits,
     late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
-    steps: Option<&tokio::sync::mpsc::UnboundedSender<Step>>,
+    steps: Option<&tokio::sync::mpsc::UnboundedSender<StepWrite>>,
 ) -> Result<()> {
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
@@ -1109,7 +1235,12 @@ async fn swap(
         };
         bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
     }
-    tell_step(steps, Step::OldGone);
+    if let Err(e) = tell_step_proved(steps, Step::OldGone).await {
+        return Err(AtShell(format!(
+            "{e:#}; the old session is already gone from {pane}; inspect the pane and the rotation state before starting its replacement"
+        ))
+        .into());
+    }
     // From here the old session is gone: every failure says so and how to start the new one.
     // herdr can answer `timeout` while the session is still starting, and a retry then
     // `agent_pane_busy` (#411): after each failed try, an agent in the pane is the start that
@@ -1215,7 +1346,7 @@ async fn shell_back(sock: &Path, pane: &str, wait: Duration) {
 
 /// Whether herdr describes an agent in `pane`; a pane at its shell is `agent_not_found` or, when
 /// named, described with no agent in it.
-async fn holds_agent(sock: &Path, pane: &str) -> Result<bool> {
+pub(crate) async fn holds_agent(sock: &Path, pane: &str) -> Result<bool> {
     match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
         Ok(got) if got.get("agent").is_none() => {
             bail!("herdr described {pane} without its agent: {got}")
@@ -2020,6 +2151,69 @@ mod tests {
         let done = finish_rotation(d.path(), 1, "up-1").await.unwrap();
         assert!(matches!(done, Rotation::Done { attempt: 1, .. }));
         assert_eq!(read_rotation(d.path()).await.unwrap(), done);
+    }
+
+    /// The start of the replacement is the irreversible step. The file must know the old
+    /// session is gone before that start runs; otherwise a dead finish child leaves the host
+    /// unable to tell an old session still in the pane from its replacement starting there.
+    #[tokio::test]
+    async fn the_replacement_never_starts_before_old_gone_is_recorded() {
+        let (d, _fake, sock, start) = rig(Pane::default(), 0).await;
+        update_rotation(d.path(), &start_rotation(1, "up-1"))
+            .await
+            .unwrap();
+        let backup = rotating_path(d.path());
+        let (step_tx, step_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(step_rx);
+        let err = finish_watched(
+            &sock,
+            "w:1",
+            "coordinator",
+            &start,
+            &backup,
+            &FAST,
+            FinishWatch {
+                late: None,
+                steps: Some(&step_tx),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(starts(d.path()), 0, "no replacement without the proof");
+        assert!(err.downcast_ref::<AtShell>().is_some(), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("old session is gone"),
+            "the refusal names the missing proof: {err:#}"
+        );
+    }
+
+    /// A rotation can wait hours while the old session is still up, and that session can rewrite
+    /// its handover meanwhile. Failure restores the attempt's backup only when no fresher
+    /// handover took its place.
+    #[tokio::test]
+    async fn a_failed_rotation_preserves_a_fresh_handover() {
+        let (d, _fake, sock, _start) = rig(Pane::default(), 0).await;
+        let backup = rotating_path(d.path());
+        let started = d.path().join("started");
+        let handover = handover_path(d.path());
+        let start = vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "echo fresh >> '{}'; echo up >> '{}'; exit 1",
+                handover.display(),
+                started.display()
+            ),
+        ];
+        let err = finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<AtShell>().is_some(), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(&handover).unwrap(),
+            "fresh\nfresh\nfresh\n",
+            "the fresher handover is never overwritten by the attempt's stale backup"
+        );
     }
 
     /// A pid whose start time could not be pinned is trusted only inside the rotation's own
