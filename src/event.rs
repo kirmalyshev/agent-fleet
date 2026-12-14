@@ -208,6 +208,8 @@ pub enum Known {
     AgentSeen(AgentSeen),
     #[serde(rename = "agent.down")]
     AgentDown(AgentDown),
+    #[serde(rename = "agent.cleared")]
+    AgentCleared(AgentCleared),
     #[serde(rename = "host.health")]
     HostHealth(Box<HostHealth>),
     #[serde(rename = "agent.usage")]
@@ -379,6 +381,14 @@ pub struct AgentRenamed {
     pub from: Option<String>,
     /// The rule that did it, e.g. `pane-name-memory`.
     pub rule: String,
+}
+
+/// The agent's program changed session in place (`/clear`): what was rung to it is gone from
+/// its context, so those tells have had no ring.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCleared {
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1385,6 +1395,7 @@ impl Known {
             Self::AgentState(_) => "agent.state",
             Self::AgentSeen(_) => "agent.seen",
             Self::AgentDown(_) => "agent.down",
+            Self::AgentCleared(_) => "agent.cleared",
             Self::HostHealth(_) => "host.health",
             Self::AgentUsage(_) => "agent.usage",
             Self::AgentRole(_) => "agent.role",
@@ -1453,6 +1464,7 @@ impl Known {
             | Self::AgentState(_)
             | Self::AgentSeen(_)
             | Self::AgentDown(_)
+            | Self::AgentCleared(_)
             | Self::HostHealth(_)
             | Self::AgentUsage(_)
             | Self::WorktreeState(_)

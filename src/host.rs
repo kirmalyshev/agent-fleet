@@ -1356,6 +1356,9 @@ impl Host {
         let kind = info["agent"].as_str().map(str::to_string);
         // A pane this host let go (its `agent.down` may still be in flight) is a birth.
         let owed = self.owes_up(&agent);
+        if owed {
+            self.publish_cleared(&agent).await;
+        }
         let session = hub.filter(|_| held && !owed).and_then(|hub| {
             hub.agents
                 .get(&agent)
@@ -1455,9 +1458,18 @@ impl Host {
             state,
             pane: Some(pane.to_string()),
         };
+        self.publish_cleared(&agent).await;
         if self.publish(self.presence(Known::AgentUp(up))).await {
             self.up_written(&agent);
         }
+    }
+
+    async fn publish_cleared(&self, agent: &str) {
+        let cleared = AgentCleared {
+            agent: agent.into(),
+        };
+        self.publish(self.presence(Known::AgentCleared(cleared)))
+            .await;
     }
 
     /// Records `agent`'s session on disk when it changed. A session is one agent's: an agent
@@ -3137,10 +3149,16 @@ impl Host {
             .filter(|a| a.starts_with(&prefix) && !live.contains(a))
             .collect();
         for agent in down {
+            // A shell where the program was proves it ended; a listing gap proves nothing.
+            let why = if at_shell.contains(&agent) {
+                "back at its shell"
+            } else {
+                "gone from herdr"
+            };
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 session: self.session_of(&agent),
                 agent,
-                reason: Some("gone from herdr".into()),
+                reason: Some(why.into()),
             })))
             .await;
         }
@@ -4800,6 +4818,8 @@ impl Host {
                         continue;
                     }
                     // Typed once and not seen: acknowledged if it shows, never typed again.
+                    // A retransmit's id is there already (its first ring): no proof.
+                    Delivery::Unseen { cycle: Some(_), .. } => continue,
                     Delivery::Unseen { .. } => {
                         let Some((pane, ..)) = &target else {
                             continue;
@@ -6863,6 +6883,9 @@ pub(crate) mod tests {
         *fake.list.lock().unwrap() = vec![row];
         host.pane_shells().await.unwrap();
         assert_ne!(session(), before);
+        // The fold hears it too: what was rung to the old conversation starts over.
+        let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert!(log.contains("\"agent.cleared\""), "{log}");
     }
 
     /// Makes every write of this host fail (no hub, no spool), or stops doing so.
@@ -8646,6 +8669,9 @@ pub(crate) mod tests {
             "{}",
             got[0].1
         );
+        // The down says the program ended, so the fold starts its tells' rings over.
+        let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert!(log.contains("\"back at its shell\""), "{log}");
         // the fake panics on any other call, a `pane.run` included
         assert!(
             !fake

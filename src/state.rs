@@ -1997,6 +1997,21 @@ impl State {
         }
     }
 
+    /// What was rung to `agent` reached a conversation that is over.
+    fn forget_rings(&mut self, agent: &str) {
+        let rung: Vec<String> = self
+            .mail
+            .iter()
+            .filter(|(_, m)| {
+                matches!(m.state(), MailState::Delivered { to: Some(to), .. } if to == agent)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in rung {
+            self.move_mail(&id, MailEvent::Left);
+        }
+    }
+
     pub fn apply(&mut self, e: &Event) {
         self.last = Some(e.id.clone());
         // A newer version of a known type may mean something else: skip it like an unknown type.
@@ -2234,6 +2249,7 @@ impl State {
             Known::AgentDown(d)
                 if !self.agents.contains_key(&d.agent)
                     || !self.same_session(&d.agent, d.session.as_deref()) => {}
+            Known::AgentCleared(d) => self.forget_rings(&d.agent),
             Known::AgentDown(d) => {
                 // The trees whose last worker this was start their agentless clock.
                 let worked = crate::doctor::workers(self);
@@ -2252,17 +2268,7 @@ impl State {
                 // The program that was rung left: the next one has had no ring. A listing gap
                 // (`gone from herdr`) is no such proof.
                 if d.reason.as_deref() != Some("gone from herdr") {
-                    let rung: Vec<String> = self
-                        .mail
-                        .iter()
-                        .filter(|(_, m)| {
-                            matches!(m.state(), MailState::Delivered { to: Some(to), .. } if *to == d.agent)
-                        })
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    for id in rung {
-                        self.move_mail(&id, MailEvent::Left);
-                    }
+                    self.forget_rings(&d.agent);
                 }
                 if d.reason.as_deref() == Some("agent left the pane") {
                     self.left_pane.insert(d.agent.clone(), ts);
@@ -7296,6 +7302,20 @@ mod tests {
         apply(&mut s, "u3", 10, "agent:h/s/c", None, up("c"));
         apply(&mut s, "r3", 11, "agent:h/s/c", None, role("c"));
         assert_eq!(s.unread()["t1"].rings, 0, "a new program");
+        apply(&mut s, "d4", 12, "host:h", Some("t1"), ring("c"));
+        let cleared = Known::AgentCleared(AgentCleared {
+            agent: "agent:h/s/c".into(),
+        });
+        apply(&mut s, "c", 13, "host:h", None, cleared);
+        assert_eq!(s.unread()["t1"].rings, 0, "a cleared conversation");
+        apply(&mut s, "d5", 14, "host:h", Some("t1"), ring("c"));
+        let down = Known::AgentDown(AgentDown {
+            agent: "agent:h/s/c".into(),
+            reason: Some("back at its shell".into()),
+            session: None,
+        });
+        apply(&mut s, "y", 15, "host:h", None, down);
+        assert_eq!(s.unread()["t1"].rings, 0, "the program ended");
     }
 
     #[test]

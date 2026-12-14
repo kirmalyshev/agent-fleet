@@ -31,6 +31,19 @@
           ],
           "type": "string"
         },
+        "AgentCleared": {
+          "additionalProperties": false,
+          "description": "The agent's program changed session in place (`/clear`): what was rung to it is gone from\nits context, so those tells have had no ring.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent"
+          ],
+          "type": "object"
+        },
         "AgentDown": {
           "additionalProperties": false,
           "properties": {
@@ -2444,6 +2457,22 @@
             },
             "type": {
               "const": "agent.down",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AgentCleared"
+            },
+            "type": {
+              "const": "agent.cleared",
               "type": "string"
             }
           },
