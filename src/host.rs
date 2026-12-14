@@ -2941,6 +2941,13 @@ impl Host {
         );
     }
 
+    /// The scan's recovery pass: ends the retires nothing runs (#505 review, B).
+    async fn recover_pass(&self) {
+        if let Ok(v) = self.view() {
+            self.recover_retires(&v.state, Utc::now()).await;
+        }
+    }
+
     /// Ends every retire this host started that nothing runs (`orphaned_retires`).
     async fn recover_retires(&self, state: &State, now: DateTime<Utc>) {
         let live = self.retiring_live.lock().unwrap().clone();
@@ -3023,7 +3030,6 @@ impl Host {
                 return;
             }
         };
-        self.recover_retires(&state, Utc::now()).await;
         // The agents a spawn record ties to each tree on this host: `true` marks an answered
         // spawn's tree (the fleet made it); an in-flight request still claims the path and
         // its agent's death must be proved too.
@@ -3851,6 +3857,7 @@ impl Host {
             .map(|h| h.pid)
             .collect();
         let mut hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
+        self.recover_pass().await;
         let view = self.view()?;
         let state = &view.state;
         let known = &state.worktrees;
@@ -9522,6 +9529,35 @@ pub(crate) mod tests {
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
     /// removed; a lead's, an in-place spawn's, a stranger's-shell and a live owner's stay.
+    /// An unended retire is ended by the scan itself, not only by a due sweep: a sweep that
+    /// never runs must not leave the tree `Retiring` for good (#505 review, B).
+    #[tokio::test]
+    async fn the_scan_ends_an_unended_retire_without_a_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let at = chrono::Utc::now() - chrono::Duration::hours(2);
+        let start = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: "/w/a".into(),
+            by: "h".into(),
+            at,
+            agent: None,
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&start.into_event())
+            .unwrap();
+        host.recover_pass().await;
+        let v = host.view().unwrap();
+        assert!(
+            !v.state
+                .retiring
+                .contains_key(&crate::state::worktree_key("h", "/w/a")),
+            "the scan ended no retire"
+        );
+    }
+
     #[tokio::test]
     async fn the_sweep_retires_only_a_proved_dead_agents_tree() {
         let dir = tempfile::tempdir().unwrap();
