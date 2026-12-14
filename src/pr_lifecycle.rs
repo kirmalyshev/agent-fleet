@@ -49,6 +49,11 @@ pub struct OpenPr {
     /// does not overwrite it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<Ready>,
+    /// The newest READY each worker wrote for this PR, whether or not the implementer binding
+    /// had caught up with its handoff yet. Kept so a replacement's READY that folds before the
+    /// successful handoff can be replayed through the same transition table when it lands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready_evidence: Vec<ReadyEvidence>,
     #[serde(default)]
     pub review: ReviewState,
     /// Current-attempt review posts whose spawn evidence may fold before or after them. A fresh
@@ -59,6 +64,23 @@ pub struct OpenPr {
     pub verdict: VerdictState,
     #[serde(default)]
     pub merge: MergeState,
+}
+
+/// A worker's durable READY fact as it folded. `implementer_candidate` is the fold's judgment
+/// of the writer's role then; the transition table re-checks the binding it can make now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadyEvidence {
+    pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    pub implementer_candidate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    pub at: DateTime<Utc>,
 }
 
 /// A worker's READY at one full head sha. `worker` is the implementer currently accountable
@@ -449,6 +471,50 @@ fn accepted_verdict_outranks(
     true
 }
 
+fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
+    let mut bound = false;
+    if open.implementer.is_none() && evidence.implementer_candidate {
+        open.implementer = Some(evidence.worker.clone());
+        bound = true;
+    }
+    if open.implementer.as_deref() == Some(evidence.worker.as_str()) {
+        let newer = open.ready.as_ref().is_none_or(|r| r.at <= evidence.at);
+        if let (Some(sha), true) = (&evidence.sha, newer) {
+            let sha = sha.to_ascii_lowercase();
+            open.ready = Some(Ready {
+                sha: sha.clone(),
+                worker: evidence.worker.clone(),
+                profile: evidence.profile.clone(),
+                repo: evidence.repo.clone(),
+                lead: evidence.lead.clone(),
+                at: evidence.at,
+            });
+            let reopen = match &open.review {
+                ReviewState::NotRequired
+                | ReviewState::Reviewed { .. }
+                | ReviewState::Gone { .. } => true,
+                ReviewState::Due { .. }
+                | ReviewState::Requested { .. }
+                | ReviewState::Running { .. } => {
+                    !(review_matches(&open.review, &sha)
+                        && open.review.worker() == Some(evidence.worker.as_str()))
+                }
+            };
+            if reopen {
+                open.review_posts.retain(|post| post.at >= evidence.at);
+                open.review = ReviewState::Due {
+                    sha,
+                    worker: evidence.worker.clone(),
+                    since: evidence.at,
+                };
+            }
+        }
+    }
+    if bound {
+        refuse_verdict(&mut open.verdict, key, &evidence.worker);
+    }
+}
+
 /// The one transition table. A move it does not list returns the state unchanged; `Ended`
 /// refuses every event written for the ended PR attempt.
 pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
@@ -480,47 +546,27 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             lead,
             at,
         } => {
-            let mut bound = false;
-            if open.implementer.is_none() && *implementer_candidate {
-                open.implementer = Some(worker.clone());
-                bound = true;
-            }
-            if open.implementer.as_deref() == Some(worker.as_str()) {
-                let newer = open.ready.as_ref().is_none_or(|r| r.at <= *at);
-                if let (Some(sha), true) = (sha, newer) {
-                    let sha = sha.to_ascii_lowercase();
-                    open.ready = Some(Ready {
-                        sha: sha.clone(),
-                        worker: worker.clone(),
-                        profile: profile.clone(),
-                        repo: repo.clone(),
-                        lead: lead.clone(),
-                        at: *at,
-                    });
-                    let reopen = match &open.review {
-                        ReviewState::NotRequired
-                        | ReviewState::Reviewed { .. }
-                        | ReviewState::Gone { .. } => true,
-                        ReviewState::Due { .. }
-                        | ReviewState::Requested { .. }
-                        | ReviewState::Running { .. } => {
-                            !(review_matches(&open.review, &sha)
-                                && open.review.worker() == Some(worker.as_str()))
-                        }
-                    };
-                    if reopen {
-                        open.review_posts.retain(|post| post.at >= *at);
-                        open.review = ReviewState::Due {
-                            sha,
-                            worker: worker.clone(),
-                            since: *at,
-                        };
-                    }
+            let evidence = ReadyEvidence {
+                worker: worker.clone(),
+                sha: sha.as_ref().map(|sha| sha.to_ascii_lowercase()),
+                implementer_candidate: *implementer_candidate,
+                profile: profile.clone(),
+                repo: repo.clone(),
+                lead: lead.clone(),
+                at: *at,
+            };
+            if let Some(kept) = open
+                .ready_evidence
+                .iter_mut()
+                .find(|kept| kept.worker == evidence.worker)
+            {
+                if evidence.at >= kept.at {
+                    *kept = evidence.clone();
                 }
+            } else {
+                open.ready_evidence.push(evidence.clone());
             }
-            if bound {
-                refuse_verdict(&mut open.verdict, key, worker);
-            }
+            apply_ready(open.as_mut(), key, &evidence);
         }
         PrEvent::ImplementerReplaced {
             old,
@@ -556,6 +602,15 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                         *worker = new.clone();
                     }
                     _ => {}
+                }
+                if let Some(evidence) = open
+                    .ready_evidence
+                    .iter()
+                    .filter(|evidence| evidence.worker == *new)
+                    .max_by_key(|evidence| evidence.at)
+                    .cloned()
+                {
+                    apply_ready(open.as_mut(), key, &evidence);
                 }
                 refuse_verdict(&mut open.verdict, key, new);
             }

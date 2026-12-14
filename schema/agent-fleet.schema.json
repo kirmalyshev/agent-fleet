@@ -4443,6 +4443,13 @@
               ],
               "description": "That implementer's newest READY evidence. Unlike `State.reports`, a later ordinary tell\ndoes not overwrite it."
             },
+            "ready_evidence": {
+              "description": "The newest READY each worker wrote for this PR, whether or not the implementer binding\nhad caught up with its handoff yet. Kept so a replacement's READY that folds before the\nsuccessful handoff can be replayed through the same transition table when it lands.",
+              "items": {
+                "$ref": "#/$defs/ReadyEvidence"
+              },
+              "type": "array"
+            },
             "review": {
               "$ref": "#/$defs/ReviewState",
               "default": "not-required"
@@ -4895,6 +4902,51 @@
           "required": [
             "sha",
             "worker",
+            "at"
+          ],
+          "type": "object"
+        },
+        "ReadyEvidence": {
+          "description": "A worker's durable READY fact as it folded. `implementer_candidate` is the fold's judgment\nof the writer's role then; the transition table re-checks the binding it can make now.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "implementer_candidate": {
+              "type": "boolean"
+            },
+            "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repo": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "worker": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "worker",
+            "implementer_candidate",
             "at"
           ],
           "type": "object"

@@ -2203,8 +2203,15 @@ impl State {
         // READY) whose log order need not be causal. Once enough of it is present, move each
         // implementer through the same transition table, repeating for a handoff chain. The table
         // refuses a cycle, so this fixed point is finite.
-        let implementer_evidence = matches!(k, Known::SpawnResult(d) if d.ok)
-            || matches!(k, Known::SpawnRequested(d) if d.replaces.is_some())
+        let implementer_evidence = matches!(
+            k,
+            Known::SpawnResult(_)
+                | Known::ReviewPosted(_)
+                | Known::TaskAssigned(_)
+                | Known::TaskState(_)
+                | Known::RetireResult(_)
+                | Known::AgentUp(_)
+        ) || matches!(k, Known::SpawnRequested(d) if d.replaces.is_some())
             || matches!(
                 k,
                 Known::MsgSent(d)
@@ -2279,7 +2286,7 @@ impl State {
                 else {
                     continue;
                 };
-                let candidate = self
+                let mut candidates = self
                     .spawns
                     .iter()
                     .filter(|(_, sp)| {
@@ -2293,37 +2300,46 @@ impl State {
                                 },
                             )
                     })
-                    .min_by_key(|(_, sp)| sp.since)
-                    .map(|(id, sp)| (id.clone(), sp.clone()));
-                let Some((id, sp)) = candidate else {
-                    continue;
-                };
-                let mut current = crate::pr_lifecycle::next(
-                    &key,
-                    &before,
-                    &PrEvent::ReviewerSpawn {
-                        id: id.clone(),
-                        worker: worker.clone(),
-                        sha: sha.clone(),
-                        task: crate::review::task_of(&sp),
-                        reviewer: sp.request.agent.clone(),
-                        at: sp.since,
-                    },
-                );
-                if current == before {
-                    continue;
-                }
-                if let Some(result) = sp.result.clone() {
-                    current = crate::pr_lifecycle::next(
+                    .map(|(id, sp)| (id.clone(), sp.clone()))
+                    .collect::<Vec<_>>();
+                candidates.sort_by_key(|(id, sp)| (sp.since, id.clone()));
+                let mut current = before.clone();
+                for (id, sp) in candidates {
+                    let advanced = crate::pr_lifecycle::next(
                         &key,
                         &current,
-                        &PrEvent::ReviewerSpawnResult {
-                            spawn: id,
-                            ok: result.ok,
-                            error: result.error,
-                            at: sp.answered.unwrap_or(sp.since),
+                        &PrEvent::ReviewerSpawn {
+                            id: id.clone(),
+                            worker: worker.clone(),
+                            sha: sha.clone(),
+                            task: crate::review::task_of(&sp),
+                            reviewer: sp.request.agent.clone(),
+                            at: sp.since,
                         },
                     );
+                    if advanced == current {
+                        continue;
+                    }
+                    current = advanced;
+                    if let Some(result) = sp.result.clone() {
+                        current = crate::pr_lifecycle::next(
+                            &key,
+                            &current,
+                            &PrEvent::ReviewerSpawnResult {
+                                spawn: id,
+                                ok: result.ok,
+                                error: result.error,
+                                at: sp.answered.unwrap_or(sp.since),
+                            },
+                        );
+                    }
+                    if !matches!(
+                        &current,
+                        crate::pr_lifecycle::PrLifecycle::Open(open)
+                            if matches!(open.review, crate::pr_lifecycle::ReviewState::Due { .. })
+                    ) {
+                        break;
+                    }
                 }
                 if current != before {
                     self.prs.insert(key, current);
@@ -5988,6 +6004,171 @@ mod tests {
         };
         assert_eq!(sha, new_sha);
         assert_eq!(worker, a2);
+    }
+
+    #[test]
+    fn a_replacements_ready_folded_before_its_handoff_is_replayed_when_the_handoff_lands() {
+        let old_sha = "0123456789abcdef0123456789abcdef01234567";
+        let new_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        let (a, a2) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": a2, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(a.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: a2.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let mut s = State::default();
+        s.apply(&ready_by(a, "o/r", 7, old_sha));
+        s.apply(&ready_by(a2, "o/r", 7, new_sha));
+        s.apply(&spawn);
+        s.apply(&result);
+        assert_eq!(s.implementer_of("o/r", 7), Some(a2));
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        let ready = open.ready.as_ref().expect("ready");
+        assert_eq!(ready.worker, a2);
+        assert_eq!(ready.sha, new_sha);
+        assert!(
+            matches!(
+                &open.review,
+                crate::pr_lifecycle::ReviewState::Due { sha, worker, .. }
+                    if sha == new_sha && worker == a2
+            ),
+            "the replacement's earlier READY must start its own review attempt: {:?}",
+            open.review
+        );
+    }
+
+    #[test]
+    fn a_finished_review_releases_a_handoff_that_waited_for_the_reviewers_independence() {
+        let (mut s, reviewer, _) = running_review();
+        let worker = "agent:h/s/dv-7";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": reviewer, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        req.replaces = Some(worker.into());
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: reviewer.clone(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        s.apply(&spawn);
+        s.apply(&result);
+        assert_eq!(
+            s.implementer_of("o/r", 7),
+            Some(worker),
+            "the active reviewer must not inherit the work it is reviewing"
+        );
+        s.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(
+            s.implementer_of("o/r", 7),
+            Some(reviewer.as_str()),
+            "once the review is finished, the waiting handoff must complete"
+        );
+    }
+
+    #[test]
+    fn a_refused_reviewer_candidate_does_not_starve_a_later_independent_spawn() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let replacement = "agent:h/s/dv-7-2";
+        let bad_reviewer = worker;
+        let good_reviewer = "agent:h/s/s-rv7-good";
+        let t0 = Utc::now();
+        let reviewer_spawn = |name: &str, reviewer: &str, seconds: i64| {
+            let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": name, "agent": reviewer, "host": "h", "session": "s",
+                "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+                "why": format!(
+                    "{replacement} READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+                )
+            }))
+            .unwrap();
+            let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event();
+            spawn.ts = t0 + chrono::Duration::seconds(seconds);
+            spawn
+        };
+        let bad = reviewer_spawn("s-rv7-predecessor", bad_reviewer, 1);
+        let good = reviewer_spawn("s-rv7-good", good_reviewer, 2);
+        let mut ready = ready_by(worker, "o/r", 7, sha);
+        ready.ts = t0;
+
+        let mut handoff_req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-7-2", "agent": replacement, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "dv-7", "profile": "devin", "brief": "x", "why": "handoff"
+        }))
+        .unwrap();
+        handoff_req.replaces = Some(worker.into());
+        let handoff = ev(
+            ActorKind::Host,
+            Known::SpawnRequested(Box::new(handoff_req)),
+        )
+        .into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: replacement.into(),
+                ok: true,
+                pane: Some("w:dv-7-2".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&handoff.id)
+        .into_event();
+
+        let mut s = State::default();
+        for e in [bad, good, ready, handoff, result] {
+            s.apply(&e);
+        }
+        let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
+            panic!("no open lifecycle")
+        };
+        assert!(
+            matches!(
+                &open.review,
+                crate::pr_lifecycle::ReviewState::Requested { reviewer, .. }
+                    if reviewer == good_reviewer
+            ),
+            "the refused predecessor candidate must not starve the later independent reviewer: {:?}",
+            open.review
+        );
     }
 
     #[test]

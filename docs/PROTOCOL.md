@@ -224,6 +224,10 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   implementer binding moves at that successful spawn too — never at a mere `agent.up` a failed
   handoff may have reached first — so even the replaced worker's late `READY` binds the
   replacement; the predecessor remains an implementer of the same work for verdict independence.
+  If the replacement is still that work's active reviewer, the move is refused for independence
+  and the same successful-spawn evidence is re-offered when the review finishes or its reviewer is
+  replaced. A replacement's `READY` that folded before the successful handoff is kept as durable
+  evidence and replayed through the same transition when the handoff lands.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
@@ -1677,7 +1681,7 @@ profile (that profile, prefix and `[idle]` then apply), else in the worker's (th
 then fetches the PR from `https://github.com/<owner/repo>.git`), with no issue (the worker keeps its task) and the worker's lead as lead. An existing task, agent or spawn of that name holds off a duplicate. A
 new `READY` at the same sha does nothing while that review is still due, requested or running; once it is posted or gone, a fresh `READY` asks the next attempt, and a `READY` at a new sha always starts a new reviewer. A `READY`
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
-spawn the hub refused is asked again next tick, and a spawn whose task write did not land has only that deterministic task and assignment retried. Since replica order is not causal, a reviewer spawn or result that folds before its READY is replayed from the canonical spawn table when the READY lands, and a result that folds before its request applies when that request lands; one written before a fresh same-sha READY remains the prior attempt's evidence. The reviewer is independent of the work: the current implementer and every replaced predecessor are refused as reviewers, and a handoff that would make the active reviewer the implementer does not move the work. The generic
+spawn the hub refused is asked again next tick, and a spawn whose task write did not land has only that deterministic task and assignment retried. Since replica order is not causal, a reviewer spawn or result that folds before its READY is replayed from the canonical spawn table when the READY lands, and a result that folds before its request applies when that request lands; one written before a fresh same-sha READY remains the prior attempt's evidence. Replayed spawns are tried in request order, so one the independence rule refuses does not starve a later independent spawn. The reviewer is independent of the work: the current implementer and every replaced predecessor are refused as reviewers, and a handoff that would make the active reviewer the implementer does not move the work. The generic
 brief has the reviewer check out the sha, post ONE PR comment whose last line is
 `REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, restore its tree (its own
 branch, `git submodule update --init --recursive`, `git status --short` empty), write `review.posted` with `agent-fleet review-posted <owner/repo>#<pr> <sha> <n>`, then `task done` its task
