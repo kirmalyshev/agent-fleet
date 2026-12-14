@@ -290,6 +290,8 @@ pub enum Known {
     MergeDone(MergeDone),
     #[serde(rename = "review.verdict")]
     ReviewVerdict(ReviewVerdict),
+    #[serde(rename = "review.posted")]
+    ReviewPosted(ReviewPosted),
     #[serde(rename = "agent.unmanaged")]
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
@@ -1314,6 +1316,20 @@ pub struct ReviewVerdict {
     pub verdict: Verdict,
 }
 
+/// The independent reviewer's report on a PR at a sha. The PR comment is the human-readable
+/// trail; this event is the durable evidence the merge gate reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPosted {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The reviewed head sha (7 to 40 hex digits).
+    pub sha: String,
+    /// The findings count the review comment's last line carries.
+    pub findings: u64,
+}
+
 /// `agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and
 /// restart when the pulled commits change the binary; a host's own timer asks only itself, with
 /// `host`.
@@ -1421,6 +1437,7 @@ impl Known {
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
+            Self::ReviewPosted(_) => "review.posted",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
@@ -1478,6 +1495,7 @@ impl Known {
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
             | Self::ReviewVerdict(_)
+            | Self::ReviewPosted(_)
             | Self::RotateFailed(_) => &[Agent],
             Self::AgentSignal(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],

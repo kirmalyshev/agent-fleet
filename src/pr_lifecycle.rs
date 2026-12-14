@@ -1,0 +1,1026 @@
+//! The explicit lifecycle of one pull request from READY evidence through independent review,
+//! verdict and merge. The reducer keeps one value per `<owner/repo>#<pr>`; every event that
+//! changes any of those facts goes through `next`, never directly into its fields.
+
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// One pull request's lifecycle. `Ended` is terminal: a late verdict, READY or review of the
+/// merged or closed attempt changes nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PrLifecycle {
+    Open(Box<OpenPr>),
+    Ended(PrEnded),
+}
+
+impl Default for PrLifecycle {
+    fn default() -> Self {
+        Self::Open(Box::default())
+    }
+}
+
+/// The facts of a PR whose merge lifecycle has not ended. These are separate evidence tracks:
+/// a verdict may arrive before its READY folds, and a merge request before either. They are in
+/// one value so `Ended` cannot coexist with any of them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OpenPr {
+    /// The first plain worker whose READY named the PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementer: Option<String>,
+    /// That implementer's newest READY evidence. Unlike `State.reports`, a later ordinary tell
+    /// does not overwrite it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<Ready>,
+    #[serde(default)]
+    pub review: ReviewState,
+    #[serde(default)]
+    pub verdict: VerdictState,
+    #[serde(default)]
+    pub merge: MergeState,
+}
+
+/// A worker's READY at one full head sha.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Ready {
+    pub sha: String,
+    pub worker: String,
+    /// The worker profile, repository and lead the fold knew when the READY landed, kept
+    /// because the spawn record they came from prunes while the PR is still open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// The independent-review evidence at the READY's sha.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewState {
+    /// No READY evidence names a sha yet.
+    #[default]
+    NotRequired,
+    /// The READY is durable evidence; the host owes the reviewer spawn.
+    Due {
+        sha: String,
+        worker: String,
+        since: DateTime<Utc>,
+    },
+    /// The host wrote the reviewer spawn.
+    Requested {
+        sha: String,
+        worker: String,
+        spawn: String,
+        task: String,
+        reviewer: String,
+        since: DateTime<Utc>,
+        /// The reviewer's own current down, when the up/down race has it down before the
+        /// spawn result lands. The merge gate applies the grace clock because the reducer has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        down_since: Option<DateTime<Utc>>,
+    },
+    /// The reviewer spawn answered ok.
+    Running {
+        sha: String,
+        worker: String,
+        spawn: String,
+        task: String,
+        reviewer: String,
+        since: DateTime<Utc>,
+        /// The reviewer's own current down, when it is down. The merge gate applies the grace
+        /// clock because the reducer has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        down_since: Option<DateTime<Utc>>,
+    },
+    /// The reviewer wrote `review.posted` for this sha.
+    Reviewed {
+        sha: String,
+        findings: u64,
+        by: String,
+        at: DateTime<Utc>,
+    },
+    /// Nobody can still post the review.
+    Gone {
+        sha: String,
+        why: String,
+        at: DateTime<Utc>,
+    },
+}
+
+impl ReviewState {
+    fn sha(&self) -> Option<&str> {
+        match self {
+            Self::NotRequired => None,
+            Self::Due { sha, .. }
+            | Self::Requested { sha, .. }
+            | Self::Running { sha, .. }
+            | Self::Reviewed { sha, .. }
+            | Self::Gone { sha, .. } => Some(sha),
+        }
+    }
+}
+
+/// The verdict evidence. A refused verdict can only be a READY verdict: CHANGES is a veto and
+/// is never refused on writer grounds, so the type cannot represent the impossible pair.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerdictState {
+    #[default]
+    None,
+    Ready {
+        sha: String,
+        by: String,
+        at: DateTime<Utc>,
+    },
+    Changes {
+        sha: String,
+        by: String,
+        at: DateTime<Utc>,
+    },
+    Refused {
+        sha: String,
+        by: String,
+        why: String,
+        at: DateTime<Utc>,
+    },
+}
+
+impl VerdictState {
+    fn accepted(&self) -> Option<(&str, &str, DateTime<Utc>)> {
+        match self {
+            Self::Ready { sha, by, at } | Self::Changes { sha, by, at } => Some((sha, by, *at)),
+            _ => None,
+        }
+    }
+
+    fn refused_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Refused { at, .. } => Some(*at),
+            _ => None,
+        }
+    }
+}
+
+/// The newest merge request's evidence as the fold knows it. Running a gate is host-local, so
+/// the log's explicit request states are requested and answered; `merge.done` ends the PR's
+/// whole lifecycle instead of being a result flag here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum MergeState {
+    #[default]
+    None,
+    Requested {
+        id: String,
+        sha: String,
+        host: String,
+        by: String,
+        since: DateTime<Utc>,
+    },
+    Answered {
+        id: String,
+        sha: String,
+        ok: bool,
+        text: String,
+        at: DateTime<Utc>,
+    },
+}
+
+impl MergeState {
+    fn at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::None => None,
+            Self::Requested { since, .. } => Some(*since),
+            Self::Answered { at, .. } => Some(*at),
+        }
+    }
+}
+
+/// The terminal end of the PR's merge lifecycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PrEnded {
+    pub sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_review: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// The lifecycle input one folded event carries. Side-effecting code never writes the state;
+/// it writes protocol events, and the fold maps them to this enum.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrEvent {
+    Ready {
+        worker: String,
+        sha: Option<String>,
+        implementer_candidate: bool,
+        profile: Option<String>,
+        repo: Option<String>,
+        lead: Option<String>,
+        at: DateTime<Utc>,
+    },
+    ReviewerSpawn {
+        id: String,
+        worker: String,
+        sha: String,
+        task: String,
+        reviewer: String,
+        at: DateTime<Utc>,
+    },
+    ReviewerSpawnResult {
+        spawn: String,
+        ok: bool,
+        error: Option<String>,
+        at: DateTime<Utc>,
+    },
+    ReviewPosted {
+        sha: String,
+        findings: u64,
+        by: String,
+        at: DateTime<Utc>,
+    },
+    Verdict {
+        sha: String,
+        verdict: crate::event::Verdict,
+        by: String,
+        refused: Option<String>,
+        at: DateTime<Utc>,
+    },
+    MergeRequested {
+        id: String,
+        sha: String,
+        host: String,
+        by: String,
+        at: DateTime<Utc>,
+    },
+    MergeResult {
+        id: String,
+        ok: bool,
+        text: String,
+        at: DateTime<Utc>,
+    },
+    MergeDone {
+        sha: String,
+        commit: Option<String>,
+        skip_review: Option<String>,
+        at: DateTime<Utc>,
+    },
+    ReviewerTaskClosed {
+        task: String,
+        at: DateTime<Utc>,
+    },
+    ReviewerRetired {
+        agent: String,
+        at: DateTime<Utc>,
+    },
+    ReviewerDown {
+        agent: String,
+        at: DateTime<Utc>,
+    },
+    ReviewerAssigned {
+        task: String,
+        agent: String,
+        at: DateTime<Utc>,
+    },
+    ReviewerUp {
+        agent: String,
+    },
+}
+
+/// Whether two sha strings name the same commit, allowing the short sha a reviewer spawn
+/// carries to match the READY's full sha.
+pub(crate) fn same_sha(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+fn review_matches(review: &ReviewState, sha: &str) -> bool {
+    review.sha().is_some_and(|s| same_sha(s, sha))
+}
+
+fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
+    if let VerdictState::Ready { sha, by, at } = verdict.clone()
+        && by == worker
+    {
+        *verdict = VerdictState::Refused {
+            sha,
+            why: format!("{worker} is {key}'s implementer"),
+            by,
+            at,
+        };
+    }
+}
+
+fn accepted_verdict_outranks(
+    incoming_sha: &str,
+    incoming_at: DateTime<Utc>,
+    current_sha: &str,
+    current_at: DateTime<Utc>,
+    head: Option<&str>,
+) -> bool {
+    if incoming_at < current_at {
+        return false;
+    }
+    // A verdict at the current READY head is the one merge can use. A verdict for another sha,
+    // however new its timestamp, must not erase it — in particular it must not erase a CHANGES
+    // veto against that head.
+    if let Some(head) = head
+        && same_sha(current_sha, head)
+        && !same_sha(incoming_sha, head)
+    {
+        return false;
+    }
+    true
+}
+
+/// The one transition table. A move it does not list returns the state unchanged; terminal
+/// `Ended` refuses every event of the ended PR attempt.
+pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
+    let PrLifecycle::Open(open) = state else {
+        return state.clone();
+    };
+    let mut open = open.clone();
+    match event {
+        PrEvent::Ready {
+            worker,
+            sha,
+            implementer_candidate,
+            profile,
+            repo,
+            lead,
+            at,
+        } => {
+            let mut bound = false;
+            if open.implementer.is_none() && *implementer_candidate {
+                open.implementer = Some(worker.clone());
+                bound = true;
+            }
+            if open.implementer.as_deref() == Some(worker.as_str()) {
+                let newer = open.ready.as_ref().is_none_or(|r| r.at <= *at);
+                if let (Some(sha), true) = (sha, newer) {
+                    let sha = sha.to_ascii_lowercase();
+                    open.ready = Some(Ready {
+                        sha: sha.clone(),
+                        worker: worker.clone(),
+                        profile: profile.clone(),
+                        repo: repo.clone(),
+                        lead: lead.clone(),
+                        at: *at,
+                    });
+                    let reopen = match &open.review {
+                        ReviewState::NotRequired
+                        | ReviewState::Reviewed { .. }
+                        | ReviewState::Gone { .. } => true,
+                        ReviewState::Due { .. }
+                        | ReviewState::Requested { .. }
+                        | ReviewState::Running { .. } => !review_matches(&open.review, &sha),
+                    };
+                    if reopen {
+                        open.review = ReviewState::Due {
+                            sha,
+                            worker: worker.clone(),
+                            since: *at,
+                        };
+                    }
+                }
+            }
+            if bound {
+                refuse_verdict(&mut open.verdict, key, worker);
+            }
+        }
+        PrEvent::ReviewerSpawn {
+            id,
+            worker,
+            sha,
+            task,
+            reviewer,
+            at,
+        } => {
+            let sha = sha.to_ascii_lowercase();
+            let conflicts = open
+                .review
+                .sha()
+                .is_some_and(|current| !same_sha(current, &sha));
+            if !conflicts
+                && matches!(
+                    open.review,
+                    ReviewState::NotRequired | ReviewState::Due { .. }
+                )
+            {
+                open.review = ReviewState::Requested {
+                    sha,
+                    worker: worker.clone(),
+                    spawn: id.clone(),
+                    task: task.clone(),
+                    reviewer: reviewer.clone(),
+                    since: *at,
+                    down_since: None,
+                };
+            }
+        }
+        PrEvent::ReviewerSpawnResult {
+            spawn,
+            ok,
+            error,
+            at,
+        } => match open.review.clone() {
+            ReviewState::Requested {
+                sha,
+                worker,
+                spawn: id,
+                task,
+                reviewer,
+                since,
+                down_since,
+            } if id == *spawn => {
+                open.review = if *ok {
+                    ReviewState::Running {
+                        sha,
+                        worker,
+                        spawn: id,
+                        task,
+                        reviewer,
+                        since,
+                        down_since,
+                    }
+                } else {
+                    ReviewState::Gone {
+                        sha,
+                        why: format!(
+                            "its spawn failed{}",
+                            error
+                                .as_deref()
+                                .map(|e| format!(": {e}"))
+                                .unwrap_or_default()
+                        ),
+                        at: *at,
+                    }
+                };
+            }
+            ReviewState::Running {
+                sha,
+                worker,
+                spawn: id,
+                task,
+                reviewer,
+                since,
+                down_since,
+            } if id == *spawn && !*ok => {
+                open.review = ReviewState::Gone {
+                    sha,
+                    why: format!(
+                        "its spawn failed{}",
+                        error
+                            .as_deref()
+                            .map(|e| format!(": {e}"))
+                            .unwrap_or_default()
+                    ),
+                    at: *at,
+                };
+                let _ = (worker, task, reviewer, since, down_since);
+            }
+            _ => {}
+        },
+        PrEvent::ReviewPosted {
+            sha,
+            findings,
+            by,
+            at,
+        } => {
+            let sha = sha.to_ascii_lowercase();
+            let may_post = match &open.review {
+                ReviewState::Requested {
+                    sha: current,
+                    reviewer,
+                    ..
+                }
+                | ReviewState::Running {
+                    sha: current,
+                    reviewer,
+                    ..
+                } => reviewer == by && same_sha(current, &sha),
+                _ => false,
+            };
+            if may_post {
+                open.review = ReviewState::Reviewed {
+                    sha,
+                    findings: *findings,
+                    by: by.clone(),
+                    at: *at,
+                };
+            }
+        }
+        PrEvent::Verdict {
+            sha,
+            verdict,
+            by,
+            refused,
+            at,
+        } => {
+            let sha = sha.to_ascii_lowercase();
+            if let Some(why) = refused {
+                if open.verdict.accepted().is_none()
+                    && open.verdict.refused_at().is_none_or(|since| since <= *at)
+                {
+                    open.verdict = VerdictState::Refused {
+                        sha,
+                        by: by.clone(),
+                        why: why.clone(),
+                        at: *at,
+                    };
+                }
+            } else {
+                let replace = match open.verdict.accepted() {
+                    None => open.verdict.refused_at().is_none_or(|since| since <= *at),
+                    Some((current_sha, _, current_at)) => accepted_verdict_outranks(
+                        &sha,
+                        *at,
+                        current_sha,
+                        current_at,
+                        open.ready.as_ref().map(|r| r.sha.as_str()),
+                    ),
+                };
+                if replace {
+                    open.verdict = match verdict {
+                        crate::event::Verdict::Ready => VerdictState::Ready {
+                            sha,
+                            by: by.clone(),
+                            at: *at,
+                        },
+                        crate::event::Verdict::Changes => VerdictState::Changes {
+                            sha,
+                            by: by.clone(),
+                            at: *at,
+                        },
+                    };
+                }
+            }
+        }
+        PrEvent::MergeRequested {
+            id,
+            sha,
+            host,
+            by,
+            at,
+        } => {
+            if open.merge.at().is_none_or(|since| since <= *at) {
+                open.merge = MergeState::Requested {
+                    id: id.clone(),
+                    sha: sha.clone(),
+                    host: host.clone(),
+                    by: by.clone(),
+                    since: *at,
+                };
+            }
+        }
+        PrEvent::MergeResult { id, ok, text, at } => {
+            if let MergeState::Requested {
+                id: current, sha, ..
+            } = &open.merge
+                && current == id
+            {
+                open.merge = MergeState::Answered {
+                    id: id.clone(),
+                    sha: sha.clone(),
+                    ok: *ok,
+                    text: text.clone(),
+                    at: *at,
+                };
+            }
+        }
+        PrEvent::MergeDone {
+            sha,
+            commit,
+            skip_review,
+            at,
+        } => {
+            return PrLifecycle::Ended(PrEnded {
+                sha: sha.clone(),
+                commit: commit.clone(),
+                skip_review: skip_review.clone(),
+                at: *at,
+            });
+        }
+        PrEvent::ReviewerTaskClosed { task, at } => {
+            let (sha, why) = match &open.review {
+                ReviewState::Requested {
+                    sha, task: current, ..
+                }
+                | ReviewState::Running {
+                    sha, task: current, ..
+                } if current == task => (sha.clone(), "its task is closed".to_string()),
+                _ => return PrLifecycle::Open(open),
+            };
+            open.review = ReviewState::Gone { sha, why, at: *at };
+        }
+        PrEvent::ReviewerRetired { agent, at } => {
+            let (sha, why) = match &open.review {
+                ReviewState::Requested { sha, reviewer, .. }
+                | ReviewState::Running { sha, reviewer, .. }
+                    if reviewer == agent =>
+                {
+                    (sha.clone(), "its agent is retired".to_string())
+                }
+                _ => return PrLifecycle::Open(open),
+            };
+            open.review = ReviewState::Gone { sha, why, at: *at };
+        }
+        PrEvent::ReviewerDown { agent, at } => {
+            if let ReviewState::Requested {
+                reviewer,
+                down_since,
+                ..
+            }
+            | ReviewState::Running {
+                reviewer,
+                down_since,
+                ..
+            } = &mut open.review
+                && reviewer == agent
+            {
+                *down_since = Some(*at);
+            }
+        }
+        PrEvent::ReviewerAssigned { task, agent, at } => match &mut open.review {
+            ReviewState::Requested {
+                task: current,
+                reviewer,
+                since,
+                down_since,
+                ..
+            } if current == task && reviewer != agent => {
+                *reviewer = agent.clone();
+                *since = *at;
+                *down_since = None;
+            }
+            ReviewState::Running {
+                task: current,
+                reviewer,
+                since,
+                down_since,
+                ..
+            } if current == task && reviewer != agent => {
+                *reviewer = agent.clone();
+                *since = *at;
+                *down_since = None;
+            }
+            _ => {}
+        },
+        PrEvent::ReviewerUp { agent } => {
+            if let ReviewState::Requested {
+                reviewer,
+                down_since,
+                ..
+            }
+            | ReviewState::Running {
+                reviewer,
+                down_since,
+                ..
+            } = &mut open.review
+                && reviewer == agent
+            {
+                *down_since = None;
+            }
+        }
+    }
+    PrLifecycle::Open(open)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OTHER: &str = "ffffffffffffffffffffffffffffffffffffffff";
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap()
+    }
+
+    fn ready(worker: &str, sha: &str, seconds: i64, candidate: bool) -> PrEvent {
+        PrEvent::Ready {
+            worker: worker.into(),
+            sha: Some(sha.into()),
+            implementer_candidate: candidate,
+            profile: Some("devin".into()),
+            repo: Some("o/r".into()),
+            lead: Some("agent:h/s/lead".into()),
+            at: at(seconds),
+        }
+    }
+
+    #[test]
+    fn every_state_refuses_the_moves_the_table_does_not_list() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::Verdict {
+                sha: SHA.into(),
+                verdict: crate::event::Verdict::Changes,
+                by: "agent:h/s/lead".into(),
+                refused: None,
+                at: at(2),
+            },
+        );
+        // A newer READY verdict for the older sha must not erase the current head's veto.
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::Verdict {
+                sha: OTHER.into(),
+                verdict: crate::event::Verdict::Ready,
+                by: "agent:h/s/lead".into(),
+                refused: None,
+                at: at(3),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(matches!(open.verdict, VerdictState::Changes { .. }));
+        // A newer READY at a new head starts a fresh independent review.
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", OTHER, 4, true));
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(matches!(open.review, ReviewState::Due { .. }));
+        // merge.done is terminal; late events of the old attempt are refused.
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::MergeDone {
+                sha: OTHER.into(),
+                commit: Some("m".into()),
+                skip_review: None,
+                at: at(5),
+            },
+        );
+        let ended = s.clone();
+        for e in [
+            ready("agent:h/s/other", OTHER, 6, true),
+            PrEvent::Verdict {
+                sha: OTHER.into(),
+                verdict: crate::event::Verdict::Changes,
+                by: "agent:h/s/lead".into(),
+                refused: None,
+                at: at(6),
+            },
+            PrEvent::ReviewPosted {
+                sha: OTHER.into(),
+                findings: 0,
+                by: "agent:h/s/rv".into(),
+                at: at(6),
+            },
+        ] {
+            assert_eq!(next("o/r#7", &s, &e), ended);
+        }
+    }
+
+    #[test]
+    fn a_review_handoff_clears_the_old_reviewers_down_clock() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp".into(),
+                worker: "agent:h/s/dv".into(),
+                sha: SHA.into(),
+                task: "task:r/s-rv".into(),
+                reviewer: "agent:h/s/rv".into(),
+                at: at(2),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawnResult {
+                spawn: "sp".into(),
+                ok: true,
+                error: None,
+                at: at(3),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerDown {
+                agent: "agent:h/s/rv".into(),
+                at: at(4),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerAssigned {
+                task: "task:r/s-rv".into(),
+                agent: "agent:h/s/rv2".into(),
+                at: at(5),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        let ReviewState::Running {
+            reviewer,
+            since,
+            down_since,
+            ..
+        } = &open.review
+        else {
+            panic!("running")
+        };
+        assert_eq!(reviewer, "agent:h/s/rv2");
+        assert_eq!(*since, at(5));
+        assert_eq!(*down_since, None);
+    }
+
+    #[test]
+    fn a_fresh_ready_after_a_finished_review_reopens_it_even_at_the_same_sha() {
+        let spawn = PrEvent::ReviewerSpawn {
+            id: "sp".into(),
+            worker: "agent:h/s/dv".into(),
+            sha: SHA.into(),
+            task: "task:r/s-rv".into(),
+            reviewer: "agent:h/s/rv".into(),
+            at: at(2),
+        };
+        let running = PrEvent::ReviewerSpawnResult {
+            spawn: "sp".into(),
+            ok: true,
+            error: None,
+            at: at(3),
+        };
+        for finish in [
+            PrEvent::ReviewPosted {
+                sha: SHA.into(),
+                findings: 0,
+                by: "agent:h/s/rv".into(),
+                at: at(4),
+            },
+            PrEvent::ReviewerTaskClosed {
+                task: "task:r/s-rv".into(),
+                at: at(4),
+            },
+        ] {
+            let mut s = PrLifecycle::default();
+            s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+            s = next("o/r#7", &s, &spawn);
+            s = next("o/r#7", &s, &running);
+            s = next("o/r#7", &s, &finish);
+            s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 5, true));
+            let PrLifecycle::Open(open) = &s else {
+                panic!("open")
+            };
+            assert!(
+                matches!(
+                    &open.review,
+                    ReviewState::Due { sha, .. } if sha == SHA
+                ),
+                "a finished review must be askable again: {:?}",
+                open.review
+            );
+        }
+    }
+
+    #[test]
+    fn a_reviewer_down_before_the_spawn_result_carries_into_running() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp".into(),
+                worker: "agent:h/s/dv".into(),
+                sha: SHA.into(),
+                task: "task:r/s-rv".into(),
+                reviewer: "agent:h/s/rv".into(),
+                at: at(2),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerDown {
+                agent: "agent:h/s/rv".into(),
+                at: at(3),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawnResult {
+                spawn: "sp".into(),
+                ok: true,
+                error: None,
+                at: at(4),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        let ReviewState::Running { down_since, .. } = &open.review else {
+            panic!("running: {:?}", open.review)
+        };
+        assert_eq!(*down_since, Some(at(3)));
+    }
+
+    #[test]
+    fn events_of_the_prior_same_sha_review_attempt_do_not_move_the_next_one() {
+        let spawn = |id: &str, reviewer: &str, at_s: i64| PrEvent::ReviewerSpawn {
+            id: id.into(),
+            worker: "agent:h/s/dv".into(),
+            sha: SHA.into(),
+            task: format!("task:r/{reviewer}"),
+            reviewer: format!("agent:h/s/{reviewer}"),
+            at: at(at_s),
+        };
+        let result = |id: &str, at_s: i64| PrEvent::ReviewerSpawnResult {
+            spawn: id.into(),
+            ok: true,
+            error: None,
+            at: at(at_s),
+        };
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next("o/r#7", &s, &spawn("sp1", "rv1", 2));
+        s = next("o/r#7", &s, &result("sp1", 3));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerTaskClosed {
+                task: "task:r/rv1".into(),
+                at: at(4),
+            },
+        );
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 5, true));
+        s = next("o/r#7", &s, &spawn("sp2", "rv2", 6));
+        s = next("o/r#7", &s, &result("sp2", 7));
+        // The old attempt's late report and duplicate result are not the new attempt's evidence.
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewPosted {
+                sha: SHA.into(),
+                findings: 0,
+                by: "agent:h/s/rv1".into(),
+                at: at(8),
+            },
+        );
+        s = next("o/r#7", &s, &result("sp1", 9));
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Running { .. }),
+            "the second attempt is still running: {:?}",
+            open.review
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewPosted {
+                sha: SHA.into(),
+                findings: 2,
+                by: "agent:h/s/rv2".into(),
+                at: at(10),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(matches!(
+            open.review,
+            ReviewState::Reviewed { findings: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn binding_the_verdict_writer_as_implementer_refuses_a_ready_verdict() {
+        let mut s = PrLifecycle::default();
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::Verdict {
+                sha: SHA.into(),
+                verdict: crate::event::Verdict::Ready,
+                by: "agent:h/s/dv".into(),
+                refused: None,
+                at: at(1),
+            },
+        );
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 2, true));
+        let PrLifecycle::Open(open) = s else {
+            panic!("open")
+        };
+        assert!(matches!(open.verdict, VerdictState::Refused { .. }));
+    }
+}

@@ -126,19 +126,11 @@ pub struct State {
     /// Merge requests by their `merge.requested` id, kept for 24 h.
     #[serde(default)]
     pub merges: BTreeMap<String, Merge>,
-    /// The `review.verdict` kept for each `<owner/repo>#<pr>`: the accepted one, else the
-    /// newest refused one, so `merge` can name its writer.
+    /// The canonical lifecycle of each `<owner/repo>#<pr>`, from READY evidence through
+    /// independent review, verdict and merge. Terminal `Ended` refuses late events of the
+    /// merged or closed attempt.
     #[serde(default)]
-    pub verdicts: BTreeMap<String, Verdict>,
-    /// The agent whose READY tell named each `<owner/repo>#<pr>`, kept until the PR's
-    /// `merge.done`: durable proof of the implementer for the verdict fold — reports are
-    /// overwritten by the next tell, `recent_tells` ages out and finished spawns prune.
-    #[serde(default)]
-    pub pr_implementers: BTreeMap<String, String>,
-    /// Every `verdict_key` a `merge.done` ended — the PR was merged or found no longer open —
-    /// kept indefinitely like `spawned`: the digest marks an open ask naming one likely moot.
-    #[serde(default)]
-    pub done_prs: BTreeSet<String>,
+    pub prs: BTreeMap<String, crate::pr_lifecycle::PrLifecycle>,
     /// Tree sweeps a retire asked of other hosts, by their `trees.requested` id, kept for 24 h.
     #[serde(default)]
     pub sweeps: BTreeMap<String, Sweep>,
@@ -877,21 +869,6 @@ pub struct Report {
     #[serde(default, rename = "ref")]
     pub reference: String,
     pub text: String,
-    pub since: DateTime<Utc>,
-}
-
-/// A `review.verdict` the fold kept for `<repo>#<pr>`: the accepted one, or a refused one
-/// kept so `merge` can name its writer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Verdict {
-    pub verdict: crate::event::Verdict,
-    /// The sha the verdict names, lowercased.
-    pub sha: String,
-    /// The event's writer.
-    pub by: String,
-    /// Why it does not count; absent: it stands (`merge` refuses with it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refused: Option<String>,
     pub since: DateTime<Utc>,
 }
 
@@ -1692,61 +1669,33 @@ impl State {
     }
 
     /// The agent that reported `READY` for `<repo>#<pr>`: its implementer — a plain worker,
-    /// never a lead, a root or the PR's reviewer (their READY-shaped tells announce a verdict,
-    /// they do not claim the work). `pr_implementers` holds the fold of the READY tells
-    /// themselves until `merge.done`; the scans are the fallback — reports until the sender
-    /// tells again, `recent_tells` for `LOOP_WINDOW`, `msgs` until read; a host's reviewer
-    /// spawn for the PR carries the worker in `why` ("<worker> READY <repo>#<pr> at <sha8>"),
-    /// kept with the spawn.
+    /// never a lead, a root or the PR's reviewer. The PR lifecycle binds the first candidate's
+    /// READY and keeps it until `merge.done`; ordinary later tells cannot erase it.
     pub fn implementer_of(&self, repo: &str, pr: u64) -> Option<&str> {
-        if let Some(agent) = self.pr_implementers.get(&Self::verdict_key(repo, pr))
-            && self.implementer_candidate(repo, pr, agent)
-        {
-            return Some(agent.as_str());
+        self.open_pr(repo, pr)?.implementer.as_deref()
+    }
+
+    /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
+    /// `merge.done` ends it.
+    pub fn open_pr(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::OpenPr> {
+        match self.prs.get(&Self::verdict_key(repo, pr)) {
+            Some(crate::pr_lifecycle::PrLifecycle::Open(open)) => Some(open),
+            _ => None,
         }
-        let names = |reference: &str, text: &str| {
-            crate::review::pr_of(reference, text)
-                .is_some_and(|(slug, n)| n == pr && slug.eq_ignore_ascii_case(repo))
-        };
-        let candidate = |id: &str| self.implementer_candidate(repo, pr, id);
-        self.reports
-            .iter()
-            .filter(|(id, r)| r.kind == "READY" && names(&r.reference, &r.text) && candidate(id))
-            .max_by_key(|(_, r)| r.since)
-            .map(|(id, _)| id.as_str())
-            .or_else(|| {
-                self.recent_tells
-                    .iter()
-                    .filter(|t| {
-                        t.kind == "READY" && names(&t.reference, &t.text) && candidate(&t.from)
-                    })
-                    .max_by_key(|t| t.ts)
-                    .map(|t| t.from.as_str())
-            })
-            .or_else(|| {
-                self.msgs
-                    .values()
-                    .chain(self.unread.values().map(|u| &u.msg))
-                    .filter(|m| {
-                        m.kind == "READY" && names(&m.reference, &m.text) && candidate(&m.from)
-                    })
-                    .max_by_key(|m| m.since)
-                    .map(|m| m.from.as_str())
-            })
-            .or_else(|| {
-                self.spawns
-                    .values()
-                    .filter(|sp| crate::review::made(sp))
-                    .find_map(|sp| {
-                        // The worker a review spawn's `why` names readyed the PR: it is the
-                        // implementer even when the spawn made that same agent the reviewer.
-                        let (worker, rest) = sp.request.why.split_once(" READY ")?;
-                        rest.to_ascii_lowercase()
-                            .starts_with(&format!("{repo}#{pr} ").to_ascii_lowercase())
-                            .then_some(worker)
-                            .filter(|w| !self.lead_or_root(w))
-                    })
-            })
+    }
+
+    /// Whether `merge.done` ended this `<repo>#<pr>` key. Terminal lifecycle state is the only
+    /// done set: late verdicts or READYs cannot resurrect entries beside it.
+    pub fn pr_ended(&self, key: &str) -> bool {
+        matches!(
+            self.prs.get(key),
+            Some(crate::pr_lifecycle::PrLifecycle::Ended(_))
+        )
+    }
+
+    /// The canonical verdict state of `<repo>#<pr>`, while the PR lifecycle is open.
+    pub fn verdict_of(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::VerdictState> {
+        Some(&self.open_pr(repo, pr)?.verdict)
     }
 
     /// The spawn's `why` and its task's title, lower case.
@@ -1820,7 +1769,16 @@ impl State {
     /// Whether `id` may bind as `<repo>#<pr>`'s implementer: a plain worker — no lead or
     /// root role, and not the PR's reviewer (`reviews_pr`).
     fn implementer_candidate(&self, repo: &str, pr: u64, id: &str) -> bool {
-        !self.lead_or_root(id) && self.reviewer_of(repo, pr, id).is_none()
+        let lifecycle_reviewer = self.open_pr(repo, pr).is_some_and(|open| {
+            use crate::pr_lifecycle::ReviewState;
+            match &open.review {
+                ReviewState::Requested { reviewer, .. } | ReviewState::Running { reviewer, .. } => {
+                    reviewer == id
+                }
+                _ => false,
+            }
+        });
+        !self.lead_or_root(id) && !lifecycle_reviewer && self.reviewer_of(repo, pr, id).is_none()
     }
 
     /// Why a `review.verdict` written by `writer` does not count for `<repo>#<pr>` at `sha`:
@@ -1841,9 +1799,21 @@ impl State {
         if implementer == Some(writer) {
             return Some(format!("{writer} is {}#{}'s implementer", d.repo, d.pr));
         }
-        if self
-            .reviewer_spawn_of(&d.repo, d.pr, &d.sha)
-            .is_some_and(|sp| sp.request.agent == writer)
+        let lifecycle_reviewer = self.open_pr(&d.repo, d.pr).is_some_and(|open| {
+            use crate::pr_lifecycle::{ReviewState, same_sha};
+            match &open.review {
+                ReviewState::Requested { sha, reviewer, .. }
+                | ReviewState::Running { sha, reviewer, .. }
+                | ReviewState::Reviewed {
+                    sha, by: reviewer, ..
+                } => reviewer == writer && same_sha(sha, &d.sha),
+                _ => false,
+            }
+        });
+        if lifecycle_reviewer
+            || self
+                .reviewer_spawn_of(&d.repo, d.pr, &d.sha)
+                .is_some_and(|sp| sp.request.agent == writer)
             || implementer.is_some_and(|i| self.chain(i).contains(&writer))
         {
             return None;
@@ -1950,6 +1920,212 @@ impl State {
             .get(&format!("{host}:{pid}"))
             .filter(|s| s.started.is_some() && s.started == started)
             .map(|s| s.unit.as_str())
+    }
+
+    /// Fold one event into the canonical PR lifecycle. The mapping from protocol events to
+    /// lifecycle inputs lives here; every state move itself is `pr_lifecycle::next`'s table.
+    fn apply_pr_lifecycle(&mut self, e: &Event, k: &Known) {
+        use crate::pr_lifecycle::PrEvent;
+        let ts = e.ts;
+        let mut one: Vec<(String, PrEvent)> = Vec::new();
+        let mut all: Vec<PrEvent> = Vec::new();
+        match k {
+            Known::MsgSent(d)
+                if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY") =>
+            {
+                if let Some((slug, pr)) = crate::review::pr_of(&d.reference, &d.text) {
+                    let key = Self::verdict_key(&slug, pr);
+                    let spawn = crate::spawn::find_spawn(self, &e.actor.id);
+                    one.push((
+                        key,
+                        PrEvent::Ready {
+                            worker: e.actor.id.clone(),
+                            sha: crate::review::sha_of(&d.text),
+                            implementer_candidate: self.implementer_candidate(
+                                &slug,
+                                pr,
+                                &e.actor.id,
+                            ),
+                            profile: self.profile_of(&e.actor.id).map(str::to_string),
+                            repo: spawn.map(|sp| sp.request.repo.clone()),
+                            lead: self
+                                .roles
+                                .get(&e.actor.id)
+                                .and_then(|r| r.lead.clone())
+                                .or_else(|| spawn.and_then(|sp| sp.request.lead.clone()))
+                                .or_else(|| spawn.map(|sp| sp.by.clone())),
+                            at: ts,
+                        },
+                    ));
+                }
+            }
+            Known::SpawnRequested(d) => {
+                if e.actor.id.starts_with("host:")
+                    && let Some((worker, slug, pr, sha)) = crate::review::made_parts(&d.why)
+                    && let Some(sp) = self.spawns.get(&e.id)
+                {
+                    one.push((
+                        Self::verdict_key(&slug, pr),
+                        PrEvent::ReviewerSpawn {
+                            id: e.id.clone(),
+                            worker,
+                            sha,
+                            task: crate::review::task_of(sp),
+                            reviewer: d.agent.clone(),
+                            at: ts,
+                        },
+                    ));
+                }
+            }
+            Known::SpawnResult(d) => {
+                if let Some(re) = &e.re
+                    && let Some(sp) = self.spawns.get(re)
+                    && sp.result.as_ref() == Some(d)
+                    && let Some((worker, slug, pr, _sha)) =
+                        crate::review::made_parts(&sp.request.why)
+                {
+                    let _ = worker;
+                    one.push((
+                        Self::verdict_key(&slug, pr),
+                        PrEvent::ReviewerSpawnResult {
+                            spawn: re.clone(),
+                            ok: d.ok,
+                            error: d.error.clone(),
+                            at: ts,
+                        },
+                    ));
+                }
+            }
+            Known::ReviewPosted(d) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::ReviewPosted {
+                        sha: d.sha.clone(),
+                        findings: d.findings,
+                        by: e.actor.id.clone(),
+                        at: ts,
+                    },
+                ));
+            }
+            Known::ReviewVerdict(d) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::Verdict {
+                        sha: d.sha.clone(),
+                        verdict: d.verdict,
+                        by: e.actor.id.clone(),
+                        refused: self.verdict_refused(&e.actor.id, d),
+                        at: ts,
+                    },
+                ));
+            }
+            Known::MergeRequested(d) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::MergeRequested {
+                        id: e.id.clone(),
+                        sha: d.sha.clone(),
+                        host: d.host.clone(),
+                        by: e.actor.id.clone(),
+                        at: ts,
+                    },
+                ));
+            }
+            Known::MergeResult(d) => {
+                if let Some(re) = &e.re
+                    && let Some(m) = self.merges.get(re)
+                    && m.result.as_ref() == Some(d)
+                {
+                    one.push((
+                        Self::verdict_key(&m.request.repo, m.request.pr),
+                        PrEvent::MergeResult {
+                            id: re.clone(),
+                            ok: d.ok,
+                            text: d.text.clone(),
+                            at: ts,
+                        },
+                    ));
+                }
+            }
+            Known::MergeDone(d) => {
+                one.push((
+                    Self::verdict_key(&d.repo, d.pr),
+                    PrEvent::MergeDone {
+                        sha: d.sha.clone(),
+                        commit: d.commit.clone(),
+                        skip_review: d.skip_review.clone(),
+                        at: ts,
+                    },
+                ));
+            }
+            Known::TaskAssigned(d) => {
+                // A handoff's task move lands before its replacement is up (and the spawn may
+                // still fail). Only an up assignee can take the review over; a down one's first
+                // `agent.up` replays the assignment below.
+                if let Some(task) = &e.task
+                    && self.agents.contains_key(&d.agent)
+                {
+                    all.push(PrEvent::ReviewerAssigned {
+                        task: task.clone(),
+                        agent: d.agent.clone(),
+                        at: ts,
+                    });
+                }
+            }
+            Known::TaskState(d) if d.state.is_terminal() => {
+                if let Some(task) = &e.task {
+                    all.push(PrEvent::ReviewerTaskClosed {
+                        task: task.clone(),
+                        at: ts,
+                    });
+                }
+            }
+            Known::RetireResult(d) if d.ok => {
+                let accepted =
+                    e.re.as_ref()
+                        .and_then(|re| self.retires.get(re))
+                        .is_some_and(|r| r.result.as_ref() == Some(d));
+                if accepted {
+                    all.push(PrEvent::ReviewerRetired {
+                        agent: d.agent.clone(),
+                        at: ts,
+                    });
+                }
+            }
+            Known::AgentDown(d) => {
+                all.push(PrEvent::ReviewerDown {
+                    agent: d.agent.clone(),
+                    at: ts,
+                });
+            }
+            Known::AgentUp(d) => {
+                all.push(PrEvent::ReviewerUp {
+                    agent: d.agent.clone(),
+                });
+                for (task, t) in &self.tasks {
+                    if t.owner.as_deref() == Some(d.agent.as_str()) {
+                        all.push(PrEvent::ReviewerAssigned {
+                            task: task.clone(),
+                            agent: d.agent.clone(),
+                            at: ts,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        for event in all {
+            for key in self.prs.keys().cloned().collect::<Vec<_>>() {
+                one.push((key, event.clone()));
+            }
+        }
+        for (key, event) in one {
+            let before = self.prs.get(&key).cloned().unwrap_or_default();
+            let after = crate::pr_lifecycle::next(&key, &before, &event);
+            if after != before {
+                self.prs.insert(key, after);
+            }
+        }
     }
 
     /// An up agent's new state (`agent.state`, `agent.seen`). Only `agent.up` brings an agent
@@ -2528,19 +2704,6 @@ impl State {
                             text: d.text.clone(),
                             ts,
                         });
-                        // The first worker to READY a PR binds as its implementer: a lead's
-                        // or the reviewer's READY-shaped tell announces a verdict, it does not
-                        // claim the work (#434).
-                        if d.kind == "READY"
-                            && let Some((slug, n)) = crate::review::pr_of(&d.reference, &d.text)
-                        {
-                            let key = Self::verdict_key(&slug, n);
-                            if !self.pr_implementers.contains_key(&key)
-                                && self.implementer_candidate(&slug, n, &e.actor.id)
-                            {
-                                self.pr_implementers.insert(key, e.actor.id.clone());
-                            }
-                        }
                         if d.kind == "READY" && self.agents.contains_key(&e.actor.id) {
                             self.delivered
                                 .entry(e.actor.id.clone())
@@ -3120,40 +3283,12 @@ impl State {
                     m.result = Some(d.clone());
                 }
             }
-            // A record in the log for the views and `stats`; its PR's verdicts are spent, and
-            // the key is kept so an open ask naming the PR can be shown likely moot.
-            Known::MergeDone(d) => {
-                let key = Self::verdict_key(&d.repo, d.pr);
-                self.verdicts.remove(&key);
-                self.pr_implementers.remove(&key);
-                self.done_prs.insert(key);
-            }
-            // The verdict is hub evidence, so its writer decides it: the reviewer the host
-            // spawned for this PR at this sha, or a lead or root counts; the PR's own
-            // implementer never does (#434). An accepted verdict replaces the kept one; a
-            // refused one stands only while nothing accepted does, so `merge` can name it.
-            Known::ReviewVerdict(d) => {
-                let key = Self::verdict_key(&d.repo, d.pr);
-                let refused = self.verdict_refused(&e.actor.id, d);
-                let replace = match (refused.is_none(), self.verdicts.get(&key)) {
-                    (true, Some(v)) => v.refused.is_some() || v.since <= ts,
-                    (true, None) => true,
-                    (false, Some(v)) => v.refused.is_some() && v.since <= ts,
-                    (false, None) => true,
-                };
-                if replace {
-                    self.verdicts.insert(
-                        key,
-                        Verdict {
-                            verdict: d.verdict,
-                            sha: d.sha.to_ascii_lowercase(),
-                            by: e.actor.id.clone(),
-                            refused,
-                            since: ts,
-                        },
-                    );
-                }
-            }
+            // `merge.done` ends the PR lifecycle in `apply_pr_lifecycle`; no flat slots remain
+            // for a late verdict or READY to resurrect.
+            Known::MergeDone(_) => {}
+            // The canonical lifecycle owns the verdict slot and its ordering. `refused` is
+            // judged here because the writer rules read roles, implementer and reviewer spawns.
+            Known::ReviewVerdict(_) => {}
             Known::UpdateRequested(d) => {
                 self.updates.insert(
                     e.id.clone(),
@@ -3194,6 +3329,8 @@ impl State {
                     u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
                 }
             }
+            // The lifecycle fold carries review reports; no flat state keeps one.
+            Known::ReviewPosted(_) => {}
             // Only the rotating coordinator's own report counts.
             Known::RotateFailed(d) => {
                 if e.actor.id == d.agent {
@@ -3207,6 +3344,7 @@ impl State {
                 }
             }
         }
+        self.apply_pr_lifecycle(e, k);
         // A failure is kept while its host still runs the commit it failed on: nothing will ask
         // that host again until `origin/main` moves, and `doctor` reports it until then. That is
         // the newest update the host answered, and only if that answer failed: a later success
@@ -8916,6 +9054,36 @@ mod tests {
         }
     }
 
+    /// The canonical verdict flattened for assertions that predate the lifecycle enum.
+    #[derive(Debug)]
+    struct KeptVerdict {
+        verdict: crate::event::Verdict,
+        by: String,
+        refused: Option<String>,
+    }
+
+    fn kept_verdict(s: &State) -> KeptVerdict {
+        use crate::pr_lifecycle::VerdictState;
+        match s.verdict_of("o/r", 7).expect("a verdict") {
+            VerdictState::Ready { by, .. } => KeptVerdict {
+                verdict: crate::event::Verdict::Ready,
+                by: by.clone(),
+                refused: None,
+            },
+            VerdictState::Changes { by, .. } => KeptVerdict {
+                verdict: crate::event::Verdict::Changes,
+                by: by.clone(),
+                refused: None,
+            },
+            VerdictState::Refused { by, why, .. } => KeptVerdict {
+                verdict: crate::event::Verdict::Ready,
+                by: by.clone(),
+                refused: Some(why.clone()),
+            },
+            VerdictState::None => panic!("no verdict"),
+        }
+    }
+
     #[test]
     fn an_implementer_that_spawns_a_helper_still_may_not_approve_its_own_pr() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
@@ -9049,7 +9217,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(v.by, "agent:h/s/dv-7");
         assert_eq!(
             v.refused.as_deref(),
@@ -9061,7 +9229,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(v.by, "agent:h/s/x");
         assert!(
             v.refused
@@ -9076,7 +9244,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!((&v.by, &v.refused), (&"agent:h/s/lead".to_string(), &None));
         // A refused verdict cannot displace the accepted one, even a newer try.
         s.apply(&verdict_by(
@@ -9084,7 +9252,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        assert_eq!(s.verdicts["o/r#7"].by, "agent:h/s/lead");
+        assert_eq!(kept_verdict(&s).by, "agent:h/s/lead");
         // A repo slug is case-insensitive: a verdict written `O/R#7` is the one `o/r#7` reads.
         s.apply(&verdict_at(
             "agent:h/s/lead",
@@ -9092,8 +9260,8 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        assert!(!s.verdicts.contains_key("O/R#7"));
-        assert_eq!(s.verdicts["o/r#7"].by, "agent:h/s/lead");
+        assert!(!s.prs.contains_key("O/R#7"));
+        assert_eq!(kept_verdict(&s).by, "agent:h/s/lead");
         // A lead's READY-shaped tell announces a verdict, it does not claim the PR's work:
         // the binding is first-worker-wins, so dv-7 stays the implementer.
         s.apply(&ready_by("agent:h/s/lead", "o/r", 7, sha));
@@ -9105,7 +9273,7 @@ mod tests {
             crate::event::Verdict::Changes,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(
             (&v.by, &v.verdict, &v.refused),
             (
@@ -9151,7 +9319,7 @@ mod tests {
             crate::event::Verdict::Ready,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(
             v.refused.as_deref(),
             Some("agent:h/s/dv-7 is o/r#7's implementer")
@@ -9189,7 +9357,7 @@ mod tests {
         s.apply(&sp.into_event());
         let reviewer = format!("agent:h/s/s-rv7-{}", &sha[..8]);
         s.apply(&verdict_by(&reviewer, crate::event::Verdict::Ready, sha));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!((&v.by, &v.refused), (&reviewer, &None));
     }
 
@@ -9225,7 +9393,7 @@ mod tests {
             crate::event::Verdict::Changes,
             sha,
         ));
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(
             (&v.by, &v.verdict, &v.refused),
             (
@@ -9253,13 +9421,13 @@ mod tests {
         );
         later.ts += chrono::Duration::hours(1);
         s.apply(&later);
-        let v = &s.verdicts["o/r#7"];
+        let v = kept_verdict(&s);
         assert_eq!(v.verdict, crate::event::Verdict::Changes);
         // An older verdict arriving late does not move it back.
         let mut older = verdict_by("agent:h/s/lead", crate::event::Verdict::Ready, sha);
         older.ts -= chrono::Duration::hours(1);
         s.apply(&older);
-        assert_eq!(s.verdicts["o/r#7"].verdict, crate::event::Verdict::Changes);
+        assert_eq!(kept_verdict(&s).verdict, crate::event::Verdict::Changes);
         // The implementer binding lasts until the merge spends it, unlike the READY tell's
         // own report, which the sender's next tell overwrites.
         s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
@@ -9279,6 +9447,318 @@ mod tests {
             }))
             .into_event(),
         );
-        assert!(s.verdicts.is_empty() && s.pr_implementers.is_empty());
+        assert!(matches!(
+            s.prs["o/r#7"],
+            crate::pr_lifecycle::PrLifecycle::Ended(_)
+        ));
+    }
+
+    #[test]
+    fn a_review_posted_the_lifecycle_refuses_creates_no_pr() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 0,
+            }))
+            .into_event(),
+        );
+        assert!(s.prs.is_empty(), "a refused review opened a lifecycle");
+    }
+
+    #[test]
+    fn a_ready_tells_casing_still_counts_as_review_evidence() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut e = ev(
+            ActorKind::Agent,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "ready".into(),
+                reference: "o/r#7".into(),
+                text: format!("gates green at {sha}"),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        e.actor.id = "agent:h/s/dv-7".into();
+        let mut s = State::default();
+        s.apply(&e.into_event());
+        assert!(
+            s.open_pr("o/r", 7).is_some_and(|open| open.ready.is_some()),
+            "the pre-lifecycle review scan accepted READY case-insensitively"
+        );
+    }
+
+    #[test]
+    fn a_review_handoff_moves_to_the_replacement_only_once_it_is_up() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let first = format!("agent:h/s/s-rv7-{}", &sha[..8]);
+        let next = "agent:h/s/cx-rv7-01234567";
+        let mut s = State::default();
+        s.apply(&ready_by(worker, "o/r", 7, sha));
+        let name = format!("s-rv7-{}", &sha[..8]);
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": first, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{worker} READY o/r#7 at {}; profile devin has review = \"sonnet\"",
+                &sha[..8]
+            )
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        let task = format!("task:r/s-rv7-{}", &sha[..8]);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskCreated(TaskCreated {
+                    title: format!("review o/r#7 at {}", &sha[..8]),
+                    url: None,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: first.clone(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn_id)
+            .into_event(),
+        );
+        // A handoff writes the task move before the replacement is up. The review must not
+        // become accountable to a pane that does not exist yet (and perhaps never will).
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: next.into(),
+                    lead: None,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        let reviewer = match &s.open_pr("o/r", 7).unwrap().review {
+            ReviewState::Running { reviewer, .. } => reviewer.clone(),
+            other => panic!("running: {other:?}"),
+        };
+        assert_eq!(reviewer, first);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: next.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                }),
+            )
+            .into_event(),
+        );
+        let reviewer = match &s.open_pr("o/r", 7).unwrap().review {
+            ReviewState::Running { reviewer, .. } => reviewer.clone(),
+            other => panic!("running: {other:?}"),
+        };
+        assert_eq!(reviewer, next);
+    }
+
+    #[test]
+    fn reviewer_events_move_the_review_lifecycle_and_closing_without_one_ends_it_gone() {
+        use crate::pr_lifecycle::ReviewState;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let worker = "agent:h/s/dv-7";
+        let reviewer = format!("agent:h/s/s-rv7-{}", &sha[..8]);
+        let mut s = State::default();
+        s.apply(&ready_by(worker, "o/r", 7, sha));
+        let name = format!("s-rv7-{}", &sha[..8]);
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{worker} READY o/r#7 at {}; profile devin has review = \"sonnet\"",
+                &sha[..8]
+            )
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        let spawn_id = req.id.clone();
+        s.apply(&req.into_event());
+        let open = s.open_pr("o/r", 7).expect("an open PR lifecycle");
+        let ReviewState::Requested {
+            task,
+            reviewer: named,
+            ..
+        } = &open.review
+        else {
+            panic!(
+                "the reviewer spawn did not move the review to requested: {:?}",
+                open.review
+            )
+        };
+        assert_eq!(named, &reviewer);
+        let task = task.clone();
+        // The task writes land as serve writes them; its assignment keeps the same reviewer.
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskCreated(TaskCreated {
+                    title: format!("review o/r#7 at {}", &sha[..8]),
+                    url: None,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: reviewer.clone(),
+                    lead: Some("agent:h/s/lead".into()),
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        // Another agent's `review.posted` is not the independent reviewer's evidence.
+        s.apply(
+            &from(
+                "agent:h/s/other",
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Requested { .. }
+        ));
+        s.apply(
+            &from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.clone(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn_id)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Running { .. }
+        ));
+        // Closing the task before the evidence lands is Gone; in the other ordering the
+        // reviewer posts first and the same close changes nothing.
+        let mut closed = s.clone();
+        closed.apply(
+            &from(
+                &reviewer,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        assert!(matches!(
+            closed.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Gone { .. }
+        ));
+        s.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 2,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Reviewed { findings: 2, .. }
+        ));
+        s.apply(
+            &from(
+                &reviewer,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task(&task)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Reviewed { findings: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn merge_done_ends_the_pr_lifecycle_to_late_verdicts_and_readys() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/lead", Level::DomainLead));
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, sha));
+        s.apply(&verdict_by(
+            "agent:h/s/lead",
+            crate::event::Verdict::Ready,
+            sha,
+        ));
+        s.apply(
+            &agent_ev(Known::MergeDone(MergeDone {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                commit: Some("m1".into()),
+                skip_review: None,
+            }))
+            .into_event(),
+        );
+        assert!(matches!(
+            s.prs["o/r#7"],
+            crate::pr_lifecycle::PrLifecycle::Ended(_)
+        ));
+        // Spooled events written before the merge but folded after it must not reopen the
+        // lifecycle: the verdict slot and implementer binding stay spent.
+        s.apply(&verdict_by(
+            "agent:h/s/lead",
+            crate::event::Verdict::Changes,
+            sha,
+        ));
+        s.apply(&ready_by("agent:h/s/other", "o/r", 7, sha));
+        assert!(
+            matches!(s.prs["o/r#7"], crate::pr_lifecycle::PrLifecycle::Ended(_)),
+            "a late verdict resurrected the lifecycle"
+        );
+        assert_eq!(s.implementer_of("o/r", 7), None);
     }
 }
