@@ -1148,6 +1148,7 @@ mod tests {
                 options: vec![],
                 recommendation: None,
                 context: None,
+                cause: None,
                 since: now - chrono::Duration::minutes(2),
             },
         );
@@ -1187,6 +1188,7 @@ mod tests {
                     options: vec![],
                     recommendation: None,
                     context: None,
+                    cause: None,
                     since: now - chrono::Duration::minutes(5),
                 },
             );
@@ -1204,6 +1206,7 @@ mod tests {
                     options: vec![],
                     recommendation: None,
                     context: None,
+                    cause: None,
                     since: now,
                 },
                 reason: "moot".into(),
