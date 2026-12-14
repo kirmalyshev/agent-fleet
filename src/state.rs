@@ -1734,23 +1734,6 @@ impl State {
             .map(|a| a.session.clone())
     }
 
-    /// The incarnation a coordinator rotation is keyed on: the `agent.up` that began the
-    /// agent's life. A re-up of the same pane and program (a host restart) keeps it, so it is
-    /// never taken for the rotation's replacement, nor resets a failure or a nudge.
-    pub fn incarnation_of(&self, agent: &str) -> Option<String> {
-        self.agents
-            .get(agent)
-            .map(|a| {
-                if a.life.is_empty() {
-                    &a.session
-                } else {
-                    &a.life
-                }
-            })
-            .filter(|s| !s.is_empty())
-            .cloned()
-    }
-
     fn same_session(&self, agent: &str, session: Option<&str>) -> bool {
         session.is_none_or(|s| self.agents.get(agent).is_none_or(|a| a.session == s))
     }
@@ -2288,23 +2271,21 @@ impl State {
                 {
                     self.delivered.insert(d.agent.clone(), was.clone());
                 }
-                // A new incarnation is the rotation (or a start by hand) that worked. A re-up
-                // of the same life is not one: the table refuses its unchanged incarnation.
-                let life = self
-                    .incarnation_of(&d.agent)
-                    .unwrap_or_else(|| e.id.clone());
+                // A new incarnation is the rotation (or a start by hand) that worked. Even a
+                // re-up without a down is a new `agent.up` session for late-event purposes: a
+                // lost down must never wedge the rotation on the old session.
                 if self.rotations.contains_key(&d.agent) || old.is_none() {
                     self.rotation_move(
                         &d.agent,
                         RotationInput::NewIncarnation {
-                            session: life.clone(),
+                            session: e.id.clone(),
                         },
                     );
                     if !self.rotations.contains_key(&d.agent) {
                         self.rotations.insert(
                             d.agent.clone(),
                             Rotation::Fresh {
-                                session: life,
+                                session: e.id.clone(),
                                 last_attempt: 0,
                             },
                         );
@@ -3979,108 +3960,6 @@ mod tests {
 
     /// The rotation projection is one session-scoped state: a failure of the old incarnation
     /// that lands after the fresh `agent.up` is late and changes nothing.
-    /// A host restart re-ups the coordinator in the same pane with a new `agent.up` session:
-    /// that is the same incarnation. It is never the rotation's replacement and keeps an
-    /// unresolved failure; only an up after a down is a new incarnation.
-    #[test]
-    fn a_re_up_is_the_same_rotation_incarnation_and_an_up_after_a_down_is_not() {
-        let c = "agent:h/s/coordinator";
-        let up = || {
-            ev(
-                ActorKind::Host,
-                Known::AgentUp(AgentUp {
-                    agent: c.into(),
-                    host: "h".into(),
-                    kind: Some("claude".into()),
-                    state: AgentState::Idle,
-                    pane: Some("w:1".into()),
-                }),
-            )
-            .into_event()
-        };
-        let mut s = State::default();
-        let first = up();
-        let life = first.id.clone();
-        s.apply(&first);
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::AgentRole(AgentRole {
-                    agent: c.into(),
-                    level: Some(Level::RootCoordinator),
-                    lead: None,
-                    domain: None,
-                }),
-            )
-            .into_event(),
-        );
-        let mut by_host = ev(
-            ActorKind::Host,
-            Known::RotateFailed(RotateFailed {
-                agent: c.into(),
-                reason: "stall".into(),
-                session: Some(life.clone()),
-                attempt: Some(1),
-                at_shell: Some(false),
-            }),
-        );
-        by_host.actor.id = "host:h".into();
-        s.apply(&by_host.into_event());
-        assert!(matches!(
-            s.rotations[c],
-            Rotation::Failed { attempt: 1, .. }
-        ));
-        let re_up = up();
-        s.apply(&re_up);
-        assert_ne!(s.session_of(c).as_deref(), Some(life.as_str()));
-        assert_eq!(s.incarnation_of(c).as_deref(), Some(life.as_str()));
-        assert!(
-            !crate::rotate::is_replacement_incarnation(
-                &crate::rotate::Rotation::Rotating {
-                    attempt: 2,
-                    session: life.clone(),
-                    agent: c.into(),
-                    pid: 1,
-                    pid_started: None,
-                    started: Utc::now(),
-                    step: crate::rotate::Step::OldGone,
-                    handover: String::new(),
-                    pane: "w:1".into(),
-                },
-                &s.incarnation_of(c).unwrap(),
-            ),
-            "a re-up of the rotating session is not its replacement"
-        );
-        assert!(
-            matches!(s.rotations[c], Rotation::Failed { attempt: 1, .. }),
-            "a re-up keeps the unresolved failure: {:?}",
-            s.rotations[c]
-        );
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::AgentDown(AgentDown {
-                    agent: c.into(),
-                    reason: Some("agent left the pane".into()),
-                    session: s.session_of(c),
-                }),
-            )
-            .into_event(),
-        );
-        let next = up();
-        let next_life = next.id.clone();
-        s.apply(&next);
-        assert_eq!(s.incarnation_of(c).as_deref(), Some(next_life.as_str()));
-        assert_eq!(
-            s.rotations[c],
-            Rotation::Fresh {
-                session: next_life,
-                last_attempt: 1,
-            },
-            "an up after a down is the new incarnation"
-        );
-    }
-
     /// `rotate.started` and `rotate.failed` are best effort. A lost one must not blind the
     /// fold: any newer attempt of the same incarnation is taken, and it ends an unreported
     /// `Rotating`. Older and duplicate attempts are still refused.

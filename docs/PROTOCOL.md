@@ -130,8 +130,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, first answer per host | re = the request | host |
-| rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the incarnation `session` (the `agent.up` that began its life, kept across a re-up); the fold takes it only from that agent host's actor and only while `agent` holds the root-coordinator role, into `State.rotations` | | host |
-| | `rotate.started` | agent, session, attempt — `agent` began rotation `attempt` of `session`; attempts increase monotonically, and a start of an older attempt or another incarnation folds nothing. The fold takes it only while `agent` holds the root-coordinator role | | agent |
+| rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor and only while `agent` holds the root-coordinator role, into `State.rotations` | | host |
+| | `rotate.started` | agent, session, attempt — `agent` began rotation `attempt` of `session`; attempts increase monotonically, and a start of an older attempt or another session folds nothing. The fold takes it only while `agent` holds the root-coordinator role | | agent |
 | | `rotate.failed` | agent, reason, session?, attempt?, at_shell? — rotation `attempt` of `session` failed; the rotating coordinator writes its own, and its host may write the one failure the session cannot (the detached finish process is gone). The fold takes it only while `agent` holds the root-coordinator role, or when that attempt's accepted start already proves it was the coordinator's. A legacy report without `session` or `attempt` is kept in the log but folds nothing. A session- and attempt-tagged report of any newer attempt folds even when its `rotate.started` was lost. The failure stands in `State.rotations` (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent, host |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
@@ -1187,13 +1187,11 @@ rotate`; the host writes the session-scoped `rotate.nudged` fact with it. `ROTAT
 into a coordinator digest: the tell rings even a busy coordinator at once, under its own id.
 
 The fleet projection is `State.rotations`: `Fresh`, `Nudged`, `Rotating` or `Failed`, one value per
-coordinator id. Every rotation event names its incarnation: the `agent.up` that began the agent's
-life (`Agent.life`). A re-up of the same pane and program, such as a host restart, keeps it; only
-an up after a down is a new incarnation. Starts and failures name their attempt, and the fold's
-transition table refuses a move it does not list, an older or repeated attempt, another
-incarnation, or a fact of an agent that does not hold the root-coordinator role (unless the
+coordinator id. Every rotation event names its `agent.up` session. Starts and failures name their
+attempt, and the fold's transition table refuses a move it does not list, an older or repeated
+attempt, another session, or a fact of an agent that does not hold the root-coordinator role (unless the
 attempt's accepted start already proves it was the coordinator's). Any newer attempt of the same
-incarnation folds, so a lost best-effort `rotate.started` or `rotate.failed` never blinds the
+session folds, so a lost best-effort `rotate.started` or `rotate.failed` never blinds the
 projection. When the local file has failed an attempt that the projection still holds as
 `Rotating`, the host publishes that `rotate.failed` again.
 A coordinator that did not rotate, or whose rotation failed and left it in place,

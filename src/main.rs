@@ -1600,7 +1600,7 @@ async fn rotation_start(
 ) -> Result<RotationStart> {
     let state = ctx.state().await?;
     rotate::refuse_unless_coordinator(&state, &me.id)?;
-    let Some(session) = state.incarnation_of(&me.id) else {
+    let Some(session) = state.session_of(&me.id) else {
         bail!("{} is not up in the fleet state; not rotating", me.id);
     };
     let handover = rotate::read_handover(dir, std::time::SystemTime::now())?;
@@ -2111,6 +2111,25 @@ async fn main() -> Result<()> {
                     eprintln!(
                         "agent-fleet: rotate: record the failure: {w:#}; no rotate.failed is reported"
                     );
+                    // Another reader already recorded the attempt done, yet this process saw
+                    // its own start fail: the two disagree, so someone must look at the pane.
+                    if matches!(
+                        rotate::read_rotation(&dir).await,
+                        Ok(rotate::Rotation::Done { attempt: done, .. }) if done == attempt
+                    ) {
+                        let to = ctx
+                            .state()
+                            .await
+                            .map(|s| rotate::failure_recipients(&s, at_shell))
+                            .unwrap_or_else(|_| vec![COORDINATOR.to_string()]);
+                        report(
+                            format!("{reason}, though the rotation was already recorded done"),
+                            to,
+                            false,
+                            at_shell,
+                        )
+                        .await;
+                    }
                     return Err(e);
                 }
                 // The failure is recorded: a failed state read still reports it.
@@ -2140,7 +2159,7 @@ async fn main() -> Result<()> {
                         log_path.display()
                     );
                 }
-                if let Some(current_session) = state.incarnation_of(&me.id)
+                if let Some(current_session) = state.session_of(&me.id)
                     && rotate::is_replacement_incarnation(&current, &current_session)
                 {
                     complete_replacement_incarnation(&dir, &current_session).await?;
@@ -2160,7 +2179,7 @@ async fn main() -> Result<()> {
                 }
                 current = rotate::read_rotation(&dir).await?;
             }
-            let session = state.incarnation_of(&me.id).unwrap_or_default();
+            let session = state.session_of(&me.id).unwrap_or_default();
             if let Err(e) = refuse_unstartable(&current, &me.id, &session) {
                 bail!("{e:#}; progress in {}", log_path.display());
             }

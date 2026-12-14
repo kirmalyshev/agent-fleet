@@ -1806,7 +1806,7 @@
               "type": "string"
             },
             "session": {
-              "description": "The incarnation whose rotation failed: the `agent.up` id that began the agent's life.",
+              "description": "The session (`agent.up` id) whose rotation failed.",
               "type": [
                 "string",
                 "null"

@@ -362,7 +362,7 @@ pub struct RotateStarted {
 pub struct RotateFailed {
     pub agent: String,
     pub reason: String,
-    /// The incarnation whose rotation failed: the `agent.up` id that began the agent's life.
+    /// The session (`agent.up` id) whose rotation failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1410,7 +1410,7 @@ impl Host {
     fn local_coordinator_session(&self, view: &View) -> Option<String> {
         let coord = view.state.coordinator()?;
         let agent = view.state.agents.get(coord)?;
-        (agent.host == self.cfg.host).then(|| view.state.incarnation_of(coord))?
+        (agent.host == self.cfg.host).then(|| view.state.session_of(coord))?
     }
 
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
@@ -3819,14 +3819,10 @@ impl Host {
         }
     }
 
-    /// Every `QUOTA_EVERY`: nudge the root coordinator on this host to rotate when it is due
-    /// (`rotate::due`): its claude context snapshot reached the machine fleet.toml's
-    /// `[coordinator] rotate_at_tokens`, or it was compacted 3 times this incarnation and its turn
-    /// is over (#458). Never while a rotation is in flight.
     /// A `Failed` file whose attempt the fleet record still holds as `Rotating` lost its
-    /// `rotate.failed` (refused, lost, or a crash before the report). Until it folds, the
-    /// record drops every later rotation fact, so the host says it again; a repeat folds to
-    /// nothing. The record's `Rotating` names the agent, so a role move never misattributes it.
+    /// `rotate.failed` (refused, lost, or a crash before the report). Until it folds, `doctor`
+    /// never shows the failure, so the host says it again; a repeat folds to nothing. The
+    /// record's `Rotating` names the agent, so a role move never misattributes it.
     async fn republish_unheard_failure(&self, local: &crate::rotate::Rotation) {
         let crate::rotate::Rotation::Failed {
             attempt,
@@ -3860,6 +3856,10 @@ impl Host {
         }
     }
 
+    /// Every `QUOTA_EVERY`: nudge the root coordinator on this host to rotate when it is due
+    /// (`rotate::due`): its claude context snapshot reached the machine fleet.toml's
+    /// `[coordinator] rotate_at_tokens`, or it was compacted 3 times this incarnation and its turn
+    /// is over (#458). Never while a rotation is in flight.
     async fn rotate_once(&self, cfg_warned: &mut bool) {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
@@ -4058,7 +4058,7 @@ impl Host {
         ) else {
             return;
         };
-        if let Some(session) = view.state.incarnation_of(&due.agent) {
+        if let Some(session) = view.state.session_of(&due.agent) {
             // The file is the gate against a duplicate nudge, so it moves first. A crash after
             // it delays the nudge until RENUDGE; the inverse order can ring the next session.
             let event = crate::rotate::RotationEvent::Nudge {
@@ -9452,12 +9452,7 @@ pub(crate) mod tests {
         )
         .into_event();
         let new_session = up.id.clone();
-        // The old session left the pane before its replacement came up there.
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&down_of(root, &old_session).into_event())
-            .unwrap();
+        // No `agent.down` of the old session first: a lost down must not wedge the rotation.
         host.replica.lock().unwrap().append(&up).unwrap();
         std::fs::write(crate::rotate::rotating_path(&cfgdir), "handover").unwrap();
         host.rotate_once(&mut false).await;
