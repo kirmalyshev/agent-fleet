@@ -2071,7 +2071,7 @@ elsewhere) or unknown. From the first fetch that finds it behind until one finds
 The update is hardened:
 
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
-  off by the exit and run again from scratch. The host answers `update.result`, then stops
+  off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`, then stops
   handing out guards for new spawns and handoffs (a request that arrives later is run by the
   new process), waits until the running ones end, then exits. It waits at most 10 minutes (under the
   15 at which a spawn request is answered `expired`, so one that arrived as the drain began is

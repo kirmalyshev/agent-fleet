@@ -3151,10 +3151,9 @@ async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
 }
 
 /// Executes one `spawn.requested` and answers it with `spawn.result`.
-pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State) {
-    let Some(_busy) = host.busy_guard(format!("spawn of {}", sp.request.agent)) else {
-        return; // A restart is waiting: the new process runs the request.
-    };
+/// `_busy` is the caller's guard: it was taken before `spawn.started` was written, so a restart
+/// that begins meanwhile waits for this spawn and never strands its start (#503).
+pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Busy<'_>) {
     let r = &sp.request;
     let mut made = Made::default();
     match run_spawn(host, r, &mut made, state).await {
@@ -3701,12 +3700,16 @@ fn select(
             continue;
         }
         match state.spawn_started.get(id) {
-            Some(started) if started.run != run => {
-                lost.push(id.clone());
+            // This process began it and is running it now.
+            Some(started) if started.run == run => continue,
+            Some(_) => {
+                // Once per process, like every other request: a refused answer is not re-sent
+                // every scan.
+                if seen.insert(id.clone()) {
+                    lost.push(id.clone());
+                }
                 continue;
             }
-            // This process began it and is running it now.
-            Some(_) => continue,
             None => {}
         }
         if !seen.insert(id.clone()) {
@@ -3974,13 +3977,21 @@ pub async fn spawn_loop(host: Arc<Host>) {
             let Some(sp) = state.spawns.get(&id) else {
                 continue;
             };
+            // A restart that began meanwhile takes no new spawn: the new process runs it.
+            let Some(busy) = host.busy_guard(format!("spawn of {}", sp.request.agent)) else {
+                continue;
+            };
             // The start goes out before anything is touched; without it the spawn does not run.
             let started = Known::SpawnStarted(SpawnStarted {
                 agent: sp.request.agent.clone(),
                 run: run.clone(),
             });
             if host.publish(host.presence(started).re(&id)).await {
-                execute(&host, &id, sp, state).await;
+                execute(&host, &id, sp, state, busy).await;
+            } else {
+                // Not started, not answered: let the next scan try the start again.
+                seen.remove(&id);
+                eprintln!("agent-fleet host: spawn {id}: start not recorded, retrying");
             }
         }
         crate::retire::serve(&host, &mut retire_seen).await;
@@ -5770,6 +5781,10 @@ profile = "devin"
 
     const RUN: &str = "run";
 
+    fn busy(host: &Host) -> Busy<'_> {
+        host.busy_guard("test").unwrap()
+    }
+
     fn req(wt: Option<String>) -> SpawnRequested {
         SpawnRequested {
             expect: None,
@@ -6203,7 +6218,14 @@ profile = "devin"
             ],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert!(stub.calls().contains(&"agent.start".to_string()));
         assert!(result(&host).unwrap().ok);
     }
@@ -6219,7 +6241,14 @@ profile = "devin"
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert_eq!(
             stub.calls(),
             [
@@ -6254,7 +6283,7 @@ profile = "devin"
         .await;
         let mut r = req(None);
         r.in_place = true;
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
         assert!(!calls.contains(&"worktree.create".to_string()));
@@ -6315,7 +6344,14 @@ profile = "devin"
                 .collect()
         };
 
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let r = &results()[0];
         assert!(
             !r.ok && r.error.as_deref().unwrap().contains("repo add o/r"),
@@ -6324,7 +6360,14 @@ profile = "devin"
         assert!(stub.calls().is_empty());
 
         crate::setup::add(&machine, "o/r", &co).unwrap();
-        execute(&host, "req2", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req2",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let r = &results()[1];
         assert!(r.ok, "{r:?}");
         assert_eq!(r.worktree.as_deref(), Some(wt.to_str().unwrap()));
@@ -6402,7 +6445,14 @@ profile = "devin"
             ],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert_eq!(
             stub.calls(),
             [
@@ -6445,7 +6495,7 @@ profile = "devin"
         r.profile = "sonnet".into();
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let got = stub.calls.lock().unwrap().clone();
         let scrubs = got
             .iter()
@@ -6501,7 +6551,14 @@ profile = "devin"
             ],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert_eq!(
             stub.calls().iter().filter(|m| *m == "agent.start").count(),
             2
@@ -6523,7 +6580,14 @@ profile = "devin"
             ],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert_eq!(
             stub.calls(),
             [
@@ -7066,7 +7130,14 @@ profile = "devin"
             ],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let r = result(&host).unwrap();
         let e = r.error.unwrap();
         assert!(!r.ok);
@@ -7105,7 +7176,14 @@ profile = "devin"
             ],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let e = result(&host).unwrap().error.unwrap();
         assert!(
             e.contains("never went idle") && e.ends_with("Update now?"),
@@ -7129,7 +7207,14 @@ profile = "devin"
             ],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         result(&host).unwrap().error.unwrap()
     }
 
@@ -7186,7 +7271,7 @@ profile = "devin"
         r.profile = "codex".into();
         r.name = "cx-7".into();
         r.agent = "agent:h/s/cx-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let calls = stub.calls.lock().unwrap().clone();
         (calls, result(&host).unwrap())
     }
@@ -7253,7 +7338,7 @@ profile = "devin"
         r.profile = "codex".into();
         r.name = "cx-7".into();
         r.agent = "agent:h/s/cx-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         assert!(result(&host).unwrap().ok);
         let start = stub
             .calls
@@ -7296,7 +7381,14 @@ profile = "devin"
             ],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let calls = stub.calls();
         assert!(calls.contains(&"pane.close".into()), "{calls:?}");
         assert!(calls.contains(&"worktree.remove".into()), "{calls:?}");
@@ -7318,7 +7410,7 @@ profile = "devin"
         .await;
         let mut r = req(None);
         r.in_place = true;
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let calls = stub.calls();
         assert!(calls.contains(&"pane.close".into()), "{calls:?}");
         assert!(calls.contains(&"workspace.close".into()), "{calls:?}");
@@ -7334,7 +7426,7 @@ profile = "devin"
         let (host, stub) = run(dir.path(), &[]).await;
         let mut r = req(Some("/w".into()));
         r.in_place = true;
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let res = result(&host).unwrap();
         assert!(!res.ok && res.error.unwrap().contains("mutually exclusive"));
         assert!(stub.calls().is_empty());
@@ -7361,7 +7453,7 @@ profile = "devin"
         r.replaces = Some("agent:h/s/dv-7".into());
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
         assert!(!calls.contains(&"worktree.create".into()));
@@ -7403,7 +7495,7 @@ profile = "devin"
         r.replaces = Some("agent:h/s/dv-7".into());
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let got = stub.calls.lock().unwrap().clone();
         let create = got.iter().find(|(m, _)| m == "workspace.create");
         assert!(
@@ -7437,7 +7529,14 @@ profile = "devin"
             )],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert_eq!(
             stub.calls()
                 .iter()
@@ -7564,6 +7663,11 @@ profile = "devin"
         let (ex, todo, lost) = select(&s, "h", "s", "new-run", &mut seen, Utc::now());
         assert!(ex.is_empty() && todo.is_empty());
         assert_eq!(lost, [ev.id.as_str()], "the old run's start is lost");
+        let (_, _, again) = select(&s, "h", "s", "new-run", &mut seen, Utc::now());
+        assert!(
+            again.is_empty(),
+            "a lost answer is attempted once per process"
+        );
         // This run's own start is in flight, not lost.
         let (_, _, lost) = select(&s, "h", "s", "old-run", &mut seen, Utc::now());
         assert!(lost.is_empty());
@@ -8137,12 +8241,12 @@ profile = "devin"
         let (host, stub) = run(dir.path(), &[]).await;
         let mut r = req(None);
         r.branch = "--delete".into();
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         // a syntactically bad ref is refused before herdr sees it
         let mut r = req(None);
         r.branch = "bad..ref".into();
-        execute(&host, "req2", &spawn_of(r), &State::default()).await;
+        execute(&host, "req2", &spawn_of(r), &State::default(), busy(&host)).await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         let res: Vec<_> = host
             .replica
@@ -8191,7 +8295,14 @@ profile = "devin"
             &[("worktree.create", vec![err("branch dv-7 already exists")])],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let r = result(&host).unwrap();
         assert!(!r.ok, "{r:?}");
         let st = std::process::Command::new("git")
@@ -8218,7 +8329,7 @@ profile = "devin"
         r.profile = "sonnet".into();
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         assert_eq!(
             stub.calls(),
             [
@@ -8623,7 +8734,7 @@ profile = "devin"
         r.name = "coordinator".into();
         r.agent = "agent:h/s/coordinator".into();
         r.level = Some(Level::RootCoordinator);
-        execute(&host, "req1", &spawn_of(r), &State::default()).await;
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         assert!(result(&host).unwrap().ok);
         let start = stub
             .calls
@@ -9931,7 +10042,14 @@ profile = "devin"
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert!(result(&host).unwrap().ok);
         assert!(wt.join("ready-ran").exists(), "the checkout's ready ran");
     }
@@ -10001,7 +10119,14 @@ profile = "devin"
         .await;
         let scratch = crate::tmpdir::dir(&req(None).agent).unwrap();
         std::fs::create_dir_all(&scratch).unwrap();
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await; // ready exits 1
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await; // ready exits 1
         assert!(!result(&host).unwrap().ok);
         assert!(!scratch.exists(), "a failed spawn's scratch goes with it");
         assert!(
@@ -10028,7 +10153,14 @@ profile = "devin"
         let rq =
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
         host.replica.lock().unwrap().append(&rq).unwrap();
-        execute(&host, &rq.id, &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            &rq.id,
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert!(result(&host).unwrap().ok);
         let info = json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" });
         host.agent_up("w:1", &info).await;
@@ -10070,7 +10202,14 @@ profile = "devin"
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         assert!(!result(&host).unwrap().ok);
         assert!(
             !stub
@@ -10121,7 +10260,14 @@ profile = "devin"
         let rq =
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
         host.replica.lock().unwrap().append(&rq).unwrap();
-        execute(&host, &rq.id, &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            &rq.id,
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let info = json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" });
         for why in ["gone from herdr", "agent left the pane"] {
             host.agent_up("w:1", &info).await;
@@ -10146,7 +10292,14 @@ profile = "devin"
         let rq =
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
         host.replica.lock().unwrap().append(&rq).unwrap();
-        execute(&host, &rq.id, &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            &rq.id,
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         host.agent_up(
             "w:1",
             &json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" }),
@@ -10178,7 +10331,14 @@ profile = "devin"
             )],
         )
         .await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let got = stub.calls.lock().unwrap().clone();
         let create = got
             .iter()
@@ -11255,7 +11415,7 @@ profile = "devin"
         // lead and requester differ: both are told
         let mut sp = spawn_of(req(None));
         sp.by = "agent:h/s/boss".into();
-        execute(&host, "req1", &sp, &State::default()).await;
+        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
         let got: Vec<_> = msgs(&host)
             .into_iter()
             .filter(|m| m.kind == "SPAWN-FAILED")
@@ -11271,7 +11431,14 @@ profile = "devin"
         let dir2 = tempfile::tempdir().unwrap();
         let _co2 = checkout(dir2.path());
         let (host, _stub) = run(dir2.path(), &[("worktree.create", vec![err("boom")])]).await;
-        execute(&host, "req1", &spawn_of(req(None)), &State::default()).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
         let n = msgs(&host)
             .iter()
             .filter(|m| m.kind == "SPAWN-FAILED")
@@ -11287,7 +11454,7 @@ profile = "devin"
         let mut sp = spawn_of(req(None));
         sp.by = "human:me".into();
         sp.request.lead = None;
-        execute(&host, "req1", &sp, &State::default()).await;
+        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
         let got = msgs(&host);
         assert!(
             got.iter()
