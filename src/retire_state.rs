@@ -1,6 +1,8 @@
 //! One retire request, from `retire.requested` to its one answer (#507).
 //!
-//! `Requested -> Closed{outcome}` once; nothing leaves `Closed`. The request pins the agent's
+//! `Requested -> Closed{outcome}`. The one move out of `Closed`: `expired` to a removal, once,
+//! because another host session can say `expired` while the owner is still running the retire.
+//! The request pins the agent's
 //! life at the moment it was asked: an answer for a request whose agent has begun a newer life
 //! still closes the request, but touches nothing of the new one.
 
@@ -88,6 +90,18 @@ impl Retire {
         self
     }
 
+    /// Whether an answer can still move it.
+    pub fn answerable(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Requested { .. }
+                | Phase::Closed {
+                    outcome: RetireOutcome::Expired,
+                    ..
+                }
+        )
+    }
+
     pub fn open(&self) -> bool {
         matches!(self.phase, Phase::Requested { .. })
     }
@@ -119,20 +133,32 @@ impl Retire {
 
     /// The agent began `life`. An open request asked of another one is superseded.
     pub fn began(&mut self, life: &str) {
-        if let Phase::Requested {
-            life: asked,
-            superseded,
-        } = &mut self.phase
-        {
-            *superseded |= asked.as_deref() != Some(life);
+        match &mut self.phase {
+            Phase::Requested {
+                life: asked,
+                superseded,
+            } => *superseded |= asked.as_deref() != Some(life),
+            // A removal may still replace `expired`; it was not about this life.
+            Phase::Closed {
+                outcome: RetireOutcome::Expired,
+                superseded,
+                ..
+            } => *superseded = true,
+            Phase::Closed { .. } => {}
         }
     }
 
-    /// The only move: the host the request names answers it, once, about its agent. False
-    /// when refused; nothing changes then.
+    /// The only move: the host the request names answers it about its agent, once; a removal
+    /// also replaces `expired`. False when refused; nothing changes then.
     pub fn answer(&mut self, actor: &str, r: &RetireResult, respawned: bool) -> bool {
-        let Phase::Requested { superseded, .. } = self.phase else {
-            return false;
+        let superseded = match self.phase {
+            Phase::Requested { superseded, .. } => superseded,
+            Phase::Closed {
+                outcome: RetireOutcome::Expired,
+                superseded,
+                ..
+            } if r.outcome().removed() => superseded,
+            Phase::Closed { .. } => return false,
         };
         if actor != format!("host:{}", self.request.host) || r.agent != self.request.agent {
             return false;
@@ -193,11 +219,30 @@ mod tests {
             assert_eq!(r.closed(), Some((first, "t")));
             use RetireOutcome::*;
             assert_eq!(r.removed(), matches!(first, Retired | Stashed | Gone));
+            // `expired` alone gives way to a removal: see below.
             for second in ALL {
+                if first == Expired && second.removed() {
+                    continue;
+                }
                 assert!(!r.answer("host:h", &result("agent:h/s/a", second), false));
                 assert_eq!(r.closed(), Some((first, "t")));
             }
         }
+    }
+
+    #[test]
+    fn a_retire_that_ran_while_another_session_said_expired_still_counts() {
+        use RetireOutcome::*;
+        let ran = result("agent:h/s/a", Retired);
+        let mut r = asked().answered(Expired);
+        assert!(r.answer("host:h", &ran, false));
+        assert!(r.removed());
+        assert!(!r.answer("host:h", &ran, false), "once");
+        // A life begun between the two answers is still spared.
+        let mut r = asked().answered(Expired);
+        r.began("up-2");
+        assert!(r.answer("host:h", &ran, false));
+        assert!(!r.removed());
     }
 
     #[test]

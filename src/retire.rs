@@ -2353,7 +2353,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     let Ok(view) = host.view() else { return };
     // An answer the hub did not take is sent again, never worked out again: the retire ran.
     for (id, answer) in std::mem::take(&mut served.unsent) {
-        if view.state.retires.get(&id).is_some_and(|r| r.open())
+        if view.state.retires.get(&id).is_some_and(|r| r.answerable())
             && !host.publish(answer.clone()).await
         {
             served.unsent.push((id, answer));
