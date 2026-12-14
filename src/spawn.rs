@@ -7772,6 +7772,21 @@ profile = "devin"
             result(&host).is_some(),
             "then the spawn runs and is answered"
         );
+        // The order is the point: the start is in the log before the spawn's answer.
+        let order: Vec<&str> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::SpawnStarted(_)) => Some("started"),
+                Body::Known(Known::SpawnResult(_)) => Some("result"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["started", "result"]);
     }
 
     #[test]
