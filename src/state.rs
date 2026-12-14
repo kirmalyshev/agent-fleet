@@ -3065,7 +3065,7 @@ impl State {
                             // A late answer must not touch a newer life of the same id.
                             let stale = r.newer_life(life)
                                 || respawned(&self.spawns, &r.request.agent, r.since);
-                            r.answer(&e.actor.id, d) && d.outcome().removed() && !stale
+                            r.answer(&e.actor.id, d) && r.removed() && !stale
                         });
                 if release {
                     self.release_tasks_of(&d.agent);
@@ -7457,6 +7457,41 @@ mod tests {
             s.blockers.values().next().and_then(|b| b.task.as_deref()),
             Some("task:p/2")
         );
+    }
+
+    #[test]
+    fn an_older_hosts_keep_answer_releases_nothing() {
+        let owner = "agent:h/s/a";
+        let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: owner.into(),
+            lead: None,
+        }))
+        .into_event();
+        let req = by(
+            "agent:h/s/lead",
+            Known::RetireRequested(RetireRequested {
+                agent: owner.into(),
+                host: "h".into(),
+                decide: Some("keep".into()),
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let id = req.id.clone();
+        let result = by(
+            "host:h",
+            Known::RetireResult(RetireResult {
+                agent: owner.into(),
+                ok: true,
+                outcome: None,
+                text: "kept".into(),
+            }),
+        )
+        .re(&id)
+        .into_event();
+        let s = State::fold(&[assigned, req.into_event(), result]);
+        assert_eq!(s.owner_of("task:p/1"), Some(owner));
     }
 
     #[test]

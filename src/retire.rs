@@ -1441,6 +1441,16 @@ pub struct Here<'a> {
     pub cwd_checkout: Option<PathBuf>,
     pub data_dir: &'a Path,
     pub sock: Option<PathBuf>,
+    /// Asked again once the locks are held, which can take minutes: why not to go on.
+    pub recheck: Option<Recheck<'a>>,
+}
+
+pub type Recheck<'a> = &'a (dyn Fn() -> Option<String> + Send + Sync);
+
+fn refused_by(recheck: Option<Recheck<'_>>) -> Option<Done> {
+    recheck
+        .and_then(|f| f())
+        .map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
 }
 
 /// What `run_here` did: the text to print (stdout when `ok`, stderr when not), and the BLOCKED
@@ -1532,7 +1542,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 machine: h.machine.clone(),
                 data_dir: h.data_dir,
             };
-            let mut d = try_path(&args, Some((&u, h.sock.as_deref()))).await?;
+            let mut d = try_path(&args, Some((&u, h.sock.as_deref())), h.recheck).await?;
             // Only a refusal is a not-ok `Done` here: the lead hears of it as for a recorded tree.
             if !d.ok {
                 d.blocked = Some(blocked(sp, &sp.request.repo, sp.request.issue, &d.text));
@@ -1552,6 +1562,17 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         ));
     }
     if !Path::new(&wt).exists() {
+        // The tree is gone; a pane still up is closed before the agent counts as retired.
+        let up = h.state.agents.contains_key(&sp.request.agent);
+        let pane = sp.result.as_ref().and_then(|r| r.pane.clone());
+        let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
+            .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
+        if let Some((p, s)) = step {
+            crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+                .await
+                .with_context(|| format!("{agent}: pane {p} did not close"))?;
+        }
+        stop_detached(h.state, h.host, &sp.request.agent).await;
         return Ok(done(
             RetireOutcome::Gone,
             format!("{wt} was already retired"),
@@ -1596,6 +1617,9 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     // host retire; the host's retire of the close that does follow waits on these locks and finds
     // the tree gone.
     let (_a, b) = locks(&checkout, Path::new(&wt), WAIT).await?;
+    if let Some(d) = refused_by(h.recheck) {
+        return Ok(d);
+    }
     let (outcome, clean) = match assess(&plan, &wt, h.decide) {
         Ready::Gone => (Outcome::Gone, Clean::default()),
         Ready::Kept => (Outcome::Kept, Clean::default()),
@@ -1676,7 +1700,7 @@ fn blocked(
 /// step nothing recorded; the safety gates are that the path is a real linked worktree (its
 /// own checkout answers `worktree list`), not a main checkout, and nobody up claims it.
 pub async fn run_path(h: &PathArgs<'_>) -> Done {
-    match try_path(h, None).await {
+    match try_path(h, None, None).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -1793,13 +1817,17 @@ pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Path
             "standing lead; leads are not retired (its spawn record aged out, so not by name even with --replace-lead)",
         );
     }
-    match try_path(h, Some((u, sock))).await {
+    match try_path(h, Some((u, sock)), None).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
 }
 
-async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) -> Result<Done> {
+async fn try_path(
+    h: &PathArgs<'_>,
+    up: Option<(&Unrecorded, Option<&Path>)>,
+    recheck: Option<Recheck<'_>>,
+) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
     if h.wt.trim().is_empty() {
         bail!("--worktree needs a path");
@@ -1992,6 +2020,9 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
         // As `try_here`: locked and read before the pane closes, so a refusal leaves it up.
         Some((u, sock)) => {
             let (_a, b) = locks(&repo, Path::new(&wt), WAIT).await?;
+            if let Some(d) = refused_by(recheck) {
+                return Ok(d);
+            }
             match assess(&plan, &wt, h.decide) {
                 Ready::Gone => (Outcome::Gone, Clean::default()),
                 Ready::Kept => (Outcome::Kept, Clean::default()),
@@ -2209,10 +2240,6 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<Ret
     }
 }
 
-/// `retire.requested.rule` of the record a retire run by hand on the agent's own host leaves:
-/// that process runs it, so the host does not.
-pub const LOCAL_RULE: &str = "local";
-
 /// Why an open request must not run any more: the agent it was asked of is not the one there
 /// now, or an idle rule's agent got work since.
 pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Option<String> {
@@ -2226,7 +2253,13 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     let idle_rule = r.request.rule.as_deref() == Some(crate::idle::AUTO_RETIRE_RULE);
     let working = up.is_some_and(|a| a.state == crate::event::AgentState::Working);
     let told = state.told.get(agent).is_some_and(|t| *t > r.since);
-    (idle_rule && (working || told)).then(|| format!("{agent} has new work since it was idle"))
+    let worked = up.is_some_and(|a| a.worked.is_some_and(|t| t > r.since));
+    let assigned = state
+        .tasks
+        .values()
+        .any(|t| t.owner.as_ref() == Some(agent) && t.assigned_at.is_some_and(|a| a > r.since));
+    (idle_rule && (working || told || worked || assigned))
+        .then(|| format!("{agent} has new work since it was idle"))
 }
 
 fn expired(r: &crate::retire_state::Retire, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -2250,10 +2283,10 @@ pub fn due(
             r.request.host == host
                 // One host agent per herdr session: pane ids repeat across sessions, so only the
                 // session the agent runs in may close its pane.
+                // With no spawn record left, any session may answer it, once it has expired.
                 && crate::spawn::find_spawn(state, &r.request.agent)
-                    .is_some_and(|sp| sp.request.session == session)
+                    .map_or_else(|| expired(r, now), |sp| sp.request.session == session)
                 && r.open()
-                && (r.request.rule.as_deref() != Some(LOCAL_RULE) || expired(r, now))
                 && seen.insert((*id).clone())
         })
         .map(|(id, _)| id.clone())
@@ -2303,12 +2336,10 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             continue;
         };
         let refusal = if expired(req, chrono::Utc::now()) {
-            let why = if req.request.rule.as_deref() == Some(LOCAL_RULE) {
-                "the retire run on the host never reported: outcome unknown, nothing released"
-            } else {
-                "not run: older than a retire request may be; ask again"
-            };
-            Some(done(RetireOutcome::Expired, why))
+            Some(done(
+                RetireOutcome::Expired,
+                "not run: older than a retire request may be; ask again",
+            ))
         } else {
             stale(state, req).map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
         };
@@ -2327,7 +2358,12 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .decide
                     .as_deref()
                     .and_then(|d| d.parse::<Decide>().ok());
+                let recheck = || match host.view() {
+                    Ok(v) => v.state.retires.get(&id).and_then(|r| stale(&v.state, r)),
+                    Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
+                };
                 let here = Here {
+                    recheck: Some(&recheck),
                     state,
                     sp,
                     host: &host.cfg.host,
@@ -2408,6 +2444,7 @@ mod tests {
             cwd_checkout: None,
             data_dir: &data,
             sock: None,
+            recheck: None,
         };
         let d = run_here(&here).await;
         assert!(d.ok, "{}", d.text);
@@ -2459,6 +2496,7 @@ mod tests {
             cwd_checkout: None,
             data_dir: data,
             sock: None,
+            recheck: None,
         }
     }
 
@@ -2742,11 +2780,148 @@ mod tests {
         s.agents.get_mut(id).unwrap().life = "up-1".into();
         assert!(stale(&s, &asked(None, Some("up-1"))).is_none());
         assert!(stale(&s, &asked(None, Some("up-0"))).is_some());
+        // It worked after it was asked, and is idle again: still the idle rule's new work.
+        s.agents.get_mut(id).unwrap().worked = Some(now + chrono::Duration::seconds(1));
+        assert!(
+            stale(
+                &s,
+                &asked(Some(crate::idle::AUTO_RETIRE_RULE), Some("up-1"))
+            )
+            .is_some()
+        );
+        assert!(stale(&s, &asked(None, Some("up-1"))).is_none());
+        s.agents.get_mut(id).unwrap().worked = None;
+        // So is a task assigned after it was asked, with no tell.
+        let mut t = s.clone();
+        let assigned = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: "agent:h/s/me".into(),
+            },
+            "p",
+            crate::event::Known::TaskAssigned(crate::event::TaskAssigned {
+                expect: None,
+                agent: id.into(),
+                lead: None,
+            }),
+        );
+        let mut assigned = assigned.into_event();
+        assigned.task = Some("task:p/1".into());
+        assigned.ts = now + chrono::Duration::seconds(1);
+        t.apply(&assigned);
+        assert!(
+            stale(
+                &t,
+                &asked(Some(crate::idle::AUTO_RETIRE_RULE), Some("up-1"))
+            )
+            .is_some()
+        );
         // A tell from after the request voids only the idle rule's ask.
         s.told.insert(id.into(), now + chrono::Duration::seconds(1));
         assert!(stale(&s, &asked(None, Some("up-1"))).is_none());
         let idle = Some(crate::idle::AUTO_RETIRE_RULE);
         assert!(stale(&s, &asked(idle, Some("up-1"))).is_some());
+    }
+
+    fn spawned_in(f: &Fx, id: &str) -> (crate::state::State, crate::state::Spawn) {
+        let s = up_in(id, f.wt());
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "t-1", "agent": id, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let sp = crate::state::Spawn {
+            request,
+            by: "agent:h/s/me".into(),
+            project: "p".into(),
+            result: Some(crate::event::SpawnResult {
+                agent: id.into(),
+                ok: true,
+                pane: Some("p1".into()),
+                worktree: Some(f.wt().into()),
+                error: None,
+            }),
+            since: chrono::Utc::now(),
+            answered: None,
+        };
+        let mut s = s;
+        s.spawns.insert("e1".into(), sp.clone());
+        (s, sp)
+    }
+
+    #[tokio::test]
+    async fn a_missing_tree_with_the_agent_up_closes_the_pane_before_saying_gone() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, sp) = spawned_in(&f, id);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&Here {
+            state: &s,
+            sp: &sp,
+            host: "h",
+            decide: None,
+            replace_lead: None,
+            machine: None,
+            cwd_checkout: None,
+            data_dir: f.co.parent().unwrap(),
+            sock: Some(sock),
+            recheck: None,
+        })
+        .await;
+        assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+    }
+
+    #[test]
+    fn a_request_whose_spawn_record_is_gone_still_comes_due_to_expire() {
+        let now = chrono::Utc::now();
+        let mut s = crate::state::State::default();
+        let r = Retire::requested(
+            crate::event::RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "host:h".into(),
+            "p".into(),
+            now - chrono::Duration::hours(1),
+            None,
+        );
+        s.retires.insert("r".into(), r);
+        let mut seen = Default::default();
+        assert_eq!(due(&s, "h", "s", &mut seen, now), ["r"]);
+    }
+
+    #[tokio::test]
+    async fn work_that_arrives_during_the_lock_wait_stops_the_retire() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        // Proven by the marker, not a record: the path that needs no fleet.toml.
+        f.mark(id);
+        let (mut s, mut sp) = spawned_in(&f, id);
+        sp.request.worktree = Some(f.wt().into());
+        s.spawns.insert("e1".into(), sp.clone());
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let recheck = || Some("it has new work".to_string());
+        let d = run_here(&Here {
+            state: &s,
+            sp: &sp,
+            host: "h",
+            decide: None,
+            replace_lead: None,
+            machine: None,
+            cwd_checkout: Some(f.co.clone()),
+            data_dir: f.co.parent().unwrap(),
+            sock: Some(sock),
+            recheck: Some(&recheck),
+        })
+        .await;
+        assert_eq!(d.text, "not retired: it has new work");
+        assert!(f.wt.exists());
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -3521,6 +3696,7 @@ mod tests {
             cwd_checkout: None,
             data_dir: f.co.parent().unwrap(),
             sock: Some(sock),
+            recheck: None,
         };
         // Dirty first: refused, the pane stays, and the lead gets the BLOCKED.
         std::fs::write(f.wt.join("a.txt"), "changed\n").unwrap();
