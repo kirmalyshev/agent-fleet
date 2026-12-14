@@ -120,13 +120,23 @@ pub fn task_of(sp: &crate::state::Spawn) -> String {
     )
 }
 
+/// Whether this host process wrote the reviewer spawn and therefore owes its task writes. The
+/// request's `host`/`session` name where the reviewer runs, not who wrote the spawn; the worker
+/// named in its `why` carries the writer's session.
+fn written_here(sp: &crate::state::Spawn, host: &str, session: &str) -> bool {
+    sp.by == format!("host:{host}")
+        && made_parts(&sp.request.why)
+            .and_then(|(worker, ..)| agent_place(&worker).map(|place| place.1.to_string()))
+            .is_some_and(|worker_session| worker_session == session)
+}
+
 /// This host's reviewers whose task is open and has no owner, as `TaskAssigned` to write: an
 /// assignment that failed after its spawn and task were written (hub down, spool not empty) is
 /// asked again each tick until the hub takes it.
 pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssigned)> {
     s.spawns
         .values()
-        .filter(|sp| made(sp) && sp.request.host == host && sp.request.session == session)
+        .filter(|sp| made(sp) && written_here(sp, host, session))
         .filter_map(|sp| {
             let task = task_of(sp);
             let t = s.tasks.get(&task)?;
@@ -598,12 +608,11 @@ fn missing_tasks(
         if s.tasks.contains_key(task) {
             continue;
         }
-        let Some(spawn) = s.spawns.values().find(|sp| {
-            made(sp)
-                && task_of(sp) == *task
-                && sp.request.host == host
-                && sp.request.session == session
-        }) else {
+        let Some(spawn) = s
+            .spawns
+            .values()
+            .find(|sp| made(sp) && task_of(sp) == *task && written_here(sp, host, session))
+        else {
             continue;
         };
         let Some((slug, pr)) = pr_of(key, "") else {
@@ -1123,6 +1132,31 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].request.name, "s-rv12-01234567-r2");
         assert_eq!(got[0].task, "task:r/s-rv12-01234567-r2");
+    }
+
+    #[test]
+    fn the_spawning_host_retries_a_missing_task_even_when_the_reviewer_runs_elsewhere() {
+        let mut s = worker("devin");
+        health(&mut s, "h", &["o/r"], &["o/r"]);
+        health(&mut s, "h2", &["o/r"], &[]);
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let w = oks(&s, &repos(TOML, None)).remove(0);
+        assert_eq!(w.request.host, "h2");
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::SpawnRequested(Box::new(w.request)),
+        );
+        assert_eq!(
+            missing_tasks(&s, "h", "s").len(),
+            1,
+            "the host that wrote the spawn owes its task writes"
+        );
+        assert!(
+            missing_tasks(&s, "h2", "s").is_empty(),
+            "the reviewer's host did not write the spawn"
+        );
     }
 
     #[test]

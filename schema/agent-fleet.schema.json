@@ -4424,6 +4424,13 @@
               "$ref": "#/$defs/ReviewState",
               "default": "not-required"
             },
+            "review_posts": {
+              "description": "Current-attempt review posts whose spawn evidence may fold before or after them. A fresh\nREADY drops the prior attempt's posts; promotion compares writer, sha and attempt time.",
+              "items": {
+                "$ref": "#/$defs/ReviewPost"
+              },
+              "type": "array"
+            },
             "verdict": {
               "$ref": "#/$defs/VerdictState",
               "default": "none"
@@ -4503,7 +4510,7 @@
           "type": "object"
         },
         "PrLifecycle": {
-          "description": "One pull request's lifecycle. `Ended` is terminal: a late verdict, READY or review of the\nmerged or closed attempt changes nothing.",
+          "description": "One pull request's lifecycle. `Ended` is terminal for the attempt that ended: spooled\nevidence written before that end changes nothing, while a READY written after it can open\nthe reopened PR's new attempt.",
           "oneOf": [
             {
               "additionalProperties": false,
@@ -5161,6 +5168,33 @@
             "agent",
             "ok",
             "text"
+          ],
+          "type": "object"
+        },
+        "ReviewPost": {
+          "description": "A `review.posted` fact that has folded. It is evidence, not yet the review state: only the\nsuccessful spawn of its writer's review attempt can promote it to `Reviewed`.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "findings": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sha": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sha",
+            "findings",
+            "by",
+            "at"
           ],
           "type": "object"
         },

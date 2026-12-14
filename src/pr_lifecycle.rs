@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// One pull request's lifecycle. `Ended` is terminal: a late verdict, READY or review of the
-/// merged or closed attempt changes nothing.
+/// One pull request's lifecycle. `Ended` is terminal for the attempt that ended: spooled
+/// evidence written before that end changes nothing, while a READY written after it can open
+/// the reopened PR's new attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PrLifecycle {
@@ -19,6 +20,16 @@ impl Default for PrLifecycle {
     fn default() -> Self {
         Self::Open(Box::default())
     }
+}
+
+/// A `review.posted` fact that has folded. It is evidence, not yet the review state: only the
+/// successful spawn of its writer's review attempt can promote it to `Reviewed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewPost {
+    pub sha: String,
+    pub findings: u64,
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 /// The facts of a PR whose merge lifecycle has not ended. These are separate evidence tracks:
@@ -40,6 +51,10 @@ pub struct OpenPr {
     pub ready: Option<Ready>,
     #[serde(default)]
     pub review: ReviewState,
+    /// Current-attempt review posts whose spawn evidence may fold before or after them. A fresh
+    /// READY drops the prior attempt's posts; promotion compares writer, sha and attempt time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_posts: Vec<ReviewPost>,
     #[serde(default)]
     pub verdict: VerdictState,
     #[serde(default)]
@@ -178,6 +193,15 @@ impl VerdictState {
             _ => None,
         }
     }
+
+    fn at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::None => None,
+            Self::Ready { at, .. } | Self::Changes { at, .. } | Self::Refused { at, .. } => {
+                Some(*at)
+            }
+        }
+    }
 }
 
 /// The newest merge request's evidence as the fold knows it. Running a gate is host-local, so
@@ -241,6 +265,9 @@ pub enum PrEvent {
     ImplementerReplaced {
         old: String,
         new: String,
+        profile: String,
+        repo: String,
+        lead: Option<String>,
     },
     ReviewerSpawn {
         id: String,
@@ -326,6 +353,33 @@ fn review_matches(review: &ReviewState, sha: &str) -> bool {
     review.sha().is_some_and(|s| same_sha(s, sha))
 }
 
+/// Promote a folded post only when the running review attempt proves both the writer and that
+/// the post belongs to this attempt. `since` is the attempt's spawn request or handoff time, so
+/// a spooled post of a prior same-sha attempt cannot satisfy a later one.
+fn settle_review(open: &mut OpenPr) {
+    let ReviewState::Running {
+        sha,
+        reviewer,
+        since,
+        ..
+    } = &open.review
+    else {
+        return;
+    };
+    let post = open
+        .review_posts
+        .iter()
+        .find(|post| post.by == *reviewer && same_sha(&post.sha, sha) && post.at >= *since);
+    if let Some(post) = post {
+        open.review = ReviewState::Reviewed {
+            sha: post.sha.clone(),
+            findings: post.findings,
+            by: post.by.clone(),
+            at: post.at,
+        };
+    }
+}
+
 fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
     let implementer = || format!("{worker} is {key}'s implementer");
     match verdict.clone() {
@@ -371,11 +425,25 @@ fn accepted_verdict_outranks(
     true
 }
 
-/// The one transition table. A move it does not list returns the state unchanged; terminal
-/// `Ended` refuses every event of the ended PR attempt.
+/// The one transition table. A move it does not list returns the state unchanged; `Ended`
+/// refuses every event written for the ended PR attempt.
 pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
-    let PrLifecycle::Open(open) = state else {
-        return state.clone();
+    let mut state = state.clone();
+    // A close or merge ends the attempt it was written for, not every later use of the same PR
+    // number. A READY written after that end is the reopened PR's new attempt; spooled evidence
+    // written before it stays terminal evidence of the old one.
+    if let PrLifecycle::Ended(ended) = &state {
+        match event {
+            PrEvent::Ready {
+                sha: Some(_), at, ..
+            } if at > &ended.at => {
+                state = PrLifecycle::Open(Box::default());
+            }
+            _ => return state,
+        }
+    }
+    let PrLifecycle::Open(open) = &state else {
+        return state;
     };
     let mut open = open.clone();
     match event {
@@ -417,6 +485,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                         }
                     };
                     if reopen {
+                        open.review_posts.retain(|post| post.at >= *at);
                         open.review = ReviewState::Due {
                             sha,
                             worker: worker.clone(),
@@ -429,7 +498,13 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 refuse_verdict(&mut open.verdict, key, worker);
             }
         }
-        PrEvent::ImplementerReplaced { old, new } => {
+        PrEvent::ImplementerReplaced {
+            old,
+            new,
+            profile,
+            repo,
+            lead,
+        } => {
             if open.implementer.as_deref() == Some(old.as_str())
                 && new != old
                 && !open.implementer_predecessors.contains(new)
@@ -442,6 +517,9 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                     && ready.worker == *old
                 {
                     ready.worker = new.clone();
+                    ready.profile = Some(profile.clone());
+                    ready.repo = Some(repo.clone());
+                    ready.lead = lead.clone();
                 }
                 match &mut open.review {
                     ReviewState::Due { worker, .. }
@@ -471,8 +549,10 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 .is_some_and(|current| !same_sha(current, &sha));
             let worker_matches = match &open.review {
                 ReviewState::Due {
-                    worker: current, ..
-                } => current == worker,
+                    worker: current,
+                    since,
+                    ..
+                } => current == worker && at >= since,
                 _ => false,
             };
             let ready_allows = open
@@ -566,27 +646,12 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             at,
         } => {
             let sha = sha.to_ascii_lowercase();
-            let may_post = match &open.review {
-                ReviewState::Requested {
-                    sha: current,
-                    reviewer,
-                    ..
-                }
-                | ReviewState::Running {
-                    sha: current,
-                    reviewer,
-                    ..
-                } => reviewer == by && same_sha(current, &sha),
-                _ => false,
-            };
-            if may_post {
-                open.review = ReviewState::Reviewed {
-                    sha,
-                    findings: *findings,
-                    by: by.clone(),
-                    at: *at,
-                };
-            }
+            open.review_posts.push(ReviewPost {
+                sha,
+                findings: *findings,
+                by: by.clone(),
+                at: *at,
+            });
         }
         PrEvent::Verdict {
             sha,
@@ -672,6 +737,20 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             skip_review,
             at,
         } => {
+            // Terminal evidence ends only attempts that existed when it was written. A close
+            // itself is terminal at any head, but a spooled `merge.done` written before this
+            // open attempt's READY, verdict or merge request must not end that newer attempt.
+            let newer_attempt = [
+                open.ready.as_ref().map(|ready| ready.at),
+                open.verdict.at(),
+                open.merge.at(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|evidence_at| evidence_at > *at);
+            if newer_attempt {
+                return PrLifecycle::Open(open);
+            }
             return PrLifecycle::Ended(PrEnded {
                 sha: sha.clone(),
                 commit: commit.clone(),
@@ -776,6 +855,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             }
         }
     }
+    settle_review(&mut open);
     PrLifecycle::Open(open)
 }
 
@@ -852,7 +932,7 @@ mod tests {
         );
         let ended = s.clone();
         for e in [
-            ready("agent:h/s/other", OTHER, 6, true),
+            ready("agent:h/s/other", OTHER, 4, true),
             PrEvent::Verdict {
                 sha: OTHER.into(),
                 verdict: crate::event::Verdict::Changes,
@@ -1203,5 +1283,220 @@ mod tests {
             panic!("open")
         };
         assert!(matches!(open.verdict, VerdictState::Refused { .. }));
+    }
+
+    #[test]
+    fn a_review_posted_before_the_spawn_result_still_counts_once_that_spawn_is_up() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp".into(),
+                worker: "agent:h/s/dv".into(),
+                sha: SHA.into(),
+                task: "task:r/s-rv".into(),
+                reviewer: "agent:h/s/rv".into(),
+                at: at(2),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewPosted {
+                sha: SHA.into(),
+                findings: 1,
+                by: "agent:h/s/rv".into(),
+                at: at(3),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Requested { .. }),
+            "the result has not proved the reviewer yet: {:?}",
+            open.review
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawnResult {
+                spawn: "sp".into(),
+                ok: true,
+                error: None,
+                at: at(4),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Reviewed { findings: 1, .. }),
+            "the folded post is the successful attempt's evidence: {:?}",
+            open.review
+        );
+    }
+
+    #[test]
+    fn a_review_posted_before_a_failed_spawn_result_never_counts() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawn {
+                id: "sp".into(),
+                worker: "agent:h/s/dv".into(),
+                sha: SHA.into(),
+                task: "task:r/s-rv".into(),
+                reviewer: "agent:h/s/rv".into(),
+                at: at(2),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewPosted {
+                sha: SHA.into(),
+                findings: 1,
+                by: "agent:h/s/rv".into(),
+                at: at(3),
+            },
+        );
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawnResult {
+                spawn: "sp".into(),
+                ok: false,
+                error: Some("brief did not start".into()),
+                at: at(4),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Gone { .. }),
+            "a failed spawn cannot authorize its post: {:?}",
+            open.review
+        );
+    }
+
+    #[test]
+    fn a_fresh_ready_does_not_inherit_the_prior_attempts_pending_review_post() {
+        let spawn = |id: &str, reviewer: &str, at_s: i64| PrEvent::ReviewerSpawn {
+            id: id.into(),
+            worker: "agent:h/s/dv".into(),
+            sha: SHA.into(),
+            task: format!("task:r/{reviewer}"),
+            reviewer: format!("agent:h/s/{reviewer}"),
+            at: at(at_s),
+        };
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next("o/r#7", &s, &spawn("sp1", "rv1", 2));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewPosted {
+                sha: SHA.into(),
+                findings: 1,
+                by: "agent:h/s/rv1".into(),
+                at: at(3),
+            },
+        );
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", OTHER, 4, true));
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 5, true));
+        s = next("o/r#7", &s, &spawn("sp2", "rv1", 6));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ReviewerSpawnResult {
+                spawn: "sp2".into(),
+                ok: true,
+                error: None,
+                at: at(7),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        assert!(
+            matches!(open.review, ReviewState::Running { .. }),
+            "the new attempt needs its own post: {:?}",
+            open.review
+        );
+    }
+
+    #[test]
+    fn merge_done_written_before_the_current_attempt_does_not_end_it() {
+        let mut s = PrLifecycle::default();
+        // The same sha can be a reopened PR's new attempt: the write time, not the sha alone,
+        // distinguishes the terminal evidence's attempt.
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 3, true));
+        let before = s.clone();
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::MergeDone {
+                sha: SHA.into(),
+                commit: None,
+                skip_review: None,
+                at: at(2),
+            },
+        );
+        assert_eq!(s, before, "the close evidence predates this attempt");
+    }
+
+    #[test]
+    fn a_ready_written_after_the_end_reopens_the_pr_but_a_spooled_one_does_not() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::MergeDone {
+                sha: SHA.into(),
+                commit: Some("m".into()),
+                skip_review: None,
+                at: at(5),
+            },
+        );
+        let ended = s.clone();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 4, true));
+        assert_eq!(s, ended, "written before the end: old attempt evidence");
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 6, true));
+        assert!(
+            matches!(s, PrLifecycle::Open(_)),
+            "written after it: a reopened PR's new attempt"
+        );
+    }
+
+    #[test]
+    fn a_handoff_moves_the_readys_profile_repo_and_lead_to_the_replacement() {
+        let mut s = PrLifecycle::default();
+        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 1, true));
+        s = next(
+            "o/r#7",
+            &s,
+            &PrEvent::ImplementerReplaced {
+                old: "agent:h/s/dv".into(),
+                new: "agent:h/s/dv-2".into(),
+                profile: "codex".into(),
+                repo: "o/other".into(),
+                lead: Some("agent:h/s/new-lead".into()),
+            },
+        );
+        let PrLifecycle::Open(open) = &s else {
+            panic!("open")
+        };
+        let ready = open.ready.as_ref().expect("ready");
+        assert_eq!(ready.worker, "agent:h/s/dv-2");
+        assert_eq!(ready.profile.as_deref(), Some("codex"));
+        assert_eq!(ready.repo.as_deref(), Some("o/other"));
+        assert_eq!(ready.lead.as_deref(), Some("agent:h/s/new-lead"));
     }
 }

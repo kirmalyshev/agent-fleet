@@ -1649,6 +1649,34 @@ fn terminal_watch_due(state: &crate::state::State, host: &str) -> Vec<String> {
         .collect()
 }
 
+/// The terminal decision of one GitHub read for a merge watch: `Some` is the `merge.done` to
+/// write, `None` means the PR is still open and the watch continues.
+fn terminal_watch_done(
+    repo: &str,
+    pr: u64,
+    requested_sha: &str,
+    skip_review: Option<&str>,
+    p: &Pr,
+) -> Option<crate::event::MergeDone> {
+    if p.state == "MERGED" {
+        let matching = head_matches(&p.head, requested_sha).is_ok();
+        let merged = Merged {
+            head: p.head.clone(),
+            commit: p.commit.clone(),
+            already: true,
+        };
+        let skip = matching.then_some(skip_review).flatten();
+        return terminal_done(repo, pr, merged, skip);
+    }
+    (p.state != "OPEN").then(|| crate::event::MergeDone {
+        repo: repo.into(),
+        pr,
+        sha: requested_sha.into(),
+        commit: None,
+        skip_review: None,
+    })
+}
+
 /// Keep GitHub in view for a merge the host answered ok while its PR lifecycle is still open:
 /// usually one only issued to a merge queue. When GitHub makes the PR terminal, write the
 /// `merge.done` the lifecycle needs. The task lives until then or until the host restarts; a
@@ -1676,39 +1704,12 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
         let Ok(p) = pr_view(&ask).await else {
             continue;
         };
-        if p.state == "MERGED" {
-            let matching = head_matches(&p.head, &r.sha).is_ok();
-            let merged = Merged {
-                head: p.head,
-                commit: p.commit,
-                already: true,
-            };
-            let skip = if matching {
-                r.skip_review.as_deref()
-            } else {
-                None
-            };
-            if let Some(done) = terminal_done(&r.repo, r.pr, merged, skip) {
-                host.publish(Envelope::new(
-                    host.actor(),
-                    &m.project,
-                    crate::event::Known::MergeDone(done),
-                ))
-                .await;
-            }
-            return;
-        }
-        if p.state != "OPEN" {
+        if let Some(done) = terminal_watch_done(&r.repo, r.pr, &r.sha, r.skip_review.as_deref(), &p)
+        {
             host.publish(Envelope::new(
                 host.actor(),
                 &m.project,
-                crate::event::Known::MergeDone(crate::event::MergeDone {
-                    repo: r.repo.clone(),
-                    pr: r.pr,
-                    sha: r.sha.clone(),
-                    commit: None,
-                    skip_review: None,
-                }),
+                crate::event::Known::MergeDone(done),
             ))
             .await;
             return;
@@ -2397,6 +2398,18 @@ esac
         }
     }
 
+    fn reviewer_running(sha: &str) -> crate::state::Spawn {
+        let mut sp = reviewer_spawn(sha, None);
+        sp.result = Some(crate::event::SpawnResult {
+            agent: sp.request.agent.clone(),
+            ok: true,
+            pane: Some("w:rv".into()),
+            worktree: None,
+            error: None,
+        });
+        sp
+    }
+
     /// The canonical review state this spawn represents, for merge-gate test setup.
     fn review_state_of(sp: &crate::state::Spawn, sha: &str) -> crate::pr_lifecycle::ReviewState {
         use crate::pr_lifecycle::ReviewState;
@@ -2488,7 +2501,7 @@ esac
     #[tokio::test]
     async fn a_review_at_the_head_merges_and_prints_its_findings() {
         let f = Fake::new();
-        let mut state = with_spawn(reviewer_spawn(H, None));
+        let mut state = with_spawn(reviewer_running(H));
         let ready = format!("ok\nVERDICT: READY {H}");
         let review = format!("1. nit\n\nREVIEW: {} 3 findings", &H[..8]);
         f.comments(&[(&ready, "OWNER"), (&review, "MEMBER")]);
@@ -3067,7 +3080,7 @@ prefix = \"s-\"
         let (h, x) = approved_at_x(&f, &co, &|co| {
             sh(co, &["merge", "-q", "--no-edit", "main"]);
         });
-        let state = with_spawn_at(reviewer_spawn(&x, None), &x);
+        let state = with_spawn_at(reviewer_running(&x), &x);
         let ready = format!("ok\nVERDICT: READY {x}");
         let review = format!("looks good\nREVIEW: {x} 0 findings");
         f.comments(&[(&ready, "OWNER"), (&review, "OWNER")]);
@@ -3571,6 +3584,43 @@ prefix = \"s-\"
         let ((r, _), ()) = tokio::join!(f.run(H, None), other);
         assert!(r.is_ok(), "{r:?}");
         assert!(f.calls().contains("pr merge"));
+    }
+
+    #[test]
+    fn the_terminal_watch_writes_done_only_when_github_is_terminal() {
+        let view = |state: &str, head: &str| Pr {
+            state: state.into(),
+            head: head.into(),
+            base: "main".into(),
+            mergeable: "MERGEABLE".into(),
+            commit: (state == "MERGED").then(|| "m1".into()),
+        };
+        let done = terminal_watch_done("o/r", 7, H, Some("manually reviewed"), &view("MERGED", H))
+            .expect("merged at the requested head");
+        assert_eq!(done.sha, H);
+        assert_eq!(done.commit.as_deref(), Some("m1"));
+        assert_eq!(done.skip_review.as_deref(), Some("manually reviewed"));
+        let moved = terminal_watch_done(
+            "o/r",
+            7,
+            H,
+            Some("manually reviewed"),
+            &view("MERGED", "ffffffffffffffffffffffffffffffffffffffff"),
+        )
+        .expect("merged at another head is still terminal");
+        assert_eq!(moved.sha, "ffffffffffffffffffffffffffffffffffffffff");
+        assert_eq!(
+            moved.skip_review, None,
+            "the reason only belongs to its own head"
+        );
+        let closed = terminal_watch_done("o/r", 7, H, None, &view("CLOSED", H))
+            .expect("closed without merging is terminal");
+        assert_eq!(closed.sha, H);
+        assert_eq!(closed.commit, None);
+        assert!(
+            terminal_watch_done("o/r", 7, H, None, &view("OPEN", H)).is_none(),
+            "open: keep watching"
+        );
     }
 
     #[test]
