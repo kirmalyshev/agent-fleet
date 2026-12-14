@@ -33,7 +33,7 @@
         },
         "AgentCleared": {
           "additionalProperties": false,
-          "description": "The agent's program changed session in place (`/clear`): what was rung to it is gone from\nits context, so those tells have had no ring.",
+          "description": "The conversation that was rung is over: the program changed session in place (`/clear`) or\nits pane is back at a shell. Those tells have had no ring.",
           "properties": {
             "agent": {
               "type": "string"

@@ -1529,6 +1529,8 @@ impl Host {
             return;
         }
         self.at_shell_due.lock().unwrap().insert(key.clone());
+        // After a herdr restart the shell is in a new pane: the program ended all the same.
+        self.publish_cleared(&agent).await;
         let resume = match sess.kind.as_str() {
             "codex" => format!("codex resume {}", sess.id),
             k => format!("{k} --resume {}", sess.id),
@@ -3150,15 +3152,13 @@ impl Host {
             .collect();
         for agent in down {
             // A shell where the program was proves it ended; a listing gap proves nothing.
-            let why = if at_shell.contains(&agent) {
-                "back at its shell"
-            } else {
-                "gone from herdr"
-            };
+            if at_shell.contains(&agent) {
+                self.publish_cleared(&agent).await;
+            }
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 session: self.session_of(&agent),
                 agent,
-                reason: Some(why.into()),
+                reason: Some("gone from herdr".into()),
             })))
             .await;
         }
@@ -8669,9 +8669,9 @@ pub(crate) mod tests {
             "{}",
             got[0].1
         );
-        // The down says the program ended, so the fold starts its tells' rings over.
+        // The program ended, so the fold starts its tells' rings over.
         let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
-        assert!(log.contains("\"back at its shell\""), "{log}");
+        assert!(log.contains("\"agent.cleared\""), "{log}");
         // the fake panics on any other call, a `pane.run` included
         assert!(
             !fake

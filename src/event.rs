@@ -383,8 +383,8 @@ pub struct AgentRenamed {
     pub rule: String,
 }
 
-/// The agent's program changed session in place (`/clear`): what was rung to it is gone from
-/// its context, so those tells have had no ring.
+/// The conversation that was rung is over: the program changed session in place (`/clear`) or
+/// its pane is back at a shell. Those tells have had no ring.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCleared {

@@ -7308,14 +7308,6 @@ mod tests {
         });
         apply(&mut s, "c", 13, "host:h", None, cleared);
         assert_eq!(s.unread()["t1"].rings, 0, "a cleared conversation");
-        apply(&mut s, "d5", 14, "host:h", Some("t1"), ring("c"));
-        let down = Known::AgentDown(AgentDown {
-            agent: "agent:h/s/c".into(),
-            reason: Some("back at its shell".into()),
-            session: None,
-        });
-        apply(&mut s, "y", 15, "host:h", None, down);
-        assert_eq!(s.unread()["t1"].rings, 0, "the program ended");
     }
 
     #[test]
