@@ -133,8 +133,9 @@ agent-fleet ui                         # the same board in the browser, live
 ```
 
 `tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
-ordinary writes go to a local spool and replay later; `task add` refuses instead, because only the
-hub can decide who owns a task. Reads fall back to the host's replica.
+ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
+`done` and `rm`) refuse instead, because only the hub can decide who owns a task and which assignment
+attempt a state write names. Reads fall back to the host's replica.
 
 To try it without touching a fleet you already run, give it its own data directory and port:
 
@@ -256,6 +257,12 @@ supervisor starts the new binary.
 A host started by hand stays down after an update. The hub follows a replaced binary by itself
 (same pid), so it needs a supervisor only to start at login and to recover from a crash.
 
+When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
+a new writer's `re` is accepted by an old hub, while an old writer that omits it is refused by a
+new hub even for a task it already owns. The hub refolds the log on startup and keeps pre-attempt
+writes in the order they were originally accepted; their assignment and terminal event ids then
+become the attempts new writers name.
+
 **Linux, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and
 session from `herdr session list`.
@@ -362,6 +369,10 @@ file) or to `~/.claude/settings.json`:
   "statusLine": { "type": "command", "command": "agent-fleet hook statusline" }
 }
 ```
+
+If you wire the hooks in both files, keep each command byte-identical: Claude Code runs an
+identical command once, but a differently spelled one (a full path) twice, and two `hook unread`s
+show each tell twice.
 
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
   kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`) and a
@@ -632,9 +643,9 @@ raised, a message was delivered) is a typed event. The state is computed from th
    it writes `msg.delivered`. A message with no `delivered` is visibly lost, and the host retries
    it.
 5. **Only one thing needs the hub's permission.** Claiming a task is exclusive: if someone already
-   holds it, the hub answers 409. Everything else can wait. When the hub is down, the CLI keeps
-   writes in a local spool and sends them later; replaying is safe because every event has a
-   unique id.
+   holds it, the hub answers 409. Task-ownership writes go through the same decision and never
+   spool; everything else can wait. When the hub is down, the CLI keeps ordinary writes in a
+   local spool and sends them later; replaying is safe because every event has a unique id.
 6. **Every machine has a copy.** The host agent copies the whole log locally. When the hub is
    down, reads still work from that copy.
 
@@ -780,8 +791,9 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
 | `retire` | Close a spawned agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: from another host it asks the agent's host (through the hub) to run it there. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record or the marker spawn left in its git dir proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
-| `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the only evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer or a lead or root; the PR's own implementer's is refused, naming its writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
-| `merge` | Merge an approved PR: only when the hub keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has posted `REVIEW` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) or else its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host` names the host it runs on, asked through the hub |
+| `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer or a lead or root; the PR's own implementer's is refused, naming its writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
+| `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
+| `merge` | Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) or else its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host` names the host it runs on, asked through the hub |
 | `tell` | Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)` |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
