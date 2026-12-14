@@ -4728,6 +4728,44 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_down_does_not_walk_the_fleet() {
+        // The hub folds under its lock: a batch of late downs must stay cheap.
+        let walks = || crate::doctor::WORKER_WALKS.with(|n| n.get());
+        let down = |session: Option<&str>| {
+            ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/s/a".into(),
+                    reason: None,
+                    session: session.map(str::to_string),
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        let before = walks();
+        s.apply(&down(None)); // not up
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/a".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&down(Some("another session")));
+        assert_eq!(walks(), before);
+        // A legal one does walk, so the counter counts.
+        s.apply(&down(None));
+        assert!(walks() > before);
+    }
+
+    #[test]
     fn an_unmanaged_report_folds_and_clears() {
         let mut s = State::default();
         let seen = ev(

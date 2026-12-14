@@ -235,9 +235,15 @@ pub fn orphan_asks<'a>(
         .collect()
 }
 
+// How many times this thread walked the fleet in `workers`, for the tests of its callers.
+#[cfg(test)]
+thread_local!(pub(crate) static WORKER_WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
 /// Worktree key → the live agents that work in it: their cwd is in it, or they were spawned into
 /// it (`State::assigned_worktrees`). Neither `forgotten` nor `dev clean` touches these.
 pub fn workers(s: &State) -> BTreeMap<String, Vec<String>> {
+    #[cfg(test)]
+    WORKER_WALKS.with(|n| n.set(n.get() + 1));
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut add = |key: String, id: &str| {
         let v = out.entry(key).or_default();
