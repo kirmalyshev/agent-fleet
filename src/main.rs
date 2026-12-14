@@ -3770,17 +3770,18 @@ async fn main() -> Result<()> {
                 tick: std::time::Duration::from_secs(1),
             };
             match merge::run(&ask, &|l| eprintln!("{l}")).await {
-                Ok(m) if m.already => println!("{}", merge::merged_line(&repo, pr, &m)),
                 Ok(m) => {
                     println!("{}", merge::merged_line(&repo, pr, &m));
-                    let body = Known::MergeDone(merge::done(&repo, pr, m, skip_review.as_deref()));
-                    if let Err(e) = async {
-                        ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
-                            .await
-                    }
-                    .await
-                    {
-                        eprintln!("merged, but merge.done was not logged: {e:#}");
+                    if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review.as_deref()) {
+                        let body = Known::MergeDone(done);
+                        if let Err(e) = async {
+                            ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+                                .await
+                        }
+                        .await
+                        {
+                            eprintln!("merged, but merge.done was not logged: {e:#}");
+                        }
                     }
                 }
                 Err(e) => {

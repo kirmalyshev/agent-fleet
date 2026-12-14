@@ -1,8 +1,9 @@
 //! `agent-fleet merge <owner/repo>#<pr> <sha>`: the one way an approved PR merges. The PR
 //! lifecycle's kept `review.verdict` must be READY at the head still named by `sha`; no pin may
 //! move backwards; the repository's own gate (fleet.toml `[merge] gate`) or its required CI
-//! checks must pass; then `gh pr merge --squash --match-head-commit`, never `--admin`, and
-//! `merge.done` in the log.
+//! checks must pass; then `gh pr merge --squash --match-head-commit`, never `--admin`. A PR
+//! seen merged (or no longer open) ends with `merge.done` in the log; one only issued to a
+//! merge queue is not terminal and spends no verdict.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -575,6 +576,19 @@ fn review_due(
             since,
             ..
         } if same_sha(at, &ready.sha) => {
+            if let Some((reviewer_host, _)) = worker_place(reviewer) {
+                let host = state.hosts.get(reviewer_host);
+                let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
+                // A missing record may be a host that has just started and not reported yet.
+                // Past one liveness window, though, there is no live writer behind this reviewer.
+                let missing = host.is_none() && now - *since > crate::doctor::HOST_LIVE;
+                if stale || missing {
+                    return Some(ReviewDue::Gone {
+                        sha: at.clone(),
+                        why: format!("its host {reviewer_host} is not live"),
+                    });
+                }
+            }
             let down_since = match &open.review {
                 ReviewState::Requested { down_since, .. }
                 | ReviewState::Running { down_since, .. } => down_since,
@@ -618,6 +632,7 @@ fn ran_for(now: DateTime<Utc>, since: DateTime<Utc>) -> String {
 async fn review_gate(
     a: &Ask<'_>,
     approved_sha: &str,
+    state: Option<&crate::state::State>,
     cfg: &ReviewConfig,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
@@ -629,7 +644,7 @@ async fn review_gate(
         ));
         return Ok(());
     }
-    let Some(state) = a.hub else {
+    let Some(state) = state else {
         bail!(
             "#{}: cannot read the hub to check the due review; retry or --skip-review <reason>",
             a.pr
@@ -1425,7 +1440,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     let head = pr.head;
     let cfg = base_config(a.gh, a.repo, &pr.base).await?;
     let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
-    review_gate(a, &approved_sha, &cfg.review, say).await?;
+    review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
@@ -1442,8 +1457,8 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         Some(g) => run_gate(a, g, &pr.base, &head, say).await?,
         None => required_checks(a, say).await?,
     }
-    // Again right before the merge: the gate takes minutes, and a push or a verdict written
-    // meanwhile (a CHANGES, a READY at another sha) must still stop it.
+    // Again right before the merge: the gate takes minutes, and a push, a verdict or a fresh
+    // READY written meanwhile must still stop it.
     let now = pr_view(a).await?;
     if now.head != head {
         bail!(
@@ -1456,6 +1471,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         None => a.hub.cloned(),
     };
     let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, say).await?;
+    review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
     let nn = n.to_string();
     gh(
         a.gh,
@@ -1521,6 +1537,21 @@ pub fn merged_line(repo: &str, pr: u64, m: &Merged) -> String {
             m.head
         ),
     }
+}
+
+/// The `merge.done` a terminal run owes, if it is terminal: a PR seen merged (whether this
+/// run merged it or a repeated request found it so) ends the lifecycle. A merge merely issued
+/// to a queue is not terminal, so it owes none yet.
+pub(crate) fn terminal_done(
+    repo: &str,
+    pr: u64,
+    m: Merged,
+    skip_review: Option<&str>,
+) -> Option<crate::event::MergeDone> {
+    if !m.already && m.commit.is_none() {
+        return None;
+    }
+    Some(done(repo, pr, m, skip_review))
 }
 
 /// The `merge.done` of a merged PR.
@@ -1596,6 +1627,95 @@ pub fn due(
     (run, expired)
 }
 
+/// Answered ok merge requests of this host whose PR lifecycle is still open. One can be a
+/// merge only issued to a queue; the host keeps watching it until GitHub makes it terminal and
+/// then writes the missing `merge.done`.
+fn terminal_watch_due(state: &crate::state::State, host: &str) -> Vec<String> {
+    state
+        .merges
+        .iter()
+        .filter(|(_, m)| {
+            m.request.host == host
+                && m.result.as_ref().is_some_and(|r| r.ok)
+                && !matches!(
+                    state.prs.get(&crate::state::State::verdict_key(
+                        &m.request.repo,
+                        m.request.pr
+                    )),
+                    Some(crate::pr_lifecycle::PrLifecycle::Ended(_))
+                )
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Keep GitHub in view for a merge the host answered ok while its PR lifecycle is still open:
+/// usually one only issued to a merge queue. When GitHub makes the PR terminal, write the
+/// `merge.done` the lifecycle needs. The task lives until then or until the host restarts; a
+/// restart selects the still-open request again.
+async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state::Merge) {
+    let r = &m.request;
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let mut wait = Duration::from_secs(15);
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = Duration::from_secs((wait.as_secs() * 2).min(300));
+        let none = || bail!("no checkout");
+        let ask = Ask {
+            gh: &gh,
+            repo: &r.repo,
+            pr: r.pr,
+            sha: &r.sha,
+            allow_pin_rewind: None,
+            skip_review: None,
+            hub: None,
+            hub_now: None,
+            checkout: &none,
+            tick: Duration::from_secs(1),
+        };
+        let Ok(p) = pr_view(&ask).await else {
+            continue;
+        };
+        if p.state == "MERGED" {
+            let matching = head_matches(&p.head, &r.sha).is_ok();
+            let merged = Merged {
+                head: p.head,
+                commit: p.commit,
+                already: true,
+            };
+            let skip = if matching {
+                r.skip_review.as_deref()
+            } else {
+                None
+            };
+            if let Some(done) = terminal_done(&r.repo, r.pr, merged, skip) {
+                host.publish(Envelope::new(
+                    host.actor(),
+                    &m.project,
+                    crate::event::Known::MergeDone(done),
+                ))
+                .await;
+            }
+            return;
+        }
+        if p.state != "OPEN" {
+            host.publish(Envelope::new(
+                host.actor(),
+                &m.project,
+                crate::event::Known::MergeDone(crate::event::MergeDone {
+                    repo: r.repo.clone(),
+                    pr: r.pr,
+                    sha: r.sha.clone(),
+                    commit: None,
+                    skip_review: None,
+                }),
+            ))
+            .await;
+            return;
+        }
+    }
+}
+
 /// `merge.result` for request `id`, tried 3 times: a lost answer leaves its asker waiting 75 min.
 async fn answer(host: &crate::host::Host, id: &str, ok: bool, text: String) {
     for _ in 0..3 {
@@ -1621,8 +1741,17 @@ async fn answer(host: &crate::host::Host, id: &str, ok: bool, text: String) {
 pub fn serve(
     host: &std::sync::Arc<crate::host::Host>,
     seen: &mut std::collections::HashSet<String>,
+    terminal_seen: &mut std::collections::HashSet<String>,
 ) {
     let Ok(view) = host.view() else { return };
+    for id in terminal_watch_due(&view.state, &host.cfg.host) {
+        if terminal_seen.insert(id.clone())
+            && let Some(m) = view.state.merges.get(&id).cloned()
+        {
+            let host = host.clone();
+            tokio::spawn(async move { watch_terminal(host, m).await });
+        }
+    }
     let (todo, expired) = due(&view.state, &host.cfg.host, seen, chrono::Utc::now());
     for id in expired {
         let Some(m) = view.state.merges.get(&id).cloned() else {
@@ -1646,24 +1775,31 @@ pub fn serve(
                 checkout: &none,
                 tick: Duration::from_secs(1),
             };
-            let (ok, text) = match pr_view(&ask).await {
-                Ok(p) if p.state == "MERGED" && head_matches(&p.head, &r.sha).is_ok() => (
-                    true,
-                    merged_line(
-                        &r.repo,
-                        r.pr,
-                        &Merged {
-                            head: p.head,
-                            commit: p.commit,
-                            already: true,
-                        },
-                    ),
-                ),
+            let (ok, text, terminal) = match pr_view(&ask).await {
+                Ok(p) if p.state == "MERGED" && head_matches(&p.head, &r.sha).is_ok() => {
+                    let merged = Merged {
+                        head: p.head,
+                        commit: p.commit,
+                        already: true,
+                    };
+                    let text = merged_line(&r.repo, r.pr, &merged);
+                    let terminal = terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref());
+                    (true, text, terminal)
+                }
                 _ => (
                     false,
                     "expired: not picked up within 15 min, so not run here".to_string(),
+                    None,
                 ),
             };
+            if let Some(done) = terminal {
+                host.publish(Envelope::new(
+                    host.actor(),
+                    &m.project,
+                    crate::event::Known::MergeDone(done),
+                ))
+                .await;
+            }
             answer(&host, &id, ok, text).await;
         });
     }
@@ -1719,16 +1855,13 @@ pub fn serve(
             let ok = match out {
                 Ok(merged) => {
                     text.push(merged_line(&r.repo, r.pr, &merged));
-                    if !merged.already {
+                    if let Some(done) =
+                        terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref())
+                    {
                         host.publish(Envelope::new(
                             host.actor(),
                             &m.project,
-                            crate::event::Known::MergeDone(done(
-                                &r.repo,
-                                r.pr,
-                                merged,
-                                r.skip_review.as_deref(),
-                            )),
+                            crate::event::Known::MergeDone(done),
                         ))
                         .await;
                     }
@@ -2105,6 +2238,51 @@ esac
             head_matches(H, "xyz"),
             Err("\"xyz\" is not a sha (7 to 40 hex digits)".into())
         );
+    }
+
+    #[test]
+    fn terminal_watch_follows_only_this_hosts_answered_ok_merges_while_the_pr_is_open() {
+        use crate::event::{MergeRequested, MergeResult};
+        use crate::state::{Merge, State};
+        let mut state = State::default();
+        for (id, pr, host, result) in [
+            ("watch", 7, "box", Some(true)),
+            ("refused", 8, "box", Some(false)),
+            ("theirs", 9, "mac", Some(true)),
+            ("running", 10, "box", None),
+            ("ended", 11, "box", Some(true)),
+        ] {
+            state.merges.insert(
+                id.into(),
+                Merge {
+                    request: MergeRequested {
+                        repo: "o/r".into(),
+                        pr,
+                        sha: H.into(),
+                        host: host.into(),
+                        allow_pin_rewind: None,
+                        skip_review: None,
+                    },
+                    by: "agent:mac/s/me".into(),
+                    project: "p".into(),
+                    result: result.map(|ok| MergeResult {
+                        ok,
+                        text: String::new(),
+                    }),
+                    since: Utc::now(),
+                },
+            );
+        }
+        state.prs.insert(
+            "o/r#11".into(),
+            crate::pr_lifecycle::PrLifecycle::Ended(crate::pr_lifecycle::PrEnded {
+                sha: H.into(),
+                commit: Some("m1".into()),
+                skip_review: None,
+                at: Utc::now(),
+            }),
+        );
+        assert_eq!(terminal_watch_due(&state, "box"), vec!["watch".to_string()]);
     }
 
     #[tokio::test]
@@ -2573,6 +2751,66 @@ review = \"sonnet\"
     }
 
     #[test]
+    fn a_running_review_whose_reviewer_host_is_stale_is_missing_not_waiting_forever() {
+        let sp = reviewer_spawn(
+            H,
+            Some(crate::event::SpawnResult {
+                agent: "agent:h/s/s-rv7-01234567".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: None,
+                error: None,
+            }),
+        );
+        let mut state = with_spawn(sp);
+        state.hosts.get_mut("h").unwrap().ts =
+            chrono::Utc::now() - crate::doctor::HOST_LIVE - chrono::Duration::seconds(1);
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "a reviewer host silent past its liveness window cannot still post the review"
+        );
+    }
+
+    #[test]
+    fn a_running_review_whose_reviewer_host_never_reported_is_missing_after_the_window() {
+        let sp = reviewer_spawn(
+            H,
+            Some(crate::event::SpawnResult {
+                agent: "agent:h/s/s-rv7-01234567".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: None,
+                error: None,
+            }),
+        );
+        let mut state = with_spawn(sp);
+        state.hosts.clear();
+        let older = chrono::Utc::now() - crate::doctor::HOST_LIVE - chrono::Duration::seconds(1);
+        match &mut lifecycle_mut(&mut state).review {
+            crate::pr_lifecycle::ReviewState::Running { since, .. } => *since = older,
+            _ => panic!("not running"),
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "a reviewer host with no liveness evidence at all cannot be waited on forever"
+        );
+    }
+
+    #[test]
     fn a_due_review_whose_worker_host_is_stale_is_missing_not_waiting_forever() {
         let mut state = worker_ready(H);
         let host = serde_json::json!({
@@ -3031,7 +3269,10 @@ prefix = \"s-\"
         };
         let gated = |exit: u8| {
             let f = Fake::new();
-            f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
+            f.put(
+                "fleet.toml",
+                "[merge]\ngate = \"gate.sh\"\n[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+            );
             let co = f.dir.path().join("checkout");
             std::fs::create_dir(&co).unwrap();
             let g = co.join("gate.sh");
@@ -3107,6 +3348,42 @@ prefix = \"s-\"
             .run_inner(H, None, None, Some(&verdict_state(H)), Some(&hub_now))
             .await;
         assert!(format!("{:#}", r.unwrap_err()).contains("CHANGES"));
+        assert!(!f.calls().contains("pr merge"));
+
+        // A fresh durable READY written while the gate runs reopens the independent review:
+        // the review evidence is re-read with the verdict, not only before the long gate.
+        let f = gated(0);
+        let mut initial = worker_ready(H);
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = initial.prs.get_mut("o/r#7") {
+            open.review = crate::pr_lifecycle::ReviewState::Reviewed {
+                sha: H.into(),
+                findings: 0,
+                by: "agent:h/s/rv".into(),
+                at: Utc::now(),
+            };
+        }
+        let mut reopened = initial.clone();
+        let new_ready = "ffffffffffffffffffffffffffffffffffffffff";
+        apply_agent(
+            &mut reopened,
+            "agent:h/s/dv-7",
+            tell(
+                "agent:h/s/dv-7",
+                "READY",
+                &format!("gates green at {new_ready}"),
+            ),
+        );
+        let hub_now = move || {
+            let s = reopened.clone();
+            Box::pin(async move { Some(s) })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+                >
+        };
+        let (r, _) = f
+            .run_inner(H, None, None, Some(&initial), Some(&hub_now))
+            .await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("review at ffffffff is due"));
         assert!(!f.calls().contains("pr merge"));
 
         // The PR's own branch rewrote the gate: a checkout off the base branch still does not
@@ -3294,6 +3571,27 @@ prefix = \"s-\"
         let ((r, _), ()) = tokio::join!(f.run(H, None), other);
         assert!(r.is_ok(), "{r:?}");
         assert!(f.calls().contains("pr merge"));
+    }
+
+    #[test]
+    fn merge_done_is_owed_for_a_merged_pr_never_for_one_only_issued() {
+        let merged = |commit, already| Merged {
+            head: H.into(),
+            commit,
+            already,
+        };
+        assert!(
+            terminal_done("o/r", 7, merged(Some("m1".into()), false), None).is_some(),
+            "a merge seen landed is terminal"
+        );
+        assert!(
+            terminal_done("o/r", 7, merged(None, true), None).is_some(),
+            "a repeated request that finds the PR merged is terminal even without a commit id"
+        );
+        assert!(
+            terminal_done("o/r", 7, merged(None, false), None).is_none(),
+            "a merge merely issued to a queue is not terminal: its verdict is not spent"
+        );
     }
 
     #[tokio::test]

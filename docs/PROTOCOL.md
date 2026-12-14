@@ -112,7 +112,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle. The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and late READY, review or verdict events of the ended attempt fold to no change | | agent, host |
-| | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha, a lead or root (the implementer's chain included), or the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule; the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind) — kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. An accepted verdict at the current READY head is not displaced by a newer verdict for another sha. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
+| | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included), or the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule; the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work — kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. An accepted verdict at the current READY head is not displaced by a newer verdict for another sha. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The PR lifecycle counts it only from the reviewer it names for the PR at that sha; the comment remains the human-readable trail. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report; only `host:<host>` may write or clear it | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — no `why` clears the report; only `host:<host>` may write or clear it. `kill` accepts the proof only while the live process's start time is the recorded `started` (to 1 s) | | host |
@@ -220,7 +220,10 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   released meanwhile stays so), and the spawn's own task when it is open and unowned then (even
   one released meanwhile: it is the spawn's), to the new agent, so they stay owned after the old
   one's `agent.down`, and tells the lead `HANDOFF` (`ref` the new name): `<old> → <new>, profile
-  <profile> (<why>)`, so review tells and FIX requests go to the new agent.
+  <profile> (<why>)`, so review tells and FIX requests go to the new agent. The PR lifecycle's
+  implementer binding moves at that successful spawn too — never at a mere `agent.up` a failed
+  handoff may have reached first — so even the replaced worker's late `READY` binds the
+  replacement; the predecessor remains an implementer of the same work for verdict independence.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
@@ -1968,8 +1971,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    who gave it. `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes the
    event and posts the `VERDICT:` comment, which is the human-readable trail only: every agent
    posts under one GitHub account, so a comment's author cannot say whose verdict it is. The
-   fold counts a verdict from the reviewer spawned for the PR at that sha (by the host, or by
-   a lead or root with the `reviewer` profile) or from a lead or root (the implementer's chain included), never from the PR's own implementer — a
+   fold counts a verdict from the reviewer successfully spawned for the PR at that sha (by the host, or by
+   a lead or root with the `reviewer` profile) or from a lead or root (the implementer's chain included), never from the PR's own implementer (the binding moves with a handoff, and replaced predecessors
+   remain implementers of the same work) — a
    refused verdict is kept with why, and `merge` refuses naming its writer, as it does a kept
    `changes`, no verdict at all, or a hub it cannot read. A READY at another sha still counts —
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
@@ -1983,8 +1987,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    A `review.posted` at that sha from the reviewer the lifecycle names satisfies it, and merge
    prints `review at <sha8>: <n> findings`. A reviewer gone without one does not block: its spawn
    failed, its agent was retired, its agent is down and not back for `GONE_AFTER` (10 min; any
-   `agent.down`, such as a closed pane nobody retired or a herdr outage), its worker's host has no
-   live `host.health` with which it could still write the spawn, or its task is terminal;
+   `agent.down` the fold counts, such as a closed pane nobody retired or a herdr outage), its
+   host's `host.health` is silent past the same window, its worker's host has no live
+   `host.health` with which it could still write the spawn, or its task is terminal;
    when no reviewer spawn exists yet and no host may take its claude reviewer, merge computes the
    same refusal ("no reviewer host", see Reviewer at READY). Merge prints `review missing at
    <sha8>` with why. Otherwise the merge refuses, naming the reviewer agent and how long it has
@@ -2015,10 +2020,16 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    own process group; exit 0 passes, 60 min kills the group. Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
    one must pass; anything else refuses.
-9. The head and the verdict are read again — the verdict from a fresh hub read, so a push or a
-   verdict written during the gate refuses — then `gh pr merge --squash --match-head-commit
-   <head>`, never `--admin`, and `merge.done`.
-   Not seen `MERGED` within 15 s (a merge queue): reported as issued, `commit` absent.
+9. The head, the verdict and the independent-review evidence are read again — the latter two
+   from a fresh hub read, so a push, a verdict or a fresh READY written during the gate refuses —
+   then `gh pr merge --squash --match-head-commit
+   <head>`, never `--admin`. Once the PR is seen `MERGED`, or a repeated request finds it already
+   merged at that head, the runner writes `merge.done`. Not seen `MERGED` within 15 s (a merge
+   queue): reported as issued, `commit` absent, and no `merge.done` is written — the merge is not
+   terminal yet, so the verdict is not spent early. For a merge run by its `[merge] host`, that
+   host keeps watching the answered request and writes `merge.done` when GitHub makes the PR
+   merged or closed. For a merge run by hand, a later `agent-fleet merge` that finds it merged
+   records the end.
 
 ## Self-update
 

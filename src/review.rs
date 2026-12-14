@@ -37,8 +37,8 @@ pub fn made(sp: &crate::state::Spawn) -> bool {
     sp.by.starts_with("host:") && sp.request.why.contains(MADE)
 }
 
-/// The worker, PR and sha prefix a reviewer spawn's `why` carries, as `serve` writes it:
-/// `<worker> READY <owner/repo>#<pr> at <sha8>; profile …`.
+/// The worker, PR and full sha a reviewer spawn's `why` carries, as `serve` writes it:
+/// `<worker> READY <owner/repo>#<pr> at <sha>; profile …`.
 pub(crate) fn made_parts(why: &str) -> Option<(String, String, u64, String)> {
     let (worker, rest) = why.split_once(" READY ")?;
     let (target, rest) = rest.split_once(" at ")?;
@@ -56,10 +56,10 @@ pub(crate) fn made_parts(why: &str) -> Option<(String, String, u64, String)> {
     ))
 }
 
-/// How many reviewer spawns the log already holds for this worker's review of this PR at this
-/// sha. They make the next attempt's name unique: a re-asked review at the same sha must not
-/// reuse the first attempt's agent or task id.
-fn prior_attempts(s: &State, worker: &str, slug: &str, pr: u64, sha: &str) -> usize {
+/// How many reviewer spawns the log already holds for this PR at this sha. One PR's review is
+/// one attempt chain, however its implementer was handed off: they make the next attempt's name
+/// unique, so a re-asked review at the same sha cannot reuse the first attempt's agent or task id.
+fn prior_attempts(s: &State, _worker: &str, slug: &str, pr: u64, sha: &str) -> usize {
     let short = &sha[..sha.len().min(8)];
     let base = format!("rv{pr}-{short}");
     let number = |name: &str| {
@@ -75,11 +75,8 @@ fn prior_attempts(s: &State, worker: &str, slug: &str, pr: u64, sha: &str) -> us
     };
     let mut prior = 0;
     for sp in s.spawns.values().filter(|sp| made(sp)) {
-        let matches = made_parts(&sp.request.why).is_some_and(|(w, sl, p, at)| {
-            w == worker
-                && p == pr
-                && sl.eq_ignore_ascii_case(slug)
-                && crate::pr_lifecycle::same_sha(&at, sha)
+        let matches = made_parts(&sp.request.why).is_some_and(|(_w, sl, p, at)| {
+            p == pr && sl.eq_ignore_ascii_case(slug) && crate::pr_lifecycle::same_sha(&at, sha)
         });
         if matches {
             prior = prior.max(number(&sp.request.name).unwrap_or(1));
@@ -503,7 +500,7 @@ After posting the review comment and before closing the task, record its evidenc
             replaces: None,
             expect: None,
             why: format!(
-                "{worker} READY {slug}#{pr} at {sha8}; profile {}{MADE}{rv:?}",
+                "{worker} READY {slug}#{pr} at {sha}; profile {}{MADE}{rv:?}",
                 w.profile
             ),
         },
@@ -948,6 +945,11 @@ mod tests {
         assert_eq!(w.task, "task:r/s-rv12-01234567");
         assert_eq!(w.title, "review o/r#12 at 01234567");
         assert!(w.request.brief.contains(SHA), "{}", w.request.brief);
+        assert!(
+            w.request.why.contains(SHA),
+            "the lifecycle evidence must name the full sha, not only the collision-prone name prefix: {}",
+            w.request.why
+        );
     }
 
     /// `host` reports serving `repos`, Claude Code asking to trust `untrusted` of them.
@@ -1055,6 +1057,31 @@ mod tests {
         let got = oks(&s, &r);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].request.name, "s-rv12-abcdef12");
+    }
+
+    #[test]
+    fn a_review_retry_counts_the_prs_prior_attempt_even_after_a_handoff() {
+        let mut s = State::default();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv12-01234567", "agent": "agent:h/s/s-rv12-01234567",
+            "host": "h", "session": "s", "repo": "o/r", "branch": "s-rv12-01234567",
+            "profile": "sonnet", "brief": "",
+            "why": format!(
+                "agent:h/s/dv-7 READY o/r#12 at {SHA}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        assert_eq!(
+            reviewer_name(&s, "s-", "agent:h/s/dv-7-2", "o/r", 12, SHA),
+            "s-rv12-01234567-r2",
+            "the PR and sha have one review attempt chain; a handoff must not reuse the first name"
+        );
     }
 
     #[test]

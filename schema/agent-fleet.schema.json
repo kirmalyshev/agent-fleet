@@ -4392,11 +4392,18 @@
           "description": "The facts of a PR whose merge lifecycle has not ended. These are separate evidence tracks:\na verdict may arrive before its READY folds, and a merge request before either. They are in\none value so `Ended` cannot coexist with any of them.",
           "properties": {
             "implementer": {
-              "description": "The first plain worker whose READY named the PR.",
+              "description": "The plain worker now accountable for the PR: the first whose READY named it, moved\nacross a handoff to the replacement that inherited the work.",
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "implementer_predecessors": {
+              "description": "Earlier implementers nearest first. A handoff continues the work; it does not make the\nworker it replaced an independent reviewer of that same work.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "merge": {
               "$ref": "#/$defs/MergeState",
@@ -4823,7 +4830,7 @@
           "type": "object"
         },
         "Ready": {
-          "description": "A worker's READY at one full head sha.",
+          "description": "A worker's READY at one full head sha. `worker` is the implementer currently accountable\nfor it; a successful handoff moves that accountability without erasing the evidence.",
           "properties": {
             "at": {
               "format": "date-time",

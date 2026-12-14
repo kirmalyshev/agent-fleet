@@ -26,9 +26,14 @@ impl Default for PrLifecycle {
 /// one value so `Ended` cannot coexist with any of them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OpenPr {
-    /// The first plain worker whose READY named the PR.
+    /// The plain worker now accountable for the PR: the first whose READY named it, moved
+    /// across a handoff to the replacement that inherited the work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub implementer: Option<String>,
+    /// Earlier implementers nearest first. A handoff continues the work; it does not make the
+    /// worker it replaced an independent reviewer of that same work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implementer_predecessors: Vec<String>,
     /// That implementer's newest READY evidence. Unlike `State.reports`, a later ordinary tell
     /// does not overwrite it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,7 +46,8 @@ pub struct OpenPr {
     pub merge: MergeState,
 }
 
-/// A worker's READY at one full head sha.
+/// A worker's READY at one full head sha. `worker` is the implementer currently accountable
+/// for it; a successful handoff moves that accountability without erasing the evidence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Ready {
     pub sha: String,
@@ -232,6 +238,10 @@ pub enum PrEvent {
         lead: Option<String>,
         at: DateTime<Utc>,
     },
+    ImplementerReplaced {
+        old: String,
+        new: String,
+    },
     ReviewerSpawn {
         id: String,
         worker: String,
@@ -417,6 +427,33 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             }
             if bound {
                 refuse_verdict(&mut open.verdict, key, worker);
+            }
+        }
+        PrEvent::ImplementerReplaced { old, new } => {
+            if open.implementer.as_deref() == Some(old.as_str())
+                && new != old
+                && !open.implementer_predecessors.contains(new)
+            {
+                open.implementer = Some(new.clone());
+                if !open.implementer_predecessors.contains(old) {
+                    open.implementer_predecessors.insert(0, old.clone());
+                }
+                if let Some(ready) = &mut open.ready
+                    && ready.worker == *old
+                {
+                    ready.worker = new.clone();
+                }
+                match &mut open.review {
+                    ReviewState::Due { worker, .. }
+                    | ReviewState::Requested { worker, .. }
+                    | ReviewState::Running { worker, .. }
+                        if worker == old =>
+                    {
+                        *worker = new.clone();
+                    }
+                    _ => {}
+                }
+                refuse_verdict(&mut open.verdict, key, new);
             }
         }
         PrEvent::ReviewerSpawn {
