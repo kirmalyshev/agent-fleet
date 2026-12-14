@@ -588,8 +588,8 @@ impl tui::Fleet for Ctx {
         self.snapshot_state().await
     }
 
-    async fn task(&self, task: &str, body: Known) -> Result<String> {
-        self.task_event(task, body).await
+    async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String> {
+        self.ownership_write(task, body, attempt).await
     }
 
     async fn tell(&self, agent: &str, text: &str) -> Result<String> {
@@ -1157,28 +1157,45 @@ impl Ctx {
     }
 
     async fn task_event(&self, task: &str, body: Known) -> Result<String> {
-        let task = self.task_id(task);
-        let ownership_write = matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_));
-        let mut e = Envelope::new(self.me().await?, self.project_of(&task), body).task(&task);
-        if ownership_write {
+        if matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_)) {
             // Ownership writes are decided against the hub's present, never against a replica
             // that may predate a reclaim: a spooled `done` whose attempt no longer fits would be
             // rejected later, after the agent had already been told it was queued.
-            let client = self.client()?;
-            let s = client.state().await.map_err(|err| {
+            let s = self.client()?.state().await.map_err(|err| {
                 anyhow::anyhow!(
                     "could not read the hub's current state ({err:#}); the ownership write is refused, not spooled"
                 )
             })?;
-            if let Some(attempt) = s.tasks.get(&task).and_then(|t| t.attempt()) {
-                e = e.re(attempt);
-            }
-            let (ty, id) = (e.body.type_name(), e.id.clone());
-            client.write_unspooled(&e).await?;
-            println!("{ty} {id}");
-            return Ok(id);
+            let task = self.task_id(task);
+            let attempt = s
+                .tasks
+                .get(&task)
+                .and_then(|t| t.attempt())
+                .map(String::from);
+            return self.ownership_write(&task, body, attempt).await;
         }
+        let task = self.task_id(task);
+        let e = Envelope::new(self.me().await?, self.project_of(&task), body).task(&task);
         self.write(e).await
+    }
+
+    /// An ownership write that names `attempt`, the attempt its writer decided on, and is sent
+    /// to the hub or not at all: the hub refuses it once a newer claim has replaced that attempt.
+    async fn ownership_write(
+        &self,
+        task: &str,
+        body: Known,
+        attempt: Option<String>,
+    ) -> Result<String> {
+        let task = self.task_id(task);
+        let mut e = Envelope::new(self.me().await?, self.project_of(&task), body).task(&task);
+        if let Some(attempt) = attempt {
+            e = e.re(attempt);
+        }
+        let (ty, id) = (e.body.type_name(), e.id.clone());
+        self.client()?.write_unspooled(&e).await?;
+        println!("{ty} {id}");
+        Ok(id)
     }
 
     /// The `ask.raised` id `ask` names: the id itself, or a task with exactly one open ask —
