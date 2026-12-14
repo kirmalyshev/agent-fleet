@@ -208,6 +208,8 @@ pub enum Known {
     AgentSeen(AgentSeen),
     #[serde(rename = "agent.down")]
     AgentDown(AgentDown),
+    #[serde(rename = "agent.cleared")]
+    AgentCleared(AgentCleared),
     #[serde(rename = "host.health")]
     HostHealth(Box<HostHealth>),
     #[serde(rename = "agent.usage")]
@@ -268,6 +270,8 @@ pub enum Known {
     Handoff(Handoff),
     #[serde(rename = "spawn.requested")]
     SpawnRequested(Box<SpawnRequested>),
+    #[serde(rename = "spawn.started")]
+    SpawnStarted(SpawnStarted),
     #[serde(rename = "spawn.result")]
     SpawnResult(SpawnResult),
     #[serde(rename = "spawn.queued")]
@@ -381,6 +385,15 @@ pub struct AgentRenamed {
     pub from: Option<String>,
     /// The rule that did it, e.g. `pane-name-memory`.
     pub rule: String,
+}
+
+/// The conversation that was rung is over: the program changed session in place (`/clear`) or
+/// its pane is back at a shell. No host writes it yet (#548): read first, so a hub rolled back to
+/// this version replays a log that holds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCleared {
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -767,6 +780,10 @@ pub struct AskRaised {
     /// A link to the context needed to answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// Set on a host's escalation (#567): the stall only a person can clear, `<cause>@<host>`.
+    /// One open ask per cause; the host withdraws it when the cause clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches
@@ -788,8 +805,8 @@ pub struct AskAnswered {
 
 /// The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so
 /// unlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead
-/// chain, or the root coordinator. The hub refuses anyone else, and an ask already answered
-/// or withdrawn.
+/// chain, or the root coordinator — or, for a host's escalation, host-written. The hub refuses
+/// anyone else, and an ask already answered or withdrawn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AskWithdrawn {
@@ -837,6 +854,11 @@ pub struct MsgDelivered {
     /// again, until its recipient's `msg.read`. Absent on rings older than the ack.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ack: bool,
+    /// The id of the `agent.up` of the recipient the ring was made to: a report naming an older
+    /// one is refused. No host writes it yet: the fold reads it first, so that a rollback from the
+    /// binary that does still replays the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// The recipient read the `msg.sent` named by `re` itself (`agent-fleet read`): its ack. Only
@@ -1148,6 +1170,16 @@ pub struct SpawnResult {
     pub error: Option<String>,
 }
 
+/// The host began the `spawn.requested` named by `re` and will run it. Written before the host
+/// touches a worktree, pane or agent, so a restarted host can tell a spawn its old run began
+/// from one nobody started (#503). `run` names the host process that began it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnStarted {
+    pub agent: String,
+    pub run: String,
+}
+
 /// A spawn refused because its host is over its load, disk, memory or swap limit, kept for the
 /// host it was asked on to start once the limits allow (`queued::serve`). The actor is the
 /// requester: the start is written as it, and its lead hears of one that cannot start.
@@ -1396,6 +1428,7 @@ impl Known {
             Self::AgentState(_) => "agent.state",
             Self::AgentSeen(_) => "agent.seen",
             Self::AgentDown(_) => "agent.down",
+            Self::AgentCleared(_) => "agent.cleared",
             Self::HostHealth(_) => "host.health",
             Self::AgentUsage(_) => "agent.usage",
             Self::AgentRole(_) => "agent.role",
@@ -1426,6 +1459,7 @@ impl Known {
             Self::MsgRead(_) => "msg.read",
             Self::Handoff(_) => "handoff",
             Self::SpawnRequested(_) => "spawn.requested",
+            Self::SpawnStarted(_) => "spawn.started",
             Self::SpawnResult(_) => "spawn.result",
             Self::SpawnQueued(_) => "spawn.queued",
             Self::SpawnUnqueued(_) => "spawn.unqueued",
@@ -1465,6 +1499,7 @@ impl Known {
             | Self::AgentState(_)
             | Self::AgentSeen(_)
             | Self::AgentDown(_)
+            | Self::AgentCleared(_)
             | Self::HostHealth(_)
             | Self::AgentUsage(_)
             | Self::WorktreeState(_)
@@ -1481,6 +1516,7 @@ impl Known {
             | Self::ProcessHung(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)
+            | Self::SpawnStarted(_)
             | Self::SpawnResult(_)
             | Self::RetireResult(_)
             | Self::TreesResult(_)
@@ -1489,15 +1525,14 @@ impl Known {
             | Self::UpdateResult(_)
             | Self::SweepResult(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
-            Self::AskRaised(_)
-            | Self::AskWithdrawn(_)
-            | Self::Handoff(_)
+            Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
             | Self::RotateFailed(_) => &[Agent],
-            Self::AgentSignal(_) => &[Agent, Host],
+            // A host raises and withdraws the escalation of a stall only a person can clear (#567).
+            Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
             _ => &[Agent, Host],
@@ -1527,6 +1562,7 @@ impl Known {
                 | Self::AskWithdrawn(_)
                 | Self::MsgDelivered(_)
                 | Self::MsgRead(_)
+                | Self::SpawnStarted(_)
                 | Self::SpawnResult(_)
                 | Self::SpawnUnqueued(_)
                 | Self::RetireResult(_)
@@ -1695,6 +1731,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             .chain(s.replaces.iter())
             .chain([&s.agent])
             .collect(),
+        Known::SpawnStarted(s) => vec![&s.agent],
         Known::SpawnResult(r) => vec![&r.agent],
         Known::AgentStuck(s) => vec![&s.agent],
         Known::ProcessHung(h) => h.agent.iter().collect(),
@@ -1708,7 +1745,14 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "{to:?} is not an agent id (agent:<host>/<session>/<name>)"
         )));
     }
-    if e.body.needs_task() && e.task.is_none() {
+    // A host's escalation is about a cause, not one task (#567), and only a host writes one.
+    let escalation = matches!(&e.body, Known::AskRaised(a) if a.cause.is_some());
+    if escalation && e.actor.kind != ActorKind::Host {
+        return Err(Reject::BadRequest(
+            "ask.raised `cause` is a host's escalation: only a host sets it".into(),
+        ));
+    }
+    if e.body.needs_task() && e.task.is_none() && !escalation {
         return Err(Reject::BadRequest(format!(
             "{} needs `task`",
             e.body.type_name()

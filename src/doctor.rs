@@ -235,9 +235,15 @@ pub fn orphan_asks<'a>(
         .collect()
 }
 
+// How many times this thread walked the fleet in `workers`, for the tests of its callers.
+#[cfg(test)]
+thread_local!(pub(crate) static WORKER_WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
 /// Worktree key → the live agents that work in it: their cwd is in it, or they were spawned into
 /// it (`State::assigned_worktrees`). Neither `forgotten` nor `dev clean` touches these.
 pub fn workers(s: &State) -> BTreeMap<String, Vec<String>> {
+    #[cfg(test)]
+    WORKER_WALKS.with(|n| n.set(n.get() + 1));
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut add = |key: String, id: &str| {
         let v = out.entry(key).or_default();
@@ -683,7 +689,7 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
     // log never saw up is still addressed, so its tells wait for it.
     let dead = |l: &str| {
         !s.agents.contains_key(l)
-            && (s.gone.contains_key(l)
+            && (s.agents.away_since(l).is_some()
                 || s.retires
                     .values()
                     .any(|r| r.request.agent == l && r.result.as_ref().is_some_and(|x| x.ok)))
@@ -853,7 +859,10 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     let mut occupied: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
     for (id, a) in &s.agents {
         let wt = worktree_of(s, a);
-        if let Some((key, _)) = wt {
+        // A READY reviewer in its author's tree (#569) is there on purpose.
+        if let Some((key, _)) = wt
+            && !crate::spawn::find_spawn(s, id).is_some_and(|sp| crate::review::borrowed(s, sp))
+        {
             occupied.entry(key).or_default().push(id);
         }
         let idle_for = now - a.since;
@@ -1462,8 +1471,8 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     // oldest, and what the recipient is doing. A recipient that is not up has no host to ring
     // it; `tell` refuses such a recipient.
     let mut waiting: BTreeMap<&str, (usize, DateTime<Utc>)> = BTreeMap::new();
-    for m in s.msgs.values().filter(|m| now - m.since >= UNDELIVERED) {
-        let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(*r)) else {
+    for m in s.msgs().values().filter(|m| now - m.since >= UNDELIVERED) {
+        let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(r)) else {
             continue;
         };
         let w = waiting.entry(r).or_insert((0, m.since));
@@ -3013,14 +3022,14 @@ mod tests {
         // a transient owner down inside the grace still covers: a restart or a reboot
         // gap proves nothing
         s.agents.remove("agent:h/s/gate");
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/gate".into(),
             now - crate::state::KEEP_DOWN_GRACE / 2,
         );
         assert!(crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
         // past the grace the keep lapses: ORPHAN returns with the kill lines, and `ps`
         // drops the KEPT line
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/gate".into(),
             now - crate::state::KEEP_DOWN_GRACE - Duration::minutes(1),
         );
@@ -3278,6 +3287,42 @@ mod tests {
                 .insert(name.into(), agent(AgentState::Working, now, "/w/a", 50, 1));
         }
         assert_eq!(kinds(&findings(&s, now)), vec![("duplicate", "h:/w/a")]);
+    }
+
+    /// #569: a READY reviewer works in its author's tree on purpose; the pair is no duplicate.
+    #[test]
+    fn an_author_and_its_borrowing_reviewer_in_one_worktree_are_not_duplicate_work() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.worktrees
+            .insert(worktree_key("h", "/w/a"), tree("/w/a", &[], 0, 0, now));
+        for name in ["agent:h/s/x", "agent:h/s/s-rv12-01234567"] {
+            s.agents
+                .insert(name.into(), agent(AgentState::Working, now, "/w/a", 50, 1));
+        }
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv12-01234567", "agent": "agent:h/s/s-rv12-01234567", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "x", "profile": "sonnet", "brief": "",
+            "worktree": "/w/a",
+            "why": "agent:h/s/x READY o/r#12 at 01234567; profile devin has review = \"sonnet\""
+        }))
+        .unwrap();
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn {
+                request: req,
+                by: "host:h".into(),
+                project: "r".into(),
+                result: None,
+                since: now,
+                answered: None,
+            },
+        );
+        assert!(
+            kinds(&findings(&s, now)).is_empty(),
+            "{:?}",
+            kinds(&findings(&s, now))
+        );
     }
 
     #[test]
@@ -3964,13 +4009,19 @@ mod tests {
         let mut s = State::default();
         s.agents
             .insert(id.into(), agent(AgentState::Working, now, "/w/a", 0, 0));
-        s.msgs
-            .insert("m1".into(), msg(now - UNDELIVERED + Duration::minutes(1)));
+        s.mail.insert(
+            "m1".into(),
+            crate::tell::Mail::sent(msg(now - UNDELIVERED + Duration::minutes(1))),
+        );
         assert_eq!(kinds(&findings(&s, now)), [], "fresh tell is not late yet");
-        s.msgs
-            .insert("m2".into(), msg(now - UNDELIVERED - Duration::minutes(3)));
-        s.msgs
-            .insert("m3".into(), msg(now - UNDELIVERED - Duration::minutes(1)));
+        s.mail.insert(
+            "m2".into(),
+            crate::tell::Mail::sent(msg(now - UNDELIVERED - Duration::minutes(3))),
+        );
+        s.mail.insert(
+            "m3".into(),
+            crate::tell::Mail::sent(msg(now - UNDELIVERED - Duration::minutes(1))),
+        );
         let f = findings(&s, now);
         assert_eq!(
             kinds(&f),
@@ -4004,16 +4055,16 @@ mod tests {
             },
         );
         for (k, to) in [("m1", "coordinator"), ("m2", id)] {
-            s.msgs.insert(
+            s.mail.insert(
                 k.into(),
-                Msg {
+                crate::tell::Mail::sent(Msg {
                     from: "agent:h/s/x".into(),
                     to: to.into(),
                     kind: "OK".into(),
                     reference: "r".into(),
                     text: "t".into(),
                     since: now - UNDELIVERED - Duration::minutes(1),
-                },
+                }),
             );
         }
         assert_eq!(s.pending_for(id).0, 2);

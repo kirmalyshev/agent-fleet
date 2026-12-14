@@ -795,13 +795,15 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
         (Tab::Agents, 't') => {
-            if let Some(agent) = app.state.agents.keys().nth(at) {
+            let agent = app.state.agents.keys().nth(at).cloned();
+            if let Some(agent) = agent {
                 app.mode = Mode::Input(Input::Tell(agent.clone()), String::new());
             }
         }
         (Tab::Agents, 'R' | 'H') => {
-            if let Some(agent) = app.state.agents.keys().nth(at) {
-                let a = short(agent);
+            let agent = app.state.agents.keys().nth(at).cloned();
+            if let Some(agent) = agent {
+                let a = short(&agent);
                 command(
                     app,
                     &if c == 'R' {
@@ -1209,8 +1211,8 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         ),
         Span::raw(format!(
             " · {} undelivered · {} unread",
-            s.msgs.len(),
-            s.unread.len()
+            s.msgs().len(),
+            s.unread().len()
         )),
     ]);
     let mut top = vec![summary];
@@ -2478,6 +2480,7 @@ mod tests {
                     options: vec!["yes".into(), "no".into()],
                     recommendation: Some("yes".into()),
                     context: None,
+                    cause: None,
                 }),
                 t,
             ),
