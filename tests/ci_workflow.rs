@@ -26,22 +26,19 @@ fn macos_job(text: &str) -> &str {
 }
 
 fn step<'a>(job: &'a str, name: &str) -> &'a str {
-    let (_, step) = job.split_once(&format!("- name: {name}\n")).unwrap();
+    let (_, step) = job
+        .split_once(&format!("- name: {name}\n"))
+        .unwrap_or_else(|| panic!("build-macos step {name}"));
     step.split("\n    - name:").next().unwrap()
 }
 
 #[test]
 fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_work() {
     let text = workflow();
-    let concurrency = text
-        .split_once("\nconcurrency:\n")
-        .and_then(|(_, s)| s.split_once("\njobs:"))
-        .map(|(s, _)| s)
-        .expect("workflow concurrency");
     assert!(
-        concurrency.contains(
-            "group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
-        ) && concurrency.contains("cancel-in-progress: true"),
+        text.contains(
+            "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true"
+        ),
         "superseded runs must not keep competing for macOS runners"
     );
     let macos = macos_job(&text);
@@ -54,13 +51,27 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
         runner, "macos-26-intel",
         "the macOS leg uses the Intel pool while arm64 runner acquisition is unreliable"
     );
+    let before_steps = macos
+        .split_once("\n    steps:\n")
+        .map(|(before, _)| before)
+        .expect("build-macos steps");
     assert!(
-        !macos.contains("- name: Build\n"),
+        before_steps
+            .lines()
+            .any(|line| line == "    timeout-minutes: 20"),
+        "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
+    );
+    assert!(
+        !macos
+            .lines()
+            .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
     for name in ["Clippy", "Run tests"] {
         assert!(
-            step(macos, name).contains("timeout-minutes: 10"),
+            step(macos, name)
+                .lines()
+                .any(|line| line.trim() == "timeout-minutes: 10"),
             "a hung macOS {name} step is bounded instead of holding a scarce runner"
         );
     }
