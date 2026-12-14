@@ -1041,7 +1041,8 @@ the host re-reads it each minute.
   in the INFO tell to the coordinator and in `report` of `sweep-last.json` (rewritten at every sweep). Low disk by this
   knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
   cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
-  their gates do not queue on a shared target's lock): a directory four to six levels under
+  their gates do not queue on a shared target's lock; one target per worktree, never one for
+  two: a shared one runs one tree's test binary in another, #590): a directory four to six levels under
   Claude's per-uid scratch root (`/tmp/claude-<uid>`), so inside a scratchpad and never a
   scratchpad itself, holding cargo's `CACHEDIR.TAG` line and the `.rustc_info.json` only a
   target root has (never cargo's registry or git cache), untouched for 1 h and that nothing has
@@ -1751,7 +1752,12 @@ The fleet starts agents itself. A `fleet.toml` says how (`docs/fleet.example.tom
 commented reference, and the template `agent-fleet init` writes): a `session` (absent: the herdr session the CLI runs
 in, from `HERDR_SESSION`), a `base` ref (default `origin/main`), a
 `brief` template next to the file with `@@KEY@@` placeholders, an optional `ready` script run
-inside a new worktree before the agent starts, an optional `retire` script (same path rules; the
+inside a new worktree before the agent starts (absent: the new tree's own
+`.agent-fleet/ready.sh`, run as the host user with the tree as `$1` only when it is the copy
+committed on `origin/HEAD`, the trust rule of a repo's `[sweep] clean`; a copy that differs or is
+not committed there is logged and skipped, and a run that fails fails the spawn. So a repository
+brings its hook to a fleet.toml several repositories share, and a `ready` in fleet.toml replaces
+it), an optional `retire` script (same path rules; the
 scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
@@ -1807,7 +1813,7 @@ has no fleet.toml it reads the working tree's (or the machine's), and logs once 
 has a fleet.toml of its own. The spawn still reads the reviewer profile from the working tree, so a
 base-branch `review` whose profile the working tree lacks is ignored and logged once until the
 checkout is pulled. When an agent spawned on this host and session from such a profile sends a `READY` tell naming `<owner/repo>#<pr>`
-(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. Before spawning for one, the host asks GitHub whether the PR is still open (one fresh positive answer lasts a minute, a negative one an hour): a READY of a PR merged or closed outside `agent-fleet merge` does not resurrect a reviewer. While the lifecycle still owes the reviewer, the host
+(the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. Before spawning for one, and before telling the lead why it cannot, the host asks GitHub whether the PR is still open (one fresh positive answer lasts a minute, a negative one an hour; a failed check does nothing this tick): a READY of a PR merged or closed outside `agent-fleet merge` owes no review, so it neither resurrects a reviewer nor tells anyone (#610). While the lifecycle still owes the reviewer, the host
 writes the attempt: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
 and `task.assigned` to the reviewer with the worker's lead as lead. There is no new worktree
 for review (#569): a claude author reviews its own PR with review subagents in its own session,
