@@ -1433,7 +1433,7 @@ pub fn handoff_request(
         let taken = |id: &str| {
             id == old.agent
                 || state.agents.contains_key(id)
-                || state.gone.contains_key(id)
+                || state.agents.away_since(id).is_some()
                 || state.spawns.values().any(|s| s.request.agent == id)
         };
         // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
@@ -3939,7 +3939,7 @@ fn next_escalation(
             if m.to != *link || (m.reference != short(id) && send.actor.id != id) {
                 return false;
             }
-            !state.agents.get(*link).is_some_and(|l| {
+            !state.agents.get(link).is_some_and(|l| {
                 l.state == AgentState::Working || l.worked.is_some_and(|w| w > d.ts)
             })
         });
@@ -6139,8 +6139,8 @@ profile = "devin"
             "the reviewer is up in the tree"
         );
         s.agents.remove(rv);
-        s.gone
-            .insert(rv.into(), Utc::now() + chrono::Duration::seconds(20));
+        s.agents
+            .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(20));
         assert_eq!(
             s.retire_target("agent:h/s/dv", "h"),
             Some(("o/r".into(), "/w".into(), Some(7))),
@@ -6169,8 +6169,8 @@ profile = "devin"
             borrowing_reviewer(10),
             answered(r, "agent:h/s/x-rv12", "/w", 20),
         ]);
-        s.gone
-            .insert(rv.into(), Utc::now() + chrono::Duration::seconds(15));
+        s.agents
+            .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(15));
         let h = crate::spawn::find_spawn(&s, "agent:h/s/x-rv12").unwrap();
         assert!(
             crate::review::borrowed(&s, h),
@@ -6182,7 +6182,7 @@ profile = "devin"
             None,
             "the replacement is answered and not down: it holds the tree"
         );
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/x-rv12".into(),
             Utc::now() + chrono::Duration::seconds(30),
         );
@@ -8265,7 +8265,7 @@ profile = "devin"
         assert!(r.brief.contains("dv-7-2"), "the brief names the new agent");
         // A generation already used (down, or spawned) is skipped.
         let mut st = State::default();
-        st.gone.insert("agent:h/s/dv-7-2".into(), Utc::now());
+        st.agents.insert_away("agent:h/s/dv-7-2".into(), Utc::now());
         assert_eq!(to_own(&st, &sp).name, "dv-7-3");
         // The fresh session's own handoff counts on from the base name.
         let mut next = sp.clone();
