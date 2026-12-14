@@ -305,10 +305,11 @@ pub fn due(
             continue;
         };
         let sp = find_spawn(s, worker);
-        let Some(worker_repo) = ready
-            .repo
-            .clone()
-            .or_else(|| sp.map(|sp| sp.request.repo.clone()))
+        // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
+        // `reviewer_candidate`: both judge the same tree.
+        let Some(worker_repo) = sp
+            .map(|sp| sp.request.repo.clone())
+            .or_else(|| ready.repo.clone())
         else {
             continue;
         };
@@ -1392,6 +1393,26 @@ mod tests {
         };
         assert!(e.why.contains("no worktree of its own"), "{e:?}");
         assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+    }
+
+    /// The READY keeps the repository it was told in, but the tree is the spawn's: `due` judges
+    /// the spawn's, as merge's `reviewer_candidate` does, so the two never disagree.
+    #[test]
+    fn the_worker_spawns_repository_wins_over_the_readys_copy() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        for sp in s.spawns.values_mut() {
+            sp.request.repo = "o/super".into();
+        }
+        let toml = format!("{TOML}");
+        let mut r = repos(&toml, None);
+        let repo = r.remove("o/r").unwrap();
+        r.insert("o/super".into(), repo);
+        let got = due(&s, "h", "s", &r);
+        let [Err(e)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert!(e.why.contains("tree is of o/super"), "{e:?}");
     }
 
     #[test]

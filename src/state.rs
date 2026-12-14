@@ -2169,6 +2169,39 @@ impl State {
 
     /// Fold one event into the canonical PR lifecycle. The mapping from protocol events to
     /// lifecycle inputs lives here; every state move itself is `pr_lifecycle::next`'s table.
+    /// What the fold already holds about reviewer spawn `sp`'s agent and task: its down, its
+    /// closed task, its accepted retire. Each was a one-shot lifecycle event when it folded, so a
+    /// spawn replayed later (its READY folded late) gets them again through the same table.
+    fn reviewer_fold_evidence(&self, sp: &Spawn) -> Vec<crate::pr_lifecycle::PrEvent> {
+        use crate::pr_lifecycle::PrEvent;
+        let agent = &sp.request.agent;
+        let mut out = Vec::new();
+        if let Some(at) = self.agents.away_since(agent) {
+            out.push(PrEvent::ReviewerDown {
+                agent: agent.clone(),
+                at,
+            });
+        }
+        let task = crate::review::task_of(sp);
+        if let Some(t) = self.tasks.get(&task)
+            && t.state.is_terminal()
+        {
+            out.push(PrEvent::ReviewerTaskClosed { task, at: t.since });
+        }
+        // Only a retire asked since this spawn: an older one retired an earlier life.
+        if let Some(r) = self
+            .retires
+            .values()
+            .find(|r| r.removed() && &r.request.agent == agent && r.since >= sp.since)
+        {
+            out.push(PrEvent::ReviewerRetired {
+                agent: agent.clone(),
+                at: r.since,
+            });
+        }
+        out
+    }
+
     fn apply_pr_lifecycle(&mut self, e: &Event, k: &Known, agent_down_counted: bool) {
         use crate::pr_lifecycle::PrEvent;
         let ts = e.ts;
@@ -2248,14 +2281,8 @@ impl State {
                             },
                         ));
                     }
-                    if let Some(down_at) = self.agents.away_since(&d.agent) {
-                        one.push((
-                            key,
-                            PrEvent::ReviewerDown {
-                                agent: d.agent.clone(),
-                                at: down_at,
-                            },
-                        ));
+                    for ev in self.reviewer_fold_evidence(sp) {
+                        one.push((key.clone(), ev));
                     }
                 }
             }
@@ -2619,15 +2646,8 @@ impl State {
                             },
                         );
                     }
-                    if let Some(down_at) = self.agents.away_since(&sp.request.agent) {
-                        current = crate::pr_lifecycle::next(
-                            &key,
-                            &current,
-                            &PrEvent::ReviewerDown {
-                                agent: sp.request.agent.clone(),
-                                at: down_at,
-                            },
-                        );
+                    for ev in self.reviewer_fold_evidence(&sp) {
+                        current = crate::pr_lifecycle::next(&key, &current, &ev);
                     }
                     if !matches!(
                         &current,
@@ -4557,6 +4577,38 @@ mod tests {
             s.spawned.contains("agent:h/s/dv-1"),
             "the correction counts as spawned"
         );
+    }
+
+    #[test]
+    fn held_early_answers_apply_in_time_order_so_a_later_ok_corrects_an_earlier_failure() {
+        let (req, re) = spawn_asked();
+        let failed = SpawnResult {
+            agent: "agent:h/s/dv-1".into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("no pane".into()),
+        };
+        let t1 = Utc::now();
+        let t2 = t1 + chrono::Duration::seconds(5);
+        let at = |mut e: Event, ts| {
+            e.ts = ts;
+            e
+        };
+        let fail = at(spawn_answer("h", &re, failed), t1);
+        let ok = at(spawn_answer("h", &re, spawn_ok("p1")), t2);
+        for answers in [[fail.clone(), ok.clone()], [ok, fail]] {
+            let mut log = answers.to_vec();
+            log.push(req.clone());
+            let s = State::fold(&log);
+            assert_eq!(s.spawn_phase(&re), SpawnPhase::Up, "{log:?}");
+            assert_eq!(s.spawns[&re].answered, Some(t2));
+            assert!(s.spawned.contains("agent:h/s/dv-1"));
+            assert!(
+                s.early_spawn_results.is_empty(),
+                "held answers are consumed"
+            );
+        }
     }
 
     #[test]
@@ -7141,6 +7193,117 @@ mod tests {
             "the successful attempt's folded post must count: {:?}",
             open.review
         );
+    }
+
+    /// A reviewer's closed task or accepted retire that folded before its READY is one-shot
+    /// lifecycle evidence: the replay when the READY lands must apply it again, or the review
+    /// stays running forever.
+    #[test]
+    fn a_reviewers_closed_task_or_retire_folded_before_its_ready_ends_the_review() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let t0 = Utc::now();
+        let at = |mut e: Event, secs| {
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e
+        };
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv7-01234567", "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "s-rv7-01234567", "profile": "sonnet", "brief": "",
+            "why": format!(
+                "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let spawn = at(
+            ev(ActorKind::Host, Known::SpawnRequested(Box::new(req))).into_event(),
+            1,
+        );
+        let result = at(
+            from(
+                "host:h",
+                Known::SpawnResult(SpawnResult {
+                    agent: reviewer.into(),
+                    ok: true,
+                    pane: Some("w:s-rv7".into()),
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn.id)
+            .into_event(),
+            2,
+        );
+        let task = "task:r/s-rv7-01234567";
+        let created = at(
+            from(
+                "host:h",
+                Known::TaskCreated(TaskCreated {
+                    title: "review o/r#7 at 01234567".into(),
+                    url: None,
+                }),
+            )
+            .task(task)
+            .into_event(),
+            3,
+        );
+        let done = at(
+            from(
+                reviewer,
+                Known::TaskState(TaskStateChanged {
+                    state: crate::event::TaskState::Completed,
+                }),
+            )
+            .task(task)
+            .into_event(),
+            4,
+        );
+        let retire = at(
+            from(
+                "agent:h/s/lead",
+                Known::RetireRequested(RetireRequested {
+                    agent: reviewer.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                    replace_lead: None,
+                }),
+            )
+            .into_event(),
+            3,
+        );
+        let retired = at(
+            from(
+                "host:h",
+                Known::RetireResult(RetireResult::new(
+                    reviewer.into(),
+                    crate::event::RetireOutcome::Retired,
+                    "retired".into(),
+                )),
+            )
+            .re(&retire.id)
+            .into_event(),
+            4,
+        );
+        let ready = at(ready_by("agent:h/s/dv-7", "o/r", 7, sha), 0);
+        for (log, why) in [
+            (
+                vec![spawn.clone(), result.clone(), created, done, ready.clone()],
+                "its task is closed",
+            ),
+            (
+                vec![spawn, result, retire, retired, ready],
+                "its agent is retired",
+            ),
+        ] {
+            let s = State::fold(&log);
+            let Some(crate::pr_lifecycle::ReviewState::Gone { why: got, .. }) =
+                s.open_pr("o/r", 7).map(|o| &o.review)
+            else {
+                panic!("{why}: {:?}", s.open_pr("o/r", 7))
+            };
+            assert_eq!(got, why);
+        }
     }
 
     #[test]
@@ -12205,6 +12368,45 @@ mod tests {
                 "{what} moved the review"
             );
         }
+        // #507: a retire superseded by a newer life of the reviewer retires nobody.
+        let mut s = base.clone();
+        let respawn: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "x", "agent": reviewer, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "respawn"
+        }))
+        .unwrap();
+        s.apply(&from("agent:h/s/lead", Known::SpawnRequested(Box::new(respawn))).into_event());
+        s.apply(&result("host:h", true));
+        assert!(
+            matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                ReviewState::Running { .. }
+            ),
+            "a superseded retire moved the review"
+        );
+        // An expired request a removal answers after all (#507) does end it.
+        let mut s = base.clone();
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult::new(
+                    reviewer.clone(),
+                    crate::event::RetireOutcome::Expired,
+                    "expired".into(),
+                )),
+            )
+            .re(&retire_id)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Running { .. }
+        ));
+        s.apply(&result("host:h", true));
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Gone { .. }
+        ));
         let mut s = base;
         s.apply(&result("host:h", true));
         let ReviewState::Gone { why, .. } = &s.open_pr("o/r", 7).unwrap().review else {
@@ -12661,6 +12863,20 @@ mod tests {
                 result()
             ]));
         }
+        // An ok that folds before its request is judged when the request lands: still refused
+        // while a retire owns the tree, taken once that retire ended.
+        assert!(!answered(vec![retiring("/w/a"), result(), request.clone()]));
+        assert!(!answered(vec![result(), retiring("/w/a"), request.clone()]));
+        assert!(answered(vec![
+            retiring("/w/a"),
+            ended(true),
+            result(),
+            request.clone()
+        ]));
+        assert!(
+            answered(vec![retiring("/w/a"), failure(), request.clone()]),
+            "an early failure is taken while the retire runs"
+        );
     }
     fn retire_ev(
         host: &str,
