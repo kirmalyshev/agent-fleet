@@ -4727,6 +4727,81 @@ mod tests {
         assert!(!s.agents.returning("agent:h/s/n"));
     }
 
+    fn up_a(state: AgentState) -> Known {
+        Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: None,
+            state,
+            pane: None,
+        })
+    }
+
+    #[test]
+    fn finished_is_set_by_done_and_cleared_by_new_work() {
+        // `doctor::stalled` reads it.
+        let at = |secs: i64, body: Known| {
+            let mut e = ev(ActorKind::Host, body).into_event();
+            e.ts = DateTime::from_timestamp(1_000_000 + secs, 0).unwrap();
+            e
+        };
+        let now = |secs: i64, state: AgentState| {
+            at(
+                secs,
+                Known::AgentState(AgentStateChanged {
+                    agent: "agent:h/s/a".into(),
+                    state,
+                    session: None,
+                }),
+            )
+        };
+        let mut s = State::default();
+        let finished = |s: &State| s.agents["agent:h/s/a"].finished;
+        s.apply(&at(0, up_a(AgentState::Working)));
+        let done = now(1, AgentState::Done);
+        s.apply(&done);
+        s.apply(&now(2, AgentState::Idle));
+        assert_eq!(finished(&s), Some(done.ts));
+        s.apply(&at(3, up_a(AgentState::Idle)));
+        assert_eq!(finished(&s), Some(done.ts), "a re-up keeps it");
+        s.apply(&at(4, up_a(AgentState::Working)));
+        assert_eq!(finished(&s), None);
+    }
+
+    #[test]
+    fn an_away_agent_ages_out_of_the_fold() {
+        let mut s = State::default();
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Idle)).into_event());
+        let mut down = ev(
+            ActorKind::Host,
+            Known::AgentDown(AgentDown {
+                agent: "agent:h/s/a".into(),
+                reason: Some("agent left the pane".into()),
+                session: None,
+            }),
+        )
+        .into_event();
+        down.ts = Utc::now();
+        s.apply(&down);
+        assert!(s.agents.returning("agent:h/s/a"));
+        // Any later event prunes.
+        let mut later = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/b".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        later.ts = down.ts + chrono::Duration::hours(25);
+        s.apply(&later);
+        assert_eq!(s.agents.away_since("agent:h/s/a"), None);
+        assert!(!s.agents.returning("agent:h/s/a"));
+    }
+
     #[test]
     fn a_refused_down_does_not_walk_the_fleet() {
         // The hub folds under its lock: a batch of late downs must stay cheap.
