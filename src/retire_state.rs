@@ -17,16 +17,25 @@ pub enum Phase {
     Requested {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         life: Option<String>,
+        /// A newer life of the agent came up since. It stays true once that one is down.
+        #[serde(default)]
+        superseded: bool,
     },
     Closed {
         outcome: RetireOutcome,
         text: String,
+        /// The answer was about a life since replaced: it retired nobody who is there now.
+        #[serde(default)]
+        superseded: bool,
     },
 }
 
 impl Default for Phase {
     fn default() -> Self {
-        Phase::Requested { life: None }
+        Phase::Requested {
+            life: None,
+            superseded: false,
+        }
     }
 }
 
@@ -52,7 +61,10 @@ impl Retire {
         since: DateTime<Utc>,
         life: Option<String>,
     ) -> Self {
-        let phase = Phase::Requested { life };
+        let phase = Phase::Requested {
+            life,
+            superseded: false,
+        };
         Self {
             request,
             by,
@@ -68,7 +80,11 @@ impl Retire {
             format!("host:{}", self.request.host),
             self.request.agent.clone(),
         );
-        assert!(self.answer(&actor, &RetireResult::new(agent, outcome, String::new())));
+        assert!(self.answer(
+            &actor,
+            &RetireResult::new(agent, outcome, String::new()),
+            false
+        ));
         self
     }
 
@@ -80,30 +96,45 @@ impl Retire {
     pub fn closed(&self) -> Option<(RetireOutcome, &str)> {
         match &self.phase {
             Phase::Requested { .. } => None,
-            Phase::Closed { outcome, text } => Some((*outcome, text)),
+            Phase::Closed { outcome, text, .. } => Some((*outcome, text)),
         }
     }
 
-    /// The agent is retired: its pane and tree are gone.
+    /// The agent is retired: its pane and tree are gone, and no newer life replaced it.
     pub fn removed(&self) -> bool {
-        self.closed().is_some_and(|(o, _)| o.removed())
+        matches!(&self.phase, Phase::Closed { outcome, superseded: false, .. } if outcome.removed())
     }
 
-    /// Whether `life`, the agent's life now, is a later one than the request was asked of.
+    /// Whether `life`, the agent's life now, or one seen since the ask, is a later one than the
+    /// request was asked of.
     pub fn newer_life(&self, life: Option<&str>) -> bool {
         match &self.phase {
-            Phase::Requested { life: asked } => life.is_some() && life != asked.as_deref(),
+            Phase::Requested {
+                life: asked,
+                superseded,
+            } => *superseded || life.is_some() && life != asked.as_deref(),
             Phase::Closed { .. } => false,
+        }
+    }
+
+    /// The agent began `life`. An open request asked of another one is superseded.
+    pub fn began(&mut self, life: &str) {
+        if let Phase::Requested {
+            life: asked,
+            superseded,
+        } = &mut self.phase
+        {
+            *superseded |= asked.as_deref() != Some(life);
         }
     }
 
     /// The only move: the host the request names answers it, once, about its agent. False
     /// when refused; nothing changes then.
-    pub fn answer(&mut self, actor: &str, r: &RetireResult) -> bool {
-        if !self.open()
-            || actor != format!("host:{}", self.request.host)
-            || r.agent != self.request.agent
-        {
+    pub fn answer(&mut self, actor: &str, r: &RetireResult, respawned: bool) -> bool {
+        let Phase::Requested { superseded, .. } = self.phase else {
+            return false;
+        };
+        if actor != format!("host:{}", self.request.host) || r.agent != self.request.agent {
             return false;
         }
         // An older host has no `outcome`, and answers a `keep` with `ok`.
@@ -115,6 +146,7 @@ impl Retire {
                 r.outcome()
             },
             text: r.text.clone(),
+            superseded: superseded || respawned,
         };
         true
     }
@@ -157,12 +189,12 @@ mod tests {
     fn a_request_is_answered_once_and_only_retired_stashed_and_gone_remove() {
         for first in ALL {
             let mut r = asked();
-            assert!(r.answer("host:h", &result("agent:h/s/a", first)));
+            assert!(r.answer("host:h", &result("agent:h/s/a", first), false));
             assert_eq!(r.closed(), Some((first, "t")));
             use RetireOutcome::*;
             assert_eq!(r.removed(), matches!(first, Retired | Stashed | Gone));
             for second in ALL {
-                assert!(!r.answer("host:h", &result("agent:h/s/a", second)));
+                assert!(!r.answer("host:h", &result("agent:h/s/a", second), false));
                 assert_eq!(r.closed(), Some((first, "t")));
             }
         }
@@ -172,8 +204,12 @@ mod tests {
     fn another_host_or_agent_cannot_answer() {
         let mut r = asked();
         let ok = result("agent:h/s/a", RetireOutcome::Retired);
-        assert!(!r.answer("host:other", &ok));
-        assert!(!r.answer("host:h", &result("agent:h/s/b", RetireOutcome::Retired)));
+        assert!(!r.answer("host:other", &ok, false));
+        assert!(!r.answer(
+            "host:h",
+            &result("agent:h/s/b", RetireOutcome::Retired),
+            false
+        ));
         assert!(r.open());
     }
 
@@ -183,7 +219,7 @@ mod tests {
         r.request.decide = Some("keep".into());
         let mut old = result("agent:h/s/a", RetireOutcome::Retired);
         old.outcome = None;
-        assert!(r.answer("host:h", &old));
+        assert!(r.answer("host:h", &old, false));
         assert!(!r.removed());
     }
 

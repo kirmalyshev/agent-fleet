@@ -4359,6 +4359,11 @@
                 "phase": {
                   "const": "requested",
                   "type": "string"
+                },
+                "superseded": {
+                  "default": false,
+                  "description": "A newer life of the agent came up since. It stays true once that one is down.",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -4374,6 +4379,11 @@
                 "phase": {
                   "const": "closed",
                   "type": "string"
+                },
+                "superseded": {
+                  "default": false,
+                  "description": "The answer was about a life since replaced: it retired nobody who is there now.",
+                  "type": "boolean"
                 },
                 "text": {
                   "type": "string"
@@ -4891,7 +4901,8 @@
             "phase": {
               "$ref": "#/$defs/Phase",
               "default": {
-                "phase": "requested"
+                "phase": "requested",
+                "superseded": false
               },
               "description": "Absent from an older hub's state: the whole state must still parse."
             },

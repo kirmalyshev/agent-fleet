@@ -2031,6 +2031,11 @@ impl State {
                 let life = old
                     .filter(|a| a.pane == d.pane && (d.kind.is_none() || a.kind == d.kind))
                     .map_or_else(|| e.id.clone(), |a| a.life.clone());
+                for r in self.retires.values_mut() {
+                    if r.request.agent == d.agent {
+                        r.began(&life);
+                    }
+                }
                 self.agents.insert(
                     d.agent.clone(),
                     Agent {
@@ -3057,15 +3062,12 @@ impl State {
                 );
             }
             Known::RetireResult(d) => {
-                let life = self.agents.get(&d.agent).map(|a| a.life.as_str());
                 let release =
                     e.re.as_ref()
                         .and_then(|re| self.retires.get_mut(re))
                         .is_some_and(|r| {
-                            // A late answer must not touch a newer life of the same id.
-                            let stale = r.newer_life(life)
-                                || respawned(&self.spawns, &r.request.agent, r.since);
-                            r.answer(&e.actor.id, d) && r.removed() && !stale
+                            let respawned = respawned(&self.spawns, &r.request.agent, r.since);
+                            r.answer(&e.actor.id, d, respawned) && r.removed()
                         });
                 if release {
                     self.release_tasks_of(&d.agent);
@@ -7457,6 +7459,79 @@ mod tests {
             s.blockers.values().next().and_then(|b| b.task.as_deref()),
             Some("task:p/2")
         );
+    }
+
+    #[test]
+    fn a_late_answer_spares_a_replacement_that_has_since_gone_down_again() {
+        let owner = "agent:h/s/a";
+        let up = |pane: &str| {
+            by(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: owner.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: Some(pane.into()),
+                    state: AgentState::Idle,
+                }),
+            )
+            .into_event()
+        };
+        let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: owner.into(),
+            lead: None,
+        }))
+        .into_event();
+        let req = by(
+            "agent:h/s/lead",
+            Known::RetireRequested(RetireRequested {
+                agent: owner.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let id = req.id.clone();
+        let down = by(
+            "host:h",
+            Known::AgentDown(AgentDown {
+                agent: owner.into(),
+                session: None,
+                reason: None,
+            }),
+        )
+        .into_event();
+        let result = by(
+            "host:h",
+            Known::RetireResult(RetireResult::new(
+                owner.into(),
+                RetireOutcome::Retired,
+                "t".into(),
+            )),
+        )
+        .re(&id)
+        .into_event();
+        let mut s = State::default();
+        // A domain lead's task survives `agent.down`.
+        for e in [up("p1"), assigned, req.into_event(), up("p2")] {
+            s.apply(&e);
+        }
+        s.roles.insert(
+            owner.into(),
+            Role {
+                level: crate::event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: owner.into(),
+                since: chrono::Utc::now(),
+            },
+        );
+        s.apply(&down);
+        s.apply(&result);
+        assert_eq!(s.owner_of("task:p/1"), Some(owner));
+        assert!(!s.retires[&id].removed());
     }
 
     #[test]

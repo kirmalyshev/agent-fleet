@@ -54,6 +54,13 @@ pub enum Act {
     Retire,
 }
 
+/// Whether its lead told it something it has not reported on since.
+pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
+    s.told
+        .get(id)
+        .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since))
+}
+
 /// What this host owes now, as `(agent, act)`. `cfg` gives an agent's config (its repo's
 /// `[idle]`, else the default).
 pub fn due(
@@ -116,10 +123,7 @@ pub fn due(
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
-        let told = s
-            .told
-            .get(id)
-            .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since));
+        let told = told_unanswered(s, id, a);
         let finished = !told
             && (report.is_some_and(|r| r.kind == "MERGED")
                 || (!mine.is_empty() && mine.iter().all(|t| t.state.is_terminal())));
