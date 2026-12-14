@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::client::Refused;
 use crate::event::*;
 use crate::host::{Host, herdr_call};
-use crate::state::{Spawn, State};
+use crate::state::{SPAWN_EXPIRED, Spawn, State};
 
 // ---------- the project's fleet.toml ----------
 
@@ -3677,23 +3677,39 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
 }
 
 /// The unanswered requests for this host/session, split into `expired` (answered "expired",
-/// not executed) and `todo`. Each request id is attempted at most once per process — a request
-/// whose `spawn.result` could not be published is not retried every scan.
+/// not executed), `todo`, and `lost`: started by an earlier host process (`run` is another)
+/// and not answered, so it is answered "host restarted" rather than run again (#503). Each
+/// request id is attempted at most once per process: a request whose `spawn.result` could not
+/// be published is not retried every scan.
 fn select(
     state: &State,
     host: &str,
     session: &str,
+    run: &str,
     seen: &mut HashSet<String>,
     now: DateTime<Utc>,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut expired = Vec::new();
     let mut todo = Vec::new();
+    let mut lost = Vec::new();
     for (id, sp) in &state.spawns {
         if sp.request.host != host || sp.request.session != session || sp.result.is_some() {
             continue;
         }
         // The agent is up: the request already ran and only its result was lost.
-        if state.agents.contains_key(&sp.request.agent) || !seen.insert(id.clone()) {
+        if state.agents.contains_key(&sp.request.agent) {
+            continue;
+        }
+        match state.spawn_started.get(id) {
+            Some(started) if started.run != run => {
+                lost.push(id.clone());
+                continue;
+            }
+            // This process began it and is running it now.
+            Some(_) => continue,
+            None => {}
+        }
+        if !seen.insert(id.clone()) {
             continue;
         }
         if now - sp.since > REQUEST_MAX_AGE {
@@ -3702,7 +3718,7 @@ fn select(
             todo.push(id.clone());
         }
     }
-    (expired, todo)
+    (expired, todo, lost)
 }
 
 /// One `msg.sent` per episode — `HUNG` or `STALLED`, the doctor predicates themselves — to
@@ -3919,6 +3935,8 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut review_warned: HashSet<String> = HashSet::new();
     let mut chores_seen = crate::chores::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
+    // Names this process in every `spawn.started` it writes, so a restart can tell them apart.
+    let run = ulid::Ulid::new().to_string();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         // A self-update restart is waiting for the work in flight: start none.
@@ -3934,20 +3952,34 @@ pub async fn spawn_loop(host: Arc<Host>) {
         };
         let (state, events) = (&view.state, &view.events);
         seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result.is_none()));
-        let (expired, todo) = select(
+        let (expired, todo, lost) = select(
             state,
             &host.cfg.host,
             &host.cfg.session,
+            &run,
             &mut seen,
             Utc::now(),
         );
         for id in expired {
             if let Some(sp) = state.spawns.get(&id) {
-                reject(&host, &id, sp, "expired", state).await;
+                reject(&host, &id, sp, SPAWN_EXPIRED, state).await;
+            }
+        }
+        for id in lost {
+            if let Some(sp) = state.spawns.get(&id) {
+                reject(&host, &id, sp, "host restarted", state).await;
             }
         }
         for id in todo {
-            if let Some(sp) = state.spawns.get(&id) {
+            let Some(sp) = state.spawns.get(&id) else {
+                continue;
+            };
+            // The start goes out before anything is touched; without it the spawn does not run.
+            let started = Known::SpawnStarted(SpawnStarted {
+                agent: sp.request.agent.clone(),
+                run: run.clone(),
+            });
+            if host.publish(host.presence(started).re(&id)).await {
                 execute(&host, &id, sp, state).await;
             }
         }
@@ -5736,6 +5768,8 @@ profile = "devin"
         co
     }
 
+    const RUN: &str = "run";
+
     fn req(wt: Option<String>) -> SpawnRequested {
         SpawnRequested {
             expect: None,
@@ -7478,10 +7512,12 @@ profile = "devin"
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
         s.apply(&ev);
         let mut seen = HashSet::new();
-        let (ex, todo) = select(&s, "h", "s", &mut seen, Utc::now());
+        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        assert!(lost.is_empty());
         assert_eq!(todo, [ev.id.as_str()]);
         assert!(ex.is_empty());
-        let (ex, todo) = select(&s, "h", "s", &mut seen, Utc::now());
+        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        assert!(lost.is_empty());
         assert!(
             ex.is_empty() && todo.is_empty(),
             "a publish failure must not retry"
@@ -7493,11 +7529,44 @@ profile = "devin"
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale))).into_event();
         oe.ts = Utc::now() - chrono::Duration::minutes(20);
         s.apply(&oe);
-        let (ex, todo) = select(&s, "h", "s", &mut seen, Utc::now());
+        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        assert!(lost.is_empty());
         assert_eq!(ex, [oe.id.as_str()]);
         assert!(todo.is_empty());
-        let (ex, todo) = select(&s, "h", "s", &mut seen, Utc::now());
+        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty());
+    }
+
+    #[test]
+    fn a_restarted_host_loses_the_spawn_an_older_run_started() {
+        let mut s = State::default();
+        let ev =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        s.apply(&ev);
+        let start = |run: &str| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::SpawnStarted(crate::event::SpawnStarted {
+                    agent: "agent:h/s/dv-7".into(),
+                    run: run.into(),
+                }),
+            );
+            e.re = Some(ev.id.clone());
+            e.into_event()
+        };
+        s.apply(&start("old-run"));
+        let mut seen = HashSet::new();
+        let (ex, todo, lost) = select(&s, "h", "s", "new-run", &mut seen, Utc::now());
+        assert!(ex.is_empty() && todo.is_empty());
+        assert_eq!(lost, [ev.id.as_str()], "the old run's start is lost");
+        // This run's own start is in flight, not lost.
+        let (_, _, lost) = select(&s, "h", "s", "old-run", &mut seen, Utc::now());
+        assert!(lost.is_empty());
     }
 
     #[test]
@@ -9783,7 +9852,8 @@ profile = "devin"
             },
         );
         let mut seen = HashSet::new();
-        let (ex, todo) = select(&s, "h", "s", &mut seen, Utc::now());
+        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty(), "the request already ran");
     }
 
