@@ -1768,11 +1768,14 @@ fn handed_to(state: &crate::state::State, agent: &str, host: &str, tree: &str) -
     mine.request.replaces.is_some()
         && !mine.request.in_place
         && names(mine.result.as_ref().and_then(|r| r.worktree.as_deref()))
+        // As `retire_target`: a failed handoff hands nothing on.
         && !state.spawns.values().any(|s| {
             s.request.agent != agent
                 && s.since > mine.since
-                && (names(s.request.worktree.as_deref())
-                    || names(s.result.as_ref().and_then(|r| r.worktree.as_deref())))
+                && match &s.result {
+                    None => names(s.request.worktree.as_deref()),
+                    Some(r) => r.ok && names(r.worktree.as_deref()),
+                }
         })
 }
 
@@ -1935,12 +1938,13 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
         home.as_deref(),
         h.data_dir,
     )?;
-    let cache = match (crate::cache::root(), marked.as_deref()) {
+    // The agent being retired, else the marker's: a handoff chain's marker names its first.
+    let owner = me.or(marked.as_deref());
+    let cache = match (crate::cache::root(), owner) {
         (Some(root), Some(agent)) => crate::cache::owned_by(h.state, h.host, &root, agent, false),
         _ => Vec::new(),
     };
-    let extra = marked
-        .as_deref()
+    let extra = owner
         .map(|agent| extras(h.state, &clones(h.state, h.host, &repo), &wt, agent))
         .unwrap_or_default();
     let slug = crate::spawn::slug_of(&repo);
@@ -2214,12 +2218,7 @@ pub const LOCAL_RULE: &str = "local";
 pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Option<String> {
     let agent = &r.request.agent;
     let up = state.agents.get(agent);
-    if r.newer_life(up.map(|a| a.life.as_str()))
-        || state
-            .spawns
-            .values()
-            .any(|s| &s.request.agent == agent && s.since > r.since)
-    {
+    if r.newer_life(up.map(|a| a.life.as_str())) || state.respawned_since(agent, r.since) {
         return Some(format!(
             "{agent} began a newer life after this retire was asked"
         ));
@@ -2261,31 +2260,55 @@ pub fn due(
         .collect()
 }
 
+/// What `serve` remembers between ticks: the requests it has taken up, and the answers the hub
+/// did not take.
+#[derive(Default)]
+pub struct Served {
+    seen: std::collections::HashSet<String>,
+    unsent: Vec<(String, Envelope<crate::event::Known>)>,
+}
+
 /// The host's side: run each retire asked of this host and answer it. Runs on the spawn loop's
 /// tick, one at a time, so a retire never overlaps another on this host.
-pub async fn serve(host: &crate::host::Host, seen: &mut std::collections::HashSet<String>) {
+pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     let Ok(view) = host.view() else { return };
-    let state = &view.state;
-    for id in due(
-        state,
+    // An answer the hub did not take is sent again, never worked out again: the retire ran.
+    for (id, answer) in std::mem::take(&mut served.unsent) {
+        if view.state.retires.get(&id).is_some_and(|r| r.open())
+            && !host.publish(answer.clone()).await
+        {
+            served.unsent.push((id, answer));
+        }
+    }
+    let ids = due(
+        &view.state,
         &host.cfg.host,
         &host.cfg.session,
-        seen,
+        &mut served.seen,
         chrono::Utc::now(),
-    ) {
-        let Some(req) = state.retires.get(&id) else {
+    );
+    for id in ids {
+        // Read again for each: an earlier retire can take minutes, and `stale` must see now.
+        let Ok(view) = host.view() else {
+            served.seen.remove(&id);
+            continue;
+        };
+        let state = &view.state;
+        let Some(req) = state.retires.get(&id).filter(|r| r.open()) else {
             continue;
         };
         // A self-update drain waits for this: a restart mid-hook would kill it half done.
         let Some(_busy) = host.busy_guard(format!("retire of {}", req.request.agent)) else {
-            seen.remove(&id);
+            served.seen.remove(&id);
             continue;
         };
         let refusal = if expired(req, chrono::Utc::now()) {
-            Some(done(
-                RetireOutcome::Expired,
-                "not run: older than a retire request may be; ask again",
-            ))
+            let why = if req.request.rule.as_deref() == Some(LOCAL_RULE) {
+                "the retire run on the host never reported: outcome unknown, nothing released"
+            } else {
+                "not run: older than a retire request may be; ask again"
+            };
+            Some(done(RetireOutcome::Expired, why))
         } else {
             stale(state, req).map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
         };
@@ -2347,9 +2370,9 @@ pub async fn serve(host: &crate::host::Host, seen: &mut std::collections::HashSe
         }
         let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
         let answer = host.presence(crate::event::Known::RetireResult(answer));
-        // Lost, not spooled: try again. A retire that already ran answers `gone`.
-        if !host.publish(answer.re(&id)).await {
-            seen.remove(&id);
+        let answer = answer.re(&id);
+        if !host.publish(answer.clone()).await {
+            served.unsent.push((id, answer));
         }
     }
 }
@@ -2681,6 +2704,16 @@ mod tests {
             .unwrap()
             .expect("the handoff proves it");
         assert_eq!(u.agent, id);
+        // A handoff on to another agent that failed changes nothing; a pending one holds it.
+        let mut next = s.spawns["e1"].clone();
+        next.request.agent = "agent:h/s/t-5".into();
+        next.since += chrono::Duration::seconds(1);
+        next.result.as_mut().unwrap().ok = false;
+        s.spawns.insert("e2".into(), next);
+        assert!(unrecorded(&s, id, "h").unwrap().is_some());
+        s.spawns.get_mut("e2").unwrap().result = None;
+        assert!(unrecorded(&s, id, "h").unwrap().is_none());
+        s.spawns.remove("e2");
         // Without the handoff the marker's name still has to match.
         s.spawns.get_mut("e1").unwrap().request.replaces = None;
         assert!(unrecorded(&s, id, "h").unwrap().is_none());

@@ -365,6 +365,12 @@ pub struct DiskSweep {
     pub results: BTreeMap<String, SweepResult>,
 }
 
+fn respawned(spawns: &BTreeMap<String, Spawn>, agent: &str, since: DateTime<Utc>) -> bool {
+    spawns.values().any(|s| {
+        s.request.agent == agent && s.since > since && s.result.as_ref().is_none_or(|r| r.ok)
+    })
+}
+
 pub const UPDATE_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -3058,9 +3064,7 @@ impl State {
                         .is_some_and(|r| {
                             // A late answer must not touch a newer life of the same id.
                             let stale = r.newer_life(life)
-                                || self.spawns.values().any(|s| {
-                                    s.request.agent == r.request.agent && s.since > r.since
-                                });
+                                || respawned(&self.spawns, &r.request.agent, r.since);
                             r.answer(&e.actor.id, d) && d.outcome().removed() && !stale
                         });
                 if release {
@@ -3431,6 +3435,12 @@ impl State {
         if !self.lead_task_owner(agent) {
             self.release_tasks_of(agent);
         }
+    }
+
+    /// Whether a spawn of `agent` asked after `since` is pending or succeeded. A failed one
+    /// starts no new life.
+    pub fn respawned_since(&self, agent: &str, since: DateTime<Utc>) -> bool {
+        respawned(&self.spawns, agent, since)
     }
 
     /// Release every open task `agent` owns and resolve the blockers open on those tasks.

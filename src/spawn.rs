@@ -3912,7 +3912,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut warned: HashSet<String> = HashSet::new();
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
-    let mut retire_seen: HashSet<String> = HashSet::new();
+    let mut retire_served = crate::retire::Served::default();
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
@@ -3951,7 +3951,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
                 execute(&host, &id, sp, state).await;
             }
         }
-        crate::retire::serve(&host, &mut retire_seen).await;
+        crate::retire::serve(&host, &mut retire_served).await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
         crate::merge::serve(&host, &mut merge_seen);

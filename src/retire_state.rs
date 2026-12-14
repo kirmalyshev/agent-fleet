@@ -24,6 +24,12 @@ pub enum Phase {
     },
 }
 
+impl Default for Phase {
+    fn default() -> Self {
+        Phase::Requested { life: None }
+    }
+}
+
 /// A `retire.requested` and what became of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Retire {
@@ -33,6 +39,8 @@ pub struct Retire {
     pub project: String,
     /// The request's `ts`.
     pub since: DateTime<Utc>,
+    /// Absent from an older hub's state: the whole state must still parse.
+    #[serde(default)]
     phase: Phase,
 }
 
@@ -98,8 +106,14 @@ impl Retire {
         {
             return false;
         }
+        // An older host has no `outcome`, and answers a `keep` with `ok`.
+        let keep = r.outcome.is_none() && r.ok && self.request.decide.as_deref() == Some("keep");
         self.phase = Phase::Closed {
-            outcome: r.outcome(),
+            outcome: if keep {
+                RetireOutcome::Kept
+            } else {
+                r.outcome()
+            },
             text: r.text.clone(),
         };
         true
@@ -161,6 +175,16 @@ mod tests {
         assert!(!r.answer("host:other", &ok));
         assert!(!r.answer("host:h", &result("agent:h/s/b", RetireOutcome::Retired)));
         assert!(r.open());
+    }
+
+    #[test]
+    fn an_older_hosts_ok_for_a_keep_is_not_a_retire() {
+        let mut r = asked();
+        r.request.decide = Some("keep".into());
+        let mut old = result("agent:h/s/a", RetireOutcome::Retired);
+        old.outcome = None;
+        assert!(r.answer("host:h", &old));
+        assert!(!r.removed());
     }
 
     #[test]

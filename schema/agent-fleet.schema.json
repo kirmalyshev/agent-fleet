@@ -4889,7 +4889,11 @@
               "type": "string"
             },
             "phase": {
-              "$ref": "#/$defs/Phase"
+              "$ref": "#/$defs/Phase",
+              "default": {
+                "phase": "requested"
+              },
+              "description": "Absent from an older hub's state: the whole state must still parse."
             },
             "project": {
               "type": "string"
@@ -4907,8 +4911,7 @@
             "request",
             "by",
             "project",
-            "since",
-            "phase"
+            "since"
           ],
           "type": "object"
         },
