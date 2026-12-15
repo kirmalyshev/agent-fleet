@@ -1,8 +1,9 @@
 //! An independent reviewer at READY (#369), for a worker that cannot run review subagents: a
 //! profile's `review = "<profile>"` makes its agent's `READY <owner/repo>#<pr> ... <sha>` spawn one
 //! reviewer of that profile for the PR at that sha. It borrows the worker's own worktree when
-//! that tree can hold the PR (#569), including through an initialized submodule checkout in it
-//! (#617), and otherwise gets a fresh worktree of the PR head (#616). The reviewer posts one PR
+//! that tree can hold the PR (#569), including through an initialized submodule checkout at the
+//! PR commit in it (#617), and otherwise gets a fresh worktree of the PR head (#616). The
+//! reviewer posts one PR
 //! comment ending
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), writes the durable `review.posted`, marks
 //! its task done and tells the worker's lead `DONE`; the lead still decides and merges, and
@@ -482,10 +483,16 @@ pub(crate) fn reviewer_place(
 }
 
 /// The checkout inside `tree` of the submodule whose repository is `slug`, when `tree` is a
-/// checkout of `parent`. Only an initialized gitlink checkout whose top level is that path counts:
-/// an unregistered directory inside the parent would otherwise answer as the parent repository.
-/// Paths escaping the worker's tree are never borrowed; the canonical path is the one borrowed.
-pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option<String> {
+/// checkout of `parent`. Only an initialized gitlink checkout whose top level is that path and
+/// whose HEAD is `sha` counts: an unregistered directory inside the parent would otherwise answer
+/// as the parent repository, and a checkout at another commit would only block the review. Paths
+/// escaping the worker's tree are never borrowed; the canonical path is the one borrowed.
+pub(crate) fn submodule_checkout(
+    tree: &str,
+    parent: &str,
+    slug: &str,
+    sha: &str,
+) -> Option<String> {
     let out = std::process::Command::new("git")
         .args([
             "-C",
@@ -610,7 +617,21 @@ pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option
                 && std::fs::canonicalize(String::from_utf8_lossy(&top.stdout).trim())
                     .is_ok_and(|top| top == real)
         }) {
-            return Some(real.to_string_lossy().into_owned());
+            let head = std::process::Command::new("git")
+                .args(["-C", &candidate.to_string_lossy(), "rev-parse", "HEAD"])
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output();
+            if head.is_ok_and(|head| {
+                head.status.success()
+                    && String::from_utf8_lossy(&head.stdout)
+                        .trim()
+                        .eq_ignore_ascii_case(sha)
+            }) {
+                return Some(real.to_string_lossy().into_owned());
+            }
         }
     }
     None
@@ -661,7 +682,7 @@ fn want(
         && !slug.eq_ignore_ascii_case(&w.repo)
         && let Some((tree, _)) = &w.tree
     {
-        submodule_checkout(tree, &w.repo, slug)
+        submodule_checkout(tree, &w.repo, slug, sha)
     } else {
         None
     };
@@ -1200,8 +1221,14 @@ mod tests {
         )])
     }
 
-    /// A parent checkout with `src/platform` initialized as an `o/sub` gitlink submodule.
-    fn submodule_tree() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    /// A parent checkout with `src/platform` initialized as an `o/sub` gitlink submodule, and
+    /// the submodule HEAD's sha.
+    fn submodule_tree() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+    ) {
         let d = tempfile::tempdir().unwrap();
         let tree = d.path().join("tree");
         let sub = tree.join("src/platform");
@@ -1221,16 +1248,13 @@ mod tests {
             ],
         );
         sh(&sub, &["init", "-q", "-b", "main"]);
-        sh(
-            &tree,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000,0123456789012345678901234567890123456789,src/platform",
-            ],
-        );
-        (d, tree, sub)
+        std::fs::write(sub.join("f"), "f\n").unwrap();
+        sh(&sub, &["add", "f"]);
+        sh(&sub, &["commit", "-qm", "sub"]);
+        let sha = sh(&sub, &["rev-parse", "HEAD"]);
+        let cacheinfo = format!("160000,{sha},src/platform");
+        sh(&tree, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        (d, tree, sub, sha)
     }
 
     fn apply(s: &mut State, kind: ActorKind, id: &str, body: Known) {
@@ -1541,13 +1565,13 @@ mod tests {
     /// worker repository still spawns it, even when the submodule's repository is connected too.
     #[test]
     fn a_ready_for_a_pr_in_a_worktree_submodule_uses_that_checkout() {
-        let (_d, tree, sub) = submodule_tree();
+        let (_d, tree, sub, sha) = submodule_tree();
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
             sp.request.repo = "o/super".into();
             sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
         }
-        tell(&mut s, "READY", "o/sub#12", SHA);
+        tell(&mut s, "READY", "o/sub#12", &sha);
         let mut rr = repos(TOML, None);
         let repo = rr.remove("o/r").unwrap();
         rr.insert("o/super".into(), repo);
@@ -1590,6 +1614,34 @@ mod tests {
         assert!(e.why.contains("trust o/sub on h"), "{e:?}");
     }
 
+    /// A usable borrowed checkout is at the PR commit. At any other HEAD the reviewer falls
+    /// back to #616's fresh tree rather than blocking terminally in the stale submodule.
+    #[test]
+    fn a_ready_whose_submodule_checkout_is_not_at_the_pr_sha_gets_a_fresh_reviewer() {
+        let (_d, tree, _sub, _sha) = submodule_tree();
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.request.repo = "o/super".into();
+            sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
+        }
+        tell(&mut s, "READY", "o/sub#12", SHA);
+        let mut rr = repos(TOML, None);
+        let repo = rr.remove("o/r").unwrap();
+        rr.insert("o/super".into(), repo);
+
+        let w = due(&s, "h", "s", &rr).remove(0).unwrap();
+        assert_eq!(
+            w.request.worktree, None,
+            "a fresh tree, not the stale submodule"
+        );
+        assert_ne!(w.request.branch, "dv-7");
+        assert!(
+            w.request.brief.contains("your own fresh worktree"),
+            "{}",
+            w.request.brief
+        );
+    }
+
     /// The resolver never follows a submodule path out of the worker's tree, and even a nested
     /// repository inside the parent is no checkout until the parent's index registers its gitlink.
     #[test]
@@ -1630,7 +1682,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub"),
+            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
             None
         );
 
@@ -1660,7 +1712,7 @@ mod tests {
                 ],
             );
             assert_eq!(
-                submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub"),
+                submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
                 None,
                 "a symlink out of the worker's tree is not borrowed"
             );
@@ -1692,7 +1744,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub"),
+            submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub", SHA),
             None
         );
     }
@@ -2243,8 +2295,8 @@ mod tests {
         );
     }
 
-    /// A git call in `dir` with a throwaway identity; panics on failure.
-    fn sh(dir: &std::path::Path, args: &[&str]) {
+    /// A git call in `dir` with a throwaway identity; returns stdout, panics on failure.
+    fn sh(dir: &std::path::Path, args: &[&str]) -> String {
         let o = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -2258,6 +2310,7 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&o.stderr)
         );
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
     }
 
     #[test]

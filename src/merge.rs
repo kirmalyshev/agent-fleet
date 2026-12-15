@@ -520,22 +520,14 @@ fn reviewer_candidate(
         && merge_host == worker_host
         && let Some(tree) = tree
     {
-        crate::review::submodule_checkout(tree, worker_repo, repo)
+        crate::review::submodule_checkout(tree, worker_repo, repo, sha)
     } else {
         None
     };
     let running_host = pinned.unwrap_or(worker_host);
-    // An unpinned cross-repository placement depends on the worker tree's submodules. Away from
-    // that tree this process cannot tell a borrowed review from a fresh one, so it waits rather
-    // than risking a missing judgment the writer would never make (#617).
-    if pinned.is_none() && !worker_repo.eq_ignore_ascii_case(repo) && merge_host != worker_host {
-        return ReviewDue::Waiting {
-            agent: format!("agent:{worker_host}/{session}/{name}"),
-            sha: sha.into(),
-            since,
-            spawned: false,
-        };
-    }
+    // Away from the worker this process cannot inspect its tree for a borrowed checkout, so it
+    // judges the fresh placement instead. That keeps a cross-repository merge bounded when no
+    // fresh reviewer can start; only the borrowed-placement detail is approximate (#617).
     let connected = |host: &str, slug: &str| {
         state.hosts.get(host).and_then(|h| {
             h.repos
@@ -2992,17 +2984,14 @@ esac
             ],
         );
         sh(&sub, &["init", "-q", "-b", "main"]);
-        sh(
-            &tree,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000,0123456789012345678901234567890123456789,src/platform",
-            ],
-        );
+        std::fs::write(sub.join("f"), "f\n").unwrap();
+        sh(&sub, &["add", "f"]);
+        sh(&sub, &["commit", "-qm", "sub"]);
+        let sha = sh(&sub, &["rev-parse", "HEAD"]);
+        let cacheinfo = format!("160000,{sha},src/platform");
+        sh(&tree, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
 
-        let mut state = worker_ready(H);
+        let mut state = worker_ready(&sha);
         for sp in state.spawns.values_mut() {
             if sp.request.name == "dv-7" {
                 sp.request.repo = "o/super".into();
@@ -3038,11 +3027,11 @@ esac
         );
     }
 
-    /// A merge running away from the worker cannot inspect the worker's tree, so it cannot tell
-    /// a borrowed submodule review from a fresh cross-repository one. It waits for the worker
-    /// host's answer rather than judging that placement missing.
+    /// A merge running away from the worker cannot inspect the worker's tree for a borrowed
+    /// submodule checkout. It still judges the fresh cross-repository placement, so a placement
+    /// that can never start is missing rather than waiting without a bound.
     #[test]
-    fn a_due_review_in_a_foreign_workers_tree_waits_rather_than_judging_it_missing() {
+    fn a_due_review_in_a_foreign_workers_tree_keeps_the_fresh_missing_judgment() {
         let mut state = worker_ready(H);
         for sp in state.spawns.values_mut() {
             if sp.request.name == "dv-7" {
@@ -3060,7 +3049,15 @@ esac
                 review_due(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
                 Some(ReviewDue::Waiting { .. })
             ),
-            "only the worker host knows whether its tree has the submodule checkout"
+            "a fresh tree can start while it is trusted"
+        );
+        state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/super".into()]);
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "the fresh tree would be of untrusted o/super here, so no reviewer can start"
         );
     }
 

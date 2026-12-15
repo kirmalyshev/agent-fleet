@@ -5261,8 +5261,9 @@ impl State {
             s.request.worktree.is_none() && !s.request.in_place && ok(s).as_deref() == Some(&tree)
         });
         // A borrowed submodule checkout is inside its author's tree (#617): retiring that
-        // tree would remove the reviewer's cwd with it, so containment holds it too. This is a
-        // pure path comparison of what the spawns recorded, not a filesystem lookup.
+        // tree would remove the reviewer's cwd with it, so containment holds it too. The rule is
+        // deliberately general, since removing an outer tree removes any nested worktree in it.
+        // This is a pure path comparison of what the spawns recorded, not a filesystem lookup.
         let tree_path = std::path::Path::new(&tree);
         let held = self.held_by_another(agent, mine.since, |w| {
             std::path::Path::new(w).starts_with(tree_path)
