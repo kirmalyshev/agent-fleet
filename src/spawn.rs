@@ -1555,6 +1555,17 @@ pub fn lead_name(state: &State, id: &str) -> String {
     }
 }
 
+/// Canonicalize the worktree of a request whose writer is on the host the path belongs to.
+/// A writer on another host cannot resolve that filesystem, so it must leave the spelling it
+/// inherited; the fold's mixed-spelling handling covers those legacy and cross-host records.
+pub fn canonicalize_worktree_at_writer(r: &mut SpawnRequested, writer_host: &str) {
+    if r.host == writer_host
+        && let Some(w) = &r.worktree
+    {
+        r.worktree = Some(crate::scan::real(w));
+    }
+}
+
 /// The `spawn.requested` a handoff writes: the agent's repo, issue, branch and EXISTING
 /// worktree to a new agent of `to`, with `replaces` naming the agent to close.
 #[allow(clippy::too_many_arguments)] // ponytail: bundle into a struct if it grows again
@@ -2982,7 +2993,11 @@ async fn run_spawn(
     let existing = r
         .worktree
         .clone()
-        .or_else(|| r.in_place.then(|| checkout.to_string_lossy().into_owned()));
+        .map(|w| crate::scan::real(&w))
+        .or_else(|| {
+            r.in_place
+                .then(|| crate::scan::real(&checkout.to_string_lossy()))
+        });
     let res = match &existing {
         Some(wt) => {
             if !Path::new(wt).is_dir() {
@@ -3054,6 +3069,9 @@ async fn run_spawn(
                 .map(str::to_string)
         })
         .context("worktree/workspace create: no worktree path")?;
+    // Internally the spawn keeps the spelling herdr opened (program launch config may key it
+    // verbatim); the answer is canonical, so one tree has one spelling in the log.
+    let answer_wt = crate::scan::real(&wt);
     made.pane = Some(pane);
     made.workspace = Some(ws);
     made.worktree = Some(wt.clone());
@@ -3235,7 +3253,7 @@ async fn run_spawn(
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
-        worktree: wt,
+        worktree: answer_wt,
     })
 }
 
@@ -3750,7 +3768,7 @@ pub async fn hand_off(
         .remove(&sp.request.repo)
         .ok_or_else(|| no_checkout(&sp.request.repo))?;
     let (cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    let req = handoff_request(
+    let mut req = handoff_request(
         state,
         &cfg,
         &cfg_dir,
@@ -3760,6 +3778,7 @@ pub async fn hand_off(
         &task_title(state, sp).await,
         host.cfg.config_dir.as_deref(),
     )?;
+    canonicalize_worktree_at_writer(&mut req, &host.cfg.host);
     if state.agents.contains_key(&req.agent) {
         bail!("{} is already up", req.agent);
     }
@@ -4199,7 +4218,7 @@ async fn stuck(
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.
-    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix) {
+    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix, chrono::Utc::now()) {
         if !host.cfg.stuck_act {
             let m = crate::stuck::handoff_suggestion(
                 state,
@@ -6786,6 +6805,73 @@ profile = "devin"
             "a reviewer that is down holds nothing: still the author's"
         );
     }
+    /// #617: a reviewer borrowing the submodule checkout inside the author's tree still holds
+    /// that tree: retiring the author would remove the checkout from under the reviewer.
+    #[test]
+    fn a_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/w/src/platform".into());
+        rv.result.as_mut().unwrap().worktree = Some("/w/src/platform".into());
+        let mut s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+        let rv = "agent:h/s/s-rv12-01234567";
+        s.agents
+            .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(20));
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7))),
+            "once the reviewer is down the author's tree is its own again"
+        );
+    }
+
+    /// Canonical and recorded path spellings can differ across a symlinked component. The
+    /// reviewer spawn's own author metadata still proves which tree it borrowed.
+    #[test]
+    fn a_borrowing_reviewer_holds_the_tree_named_in_its_spawn_even_across_path_spelling() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/private/w/src/platform".into());
+        rv.result.as_mut().unwrap().worktree = Some("/private/w/src/platform".into());
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+
+    /// #617: containment is by path components, never a string prefix: a nested worktree holds
+    /// its outer tree, while a sibling whose name only starts with the tree's does not.
+    #[test]
+    fn path_containment_holds_a_nested_tree_but_not_a_sibling_prefix() {
+        let nested = answered(
+            req(Some("/w/nested".into())),
+            "agent:h/s/x",
+            "/w/nested",
+            10,
+        );
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), nested]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+
+        let sibling = answered(
+            req(Some("/w2/src/platform".into())),
+            "agent:h/s/x",
+            "/w2/src/platform",
+            10,
+        );
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), sibling]);
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7)))
+        );
+    }
+
+    /// #617: the written-not-answered window holds the author's tree for a nested checkout too:
+    /// the reviewer's pane may still be about to open there.
+    #[test]
+    fn an_unanswered_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/w/src/platform".into());
+        rv.result = None;
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+
     /// #569: written, not answered yet: the reviewer is about to open in the tree.
     #[test]
     fn an_unanswered_borrowing_reviewer_holds_the_author_s_tree() {
@@ -6830,6 +6916,140 @@ profile = "devin"
             Some(("o/r".into(), "/w".into(), Some(7)))
         );
     }
+    #[test]
+    fn a_spawn_request_written_on_its_host_canonicalizes_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let spelling = link.to_str().unwrap().to_string();
+        let canonical = crate::scan::real(&spelling);
+        assert_ne!(spelling, canonical, "control: the link is another spelling");
+
+        let mut r = req(Some(spelling.clone()));
+        canonicalize_worktree_at_writer(&mut r, "h");
+
+        assert_eq!(r.worktree.as_deref(), Some(canonical.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_hand_off_written_by_its_host_canonicalizes_the_tree_it_hands_on() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path());
+        std::fs::write(dir.path().join("co/.agent-fleet/b.md"), "do @@NAME@@").unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let spelling = link.to_str().unwrap().to_string();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut old = req(Some(spelling));
+        old.issue = None;
+        let mut sp = spawn_of(old.clone());
+        sp.result = Some(SpawnResult {
+            agent: old.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: old.worktree.clone(),
+            error: None,
+        });
+
+        hand_off(&host, &State::default(), &sp, "sonnet", "")
+            .await
+            .unwrap();
+
+        let got = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::SpawnRequested(r)) => Some(r.worktree.clone()),
+                _ => None,
+            })
+            .flatten()
+            .unwrap();
+        assert_eq!(got, crate::scan::real(&link.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_spawn_request_written_elsewhere_keeps_its_tree_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let spelling = link.to_str().unwrap().to_string();
+
+        let mut r = req(Some(spelling.clone()));
+        canonicalize_worktree_at_writer(&mut r, "elsewhere");
+
+        assert_eq!(r.worktree.as_deref(), Some(spelling.as_str()));
+    }
+
+    #[test]
+    fn a_handoff_holds_its_tree_across_a_change_in_answer_spelling() {
+        let mut second = req(Some("/linked/wt".into()));
+        second.replaces = Some("agent:h/s/dv".into());
+        let mut third = req(Some("/real/wt".into()));
+        third.replaces = Some("agent:h/s/s".into());
+        let s = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/linked/wt", 0),
+            answered(second, "agent:h/s/s", "/real/wt", 10),
+            answered(third, "agent:h/s/c", "/real/wt", 20),
+        ]);
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            None,
+            "the handoff names the first spelling and answers the canonical one"
+        );
+        assert_eq!(
+            s.retire_target("agent:h/s/c", "h"),
+            Some(("o/r".into(), "/real/wt".into(), Some(7))),
+            "the fleet-made tree is still the last replacement's to retire"
+        );
+    }
+
+    #[test]
+    fn a_holder_outside_the_handoff_chain_counts_across_a_change_in_answer_spelling() {
+        let mut second = req(Some("/linked/wt".into()));
+        second.replaces = Some("agent:h/s/dv".into());
+        let mut s = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/linked/wt", 0),
+            answered(second, "agent:h/s/s", "/real/wt", 10),
+            answered(
+                req(Some("/linked/wt".into())),
+                "agent:h/s/x",
+                "/linked/wt",
+                20,
+            ),
+        ]);
+        s.agents.insert("agent:h/s/x".into(), live_agent());
+        assert_eq!(
+            s.retire_target("agent:h/s/s", "h"),
+            None,
+            "the holder outside the chain still spells the tree as its pre-fix answer did"
+        );
+    }
+
+    #[test]
+    fn a_handoff_cannot_import_an_unrelated_made_tree_through_replaces() {
+        let mut victim = req(Some("/victim".into()));
+        victim.replaces = Some("agent:h/s/maker".into());
+        let s = state_with(vec![
+            answered(req(None), "agent:h/s/maker", "/made", 0),
+            answered(victim, "agent:h/s/v", "/victim", 10),
+        ]);
+        assert_eq!(
+            s.retire_target("agent:h/s/v", "h"),
+            None,
+            "naming a replaced agent does not make its tree the victim tree"
+        );
+    }
+
     #[test]
     fn retire_target_skips_a_tree_handed_to_a_newer_agent_and_follows_a_handoff_to_its_end() {
         let s = state_with(vec![
@@ -7028,7 +7248,7 @@ profile = "devin"
             agent: r.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
-            worktree: r.worktree.clone(),
+            worktree: r.worktree.as_deref().map(crate::scan::real),
             error: None,
         }));
         host.replica
@@ -7045,8 +7265,10 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path().join("wt");
         std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
         let (host, _stub) = run(dir.path(), &[]).await;
-        let r = req(Some(wt.to_str().unwrap().into()));
+        let r = req(Some(link.to_str().unwrap().into()));
         assert_eq!(success_refused(&host, "unrecorded"), Some(false));
         let landed = asked(&host, &r);
         answer_ok(&host, &landed, &r);
@@ -7074,6 +7296,8 @@ profile = "devin"
         let co = checkout(dir.path());
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
         let (host, stub) = run(
             dir.path(),
             &[("workspace.create", vec![ws_created(wt.to_str().unwrap())])],
@@ -7085,7 +7309,7 @@ profile = "devin"
                 retire_claim(&h, &w);
             }
         }));
-        let mut r = req(Some(wt.to_str().unwrap().into()));
+        let mut r = req(Some(link.to_str().unwrap().into()));
         r.replaces = Some("agent:h/s/dv-6".into());
         let id = asked(&host, &r);
         execute(&host, &id, &spawn_of(r), &State::default(), busy(&host)).await;
@@ -7203,10 +7427,38 @@ profile = "devin"
             ]
         );
         let r = result(&host).unwrap();
+        let real = crate::scan::real(wt.to_str().unwrap());
         assert!(
             r.ok && r.pane.as_deref() == Some("w:1")
-                && r.worktree.as_deref() == Some(wt.to_str().unwrap())
+                && r.worktree.as_deref() == Some(real.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_worktree_answer_uses_the_canonical_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
+        let real = crate::scan::real(link.to_str().unwrap());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(link.to_str().unwrap())])],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        let r = result(&host).unwrap();
+        assert!(r.ok, "{:?}", r.error);
+        assert_eq!(r.worktree.as_deref(), Some(real.as_str()));
     }
 
     #[tokio::test]
@@ -7224,9 +7476,19 @@ profile = "devin"
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
         assert!(!calls.contains(&"worktree.create".to_string()));
+        let real = crate::scan::real(co.to_str().unwrap());
+        let create = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "workspace.create")
+            .map(|(_, params)| params.clone())
+            .unwrap();
+        assert_eq!(create["cwd"], real, "the checkout opens by one spelling");
         let res = result(&host).unwrap();
         assert!(res.ok, "{:?}", res.error);
-        assert_eq!(res.worktree.as_deref(), Some(co.to_str().unwrap()));
+        assert_eq!(res.worktree.as_deref(), Some(real.as_str()));
     }
 
     #[test]
@@ -7307,7 +7569,8 @@ profile = "devin"
         .await;
         let r = &results()[1];
         assert!(r.ok, "{r:?}");
-        assert_eq!(r.worktree.as_deref(), Some(wt.to_str().unwrap()));
+        let real = crate::scan::real(wt.to_str().unwrap());
+        assert_eq!(r.worktree.as_deref(), Some(real.as_str()));
         assert_eq!(stub.calls()[0], "worktree.create");
         let cwd = &stub.calls.lock().unwrap()[0].1;
         assert!(cwd.to_string().contains(co.to_str().unwrap()), "{cwd}");
@@ -8840,8 +9103,9 @@ profile = "devin"
         execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let got = stub.calls.lock().unwrap().clone();
         let create = got.iter().find(|(m, _)| m == "workspace.create");
+        let real = crate::scan::real(inherited.to_str().unwrap());
         assert!(
-            create.is_some_and(|(_, params)| params["cwd"] == inherited.to_str().unwrap()),
+            create.is_some_and(|(_, params)| params["cwd"] == real),
             "the inherited checkout, not the host checkout {co:?}: {got:?}"
         );
         assert!(result(&host).unwrap().ok);

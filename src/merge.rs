@@ -205,6 +205,9 @@ pub type HubNow = dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output =
 pub struct Ask<'a> {
     /// The `gh` binary (`AGENT_FLEET_GH`, else `gh`).
     pub gh: &'a str,
+    /// The fleet host this merge runs on; the worker's tree is inspectable only when it is the
+    /// worker's host too.
+    pub host: &'a str,
     pub repo: &'a str,
     pub pr: u64,
     pub sha: &'a str,
@@ -461,6 +464,7 @@ fn reviewer_candidate(
     reviewer_profile: &str,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
+    merge_host: &str,
 ) -> ReviewDue {
     let reviewer = cfg.profiles.get(reviewer_profile);
     let name = crate::review::reviewer_name(
@@ -490,45 +494,82 @@ fn reviewer_candidate(
             ),
         };
     }
-    // review::want: the reviewer works in the worker's own tree, on its host (#569). With no
-    // tree of the PR's repository to review in, no reviewer starts: said at once.
+    // The tree is the worker spawn's answered one, when there is one. Whether its absence is
+    // fatal is placement-specific: a borrowed review — the worker's tree or a submodule
+    // checkout inside it — needs it; a fresh one does not.
     let sp = crate::spawn::find_spawn(state, worker);
     let worker_repo = sp
         .map(|sp| sp.request.repo.as_str())
         .or(worker_repo)
         .unwrap_or(repo);
-    if !worker_repo.eq_ignore_ascii_case(repo) {
-        return ReviewDue::Gone {
-            sha: sha.into(),
-            why: format!(
-                "no reviewer host: {worker}'s tree is of {worker_repo}, not of {repo}: it cannot be reviewed there"
-            ),
-        };
-    }
-    let tree = sp.is_some_and(|sp| {
-        !sp.request.in_place
-            && sp
-                .result
-                .as_ref()
-                .is_some_and(|r| r.ok && r.worktree.is_some())
+    let tree = sp.and_then(|sp| {
+        (!sp.request.in_place).then_some(())?;
+        sp.result
+            .as_ref()
+            .filter(|r| r.ok)
+            .and_then(|r| r.worktree.as_deref())
     });
-    if !tree {
-        return ReviewDue::Gone {
-            sha: sha.into(),
-            why: format!("no reviewer host: {worker} has no worktree of its own to review in"),
-        };
-    }
-    match crate::review::reviewer_host(
+    // review::want borrows a proven initialized submodule checkout for a cross-repository PR
+    // (#617). Otherwise it makes a fresh tree in the PR's repository when the host that will run
+    // it connects one and its fleet.toml knows the reviewer profile, or in the worker's
+    // repository fetching the PR there. Claude's trust question is about the checkout the
+    // reviewer actually opens, so the gate mirrors that choice.
+    let pin = reviewer.and_then(|p| p.host.as_deref());
+    let pinned = pin.filter(|p| *p != worker_host);
+    let borrowed = if pinned.is_none()
+        && !worker_repo.eq_ignore_ascii_case(repo)
+        && merge_host == worker_host
+        && let Some(tree) = tree
+    {
+        crate::review::submodule_checkout(tree, worker_repo, repo, sha)
+    } else {
+        None
+    };
+    let running_host = pinned.unwrap_or(worker_host);
+    // Away from the worker this process cannot inspect its tree for a borrowed checkout, so it
+    // judges the fresh placement instead. That keeps a cross-repository merge bounded when no
+    // fresh reviewer can start; only the borrowed-placement detail is approximate (#617), as is
+    // the base-branch copy of the review profile's pin.
+    let connected = |host: &str, slug: &str| {
+        state.hosts.get(host).and_then(|h| {
+            h.repos
+                .iter()
+                .find(|r| r.eq_ignore_ascii_case(slug))
+                .map(String::as_str)
+        })
+    };
+    let writer_pr = connected(worker_host, repo);
+    let target_pr = connected(running_host, repo);
+    let target_worker = connected(running_host, worker_repo).is_some();
+    let checkout_repo = if borrowed.is_some() {
+        repo
+    } else if !worker_repo.eq_ignore_ascii_case(repo) && cfg.profiles.contains_key(reviewer_profile)
+    {
+        match (writer_pr, target_pr, target_worker) {
+            (Some(at), Some(_), _) => at,
+            (Some(at), None, false) => at,
+            _ => worker_repo,
+        }
+    } else {
+        worker_repo
+    };
+    let borrowable_tree = if worker_repo.eq_ignore_ascii_case(repo) {
+        tree.is_some()
+    } else {
+        borrowed.is_some()
+    };
+    match crate::review::reviewer_place(
         state,
-        (
-            reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
-            reviewer.and_then(|p| p.host.as_deref()),
-        ),
+        (reviewer.map(|p| p.kind.as_str()).unwrap_or_default(), pin),
         worker_host,
         worker_repo,
+        repo,
+        checkout_repo,
+        borrowable_tree,
+        worker,
     ) {
-        Ok(host) => ReviewDue::Waiting {
-            agent: format!("agent:{host}/{session}/{name}"),
+        Ok(place) => ReviewDue::Waiting {
+            agent: format!("agent:{}/{session}/{name}", place.host),
             sha: sha.into(),
             since,
             spawned: false,
@@ -550,28 +591,11 @@ fn review_due(
     pr: u64,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
+    merge_host: &str,
 ) -> Option<ReviewDue> {
     use crate::pr_lifecycle::{ReviewState, same_sha};
     let open = state.open_pr(repo, pr)?;
     let ready = open.ready.as_ref()?;
-    let profile = ready.profile.as_deref().or_else(|| {
-        crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
-    })?;
-    let reviewer_profile = cfg.profiles.get(profile)?.review.as_ref()?;
-    let waiting_before_spawn = || {
-        reviewer_candidate(
-            state,
-            repo,
-            pr,
-            &ready.sha,
-            &ready.worker,
-            ready.at,
-            ready.repo.as_deref(),
-            reviewer_profile,
-            cfg,
-            now,
-        )
-    };
     match &open.review {
         ReviewState::Reviewed {
             sha: at, findings, ..
@@ -630,7 +654,25 @@ fn review_due(
                 spawned: true,
             })
         }
-        _ => Some(waiting_before_spawn()),
+        _ => {
+            let profile = ready.profile.as_deref().or_else(|| {
+                crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
+            })?;
+            let reviewer_profile = cfg.profiles.get(profile)?.review.as_ref()?;
+            Some(reviewer_candidate(
+                state,
+                repo,
+                pr,
+                &ready.sha,
+                &ready.worker,
+                ready.at,
+                ready.repo.as_deref(),
+                reviewer_profile,
+                cfg,
+                now,
+                merge_host,
+            ))
+        }
     }
 }
 
@@ -673,7 +715,14 @@ async fn review_gate(
         );
     };
     let now = Utc::now();
-    match review_due(state, a.repo, a.pr, cfg, now) {
+    // The worker's host writes the spawn even when the reviewer itself is pinned elsewhere:
+    // that host's log is the one that says why no request landed.
+    let owed_by = state
+        .open_pr(a.repo, a.pr)
+        .and_then(|open| open.ready.as_ref())
+        .and_then(|ready| worker_place(&ready.worker))
+        .map(|(host, _)| host);
+    match review_due(state, a.repo, a.pr, cfg, now, a.host) {
         None => Ok(()),
         Some(ReviewDue::Reviewed { sha, findings }) => {
             say(format!(
@@ -712,7 +761,7 @@ async fn review_gate(
             sha8(&sha),
             p = a.pr,
             ago = ran_for(now, since),
-            h = worker_place(&agent).map_or("?", |(h, _)| h)
+            h = owed_by.unwrap_or("?")
         ),
     }
 }
@@ -1412,6 +1461,29 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `sha` is the PR's head on GitHub right now. Err: why the head could not be read.
+pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Result<bool, String> {
+    let n = pr.to_string();
+    let args = [
+        "pr",
+        "view",
+        &n,
+        "-R",
+        repo,
+        "--json",
+        "headRefOid",
+        "-q",
+        ".headRefOid",
+    ];
+    // Well inside the client's 10 s write timeout.
+    match tokio::time::timeout(std::time::Duration::from_secs(5), gh(gh_bin, &args, &[])).await {
+        Ok(Ok(head)) if !head.trim().is_empty() => Ok(head.trim().eq_ignore_ascii_case(sha)),
+        Ok(Ok(_)) => Err("gh answered no head sha".into()),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(_) => Err("gh pr view timed out".into()),
+    }
+}
+
 /// Post the `VERDICT:` trail comment `agent-fleet verdict` leaves on the PR. It proves nothing —
 /// the gate reads the `review.verdict` event — so it names its writer for the humans reading it.
 /// The `VERDICT:` line stays last, as readers that still scan comments expect it.
@@ -1734,6 +1806,7 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
     let none = || bail!("no checkout");
     let ask = Ask {
         gh: &gh,
+        host: &host.cfg.host,
         repo: &r.repo,
         pr: r.pr,
         sha: &r.sha,
@@ -1849,6 +1922,7 @@ pub fn serve(
             let none = || bail!("no checkout");
             let ask = Ask {
                 gh: &gh,
+                host: &host.cfg.host,
                 repo: &r.repo,
                 pr: r.pr,
                 sha: &r.sha,
@@ -1924,6 +1998,7 @@ pub fn serve(
             };
             let ask = Ask {
                 gh: &gh,
+                host: &host.cfg.host,
                 repo: &r.repo,
                 pr: r.pr,
                 sha: &r.sha,
@@ -2097,6 +2172,7 @@ esac
             let co = move || Ok(checkout.clone());
             let a = Ask {
                 gh: &gh,
+                host: "h",
                 repo: "o/r",
                 pr: 7,
                 sha,
@@ -2155,6 +2231,7 @@ esac
                 pr: 7,
                 sha: sha.into(),
                 verdict: v,
+                at_head: None,
             }),
         );
     }
@@ -2169,6 +2246,57 @@ esac
     /// A hub state whose kept verdict for o/r#7 is a lead's READY at `sha`.
     fn verdict_state(sha: &str) -> crate::state::State {
         verdict_state_at(crate::event::Verdict::Ready, sha)
+    }
+
+    /// A parent checkout with `src/platform` initialized as an `o/sub` gitlink submodule, and
+    /// the submodule HEAD's sha.
+    fn submodule_tree() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("tree");
+        let sub = tree.join("src/platform");
+        std::fs::create_dir_all(&sub).unwrap();
+        sh(&tree, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            tree.join(".gitmodules"),
+            "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
+        )
+        .unwrap();
+        sh(
+            &tree,
+            &[
+                "config",
+                "submodule.src/platform.url",
+                "https://github.com/o/sub.git",
+            ],
+        );
+        sh(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("f"), "f\n").unwrap();
+        sh(&sub, &["add", "f"]);
+        sh(&sub, &["commit", "-qm", "sub"]);
+        let sha = sh(&sub, &["rev-parse", "HEAD"]);
+        let cacheinfo = format!("160000,{sha},src/platform");
+        sh(&tree, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        (d, tree, sub, sha)
+    }
+
+    /// The worker's READY in `o/sub#7`, with its spawn of `o/super` answered at `tree`.
+    fn submodule_ready(tree: &Path, sha: &str) -> crate::state::State {
+        let mut state = worker_ready(sha);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+                sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
+            }
+        }
+        let open = state.prs.remove("o/r#7").unwrap();
+        state.prs.insert("o/sub#7".into(), open);
+        match state.prs.get_mut("o/sub#7").unwrap() {
+            crate::pr_lifecycle::PrLifecycle::Open(open) => {
+                open.as_mut().ready.as_mut().unwrap().repo = Some("o/super".into());
+            }
+            crate::pr_lifecycle::PrLifecycle::Ended(_) => panic!("the PR lifecycle ended"),
+        }
+        state
     }
 
     /// A worker spawn of profile devin, up and folded through its READY at `sha`, before any
@@ -2285,7 +2413,7 @@ esac
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "the newer READY's review must gate even though the verdict names the old sha"
@@ -2405,6 +2533,31 @@ esac
     }
 
     #[tokio::test]
+    async fn only_the_live_head_is_the_live_head() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let answers = gh("ok", "echo abc123");
+        assert_eq!(is_live_head(&answers, "o/r", 7, "ABC123").await, Ok(true));
+        assert_eq!(is_live_head(&answers, "o/r", 7, "def456").await, Ok(false));
+        assert!(
+            is_live_head(&gh("empty", "true"), "o/r", 7, "")
+                .await
+                .is_err()
+        );
+        assert!(
+            is_live_head(&gh("fails", "exit 1"), "o/r", 7, "abc123")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn a_comment_is_trail_only_the_hub_verdict_decides() {
         // #434: a `VERDICT: READY` comment is no verdict — the PR the issue saw merged on the
         // implementer's own comment. Only the hub's `review.verdict` counts.
@@ -2448,6 +2601,7 @@ esac
                 pr: 7,
                 sha: H.into(),
                 verdict: crate::event::Verdict::Ready,
+                at_head: None,
             }),
         );
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
@@ -2838,10 +2992,10 @@ esac
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
     }
 
-    /// #569: a worker whose tree is of another repository than the PR's gets no reviewer
-    /// (`review::want` skips it), so the gate says so at once instead of waiting the hour.
+    /// #616: a worker whose tree is of another repository than the PR's cannot lend that tree,
+    /// so the reviewer is a fresh one on the worker's host and the gate waits for it.
     #[tokio::test]
-    async fn a_fresh_ready_from_a_tree_of_another_repository_merges_with_the_missing_note() {
+    async fn a_fresh_ready_from_a_tree_of_another_repository_waits_for_a_fresh_reviewer() {
         let (f, mut state) = worker_ready_state(
             "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
         );
@@ -2850,12 +3004,333 @@ esac
                 sp.request.repo = "o/super".into();
             }
         }
-        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
-        assert!(r.is_ok(), "{r:?}");
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
         assert!(
-            said.iter()
-                .any(|l| l.contains("review missing") && l.contains("tree is of o/super")),
-            "{said:?}"
+            e.contains("review at 01234567 is due from agent:h/s/s-rv7-01234567"),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #617: the merge gate judges the same borrowed tree as the reviewer spawn: when the PR's
+    /// repository is an initialized submodule of the worker's tree, the review is waiting, and
+    /// Claude's trust question is about that submodule repository.
+    #[test]
+    fn a_due_review_in_a_worktree_submodule_waits_for_its_reviewer() {
+        let (_d, tree, _sub, sha) = submodule_tree();
+        let mut state = submodule_ready(&tree, &sha);
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "the submodule checkout holds the PR commit, so the host can spawn the reviewer"
+        );
+        state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/sub".into()]);
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "the checkout opened is the submodule's, so its trust decides here too"
+        );
+    }
+
+    /// The gate mirrors the spawn's stale-checkout fallback: a submodule at another commit is
+    /// not borrowed, so the fresh placement decides instead.
+    #[test]
+    fn a_due_review_whose_submodule_checkout_is_stale_keeps_the_fresh_judgment() {
+        let (_d, tree, _sub, sha) = submodule_tree();
+        assert_ne!(
+            sha, H,
+            "the fixture must not accidentally use the READY sha"
+        );
+        let mut state = submodule_ready(&tree, H);
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "a fresh tree can start while its checkout repository is trusted"
+        );
+        state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/super".into()]);
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "the fresh tree would be of untrusted o/super here, so no reviewer can start"
+        );
+    }
+
+    /// A pin away cannot use the worker's local submodule checkout. Even with that checkout at
+    /// the PR commit, the gate predicts the pinned fresh reviewer.
+    #[test]
+    fn a_due_review_pinned_elsewhere_does_not_borrow_a_worktree_submodule() {
+        let (_d, tree, _sub, sha) = submodule_tree();
+        let mut state = submodule_ready(&tree, &sha);
+        state.hosts.insert(
+            "h2".into(),
+            serde_json::from_value(json!({
+                "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/super"],
+                "claude_untrusted": [], "ts": chrono::Utc::now(),
+            }))
+            .unwrap(),
+        );
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\nhost = \"h2\"\n",
+        )
+        .unwrap();
+        match review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h") {
+            Some(ReviewDue::Waiting { agent, spawned, .. }) => {
+                assert_eq!(agent, format!("agent:h2/s/s-rv7-{}", &sha[..8]));
+                assert!(!spawned);
+            }
+            got => panic!("{got:?}"),
+        }
+    }
+
+    /// A merge running away from the worker cannot inspect the worker's tree for a borrowed
+    /// submodule checkout. It still judges the fresh cross-repository placement, so a placement
+    /// that can never start is missing rather than waiting without a bound.
+    #[test]
+    fn a_due_review_in_a_foreign_workers_tree_keeps_the_fresh_missing_judgment() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        let open = state.prs.remove("o/r#7").unwrap();
+        state.prs.insert("o/sub#7".into(), open);
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "a fresh tree can start while it is trusted"
+        );
+        state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/super".into()]);
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "merge-host"),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "the fresh tree would be of untrusted o/super here, so no reviewer can start"
+        );
+    }
+
+    /// #616: a review profile's pin is honored by giving the reviewer its own tree on that host,
+    /// not by refusing because the author's tree is elsewhere.
+    #[test]
+    fn a_due_review_whose_profile_is_pinned_elsewhere_waits_on_that_host() {
+        let mut state = worker_ready(H);
+        state.hosts.insert(
+            "h2".into(),
+            serde_json::from_value(json!({
+                "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+                "claude_untrusted": [], "ts": chrono::Utc::now(),
+            }))
+            .unwrap(),
+        );
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+host = \"h2\"
+",
+        )
+        .unwrap();
+        match review_due(&state, "o/r", 7, &cfg, Utc::now(), "h") {
+            Some(ReviewDue::Waiting { agent, spawned, .. }) => {
+                assert_eq!(agent, "agent:h2/s/s-rv7-01234567");
+                assert!(!spawned);
+            }
+            got => panic!("{got:?}"),
+        }
+    }
+
+    /// `review::want` chooses the checkout by the host that will run the reviewer, not by the
+    /// host that writes its spawn; the gate's prediction must make the same choice.
+    #[test]
+    fn a_pinned_cross_repository_review_is_predicted_in_the_repository_its_pin_connects() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        for (host, repos) in [("h", vec!["o/r"]), ("h2", vec!["o/super"])] {
+            state.hosts.insert(
+                host.into(),
+                serde_json::from_value(json!({
+                    "disk_free": 1, "disk_total": 1, "agents": 0, "repos": repos,
+                    "claude_untrusted": [], "ts": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+host = \"h2\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "h2 can open o/super and fetch o/r there"
+        );
+    }
+
+    /// The PR repository is a choice only when the writer can read its fleet.toml and the
+    /// reviewer host can open it; otherwise the fresh tree is of the worker's repository.
+    #[test]
+    fn a_cross_repository_review_needs_the_pr_repo_connected_on_both_hosts() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        for (host, repos, untrusted) in [
+            ("h", vec!["o/super"], vec![]),
+            ("h2", vec!["o/super", "o/r"], vec!["o/r"]),
+        ] {
+            state.hosts.insert(
+                host.into(),
+                serde_json::from_value(json!({
+                    "disk_free": 1, "disk_total": 1, "agents": 0, "repos": repos,
+                    "claude_untrusted": untrusted, "ts": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+host = \"h2\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "o/super is trusted on h2 even though o/r is not"
+        );
+    }
+
+    /// GitHub slugs compare case-insensitively, but a host finds its checkout by the spelling
+    /// the writer puts in the request. The gate must predict with that same spelling, or it
+    /// waits forever for a spawn the writer refuses as unconnected on the pin.
+    #[test]
+    fn a_cross_repository_checkout_keeps_the_writer_s_spelling() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        for (host, repos) in [("h", vec!["O/R"]), ("h2", vec!["o/r"])] {
+            state.hosts.insert(
+                host.into(),
+                serde_json::from_value(json!({
+                    "disk_free": 1, "disk_total": 1, "agents": 0, "repos": repos,
+                    "claude_untrusted": [], "ts": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+host = \"h2\"
+",
+        )
+        .unwrap();
+        match review_due(&state, "o/r", 7, &cfg, Utc::now(), "h") {
+            Some(ReviewDue::Gone { why, .. }) => {
+                assert!(why.contains("h2 does not connect O/R"), "{why}")
+            }
+            got => panic!("{got:?}"),
+        }
+    }
+
+    /// #616: the worker's host writes the reviewer spawn even when the reviewer will run on the
+    /// pinned host; the pre-spawn refusal must send the operator to the writer's log.
+    #[tokio::test]
+    async fn a_pinned_reviews_missing_spawn_names_the_worker_host_as_owing_it() {
+        let (f, mut state) = worker_ready_state(
+            "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\nhost = \"h2\"\n",
+        );
+        state.hosts.insert(
+            "h2".into(),
+            serde_json::from_value(json!({
+                "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+                "claude_untrusted": [], "ts": chrono::Utc::now(),
+            }))
+            .unwrap(),
+        );
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("agent:h2/s/s-rv7-01234567"), "{e}");
+        assert!(e.contains("host h owes it"), "{e}");
+        assert!(!e.contains("host h2 owes it"), "{e}");
+    }
+
+    /// Once any reviewer spawn is written, that lifecycle evidence gates the merge even when
+    /// this PR repository's fleet.toml is too old to explain the review routing again.
+    #[test]
+    fn a_written_reviewer_gates_even_when_the_pr_config_no_longer_names_it() {
+        let state = with_spawn(reviewer_spawn(H, None));
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { spawned: true, .. })
+            ),
+            "the written spawn is the evidence"
         );
     }
 
@@ -2905,6 +3380,44 @@ esac
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
     }
 
+    /// #616: when a cross-repository PR's own repository is connected and knows the reviewer,
+    /// `review::want` makes the fresh tree there. Claude's trust question is therefore about
+    /// that checkout, not about the worker repository the reviewer never opens.
+    #[test]
+    fn a_cross_repository_claude_review_is_trusted_by_the_tree_it_checks_out() {
+        let mut state = worker_ready(H);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/super".into());
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r", "o/super"],
+            "claude_untrusted": ["o/super"], "ts": chrono::Utc::now(),
+        });
+        state
+            .hosts
+            .insert("h".into(), serde_json::from_value(host).unwrap());
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "o/r is trusted on h even though the worker's o/super is not"
+        );
+    }
+
     #[test]
     fn a_due_review_falls_back_to_the_workers_repo_when_the_pr_repo_lacks_the_reviewer_profile() {
         let mut state = worker_ready(H);
@@ -2925,7 +3438,7 @@ review = \"sonnet\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Waiting { .. })
             ),
             "review::want places the reviewer in the worker's repo here"
@@ -2953,7 +3466,7 @@ review = \"sonnet\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a reviewer host silent past its liveness window cannot still post the review"
@@ -2985,7 +3498,7 @@ review = \"sonnet\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a reviewer host with no liveness evidence at all cannot be waited on forever"
@@ -3014,7 +3527,7 @@ prefix = \"s-\"
         .unwrap();
         assert!(
             matches!(
-                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                review_due(&state, "o/r", 7, &cfg, Utc::now(), "h"),
                 Some(ReviewDue::Gone { .. })
             ),
             "a dead worker host cannot ever write this reviewer"
