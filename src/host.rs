@@ -3859,6 +3859,20 @@ impl Host {
         self.wake.notify_one();
     }
 
+    /// `observe` of a screen verdict reached from `was`: dropped when herdr moved the pane on
+    /// while the screen was read.
+    async fn observe_from(&self, pane: &str, epoch: u64, was: AgentState, state: AgentState) {
+        if self
+            .panes
+            .lock()
+            .unwrap()
+            .get(pane)
+            .is_some_and(|l| l.state == was)
+        {
+            self.observe(pane, epoch, state).await;
+        }
+    }
+
     /// Presence is push. If herdr goes away, restarts or speaks another protocol, presence
     /// retries with backoff; replica sync and delivery keep running meanwhile.
     async fn presence_loop(self: Arc<Self>) {
@@ -6376,7 +6390,7 @@ impl Host {
                     .map(crate::stuck::recorded_reset);
                 if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
                     eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
-                    self.observe(&pane, epoch, AgentState::Idle).await;
+                    self.observe_from(&pane, epoch, was, AgentState::Idle).await;
                 }
                 continue;
             };
@@ -6428,7 +6442,7 @@ impl Host {
             }
             if state != was {
                 eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
-                self.observe(&pane, epoch, state).await;
+                self.observe_from(&pane, epoch, was, state).await;
             }
         }
     }
@@ -9061,6 +9075,25 @@ pub(crate) mod tests {
             1,
             "typed again after idle"
         );
+    }
+
+    #[tokio::test]
+    async fn a_screen_verdict_from_a_state_herdr_has_left_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("", false)).await;
+        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
+        let (pane, epoch) = {
+            let panes = host.panes.lock().unwrap();
+            let (p, l) = panes.iter().next().unwrap();
+            (p.clone(), l.epoch)
+        };
+        host.observe_from(&pane, epoch, AgentState::Idle, AgentState::Blocked)
+            .await;
+        assert_eq!(state(&host), AgentState::Working);
+        host.observe_from(&pane, epoch, AgentState::Working, AgentState::Blocked)
+            .await;
+        assert_eq!(state(&host), AgentState::Blocked);
     }
 
     /// A Devin screen with `above` over its input box holding `input`.

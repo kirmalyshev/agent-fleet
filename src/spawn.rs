@@ -4213,16 +4213,20 @@ async fn stuck(
             seen.reported.insert(key);
             continue;
         }
-        host.publish(host.presence(Known::MsgSent(MsgSent {
-            to: to.into(),
-            kind: kind.into(),
-            reference: short(id).into(),
-            text,
-            closes: Vec::new(),
-            group: None,
-        })))
-        .await;
-        seen.reported.insert(key);
+        // An unwritten push is retried on the next pass.
+        if host
+            .publish(host.presence(Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: short(id).into(),
+                text,
+                closes: Vec::new(),
+                group: None,
+            })))
+            .await
+        {
+            seen.reported.insert(key);
+        }
     }
 }
 
