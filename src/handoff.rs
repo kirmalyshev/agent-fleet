@@ -39,7 +39,11 @@ pub enum Handoff {
     /// replaced incarnation's own pane is down.
     Replaced { by: String, old_closed: bool },
     /// The replacement spawn failed or expired.
-    Failed { why: String, at: DateTime<Utc> },
+    Failed {
+        spawn: String,
+        why: String,
+        at: DateTime<Utc>,
+    },
     /// The lead was asked to hand the agent off (`HANDOFF?`). `at` lets a newer compaction's
     /// ask refresh the state while an older one is refused.
     Suggested { at: DateTime<Utc> },
@@ -66,6 +70,13 @@ pub enum Input {
     Suggest {
         at: DateTime<Utc>,
     },
+}
+
+impl Handoff {
+    /// The default is left off the wire, so an untouched record serializes as it did before.
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
 }
 
 /// The transition table. A pair it does not list is refused (`None`) and the state stays.
@@ -117,6 +128,7 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
                 ..
             },
         ) if spawn == open => Some(H::Failed {
+            spawn: spawn.clone(),
             why: error.clone().unwrap_or_else(|| "spawn failed".into()),
             at: *at,
         }),
@@ -129,6 +141,20 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
         ) => Some(H::Replaced {
             by: by.clone(),
             old_closed: true,
+        }),
+        // The spawn machine lets one attempt's failure be corrected to up: the replacement
+        // exists. Another attempt's result is refused.
+        (
+            H::Failed { spawn: failed, .. },
+            I::Result {
+                spawn,
+                agent,
+                ok: true,
+                ..
+            },
+        ) if spawn == failed => Some(H::Replaced {
+            by: agent.clone(),
+            old_closed: false,
         }),
         // A direct suggestion (stuck actions off) starts from None; one after a failed
         // automatic handoff starts from Failed. A newer ask refreshes Suggested, so a later
@@ -199,6 +225,7 @@ mod tests {
                 old_closed: true,
             },
             Handoff::Failed {
+                spawn: "sp1".into(),
                 why: "x".into(),
                 at: t,
             },
@@ -229,6 +256,7 @@ mod tests {
             (0, 1),
             (4, 0),
             (4, 1),
+            (4, 2),
             (5, 1),
             (1, 2),
             (1, 3),
