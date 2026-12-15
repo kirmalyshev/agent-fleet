@@ -12534,16 +12534,11 @@ profile = "devin"
             HOST_CFG.replacen("brief = \"b.md\"", "brief = \"b.md\"\nready = \"r.sh\"", 1),
         )
         .unwrap();
-        std::fs::write(co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n").unwrap();
+        crate::write_script(&co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n");
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
         // A worktree copy that would fail proves the checkout's copy is the one that runs.
         std::fs::write(wt.join("r.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-        let st = std::process::Command::new("chmod")
-            .args(["+x", &co.join("r.sh").to_string_lossy()])
-            .status()
-            .unwrap();
-        assert!(st.success());
         let (host, _stub) = run(
             dir.path(),
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
@@ -12598,14 +12593,8 @@ profile = "devin"
             ),
         )
         .unwrap();
-        std::fs::write(co.join("x.sh"), script).unwrap();
-        std::fs::write(co.join("r.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-        for f in ["x.sh", "r.sh"] {
-            std::process::Command::new("chmod")
-                .args(["+x", &co.join(f).to_string_lossy()])
-                .status()
-                .unwrap();
-        }
+        crate::write_script(&co.join("x.sh"), script);
+        crate::write_script(&co.join("r.sh"), "#!/bin/sh\nexit 1\n");
     }
     #[tokio::test]
     async fn retire_in_runs_the_host_checkouts_script_and_is_quiet_without_one() {
