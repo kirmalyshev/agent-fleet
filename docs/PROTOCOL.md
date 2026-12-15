@@ -228,13 +228,17 @@ name or a pane. A role can be declared before the agent's first `agent.up`, surv
 going down and coming back, and only an `agent.role` without `level` removes it. An agent's
 reports (`agent-fleet role`, and what keeps a lead from being idle) are only those that are up.
 
-`agent.quota` is the usage quota of one agent program on one host — each machine is logged in to
-its own account, so `kind` (`claude`, `codex`, `devin`, `agy`, or anything new) is scoped per host.
-The host samples three file/cache sources every minute: the newest session log under
-`~/.codex/sessions` for codex, the machine-wide `claude-rate-limits.json` in the fleet data
-directory root for claude (written by `agent-fleet hook statusline`, the status-line wrapper
-that stores the `rate_limits` it is fed and passes the input on to the command it wraps), and
-the newest cached `devin auth status` under `~/.cache/devin/cli` for devin. For agy (Google
+`agent.quota` is the usage quota of one agent program account on one host — each machine is
+logged in to its own accounts, so `kind` (`claude`, `codex`, `devin`, `agy`, or anything new) is
+scoped per host. A claude profile that exports `CLAUDE_CONFIG_DIR` is a separate account: its
+quota kind is `claude@<the configured value, percent-encoded>` rather than plain `claude`, so routing and `ps`
+never confuse it with the stock account. The host samples three file/cache sources every minute:
+the newest session log under `~/.codex/sessions` for codex, the machine-wide
+`claude-rate-limits.json` in the fleet data directory root for the stock claude account (written
+by `agent-fleet hook statusline`, the status-line wrapper that stores the `rate_limits` it is fed
+and passes the input on to the command it wraps), a separate digested `claude-rate-limits-*.json`
+for each configured claude `CLAUDE_CONFIG_DIR` account (the hook picks the file by the variable it
+inherits), and the newest cached `devin auth status` under `~/.cache/devin/cli` for devin. For agy (Google
 Antigravity CLI) it runs a 20-second `agy -p "/usage" --output-format json` probe every five
 minutes, with stdin closed so a logged-out CLI cannot wait for an authentication code and with
 `--log-file` pointed at the null device so the probe itself does not fill agy's log directory.
@@ -349,7 +353,7 @@ and each runs in the host agent, not in the agents' CLI:
   permissions or leave files the agents cannot change, and git refuses a repository another user
   owns unless `safe.directory` names it.
 - **Quotas.** The host reads `~/.codex/sessions`, `~/.cache/devin/cli` and
-  `claude-rate-limits.json` in its own data directory, and runs `devin auth status`, all as its own
+  the claude rate-limit files in its own data directory, and runs `devin auth status`, all as its own
   user. As another user it reads another account, or nothing.
 - **Device orphans (macOS).** `simctl list devices booted` lists the caller's simulators. As
   another user the list is empty, so a tool on a booted simulator looks orphaned when it is not.
@@ -407,7 +411,7 @@ attribution uses after the full spawn record prunes), `updates` (who asked, each
 `update.result`) keyed by `update.requested` id,
 kept for 24 h — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
 by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
-first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
+first showed the account out) keyed by `<host>:<kind>` (for a separate claude account, the `claude@<configured value, percent-encoded>` kind), `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `proofs` (one
 process-attempt state — killable or report-only scan proof, keep or service claim, or the
 unproved tombstone; every scan or claim state carries the attempt's mandatory `started`, and
@@ -861,8 +865,8 @@ whose log line is the program's final answer for the turn and is acted on on the
 pass:
 
 - `quota` with `until` KNOWN and more than 30 min away: hand the work to the profile's
-  `on_quota` (a fleet.toml key), but only when that profile's kind still has quota on this
-  host. `until` within 30 min or unknown: tell the lead it is out of quota until `until` —
+  `on_quota` (a fleet.toml key), but only when that profile's quota account still has quota on
+  this host. `until` within 30 min or unknown: tell the lead it is out of quota until `until` —
   an unknown reset is not a reason to move the work. A target whose kind is the agent's own
   is never a quota handoff —
   a `haiku` profile's kind is `claude`, it shares the Claude account's limits, so a Claude
@@ -1828,7 +1832,7 @@ the caller's process group instead: a signal sent to the caller's group (a Ctrl-
 `agent-fleet retire`) reaches it too, so an interrupted retire leaves no hook still holding
 the lock fd — and its timeout can only kill the hook itself. `[merge]` for `agent-fleet merge` (see Merging),
 `[vars]` for extra tokens, `[profiles]` —
-a `kind` (the `agent.start`/`agent.quota` program), `args`, `unset_env`, a `prefix` for agent
+a `kind` (the `agent.start` program), `args`, `unset_env` and `env`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY), and `browser` (see Browser
 tools) — and `[[rules]]`, first
@@ -2039,7 +2043,7 @@ connected after the host started is served without a restart, merged with `--rep
 <owner/repo>=<dir>` flags (a bare `--repo <dir>` watches a checkout and derives the slug from its
 `origin` remote). A flag wins over `[repos]` for the same repository. With neither, the request
 fails with `no checkout for <owner/repo> on this host: run agent-fleet repo add`. A request names
-the `profile`; the host reads `kind`, `args`, `unset_env`, `base` and `ready` from that
+the `profile`; the host reads `kind`, `args`, `unset_env`, `env`, `base` and `ready` from that
 checkout's `.agent-fleet/fleet.toml`, else the machine's — a request never carries executable
 configuration, and a handoff's worktree is not a config source — and refuses
 (`ok=false`) a `name` or `branch` that starts with `-`, or a `branch` `git check-ref-format
@@ -2069,6 +2073,10 @@ Required `unset_env` entries are then typed as one idempotent `unset` command en
 attempt-specific arithmetic confirmation whose expansion is valid only while those variables are
 unset. Bytes accepted by herdr are not enough: only the confirmation proves the scrubbed state,
 even if a terminal reply's semicolon split the typed command. On timeout the whole command is ctrl-c'd and retried, up to 5 tries.
+`env` entries follow as one `export` command, after the scrub and before the agent starts. Names
+obey the same variable-name rule; a name in both lists fails fleet.toml. Values are shell-quoted,
+with `~` exactly or a leading `~/` expanded to the host user's home (`~user` stays literal), and the same
+confirmed-line mechanism proves every variable holds its exact value before the spawn proceeds.
 `TMPDIR`, `TMP` and `TEMP` are exported there as the agent's scratch dir, outside any checkout:
 `<cache dir>/agent-fleet/tmp/<session>/<name>` (`~/.cache/agent-fleet/tmp/...` on Linux,
 `~/Library/Caches/agent-fleet/tmp/...` on macOS), created by the same confirmed line. The host removes it when the agent's pane or workspace closes (not when
@@ -2143,8 +2151,9 @@ out of the browser (their tabs are not attributed). With `browser = false` the h
 - other programs start unchanged.
 
 The file is the one the pane's agent reads: `$CLAUDE_CONFIG_DIR/.claude.json` and
-`$CODEX_HOME/config.toml` when the host has the variable and the profile does not `unset_env`
-it, else `~/.claude.json` and `~/.codex/config.toml`. A browser server is one whose name,
+`$CODEX_HOME/config.toml` when the profile's `env` sets the variable, or when the host has it and
+the profile does not `unset_env` it, else `~/.claude.json` and `~/.codex/config.toml`. A browser
+server is one whose name,
 `command`, `args` or `url` holds `chrome-devtools`, `claude-in-chrome`, `playwright`,
 `puppeteer`, `browser`, `node_repl` or `cua_node` (Codex's computer-use REPL, which drives
 the operator's Chrome), in any case; the host logs the dropped ones by name. A config file
