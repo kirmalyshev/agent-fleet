@@ -637,6 +637,38 @@ pub fn registered(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     }
 }
 
+/// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MuxKind {
+    #[default]
+    Herdr,
+    Orca,
+}
+
+/// `mux` in the machine's `fleet.toml` in `dir`: herdr when there is no file, no key, or a file
+/// that does not parse (the host started on such a file before `mux` existed; the file's other
+/// readers report it). Only a `mux` that names no multiplexer is refused.
+pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
+    let p = dir.join("fleet.toml");
+    let table = match std::fs::read_to_string(&p).map(|s| s.parse::<toml::Table>()) {
+        Ok(Ok(t)) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MuxKind::Herdr),
+        Err(e) => {
+            eprintln!("agent-fleet: read {}: {e}; mux is herdr", p.display());
+            return Ok(MuxKind::Herdr);
+        }
+        Ok(Err(e)) => {
+            eprintln!("agent-fleet: {}: {e}; mux is herdr", p.display());
+            return Ok(MuxKind::Herdr);
+        }
+    };
+    match table.get("mux") {
+        None => Ok(MuxKind::Herdr),
+        Some(v) => MuxKind::deserialize(v.clone()).with_context(|| format!("{}: mux", p.display())),
+    }
+}
+
 /// The one key of a `key = value` line, if it is one.
 fn key_of(line: &str) -> Option<String> {
     let t: toml::Table = toml::from_str(line).ok()?;
@@ -1007,6 +1039,32 @@ pub fn skills_report(found: &[(&'static str, PathBuf, &'static str)]) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mux_is_herdr_unless_the_machine_file_says_orca() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "no file");
+        let f = d.path().join("fleet.toml");
+        std::fs::write(&f, "[repos]\n\"o/r\" = \"/x\"\n").unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "no key");
+        std::fs::write(&f, "mux = \"orca\"\n[repos]\n").unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Orca);
+        std::fs::write(&f, "mux = \"orca\"\n[sweep]\nno_such_key = 1\n").unwrap();
+        assert_eq!(
+            mux_kind(d.path()).unwrap(),
+            MuxKind::Orca,
+            "only mux is read: another table's mistake is its own reader's"
+        );
+        // A file that does not parse at all says nothing of `mux`: herdr, as before `mux`
+        // existed, and the file's other readers report it.
+        std::fs::write(&f, "mux = \"orca\"\n[repos\n").unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "broken file");
+        std::fs::write(&f, "mux = \"tmux\"\n").unwrap();
+        assert!(
+            mux_kind(d.path()).is_err(),
+            "an unknown multiplexer is refused"
+        );
+    }
 
     #[test]
     fn lock_notify_reads_the_locks_that_set_it() {
@@ -1689,7 +1747,7 @@ digest_sec = 0
         crate::host::Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: "/nonexistent".into(),
+            mux: crate::mux::Mux::herdr("/nonexistent"),
             replica: config_dir.join("replica.db"),
             data_dir: config_dir.to_path_buf(),
             repos: Vec::new(),

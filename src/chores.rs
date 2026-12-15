@@ -702,7 +702,7 @@ fn expand(p: &str) -> PathBuf {
 
 async fn keys(host: &Host, name: &str, ks: &[&str]) -> bool {
     herdr_call(
-        &host.cfg.herdr_socket,
+        &host.cfg.mux,
         "agent.send_keys",
         json!({ "target": name, "keys": ks }),
     )
@@ -712,7 +712,7 @@ async fn keys(host: &Host, name: &str, ks: &[&str]) -> bool {
 
 async fn prompt(host: &Host, name: &str, text: &str) -> bool {
     herdr_call(
-        &host.cfg.herdr_socket,
+        &host.cfg.mux,
         "agent.prompt",
         json!({ "target": name, "text": text }),
     )

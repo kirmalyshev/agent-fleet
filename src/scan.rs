@@ -2357,8 +2357,8 @@ pub fn live_strays(
 /// The fleet's mark in a process's environment, inherited by every child however it
 /// detaches: the job id `AGENT_FLEET_JOB` (`run --detach` sets it on the job it leads),
 /// and the herdr pane pair `HERDR_SESSION` + `HERDR_PANE_ID` every pane's child carries.
-/// `AGENT_FLEET_AGENT` is the human's CLI identity — anyone may export it, so it
-/// attributes nobody. A `None` field means the variable is absent; an environment that
+/// `AGENT_FLEET_AGENT` is a CLI identity (the human's, or an Orca pane's, which has no herdr
+/// marker) — anyone may export it, so it attributes nobody. A `None` field means the variable is absent; an environment that
 /// cannot be read at all (`env_mark` gives `None`) is unknown — never "not owned".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Marks {
@@ -4837,8 +4837,7 @@ mod tests {
         assert_eq!(marks_of_env(b"HERDR_PANE_ID=w:1\0").pane, None);
         // A non-agent value is no marker.
         assert_eq!(marks_of_env(b"AGENT_FLEET_JOB=x\0").agent, None);
-        // `AGENT_FLEET_AGENT` is the human's CLI identity: it attributes nobody, whoever
-        // sets it.
+        // `AGENT_FLEET_AGENT` is a CLI identity: it attributes nobody, whoever sets it.
         assert_eq!(
             marks_of_env(b"AGENT_FLEET_AGENT=agent:h/s/a-1\0").agent,
             None

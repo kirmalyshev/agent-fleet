@@ -3,6 +3,7 @@
 //! the named host executes it — worktree or workspace, env scrub, agent start, the brief —
 //! and answers `spawn.result`.
 
+use crate::mux::Mux;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,6 +118,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub merge: crate::merge::Config,
+    /// `mux`: the multiplexer this machine's host runs agents in (`setup::mux_kind`). Read only
+    /// from the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
+    /// the machine file stays a valid `FleetConfig`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub mux: crate::setup::MuxKind,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
@@ -334,6 +341,18 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
                 .into_owned()
         })
         .unwrap_or_else(|| value.to_string())
+}
+
+/// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
+/// `HERDR_*` env); an Orca pane has no such env, so it is told its agent id and the instance.
+fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
+    match mux {
+        Mux::Herdr(_) => BTreeMap::new(),
+        Mux::Orca(o) => BTreeMap::from([
+            ("AGENT_FLEET_AGENT".to_string(), agent.to_string()),
+            ("AGENT_FLEET_INSTANCE".to_string(), o.instance.clone()),
+        ]),
+    }
 }
 
 /// One POSIX-shell export line for a profile's `env`, values quoted after tilde expansion.
@@ -1899,7 +1918,7 @@ async fn worktree_create(
     base: &str,
 ) -> Result<Value> {
     herdr_call(
-        &host.cfg.herdr_socket,
+        &host.cfg.mux,
         "worktree.create",
         json!({
             "cwd": checkout,
@@ -1966,13 +1985,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
         }
     }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
-    if let Ok(list) = herdr_call(
-        &host.cfg.herdr_socket,
-        "worktree.list",
-        json!({ "cwd": checkout }),
-    )
-    .await
-    {
+    if let Ok(list) = herdr_call(&host.cfg.mux, "worktree.list", json!({ "cwd": checkout })).await {
         let ws = list["worktrees"]
             .as_array()
             .into_iter()
@@ -1982,7 +1995,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
             .map(str::to_string);
         if let Some(ws) = ws {
             let _ = herdr_call(
-                &host.cfg.herdr_socket,
+                &host.cfg.mux,
                 "worktree.remove",
                 json!({ "workspace_id": ws, "force": true }),
             )
@@ -2148,7 +2161,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
 /// `line` typed into the pane's shell as one input submission. One submission keeps a terminal
 /// control reply from landing between the text and Enter. The caller retries: permanent herdr
 /// API errors must not hide inside a retry loop here.
-async fn pane_input(sock: &Path, pane: &str, line: &str) -> Result<()> {
+async fn pane_input(sock: &Mux, pane: &str, line: &str) -> Result<()> {
     herdr_call(
         sock,
         "pane.send_input",
@@ -2167,12 +2180,14 @@ fn permanent_pane_error(e: &anyhow::Error) -> bool {
         "invalid_params",
         "invalid_key",
         "invalid_request",
+        // Orca's (`mux.rs`): its terminal is gone.
+        "terminal_not_found",
     ]
     .iter()
     .any(|code| s.contains(code))
 }
 
-async fn pane_ctrl_c(sock: &Path, pane: &str) -> Result<()> {
+async fn pane_ctrl_c(sock: &Mux, pane: &str) -> Result<()> {
     herdr_call(
         sock,
         "pane.send_keys",
@@ -2184,7 +2199,7 @@ async fn pane_ctrl_c(sock: &Path, pane: &str) -> Result<()> {
 
 /// ctrl-c is load-bearing cleanup, so a transient submission failure is retried and a permanent
 /// one fails fast; its success is never silently ignored.
-async fn pane_ctrl_c_retried(sock: &Path, pane: &str) -> Result<()> {
+async fn pane_ctrl_c_retried(sock: &Mux, pane: &str) -> Result<()> {
     let mut err = anyhow!("pane.send_keys never ran");
     for _ in 0..CONFIRM_TRIES {
         match pane_ctrl_c(sock, pane).await {
@@ -2201,7 +2216,7 @@ async fn pane_ctrl_c_retried(sock: &Path, pane: &str) -> Result<()> {
     Err(err.context("ctrl-c never reached the pane"))
 }
 
-async fn pane_wait_marker(sock: &Path, pane: &str, marker: &str) -> Result<()> {
+async fn pane_wait_marker(sock: &Mux, pane: &str, marker: &str) -> Result<()> {
     herdr_call(
         sock,
         "pane.wait_for_output",
@@ -2275,7 +2290,7 @@ fn confirmed_line(
 /// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c's
 /// result is checked, and the next real line is submitted immediately after it — a sleep here
 /// would only widen the race for a late terminal reply to land between cleanup and use.
-async fn pane_ready(sock: &Path, pane: &str, agent: &str) -> Result<()> {
+async fn pane_ready(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     let mut err = anyhow!("pane readiness probe never ran");
     for attempt in 0..READY_PROBES {
@@ -2318,7 +2333,7 @@ async fn pane_ready(sock: &Path, pane: &str, agent: &str) -> Result<()> {
 /// operations are idempotent, so a partial or
 /// corrupted attempt is corrected by a later one; the confirmation defines what must be true.
 async fn pane_run_confirmed(
-    sock: &Path,
+    sock: &Mux,
     pane: &str,
     agent: &str,
     use_: &str,
@@ -2394,7 +2409,7 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
     let mut err = anyhow!("agent.start never ran");
     for _ in 0..BUSY_TRIES {
         match herdr_call(
-            &host.cfg.herdr_socket,
+            &host.cfg.mux,
             "agent.start",
             json!({
                 "name": name,
@@ -2431,7 +2446,7 @@ async fn brief_send(
     kind: &str,
     pane: &str,
 ) -> Result<()> {
-    let sock = &host.cfg.herdr_socket;
+    let sock = &host.cfg.mux;
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
             sock,
@@ -2497,7 +2512,7 @@ async fn brief_send(
 /// cause (a dialog, a login, a crash) in `spawn.result`.
 /// At most `LINES` lines and `BYTES` bytes (its end kept), so the failure's 4 KiB `tail` still
 /// holds the cause in front of it: a 200-column rule of `─` is 600 bytes.
-async fn screen_tail(sock: &Path, pane: &str) -> String {
+async fn screen_tail(sock: &Mux, pane: &str) -> String {
     const LINES: usize = 15;
     const BYTES: usize = 2048;
     match screen_text(sock, pane).await {
@@ -2521,7 +2536,7 @@ async fn screen_tail(sock: &Path, pane: &str) -> String {
 }
 
 /// The pane's whole visible screen, plain text; an error when herdr cannot read it.
-async fn screen_text(sock: &Path, pane: &str) -> Result<String> {
+async fn screen_text(sock: &Mux, pane: &str) -> Result<String> {
     let v = herdr_call(
         sock,
         "pane.read",
@@ -2542,7 +2557,7 @@ const CLAUDE_READY_POLL: Duration = Duration::from_millis(if cfg!(test) { 1 } el
 /// Wait for claude's own input box (`claude_ready`). Anything else, a dialog or not, is not
 /// ready: it fails the spawn with a cause, the trust dialog's when it shows
 /// (`blocking_screen`, a label only), and the caller adds the screen.
-async fn claude_ready_wait(sock: &Path, pane: &str) -> Result<()> {
+async fn claude_ready_wait(sock: &Mux, pane: &str) -> Result<()> {
     let deadline = tokio::time::Instant::now() + CLAUDE_READY_WAIT;
     loop {
         let screen = screen_text(sock, pane)
@@ -3037,7 +3052,7 @@ async fn run_spawn(
                 bail!("no such worktree: {wt}");
             }
             herdr_call(
-                &host.cfg.herdr_socket,
+                &host.cfg.mux,
                 "workspace.create",
                 json!({ "cwd": wt, "label": label_of(r), "focus": false }),
             )
@@ -3128,7 +3143,7 @@ async fn run_spawn(
         }
     }
     pane_ready(
-        &host.cfg.herdr_socket,
+        &host.cfg.mux,
         made.pane.as_deref().unwrap_or_default(),
         &r.name,
     )
@@ -3149,7 +3164,7 @@ async fn run_spawn(
             })
             .collect::<String>();
         pane_run_confirmed(
-            &host.cfg.herdr_socket,
+            &host.cfg.mux,
             made.pane.as_deref().unwrap_or_default(),
             &r.name,
             "env scrub",
@@ -3159,6 +3174,7 @@ async fn run_spawn(
         .await
         .context("env scrub")?;
     }
+    prof.env.extend(pane_identity(&host.cfg.mux, &r.agent));
     if !prof.env.is_empty() {
         let home = if cfg!(test) {
             crate::tmpdir::base()
@@ -3177,7 +3193,7 @@ async fn run_spawn(
         let setup = env_export_line(&prof.env, &home);
         let arithmetic_guard = env_arithmetic_guard(&prof.env, &home);
         pane_run_confirmed(
-            &host.cfg.herdr_socket,
+            &host.cfg.mux,
             made.pane.as_deref().unwrap_or_default(),
             &r.name,
             "env export",
@@ -3193,7 +3209,7 @@ async fn run_spawn(
     match crate::tmpdir::dir(&r.agent) {
         Some(d) => {
             if let Err(e) = pane_run_confirmed(
-                &host.cfg.herdr_socket,
+                &host.cfg.mux,
                 made.pane.as_deref().unwrap_or_default(),
                 &r.name,
                 "TMPDIR export",
@@ -3219,7 +3235,7 @@ async fn run_spawn(
             .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".cargo")))
             .as_deref(),
     ) && let Err(e) = pane_run_confirmed(
-        &host.cfg.herdr_socket,
+        &host.cfg.mux,
         made.pane.as_deref().unwrap_or_default(),
         &r.name,
         "cargo split-debuginfo export",
@@ -3233,12 +3249,9 @@ async fn run_spawn(
             r.name
         );
     }
-    pane_ctrl_c_retried(
-        &host.cfg.herdr_socket,
-        made.pane.as_deref().unwrap_or_default(),
-    )
-    .await
-    .context("ctrl-c before agent.start")?;
+    pane_ctrl_c_retried(&host.cfg.mux, made.pane.as_deref().unwrap_or_default())
+        .await
+        .context("ctrl-c before agent.start")?;
     if prof.kind == "codex" {
         prof.args.extend(codex_start_args(&wt));
     }
@@ -3277,7 +3290,7 @@ async fn run_spawn(
     let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
-    let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
+    let screen = screen_tail(&host.cfg.mux, pane).await;
     if let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
         bail!("{cause}; the screen:\n{screen}");
     }
@@ -3293,7 +3306,7 @@ async fn run_spawn(
 /// Hand back whatever the spawn took: the pane, and for a NEW worktree also the worktree and
 /// the branch; for an existing worktree only the workspace it opened.
 async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
-    let sock = &host.cfg.herdr_socket;
+    let sock = &host.cfg.mux;
     if let Some(p) = &made.pane {
         let _ = herdr_call(sock, "pane.close", json!({ "pane_id": p })).await;
     }
@@ -3316,14 +3329,18 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             .ok()
             .and_then(|mut c| c.remove(&r.repo))
             .unwrap_or_default();
-        if let Some(ws) = &made.workspace {
-            let _ = herdr_call(
+        // The multiplexer removes the tree it made; when it cannot, git does.
+        let removed = match &made.workspace {
+            Some(ws) => herdr_call(
                 sock,
                 "worktree.remove",
                 json!({ "workspace_id": ws, "force": true }),
             )
-            .await;
-        } else if let Some(wt) = &made.worktree {
+            .await
+            .is_ok(),
+            None => false,
+        };
+        if !removed && let Some(wt) = &made.worktree {
             let _ = git(&checkout, &["worktree", "remove", "--force", wt]).await;
         }
         let _ = git(&checkout, &["worktree", "prune"]).await;
@@ -3454,7 +3471,7 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>)
 /// named: never a short name, which a later agent may already have taken (#640). Returns false
 /// when a close failed; `old_closed` turns true on the `agent.down` of that pane.
 async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
-    let sock = &host.cfg.herdr_socket;
+    let sock = &host.cfg.mux;
     let agent = &old.request.agent;
     let Some(pane) = live.or_else(|| old.result().and_then(|r| r.pane.as_deref())) else {
         eprintln!("agent-fleet host: the replaced agent {agent} has no pane in its spawn result");
@@ -3584,13 +3601,9 @@ async fn adopted_worktree(host: &Host, r: &SpawnRequested) -> Option<String> {
 /// The pane the request's agent is up in, from herdr's own record: the replica may still name
 /// a pane that died while the host was down.
 async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
-    let got = herdr_call(
-        &host.cfg.herdr_socket,
-        "agent.get",
-        json!({ "target": r.name }),
-    )
-    .await
-    .ok()?;
+    let got = herdr_call(&host.cfg.mux, "agent.get", json!({ "target": r.name }))
+        .await
+        .ok()?;
     let agent = crate::host::running_agent(&got)?;
     if agent["name"].as_str().is_some_and(|n| n != r.name) {
         return None;
@@ -4785,6 +4798,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_gone_orca_terminal_is_a_permanent_pane_error() {
+        let e = anyhow::anyhow!("orca terminal send: terminal_not_found: no such terminal");
+        assert!(permanent_pane_error(&e));
+        assert!(!permanent_pane_error(&anyhow::anyhow!(
+            "orca terminal send: runtime_unavailable: x"
+        )));
+    }
+
+    #[test]
+    fn an_orca_pane_is_told_its_agent_and_instance_and_a_herdr_pane_nothing() {
+        assert!(pane_identity(&Mux::herdr("/s"), "agent:h/s/w-1").is_empty());
+        let orca = Mux::orca("orca", "inst");
+        assert_eq!(
+            pane_identity(&orca, "agent:h/s/w-1"),
+            BTreeMap::from([
+                ("AGENT_FLEET_AGENT".to_string(), "agent:h/s/w-1".to_string()),
+                ("AGENT_FLEET_INSTANCE".to_string(), "inst".to_string()),
+            ])
+        );
+    }
 
     /// A clone of a new bare origin whose default branch commits `REPO_READY` (`origin/HEAD`
     /// set, as a fleet checkout has it). Returns the clone.
@@ -6645,7 +6680,7 @@ profile = "agy"
         Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: sock,
+            mux: crate::mux::Mux::herdr(sock),
             replica: dir.join("replica.db"),
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),

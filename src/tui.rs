@@ -1177,7 +1177,7 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
         return "focus works from inside the agent's herdr session".into();
     };
     let target = serde_json::json!({ "target": pane });
-    match crate::host::herdr_call(Path::new(&sock), "agent.focus", target).await {
+    match crate::host::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
         Ok(_) => format!("focused {}", short(id)),
         Err(e) => format!("focus failed: {e:#}"),
     }
