@@ -119,7 +119,8 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     pub merge: crate::merge::Config,
     /// `mux`: the multiplexer this machine's host runs agents in (`setup::mux_kind`). Read only
-    /// from the machine's own fleet.toml.
+    /// from the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
+    /// the machine file stays a valid `FleetConfig`.
     #[serde(default)]
     #[allow(dead_code)]
     pub mux: crate::setup::MuxKind,
@@ -342,7 +343,6 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-/// One POSIX-shell export line for a profile's `env`, values quoted after tilde expansion.
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca pane has no such env, so it is told its agent id and the instance.
 fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
@@ -355,6 +355,7 @@ fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
     }
 }
 
+/// One POSIX-shell export line for a profile's `env`, values quoted after tilde expansion.
 pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> String {
     env.iter()
         .map(|(name, value)| {
@@ -3326,14 +3327,18 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             .ok()
             .and_then(|mut c| c.remove(&r.repo))
             .unwrap_or_default();
-        if let Some(ws) = &made.workspace {
-            let _ = herdr_call(
+        // The multiplexer removes the tree it made; when it cannot, git does.
+        let removed = match &made.workspace {
+            Some(ws) => herdr_call(
                 sock,
                 "worktree.remove",
                 json!({ "workspace_id": ws, "force": true }),
             )
-            .await;
-        } else if let Some(wt) = &made.worktree {
+            .await
+            .is_ok(),
+            None => false,
+        };
+        if !removed && let Some(wt) = &made.worktree {
             let _ = git(&checkout, &["worktree", "remove", "--force", wt]).await;
         }
         let _ = git(&checkout, &["worktree", "prune"]).await;

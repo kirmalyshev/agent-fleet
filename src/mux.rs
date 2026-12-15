@@ -49,11 +49,11 @@ impl Mux {
         Mux::Orca(Arc::new(o))
     }
 
-    /// For a log line: the socket, or `orca`.
+    /// For the host's start line: `herdr=<socket>`, as it always read, or `orca=<cli>`.
     pub fn describe(&self) -> String {
         match self {
-            Mux::Herdr(s) => s.display().to_string(),
-            Mux::Orca(o) => format!("orca ({})", o.bin.display()),
+            Mux::Herdr(s) => format!("herdr={}", s.display()),
+            Mux::Orca(o) => format!("orca={}", o.bin.display()),
         }
     }
 }
@@ -85,6 +85,13 @@ pub fn for_host(
 /// The title prefix that names an Orca terminal as a fleet agent: `fleet:<name>`. Orca's own
 /// titles (a path, `~`) never carry it, so a terminal the fleet did not name stays unnamed.
 pub const NAME_PREFIX: &str = "fleet:";
+
+/// The `orca` error codes of a request refused before anything was done.
+const REFUSED: [&str; 2] = ["selector_not_found", "invalid_argument"];
+
+/// The names of Orca's terminal host process, argv[0]'s basename and Linux's 15-byte comm:
+/// a process under it runs in an Orca terminal, as one under `herdr` runs in a herdr pane.
+pub const ORCA_TERMINAL_HOST: [&str; 2] = ["orca-terminal-host", "orca-terminal-h"];
 
 /// How often the shared poller reads Orca's terminals and agents.
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
@@ -199,6 +206,12 @@ fn key_bytes(keys: &Value) -> Result<String> {
     Ok(out)
 }
 
+/// An error after Orca may have acted: no longer `NotTaken`, so no caller takes the request
+/// for one that never happened and repeats it.
+fn acted(e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{e:#}")
+}
+
 /// One subscription's wish, from herdr's `events.subscribe` list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Want {
@@ -218,7 +231,13 @@ fn wants_of(subs: &Value) -> Vec<Want> {
             // workspace.closed: an Orca workspace is its tree's terminals, each closed on its own.
             _ => None,
         })
-        .collect()
+        // `pane.closed` and `pane.exited` are one Orca event: a closed pane is told once.
+        .fold(Vec::new(), |mut out, w| {
+            if !out.contains(&w) {
+                out.push(w);
+            }
+            out
+        })
 }
 
 /// The event lines herdr would have sent for the move from `old` to `new`, in its spelling:
@@ -282,7 +301,13 @@ impl Feed {
             }
             self.rx.changed().await.ok()?;
             let shot = self.rx.borrow_and_update().clone();
-            let new = shot.ok()?;
+            let new = match shot {
+                Ok(new) => new,
+                Err(why) => {
+                    eprintln!("agent-fleet host: orca poll: {why}; the subscription ends");
+                    return None;
+                }
+            };
             self.queue.extend(diff(&self.prev, &new, &self.wants));
             self.prev = new;
         }
@@ -297,6 +322,8 @@ pub struct Orca {
     pub(crate) instance: String,
     /// Terminal handle → its shell's pid, as `terminal create` answered: Orca's list has no pid.
     shells: Mutex<HashMap<String, u32>>,
+    /// Terminal handle → the fleet name this host gave it (`agent.start`, `agent.rename`).
+    names: Mutex<HashMap<String, String>>,
     /// The shared poller's latest read, once a subscription started it.
     feed: OnceLock<watch::Sender<Shot>>,
 }
@@ -313,6 +340,7 @@ impl Orca {
             bin,
             instance: String::new(),
             shells: Mutex::new(HashMap::new()),
+            names: Mutex::new(HashMap::new()),
             feed: OnceLock::new(),
         }
     }
@@ -342,20 +370,37 @@ impl Orca {
         })?;
         if v["ok"] != json!(true) {
             let e = &v["error"];
-            return Err(NotTaken(format!(
-                "orca {what}: {}: {}",
-                e["code"].as_str().unwrap_or("error"),
+            let code = e["code"].as_str().unwrap_or("error");
+            let why = format!(
+                "orca {what}: {code}: {}",
                 e["message"].as_str().unwrap_or_default()
-            ))
-            .into());
+            );
+            // Only a request Orca refused before acting is `NotTaken`: after a transport or
+            // runtime failure it may have acted (Orca says to check before retrying).
+            return Err(if REFUSED.contains(&code) {
+                NotTaken(why).into()
+            } else {
+                anyhow::anyhow!(why)
+            });
         }
         Ok(v["result"].clone())
     }
 
+    /// Orca's terminals and their agents. A name this host gave wins over the title, which a
+    /// program in the terminal may repaint; the title names a pane after a host restart.
     pub(crate) async fn panes(&self) -> Result<Panes> {
         let t = self.run(&["terminal", "list", "--limit", "1000"]).await?;
         let a = self.run(&["agent", "list"]).await?;
-        Ok(join(&t, &a))
+        if !t["terminals"].is_array() || !a["agents"].is_array() {
+            bail!("orca answered terminal list or agent list without its array");
+        }
+        let mut panes = join(&t, &a);
+        for (h, n) in self.names.lock().unwrap().iter() {
+            if let Some(p) = panes.get_mut(h) {
+                p.name = Some(n.clone());
+            }
+        }
+        Ok(panes)
     }
 
     async fn pane(&self, target: &str) -> Result<(String, Pane)> {
@@ -375,6 +420,10 @@ impl Orca {
 
     async fn rename(&self, handle: &str, name: &str) -> Result<()> {
         let title = format!("{NAME_PREFIX}{name}");
+        self.names
+            .lock()
+            .unwrap()
+            .insert(handle.to_string(), name.to_string());
         self.run(&[
             "terminal",
             "rename",
@@ -424,7 +473,22 @@ impl Orca {
         Ok(handle)
     }
 
-    /// Polls `target` until its state is one of `until`.
+    /// The visible screen of terminal `handle`, as herdr's `pane.read` / `agent.read` answer it.
+    async fn screen(&self, handle: &str) -> Result<Value> {
+        let r = self
+            .run(&["terminal", "read", "--terminal", handle, "--screen"])
+            .await?;
+        let text = r["terminal"]["tail"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(json!({ "read": { "text": text } }))
+    }
+
+    /// Polls `target` until it holds an agent whose state is one of `until`, or `ms` pass.
     async fn wait_state(&self, target: &str, until: &Value, ms: u64) -> Result<()> {
         let until: Vec<&str> = until
             .as_array()
@@ -434,15 +498,14 @@ impl Orca {
             .collect();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
         loop {
-            let (_, p) = self.pane(target).await?;
-            if p.kind.is_some() && until.contains(&p.status) {
-                return Ok(());
-            }
+            // A failed read is waited through: only the deadline ends the wait.
+            let last = match self.pane(target).await {
+                Ok((_, p)) if p.kind.is_some() && until.contains(&p.status) => return Ok(()),
+                Ok((_, p)) => anyhow::anyhow!("{target} is {}", p.status),
+                Err(e) => e,
+            };
             if tokio::time::Instant::now() >= deadline {
-                bail!(
-                    "timeout: {target} is {} after {ms} ms, not {until:?}",
-                    p.status
-                );
+                return Err(last.context(format!("timeout: not {until:?} after {ms} ms")));
             }
             tokio::time::sleep(WAIT_POLL).await;
         }
@@ -483,6 +546,8 @@ impl Orca {
                 let pid = self.shells.lock().unwrap().get(&pane).copied();
                 match pid {
                     Some(pid) => Ok(json!({ "process_info": { "shell_pid": pid } })),
+                    // Orca lists no pid, and macOS hides a platform shell's environment, so a
+                    // terminal made before this host started has none known (#626 follow-up).
                     None => {
                         bail!("orca: no shell pid known for {pane} (made before this host started)")
                     }
@@ -525,18 +590,42 @@ impl Orca {
                 // Orca suffixes a taken branch name; the fleet's branch is the one asked for.
                 let got = wt["branch"].as_str().unwrap_or_default();
                 if got != format!("refs/heads/{branch}") {
-                    bail!("orca made branch {got:?} at {tree}, not {branch:?}");
+                    // Orca's own tree on its own branch: removed, or each retry leaves one.
+                    let sel = format!("path:{tree}");
+                    let gone = self
+                        .run(&[
+                            "worktree",
+                            "rm",
+                            "--worktree",
+                            &sel,
+                            "--force",
+                            "--delete-branch",
+                        ])
+                        .await;
+                    bail!(
+                        "orca made branch {got:?} at {tree}, not {branch:?}{}",
+                        match gone {
+                            Ok(_) => "; removed it".to_string(),
+                            Err(e) => format!("; left it ({e:#})"),
+                        }
+                    );
                 }
                 // Orca opens a first terminal in a new tree; its shell would hold the tree
                 // against the retire. The fleet's own terminal is made next, with its pid.
                 let sel = format!("path:{tree}");
-                let own = self.run(&["terminal", "list", "--worktree", &sel]).await?;
+                let own = self
+                    .run(&["terminal", "list", "--worktree", &sel])
+                    .await
+                    .map_err(acted)?;
                 for t in own["terminals"].as_array().into_iter().flatten() {
                     if let Some(h) = t["handle"].as_str() {
-                        self.run(&["terminal", "close", "--terminal", h]).await?;
+                        // Gone already is as good: the spawn's own terminal is what matters.
+                        if let Err(e) = self.run(&["terminal", "close", "--terminal", h]).await {
+                            eprintln!("agent-fleet host: orca: close {h} in {tree}: {e:#}");
+                        }
                     }
                 }
-                let h = self.terminal_in(&tree).await?;
+                let h = self.terminal_in(&tree).await.map_err(acted)?;
                 Ok(json!({
                     "root_pane": { "pane_id": h },
                     "workspace": { "workspace_id": tree },
@@ -589,18 +678,19 @@ impl Orca {
                     tokio::time::sleep(WAIT_POLL).await;
                 }
             }
-            "pane.read" => {
-                let r = self
-                    .run(&["terminal", "read", "--terminal", &s("pane_id"), "--screen"])
-                    .await?;
-                let text = r["terminal"]["tail"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Ok(json!({ "read": { "text": text } }))
+            "pane.read" => self.screen(&s("pane_id")).await,
+            "agent.read" => {
+                let (h, _) = self.pane(&s("target")).await?;
+                self.screen(&h).await
+            }
+            "worktree.remove" => {
+                let sel = format!("path:{}", s("workspace_id"));
+                let mut args = vec!["worktree", "rm", "--worktree", &sel];
+                if p["force"] == json!(true) {
+                    args.push("--force");
+                }
+                self.run(&args).await?;
+                Ok(json!({}))
             }
             "agent.start" => {
                 let (pane, name) = (s("pane_id"), s("name"));
@@ -624,7 +714,8 @@ impl Orca {
                 let ms = p["timeout_ms"].as_u64().unwrap_or(120_000);
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
                 loop {
-                    if self.pane(&pane).await?.1.kind.is_some() {
+                    // Typed: from here a failure is not `NotTaken`.
+                    if self.pane(&pane).await.map_err(acted)?.1.kind.is_some() {
                         return Ok(json!({}));
                     }
                     if tokio::time::Instant::now() >= deadline {
@@ -641,9 +732,12 @@ impl Orca {
             "agent.prompt" => {
                 let (h, _) = self.pane(&s("target")).await?;
                 self.send(&h, &s("text"), true).await?;
+                // Typed: a failed wait from here on is not `NotTaken`, or a ring is typed twice.
                 if p["wait"].is_object() {
                     let ms = p["wait"]["timeout_ms"].as_u64().unwrap_or(30_000);
-                    self.wait_state(&h, &p["wait"]["until"], ms).await?;
+                    self.wait_state(&h, &p["wait"]["until"], ms)
+                        .await
+                        .map_err(acted)?;
                 }
                 Ok(json!({}))
             }
@@ -652,6 +746,7 @@ impl Orca {
                 self.run(&["terminal", "close", "--terminal", &pane])
                     .await?;
                 self.shells.lock().unwrap().remove(&pane);
+                self.names.lock().unwrap().remove(&pane);
                 Ok(json!({}))
             }
             // An Orca workspace is its tree's terminals: the pane close already closed the fleet's.
@@ -719,13 +814,14 @@ mod tests {
     use super::*;
 
     /// A stub `orca` in `dir`: it logs its argv (one call a line, args split by \x1f) to
-    /// `calls` and answers `<cmd>-<sub>.json`, or a refusal when there is none.
+    /// `calls` and answers `<cmd>-<sub>.json` (else `<cmd>.json`), or a refusal when there is
+    /// none. A `<file>.then.json` next to it replaces the answer once it was given.
     fn stub(dir: &Path) -> Arc<Orca> {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("orca");
         std::fs::write(
             &bin,
-            "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nprintf '%s\\037' \"$@\" >> \"$d/calls\"\nprintf '\\n' >> \"$d/calls\"\nf=\"$d/$1-$2.json\"\n[ -f \"$f\" ] || f=\"$d/$1.json\"\nif [ -f \"$f\" ]; then cat \"$f\"; else echo '{\"ok\":false,\"error\":{\"code\":\"no_stub\",\"message\":\"none\"}}'; fi\n",
+            "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nprintf '%s\\037' \"$@\" >> \"$d/calls\"\nprintf '\\n' >> \"$d/calls\"\nf=\"$d/$1-$2.json\"\n[ -f \"$f\" ] || f=\"$d/$1.json\"\nif [ -f \"$f\" ]; then cat \"$f\"; n=\"${f%.json}.then.json\"; [ -f \"$n\" ] && mv \"$n\" \"$f\"; else echo '{\"ok\":false,\"error\":{\"code\":\"invalid_argument\",\"message\":\"no_stub\"}}'; fi\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -738,6 +834,11 @@ mod tests {
         let tmp = dir.join(format!(".{cmd}.tmp"));
         std::fs::write(&tmp, v.to_string()).unwrap();
         std::fs::rename(tmp, dir.join(format!("{cmd}.json"))).unwrap();
+    }
+
+    /// `answer`'s next answer to `cmd`, after the current one was given once.
+    fn then(dir: &Path, cmd: &str, v: Value) {
+        std::fs::write(dir.join(format!("{cmd}.then.json")), v.to_string()).unwrap();
     }
 
     fn calls(dir: &Path) -> Vec<Vec<String>> {
@@ -928,6 +1029,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("not \"w-1\""), "{e:#}");
+        assert_eq!(
+            calls(d.path()).last().unwrap(),
+            &[
+                "worktree",
+                "rm",
+                "--worktree",
+                "path:/ws/r/w-1-2",
+                "--force",
+                "--delete-branch",
+                "--json"
+            ],
+            "Orca's suffixed tree is removed, or each retry leaves one"
+        );
     }
 
     #[tokio::test]
@@ -958,6 +1072,18 @@ mod tests {
         .await
         .unwrap();
         later.await.unwrap();
+        // The program repaints its terminal's title: the name this host gave still holds.
+        answer(
+            d.path(),
+            "terminal-list",
+            json!({ "terminals": [terminal("term_idle", "✳ Claude Code", "/trees/w-1", "t1")] }),
+        );
+        let got = o
+            .call("agent.get", json!({ "target": "w-1" }))
+            .await
+            .unwrap();
+        assert_eq!(got["agent"]["pane_id"], "term_idle");
+        assert_eq!(got["agent"]["name"], "w-1");
         let c = calls(d.path());
         assert_eq!(
             c[0],
@@ -1060,6 +1186,16 @@ mod tests {
         let e = o.call("agent.list", json!({})).await.unwrap_err();
         assert!(e.downcast_ref::<NotTaken>().is_some());
         assert!(format!("{e:#}").contains("no_stub"), "{e:#}");
+        // A runtime failure may come after Orca acted: not `NotTaken`.
+        answer(d.path(), "terminal-list", json!({ "terminals": [] }));
+        std::fs::write(
+            d.path().join("agent-list.json"),
+            json!({ "ok": false, "error": { "code": "runtime_unavailable", "message": "x" } })
+                .to_string(),
+        )
+        .unwrap();
+        let e = o.call("agent.list", json!({})).await.unwrap_err();
+        assert!(e.downcast_ref::<NotTaken>().is_none(), "{e:#}");
         let e = o.call("agent.focus", json!({})).await.unwrap_err();
         assert!(format!("{e:#}").contains("unknown_method"), "{e:#}");
         answer(
@@ -1145,11 +1281,317 @@ mod tests {
         assert_eq!(tokio::time::timeout(wait, all.next()).await.unwrap(), None);
     }
 
+    #[tokio::test]
+    async fn a_failed_wait_after_the_prompt_was_typed_is_not_not_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let o = stub(d.path());
+        three(d.path());
+        answer(d.path(), "terminal-send", json!({}));
+        // The pane is found once to type into, then Orca refuses the next read.
+        then(
+            d.path(),
+            "terminal-list",
+            json!({ "ok": false, "error": { "code": "runtime_unavailable", "message": "gone" } }),
+        );
+        let e = o
+            .call(
+                "agent.prompt",
+                json!({ "target": "w-2", "text": "ring",
+                        "wait": { "until": ["working"], "timeout_ms": 1_000 } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("runtime_unavailable"), "{e:#}");
+        assert!(
+            e.downcast_ref::<NotTaken>().is_none(),
+            "typed already: a NotTaken would have the ring typed again"
+        );
+        let sends = calls(d.path())
+            .iter()
+            .filter(|c| c[..2] == ["terminal", "send"])
+            .count();
+        assert_eq!(sends, 1);
+    }
+
+    #[tokio::test]
+    async fn an_agent_leaving_its_pane_and_a_closed_pane_are_told_once_each() {
+        let d = tempfile::tempdir().unwrap();
+        let o = stub(d.path());
+        three(d.path());
+        let mut one = o
+            .subscribe(&json!([{ "type": "pane.agent_status_changed", "pane_id": "term_busy" }]))
+            .await
+            .unwrap();
+        let mut all = o
+            .subscribe(&json!([{ "type": "pane.closed" }, { "type": "pane.exited" }]))
+            .await
+            .unwrap();
+        // w-2's claude exits to its shell: the pane stays, the agent is gone.
+        answer(d.path(), "agent-list", json!({ "agents": [] }));
+        let wait = Duration::from_secs(5);
+        let got: Value = serde_json::from_str(
+            &tokio::time::timeout(wait, one.next())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            json!({ "event": "pane.agent_status_changed",
+                    "data": { "pane_id": "term_busy", "agent": null, "agent_status": "unknown" } })
+        );
+        answer(
+            d.path(),
+            "terminal-list",
+            json!({ "terminals": [terminal("term_busy", "fleet:w-2", "/trees/w-2", "t2")] }),
+        );
+        let mut closed = Vec::new();
+        while closed.len() < 2 {
+            let l = tokio::time::timeout(wait, all.next())
+                .await
+                .unwrap()
+                .unwrap();
+            closed.push(serde_json::from_str::<Value>(&l).unwrap()["data"]["pane_id"].clone());
+        }
+        assert_eq!(closed, [json!("term_idle"), json!("term_own")], "each once");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), all.next())
+                .await
+                .is_err(),
+            "no second pane_closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_orca_did_not_make_gets_its_repo_shown_then_a_terminal() {
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        );
+        let tree = d.path().join("tree");
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "t", tree.to_str().unwrap()],
+        );
+        let (main, tree) = (
+            crate::scan::real(&main.to_string_lossy()),
+            crate::scan::real(&tree.to_string_lossy()),
+        );
+        let o = stub(d.path());
+        std::fs::write(
+            d.path().join("terminal-create.json"),
+            json!({ "ok": false, "error": { "code": "selector_not_found", "message": "x" } })
+                .to_string(),
+        )
+        .unwrap();
+        then(
+            d.path(),
+            "terminal-create",
+            json!({ "ok": true, "result": { "terminal": { "handle": "term_1", "processId": 7 } } }),
+        );
+        answer(d.path(), "repo-add", json!({}));
+        answer(d.path(), "repo-set", json!({}));
+        let got = o
+            .call("workspace.create", json!({ "cwd": tree, "label": "x" }))
+            .await
+            .unwrap();
+        assert_eq!(got["root_pane"]["pane_id"], "term_1");
+        assert_eq!(got["workspace"]["workspace_id"], tree.as_str());
+        assert_eq!(got["workspace"]["worktree"]["checkout_path"], tree.as_str());
+        let (tsel, rsel) = (format!("path:{tree}"), format!("path:{main}"));
+        assert_eq!(
+            calls(d.path()),
+            [
+                vec!["terminal", "create", "--worktree", &tsel, "--json"],
+                vec!["repo", "add", "--path", &main, "--json"],
+                vec![
+                    "repo",
+                    "set",
+                    "--repo",
+                    &rsel,
+                    "--external-worktree-visibility",
+                    "show",
+                    "--json"
+                ],
+                vec!["terminal", "create", "--worktree", &tsel, "--json"],
+            ]
+        );
+        let info = o
+            .call("pane.process_info", json!({ "pane_id": "term_1" }))
+            .await
+            .unwrap();
+        assert_eq!(info["process_info"]["shell_pid"], 7);
+        // Any other refusal is not retried.
+        let d2 = tempfile::tempdir().unwrap();
+        let o2 = stub(d2.path());
+        let e = o2
+            .call("workspace.create", json!({ "cwd": tree }))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("no_stub"), "{e:#}");
+        assert_eq!(calls(d2.path()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn output_is_waited_for_and_input_is_entered_only_when_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let o = stub(d.path());
+        answer(
+            d.path(),
+            "terminal-read",
+            json!({ "terminal": { "tail": ["$ printf"] } }),
+        );
+        then(
+            d.path(),
+            "terminal-read",
+            json!({ "ok": true, "result": { "terminal": { "tail": ["$ printf", "42"] } } }),
+        );
+        let wait = json!({ "pane_id": "term_1", "lines": 80, "timeout_ms": 2_000,
+                           "match": { "type": "substring", "value": "42" } });
+        o.call("pane.wait_for_output", wait).await.unwrap();
+        let reads = calls(d.path());
+        assert_eq!(reads.len(), 2, "polled until the marker showed");
+        assert_eq!(
+            reads[0],
+            [
+                "terminal",
+                "read",
+                "--terminal",
+                "term_1",
+                "--limit",
+                "80",
+                "--json"
+            ]
+        );
+        let e = o
+            .call(
+                "pane.wait_for_output",
+                json!({ "pane_id": "term_1", "timeout_ms": 30,
+                        "match": { "type": "substring", "value": "nope" } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("timeout"), "{e:#}");
+        answer(d.path(), "terminal-send", json!({}));
+        o.call(
+            "pane.send_input",
+            json!({ "pane_id": "term_1", "text": "x", "keys": ["enter"] }),
+        )
+        .await
+        .unwrap();
+        o.call(
+            "pane.send_input",
+            json!({ "pane_id": "term_1", "text": "y", "keys": [] }),
+        )
+        .await
+        .unwrap();
+        let c = calls(d.path());
+        assert_eq!(
+            c[c.len() - 2],
+            [
+                "terminal",
+                "send",
+                "--terminal",
+                "term_1",
+                "--text",
+                "x",
+                "--enter",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            c[c.len() - 1],
+            [
+                "terminal",
+                "send",
+                "--terminal",
+                "term_1",
+                "--text",
+                "y",
+                "--json"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_screen_read_by_agent_and_a_tree_removed_by_its_workspace() {
+        let d = tempfile::tempdir().unwrap();
+        let o = stub(d.path());
+        three(d.path());
+        answer(
+            d.path(),
+            "terminal-read",
+            json!({ "terminal": { "tail": ["a", "b"] } }),
+        );
+        let r = o
+            .call(
+                "agent.read",
+                json!({ "target": "w-2", "source": "visible" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r, json!({ "read": { "text": "a\nb" } }));
+        assert!(calls(d.path()).contains(&vec![
+            "terminal".to_string(),
+            "read".into(),
+            "--terminal".into(),
+            "term_busy".into(),
+            "--screen".into(),
+            "--json".into(),
+        ]));
+        answer(d.path(), "worktree-rm", json!({}));
+        o.call(
+            "worktree.remove",
+            json!({ "workspace_id": "/ws/r/w-1", "force": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls(d.path()).last().unwrap(),
+            &[
+                "worktree",
+                "rm",
+                "--worktree",
+                "path:/ws/r/w-1",
+                "--force",
+                "--json"
+            ]
+        );
+    }
+
     #[test]
     fn herdr_needs_its_socket_and_orca_none() {
         use crate::setup::MuxKind;
         assert!(matches!(
             for_host(MuxKind::Orca, None, "i").unwrap(),
+            Mux::Orca(_)
+        ));
+        // A host started in a herdr pane has a socket in its env: Orca still wins.
+        assert!(matches!(
+            for_host(MuxKind::Orca, Some("/s".into()), "i").unwrap(),
             Mux::Orca(_)
         ));
         assert_eq!(

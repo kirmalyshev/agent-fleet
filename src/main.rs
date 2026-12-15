@@ -3543,7 +3543,7 @@ async fn main() -> Result<()> {
             // Its own session, so its own process group too (pid == pgid == sid): the session
             // is the job's subtree alone, never the caller's terminal or pane (#470). No
             // stdin, output to the log. The job mark is `AGENT_FLEET_JOB` —
-            // `AGENT_FLEET_AGENT` is the human's CLI identity and attributes nobody.
+            // `AGENT_FLEET_AGENT` is a CLI identity and attributes nobody.
             // SAFETY: setsid is async-signal-safe and touches no memory of this process.
             unsafe {
                 c.pre_exec(|| {

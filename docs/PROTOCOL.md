@@ -657,6 +657,13 @@ spool, so a tell spooled for days arrives expired and goes to the coordinator, n
 
 ## Presence (herdr)
 
+The host runs its agents in one multiplexer, the machine fleet.toml's `mux`: `herdr` (the
+default) or `orca`. Everything below speaks herdr's vocabulary. On Orca (`src/mux.rs`) the host
+answers each method through the `orca` CLI instead, in herdr's reply shape: a pane is an Orca
+terminal (its handle), its name the `fleet:<name>` title the host gave it, and the subscribed
+events are the diffs of one poll of Orca's terminals and agents every 2 s, since Orca pushes
+none. A method with no Orca equivalent fails as `unknown_method`.
+
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence
 retries with backoff instead of misreading events; replica sync and delivery keep running.
@@ -1562,7 +1569,7 @@ agent start`; the read-only and admin forms (`--version`, `--help`, `auth status
 exit (`claude -p`, `codex exec`, `agy -p`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
 the caller's pane tree, so the host counts them as managed. And the host's process scan reports every
 agent-program process it finds outside all of herdr's pane trees as `agent.unmanaged` (a process
-is managed when any ancestor is `herdr`, the host's own process tree is excluded, and so is
+is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, the host's own process tree is excluded, and so is
 a program's own infrastructure — an `app-server` or `daemon` in the subcommand slot (the
 first argument; a `daemon` inside a `-p` prompt is no daemon), as in `codex app-server
 daemon` or `claude daemon`, and everything under such a process; the
@@ -1694,7 +1701,7 @@ a live agent's assigned worktree is reported too (`stray in a live worktree`) bu
 never proves it killable — the tree's own agent can still `kill` the stray itself.
 And a process attributed to a live agent — it or an ancestor carrying the agent's mark
 (`AGENT_FLEET_JOB` in its environment, or the `HERDR_SESSION` and `HERDR_PANE_ID` of the
-agent's pane record; `AGENT_FLEET_AGENT` is the human's CLI identity and attributes
+agent's pane record; `AGENT_FLEET_AGENT` is a CLI identity (the human's, or an Orca pane's) and attributes
 nobody; an environment the scan cannot read is unknown, never proof of
 non-ownership), or it or an ancestor rooted in the agent's own worktree (its spawn's record
 or marker, or the scratch tree its directory name proves), or a member of a `proc.detached`

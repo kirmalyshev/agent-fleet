@@ -489,8 +489,6 @@ struct Machine {
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
-    mux: MuxKind,
-    #[serde(default)]
     tells: TellsConfig,
     #[serde(default)]
     coordinator: CoordinatorConfig,
@@ -652,9 +650,17 @@ pub enum MuxKind {
 pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
     let p = dir.join("fleet.toml");
     match std::fs::read_to_string(&p) {
-        Ok(src) => Ok(toml::from_str::<Machine>(&src)
-            .with_context(|| format!("{}", p.display()))?
-            .mux),
+        // Only `mux` is read: a mistake elsewhere in the file is its own reader's to report.
+        Ok(src) => {
+            #[derive(Deserialize)]
+            struct Only {
+                #[serde(default)]
+                mux: MuxKind,
+            }
+            Ok(toml::from_str::<Only>(&src)
+                .with_context(|| format!("{}", p.display()))?
+                .mux)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MuxKind::Herdr),
         Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
     }
@@ -1040,6 +1046,12 @@ mod tests {
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "no key");
         std::fs::write(&f, "mux = \"orca\"\n[repos]\n").unwrap();
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Orca);
+        std::fs::write(&f, "mux = \"orca\"\n[sweep]\nno_such_key = 1\n").unwrap();
+        assert_eq!(
+            mux_kind(d.path()).unwrap(),
+            MuxKind::Orca,
+            "only mux is read: another table's mistake is its own reader's"
+        );
         std::fs::write(&f, "mux = \"tmux\"\n").unwrap();
         assert!(
             mux_kind(d.path()).is_err(),

@@ -51,8 +51,8 @@ impl Sub {
     }
 }
 
-/// A request herdr certainly did not act on: never sent, or answered with an error. Any other
-/// failure leaves it unknown.
+/// A request the multiplexer certainly did not act on: never sent, or refused (herdr's error
+/// answer; an Orca refusal before acting, `mux::REFUSED`). Any other failure leaves it unknown.
 #[derive(Debug)]
 pub(crate) struct NotTaken(pub(crate) String);
 
@@ -90,7 +90,7 @@ pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
         .filter(|a| a.get("agent").is_some_and(|k| !k.is_null()))
 }
 
-/// One call in herdr's vocabulary, answered by the host's multiplexer (`mux`).
+/// One call in herdr's vocabulary, answered by `mux`.
 pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value> {
     match mux {
         Mux::Herdr(sock) => Ok(send(sock, method, params).await?.0),
@@ -4935,6 +4935,10 @@ impl Host {
             if !crate::kill::AGENTS.contains(&p.name.as_str())
                 || own.contains(&pid)
                 || procs.under(pid, "herdr")
+                || (matches!(self.cfg.mux, Mux::Orca(_))
+                    && crate::mux::ORCA_TERMINAL_HOST
+                        .iter()
+                        .any(|n| procs.under(pid, n)))
                 || procs.under_any(pid, &infra)
             {
                 continue;
@@ -6861,7 +6865,7 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
     unsafe { std::env::set_var("PATH", path) };
     let replica = Store::open(&cfg.replica)?;
     eprintln!(
-        "agent-fleet host: host={} session={} mux={} replica={} ({} events)",
+        "agent-fleet host: host={} session={} {} replica={} ({} events)",
         cfg.host,
         cfg.session,
         cfg.mux.describe(),

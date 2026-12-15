@@ -593,7 +593,7 @@ Flags or environment:
 | `AGENT_FLEET_HUB` | `--hub` | The hub's URL (default: the one this instance's hub wrote, else `http://127.0.0.1:7710`). |
 | `AGENT_FLEET_HOME` | | The instance's data directory: hub log, token, spool, replica. |
 | `AGENT_FLEET_TOKEN_FILE` | `--token-file` | The bearer token (default `<data dir>/token`). |
-| `AGENT_FLEET_AGENT` | `--as` | Who is writing, `agent:<host>/<session>/<name>`. Derived inside an agent's herdr pane. |
+| `AGENT_FLEET_AGENT` | `--as` | Who is writing, `agent:<host>/<session>/<name>`. Derived inside an agent's herdr pane; set by the spawn in an Orca pane. |
 | `AGENT_FLEET_PROJECT` | `--project` | Project for events that name none (default `default`). |
 | `AGENT_FLEET_HOST` | `--host-name` | This machine's name in ids (default the hostname). |
 | `AGENT_FLEET_CONFIG_DIR` | | Where the instance's `fleet.toml` and `brief.md` live. |
@@ -632,13 +632,18 @@ service. On macOS the default `orca serve` (Electron) may stop by itself; the `o
 stays up.
 
 On Orca a spawn's new worktree is an Orca worktree (Orca places it); an existing tree's
-repository is added to Orca and set to show trees Orca did not make. The fleet's terminals are
-titled `fleet:<name>`; terminals without that prefix are not the fleet's. Orca pushes no events,
-so the host polls it every 2 s. A spawned agent's pane gets `AGENT_FLEET_AGENT` and
-`AGENT_FLEET_INSTANCE`, since Orca has no `HERDR_*` env for the CLI to ask. Spawn, presence and
-`ps`, tells and retire work on Orca; `hook` commands, `adopt`, `coordinator rotate` and `tui`
-focus still need herdr. [#626](https://github.com/kirmalyshev/agent-fleet/issues/626) maps every
-herdr call onto Orca.
+repository is added to Orca and set to show trees Orca did not make. The host titles its
+terminals `fleet:<name>`. A terminal without that prefix has no fleet name: one where Orca
+detects an agent still shows up, under its terminal handle, as an unnamed herdr pane does. Orca
+pushes no events, so the host polls it. A spawned agent's pane gets `AGENT_FLEET_AGENT` and
+`AGENT_FLEET_INSTANCE`, since Orca has no `HERDR_*` env for the CLI to ask.
+
+Spawn, presence and `ps`, tells, screen reads and retire work on Orca. Still herdr only: `hook`
+commands (so no mailbox doorbells: a tell to a busy agent waits until it is at its prompt),
+`adopt`, `coordinator rotate`, `tui` focus, and the sweep's worktree labels. Orca lists no shell
+pid, so the host knows one only for terminals it made since it started: after a host restart,
+the watch cannot attribute an older Orca pane's processes. The issue,
+[#626](https://github.com/kirmalyshev/agent-fleet/issues/626), has the full mapping and its gaps.
 
 **Check presets.** The host knows nothing about any one toolchain until a project asks. It
 measures only the caches every toolchain fills (`~/.cache`, `~/.npm`, `~/.bun/install/cache`,
