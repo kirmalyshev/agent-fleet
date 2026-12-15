@@ -1,5 +1,6 @@
 //! `state = fold(events)`. Pure: no I/O, no clock.
 
+use crate::idle_state::{Episode, RingEvent};
 use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -57,8 +58,8 @@ pub struct State {
     /// Each up agent's last `msg.sent`, what `IDLE` quotes and `auto_retire` reads (`MERGED`).
     #[serde(default)]
     pub reports: BTreeMap<String, Report>,
-    /// When each agent's lead last told it anything: new work after a `MERGED`, so `auto_retire`
-    /// waits for a fresh one. Gone when the agent goes down.
+    /// When anyone but a host last told each agent anything: new work after a `MERGED`, so
+    /// `auto_retire` waits for a fresh report. Gone when the agent goes down.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
@@ -66,18 +67,10 @@ pub struct State {
     /// Gone when the agent goes down.
     #[serde(default)]
     pub delivered: BTreeMap<String, Delivered>,
-    /// When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`
-    /// (key: the id + `UNMANAGED_KEY`); gone once the agent works or goes down.
-    #[serde(default)]
-    pub idle_rung: BTreeMap<String, DateTime<Utc>>,
-    /// Agents the host has rung `IDLE` since they came up. A standing lead is asked once: this
-    /// outlives a state change, unlike `idle_rung`. Gone on `agent.down`.
-    #[serde(default)]
-    pub lead_idled: BTreeSet<String>,
-    /// The last `HELD` text rung per agent and how many times in a row: the host backs off an
-    /// unchanged one. Gone once the agent works, changes state, goes down or is rung `IDLE`.
-    #[serde(default)]
-    pub held_streak: BTreeMap<String, (String, u32)>,
+    /// What each up agent's idle episode has said to its lead (see `idle_state`).
+    #[serde(flatten, with = "crate::idle_state::wire")]
+    #[schemars(with = "crate::idle_state::Wire")]
+    pub idle: BTreeMap<String, Episode>,
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
@@ -392,6 +385,20 @@ pub struct Agent {
     /// program (a host restart) keeps it, unlike `session`.
     #[serde(default)]
     pub life: String,
+}
+
+impl Agent {
+    /// Which idle stretch this is: it moves when the agent works again. A host's ring or retire
+    /// ask names it (`re`), so one decided in an older stretch is dropped.
+    pub fn stretch(&self) -> DateTime<Utc> {
+        self.worked.unwrap_or(self.since)
+    }
+
+    /// An older host names none.
+    fn is_stretch(&self, re: Option<&str>) -> bool {
+        re.and_then(|r| r.parse::<DateTime<Utc>>().ok())
+            .is_none_or(|t| t == self.stretch())
+    }
 }
 
 /// An agent's declared level and the lead it reports to; `by` and `since` record the
@@ -1674,19 +1681,20 @@ pub struct Report {
     pub since: DateTime<Utc>,
 }
 
-/// Suffix of the `idle_rung` key of an `UNMANAGED` ring.
-pub const UNMANAGED_KEY: &str = "#unmanaged";
-
 /// An agent that works owes nobody an answer or an idle ring.
 fn clear_asks(
     waiting: &mut BTreeMap<String, Waiting>,
-    idle_rung: &mut BTreeMap<String, DateTime<Utc>>,
-    held_streak: &mut BTreeMap<String, (String, u32)>,
+    idle: &mut BTreeMap<String, Episode>,
     agent: &str,
 ) {
     waiting.remove(agent);
-    idle_rung.remove(agent);
-    held_streak.remove(agent);
+    reset_ring(idle, agent);
+}
+
+fn reset_ring(idle: &mut BTreeMap<String, Episode>, agent: &str) {
+    if let Some(e) = idle.get_mut(agent) {
+        e.apply(RingEvent::Reset, false);
+    }
 }
 
 /// A delivered doorbell not read yet, as `State::unread` lists it.
@@ -3776,7 +3784,8 @@ impl State {
                     at: ts,
                 });
             }
-            Known::AgentUp(d) => {
+            // Not a refused up: the agent table holds, or last held, another session.
+            Known::AgentUp(d) if self.agents.last_session(&d.agent) == Some(e.id.as_str()) => {
                 all.push(PrEvent::ReviewerUp {
                     agent: d.agent.clone(),
                 });
@@ -4095,6 +4104,42 @@ impl State {
         }
     }
 
+    /// `from` is `agent`'s recorded lead, or the coordinator when it has none.
+    fn is_lead_of(&self, from: &str, agent: &str) -> bool {
+        let lead = self.roles.get(agent).and_then(|r| r.lead.as_deref());
+        lead == Some(from) || (lead.is_none() && self.coordinator() == Some(from))
+    }
+
+    /// A host's `IDLE`/`HELD`/`UNMANAGED`. Refused for an agent that is not up, and an idle
+    /// ring also for one that works or has worked since the host decided (`re`: the stretch).
+    fn host_ring(&mut self, d: &MsgSent, re: Option<&str>, ts: DateTime<Utc>) {
+        let Some(a) = self.agents.get(&d.reference) else {
+            return;
+        };
+        let event = match d.kind.as_str() {
+            "UNMANAGED" => None,
+            _ if a.state == AgentState::Working || !a.is_stretch(re) => return,
+            "HELD" => Some(RingEvent::HostHeld {
+                at: ts,
+                text: &d.text,
+            }),
+            _ => Some(RingEvent::HostIdle { at: ts }),
+        };
+        let lead = self
+            .roles
+            .get(&d.reference)
+            .is_some_and(|r| matches!(r.level, Level::DomainLead | Level::RootCoordinator));
+        let episode = self.idle.entry(d.reference.clone()).or_default();
+        match event {
+            Some(ev) => {
+                episode.apply(ev, lead);
+            }
+            None => {
+                episode.unmanaged.get_or_insert(ts);
+            }
+        }
+    }
+
     /// An up agent's new state (`agent.state`, `agent.seen`). Only `agent.up` brings an agent
     /// in: a late state change never revives a downed one.
     fn agent_state(
@@ -4114,16 +4159,11 @@ impl State {
             return;
         }
         if state == AgentState::Working {
-            clear_asks(
-                &mut self.waiting,
-                &mut self.idle_rung,
-                &mut self.held_streak,
-                agent,
-            );
+            clear_asks(&mut self.waiting, &mut self.idle, agent);
             self.signals.remove(agent);
         }
         if was != Some(state) {
-            self.held_streak.remove(agent);
+            reset_ring(&mut self.idle, agent);
         }
     }
 
@@ -4205,17 +4245,15 @@ impl State {
                         );
                     }
                 }
+                // A new incarnation owes nothing to a previous one's ask.
                 if old.is_none() {
-                    // A new incarnation owes nothing to a previous one's ask.
-                    clear_asks(
-                        &mut self.waiting,
-                        &mut self.idle_rung,
-                        &mut self.held_streak,
-                        &d.agent,
-                    );
+                    self.waiting.remove(&d.agent);
                 }
-                if old.as_ref().is_some_and(|a| a.state != d.state) {
-                    self.held_streak.remove(&d.agent);
+                let life = self.agents.get(&d.agent).map(|a| &a.life);
+                if old.as_ref().is_none_or(|a| Some(&a.life) != life) {
+                    self.idle.remove(&d.agent);
+                } else if old.as_ref().is_some_and(|a| a.state != d.state) {
+                    reset_ring(&mut self.idle, &d.agent);
                 }
                 // Another pane or program: the previous one's stuck episode and hook signal end
                 // with it (#455). A host restart re-ups the same program in the same pane, whose
@@ -4229,12 +4267,7 @@ impl State {
                 }
                 if d.state == AgentState::Working {
                     self.signals.remove(&d.agent);
-                    clear_asks(
-                        &mut self.waiting,
-                        &mut self.idle_rung,
-                        &mut self.held_streak,
-                        &d.agent,
-                    );
+                    clear_asks(&mut self.waiting, &mut self.idle, &d.agent);
                 }
                 if let Some(life) = self.agents.get(&d.agent).map(|a| a.life.clone()) {
                     for r in self.retires.values_mut() {
@@ -4246,6 +4279,7 @@ impl State {
             }
             Known::AgentUsage(d) => {
                 let usage = Move::Usage {
+                    session: d.session.as_deref(),
                     usage: Usage {
                         rss_kb: d.rss_kb,
                         cpu_pct: d.cpu_pct,
@@ -4437,24 +4471,17 @@ impl State {
                 if let Some(pane) = closed_pane {
                     self.close_handed_off(&d.agent, &pane);
                 }
-                clear_asks(
-                    &mut self.waiting,
-                    &mut self.idle_rung,
-                    &mut self.held_streak,
-                    &d.agent,
-                );
+                self.waiting.remove(&d.agent);
+                self.idle.remove(&d.agent);
                 self.reports.remove(&d.agent);
                 self.told.remove(&d.agent);
                 self.delivered.remove(&d.agent);
                 self.compactions.remove(&d.agent);
-                self.lead_idled.remove(&d.agent);
                 // The program that was rung left: the next one has had no ring. A listing gap
                 // (`gone from herdr`) is no such proof.
                 if d.reason.as_deref() != Some("gone from herdr") {
                     self.forget_rings(&d.agent);
                 }
-                self.idle_rung
-                    .remove(&format!("{}{UNMANAGED_KEY}", d.agent));
                 self.first_cwd.remove(&d.agent);
                 self.job_sessions.retain(|_, j| j.agent != d.agent);
                 self.stuck.remove(&d.agent);
@@ -4767,6 +4794,15 @@ impl State {
                         sp.handoff = next;
                     }
                 }
+                let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
+                if matches!(e.actor.kind, ActorKind::Agent | ActorKind::Human)
+                    && e.actor.id != to
+                    && self.agents.contains_key(&to)
+                    // A group letter is new work only from its lead.
+                    && (d.group.is_none() || self.is_lead_of(&e.actor.id, &to))
+                {
+                    self.told.insert(to, ts);
+                }
                 // A queue's `SPAWN-FAILED` tell (`re` = the entry, from its host) is what marks
                 // `Left` told.
                 if d.kind == "SPAWN-FAILED"
@@ -4838,20 +4874,12 @@ impl State {
                                 },
                             );
                         }
+                        // Any tell from the lead to the waiting agent is the answer, unless
+                        // it was written before the question.
                         let from = e.actor.id.as_str();
-                        let lead = self.roles.get(&d.to).and_then(|r| r.lead.as_deref());
-                        if self.agents.contains_key(&d.to)
-                            && (lead == Some(from)
-                                || (lead.is_none() && self.coordinator() == Some(from)))
-                        {
-                            self.told.insert(d.to.clone(), ts);
-                        }
-                        // Any tell from the lead to the waiting agent is the answer.
-                        if self
-                            .waiting
-                            .get(&d.to)
-                            .is_some_and(|w| w.to == from || self.recipient(&w.to) == Some(from))
-                        {
+                        if self.waiting.get(&d.to).is_some_and(|w| {
+                            ts > w.since && (w.to == from || self.recipient(&w.to) == Some(from))
+                        }) {
                             self.waiting.remove(&d.to);
                         }
                     }
@@ -4865,25 +4893,7 @@ impl State {
                         }
                     }
                     ActorKind::Host if ["IDLE", "HELD", "UNMANAGED"].contains(&d.kind.as_str()) => {
-                        let key = match d.kind.as_str() {
-                            "UNMANAGED" => format!("{}{UNMANAGED_KEY}", d.reference),
-                            _ => d.reference.clone(),
-                        };
-                        match d.kind.as_str() {
-                            "HELD" => {
-                                let n = match self.held_streak.get(&key) {
-                                    Some((t, n)) if *t == d.text => n + 1,
-                                    _ => 1,
-                                };
-                                self.held_streak.insert(key.clone(), (d.text.clone(), n));
-                            }
-                            "IDLE" => {
-                                self.lead_idled.insert(key.clone());
-                                self.held_streak.remove(&key);
-                            }
-                            _ => {}
-                        }
-                        self.idle_rung.insert(key, ts);
+                        self.host_ring(d, e.re.as_deref(), ts);
                     }
                     _ => {}
                 }
@@ -5400,7 +5410,18 @@ impl State {
                     }
                 }
             }
-            Known::RetireRequested(d) => {
+            Known::RetireRequested(d) => 'ask: {
+                // The idle rule asks from a snapshot: not of an agent that works or has worked
+                // since, and not while an earlier ask of its still runs.
+                if d.rule.as_deref() == Some(crate::idle::AUTO_RETIRE_RULE)
+                    && (self.agents.get(&d.agent).is_none_or(|a| {
+                        a.state == AgentState::Working || !a.is_stretch(e.re.as_deref())
+                    }) || self.retires.values().any(|r| {
+                        r.open() && r.request.agent == d.agent && r.request.rule == d.rule
+                    }))
+                {
+                    break 'ask;
+                }
                 let life = self.agents.get(&d.agent).map(|a| a.life.clone());
                 self.retires.insert(
                     e.id.clone(),
@@ -7232,6 +7253,7 @@ mod tests {
                     cpu_pct: None,
                     procs: None,
                     cwd: Some(cwd.into()),
+                    session: None,
                 }),
             )
         };
@@ -9168,6 +9190,115 @@ mod tests {
         assert!(s.agents.is_empty());
     }
 
+    #[test]
+    fn an_older_agent_up_does_not_take_the_session_the_agent_is_in() {
+        let a = "agent:h/s/a".to_string();
+        let up = |id: &str, state, pane: &str| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state,
+                    pane: Some(pane.into()),
+                }),
+            )
+            .into_event();
+            e.id = id.into();
+            e
+        };
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let older_up = up(&older, AgentState::Idle, "w:1");
+        let newer_up = up(&newer, AgentState::Working, "w:2");
+        let s = State::fold([&newer_up, &older_up]);
+        assert_eq!(s.agents[&a].session, newer);
+        assert_eq!(s.agents[&a].state, AgentState::Working);
+        assert_eq!(s.agents[&a].pane.as_deref(), Some("w:2"));
+    }
+
+    #[test]
+    fn an_older_agent_up_does_not_revive_the_agents_last_session() {
+        let a = "agent:h/s/a".to_string();
+        let up = |id: &str| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event();
+            e.id = id.into();
+            e
+        };
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let down = ev(
+            ActorKind::Host,
+            Known::AgentDown(AgentDown {
+                agent: a.clone(),
+                reason: None,
+                session: Some(newer.clone()),
+            }),
+        )
+        .into_event();
+        let (newer_up, older_up) = (up(&newer), up(&older));
+        let s = State::fold([&newer_up, &down, &older_up]);
+        assert!(!s.agents.contains_key(&a));
+    }
+
+    #[test]
+    fn a_usage_sample_of_an_older_session_changes_nothing() {
+        let a = "agent:h/s/a".to_string();
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let mut up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.clone(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        up.id = newer.clone();
+        let usage = |session: Option<&str>, cwd: &str, random: u128| {
+            let mut data = serde_json::json!({ "agent": a, "cwd": cwd });
+            if let Some(session) = session {
+                data["session"] = session.into();
+            }
+            serde_json::from_value(serde_json::json!({
+                "id": ulid::Ulid::from_parts(4_000, random).to_string(),
+                "v": 1,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": { "kind": "host", "id": "host:h" },
+                "project": "p",
+                "type": "agent.usage",
+                "data": data,
+            }))
+            .unwrap()
+        };
+        let mut s = State::fold([&up]);
+        s.apply(&usage(Some(&newer), "/w/new", 1));
+        assert_eq!(
+            s.agents[&a].usage.as_ref().and_then(|u| u.cwd.as_deref()),
+            Some("/w/new")
+        );
+        s.apply(&usage(Some(&older), "/w/old", 2));
+        assert_eq!(
+            s.agents[&a].usage.as_ref().and_then(|u| u.cwd.as_deref()),
+            Some("/w/new")
+        );
+        assert_eq!(s.first_cwd.get(&a).map(String::as_str), Some("/w/new"));
+    }
+
     /// #455 part 3: `agent.down` and `agent.state` that name an older session change nothing;
     /// one naming none (an older writer) still applies. `agent.stuck` of an agent that is not up
     /// is dropped; an `agent.up` in another pane or of another program ends the previous one's
@@ -10652,24 +10783,24 @@ mod tests {
         );
         for want in 1..=3 {
             ev(&mut s, ActorKind::Host, "host:h", ring("HELD", "x"));
-            assert_eq!(s.held_streak[a], ("x".to_string(), want));
+            assert_eq!(held(&s, a), Some(("x".to_string(), want)));
         }
         ev(&mut s, ActorKind::Host, "host:h", ring("HELD", "y"));
-        assert_eq!(s.held_streak[a], ("y".to_string(), 1));
+        assert_eq!(held(&s, a), Some(("y".to_string(), 1)));
         // another ring kind for the same agent leaves the HELD streak alone, IDLE ends it
         ev(&mut s, ActorKind::Host, "host:h", ring("UNMANAGED", "u"));
-        assert_eq!(s.held_streak[a].1, 1);
+        assert_eq!(held(&s, a).unwrap().1, 1);
         ev(&mut s, ActorKind::Host, "host:h", ring("IDLE", "i"));
-        assert!(!s.held_streak.contains_key(a));
+        assert!(held(&s, a).is_none());
         // a same-state report keeps it; a real state change, working and down clear it
         ev(&mut s, ActorKind::Host, "host:h", ring("HELD", "y"));
         ev(&mut s, ActorKind::Agent, a, state(AgentState::Idle));
-        assert!(s.held_streak.contains_key(a));
+        assert!(held(&s, a).is_some());
         ev(&mut s, ActorKind::Agent, a, state(AgentState::Blocked));
-        assert!(!s.held_streak.contains_key(a));
+        assert!(held(&s, a).is_none());
         ev(&mut s, ActorKind::Host, "host:h", ring("HELD", "y"));
         ev(&mut s, ActorKind::Agent, a, state(AgentState::Working));
-        assert!(!s.held_streak.contains_key(a));
+        assert!(held(&s, a).is_none());
         ev(&mut s, ActorKind::Agent, a, state(AgentState::Idle));
         ev(&mut s, ActorKind::Host, "host:h", ring("HELD", "y"));
         let up = |st| {
@@ -10682,9 +10813,9 @@ mod tests {
             })
         };
         ev(&mut s, ActorKind::Agent, a, up(AgentState::Idle));
-        assert!(s.held_streak.contains_key(a));
+        assert!(held(&s, a).is_some());
         ev(&mut s, ActorKind::Agent, a, up(AgentState::Blocked));
-        assert!(!s.held_streak.contains_key(a));
+        assert!(held(&s, a).is_none());
         ev(&mut s, ActorKind::Host, "host:h", ring("HELD", "y"));
         ev(
             &mut s,
@@ -10696,7 +10827,7 @@ mod tests {
                 session: None,
             }),
         );
-        assert!(s.held_streak.is_empty());
+        assert!(held(&s, a).is_none());
     }
 
     #[test]
@@ -10750,14 +10881,14 @@ mod tests {
         assert_eq!(s.reports[a].kind, "DONE");
         s.apply(&at(2, ActorKind::Host, "host:h", msg("IDLE", a)));
         s.apply(&at(3, ActorKind::Host, "host:h", msg("UNMANAGED", a)));
-        assert!(s.idle_rung.contains_key(a));
-        assert!(s.idle_rung.contains_key(&format!("{a}{UNMANAGED_KEY}")));
+        assert!(s.idle[a].ring().at().is_some());
+        assert!(s.idle[a].unmanaged.is_some());
         // working clears the idle ring, not the unmanaged one
         s.apply(&at(4, ActorKind::Agent, a, state(AgentState::Working)));
-        assert!(!s.idle_rung.contains_key(a));
-        assert!(s.idle_rung.contains_key(&format!("{a}{UNMANAGED_KEY}")));
+        assert!(s.idle[a].ring().at().is_none());
+        assert!(s.idle[a].unmanaged.is_some());
         // but "rung IDLE once" outlives a state change: only `agent.down` ends it
-        assert!(s.lead_idled.contains(a));
+        assert!(s.idle[a].asked_once);
         s.apply(&at(
             5,
             ActorKind::Host,
@@ -10768,11 +10899,182 @@ mod tests {
                 session: None,
             }),
         ));
-        assert!(s.reports.is_empty() && s.idle_rung.is_empty() && s.lead_idled.is_empty());
+        assert!(s.reports.is_empty() && s.idle.is_empty());
+    }
+
+    fn held(s: &State, id: &str) -> Option<(String, u32)> {
+        match s.idle.get(id)?.ring() {
+            crate::idle_state::Ring::Held { text, n, .. } => Some((text.clone(), *n)),
+            _ => None,
+        }
     }
 
     #[test]
-    fn a_tell_from_the_lead_is_remembered_and_one_from_anyone_else_is_not() {
+    fn a_host_ring_is_refused_for_an_agent_down_working_or_in_an_older_stretch() {
+        let t0: DateTime<Utc> = "2026-11-22T10:00:00Z".parse().unwrap();
+        let min = |m| t0 + chrono::Duration::minutes(m);
+        let ev = |s: &mut State, m: i64, kind, re: Option<String>, body: Known| {
+            let actor = Actor {
+                kind,
+                id: "host:h".into(),
+            };
+            let mut e = Envelope::new(actor, "p", body);
+            e.re = re;
+            let mut e = e.into_event();
+            e.ts = min(m);
+            s.apply(&e);
+        };
+        let a = "agent:h/s/a";
+        let ring = |kind: &str| {
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: kind.into(),
+                reference: a.into(),
+                text: "t".into(),
+                closes: Vec::new(),
+                group: None,
+            })
+        };
+        let st = |state| {
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state,
+                session: None,
+            })
+        };
+        let mut s = State::default();
+        let host = ActorKind::Host;
+        // not up
+        ev(&mut s, 0, host, None, ring("IDLE"));
+        ev(&mut s, 0, host, None, ring("UNMANAGED"));
+        assert!(s.idle.is_empty(), "{:?}", s.idle);
+        let up = Known::AgentUp(AgentUp {
+            agent: a.into(),
+            host: "h".into(),
+            kind: None,
+            pane: None,
+            state: AgentState::Idle,
+        });
+        ev(&mut s, 1, host, None, up);
+        let old = s.agents[a].stretch().to_rfc3339();
+        ev(&mut s, 2, host, None, st(AgentState::Working));
+        // decided before it worked, folded while it works
+        ev(&mut s, 3, host, Some(old.clone()), ring("IDLE"));
+        assert!(!s.idle.contains_key(a) || s.idle[a].ring().at().is_none());
+        ev(&mut s, 4, host, None, st(AgentState::Idle));
+        ev(&mut s, 5, host, Some(old), ring("IDLE"));
+        assert!(
+            !s.idle.get(a).is_some_and(|e| e.asked_once),
+            "older stretch"
+        );
+        let now = s.agents[a].stretch().to_rfc3339();
+        ev(&mut s, 6, host, Some(now), ring("IDLE"));
+        assert_eq!(s.idle[a].ring().at(), Some(min(6)));
+    }
+
+    #[test]
+    fn an_auto_retire_of_an_older_stretch_is_dropped() {
+        let t0: DateTime<Utc> = "2026-11-22T10:00:00Z".parse().unwrap();
+        let ev = |s: &mut State, m: i64, re: Option<String>, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut e = Envelope::new(actor, "p", body);
+            e.re = re;
+            let mut e = e.into_event();
+            e.ts = t0 + chrono::Duration::minutes(m);
+            s.apply(&e);
+        };
+        let a = "agent:h/s/a";
+        let ask = |rule: Option<&str>| {
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: rule.map(str::to_string),
+                replace_lead: None,
+            })
+        };
+        let st = |state| {
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state,
+                session: None,
+            })
+        };
+        let rule = Some(crate::idle::AUTO_RETIRE_RULE);
+        let mut s = State::default();
+        let up = Known::AgentUp(AgentUp {
+            agent: a.into(),
+            host: "h".into(),
+            kind: None,
+            pane: None,
+            state: AgentState::Idle,
+        });
+        ev(&mut s, 0, None, up);
+        let old = s.agents[a].stretch().to_rfc3339();
+        ev(&mut s, 1, None, st(AgentState::Working));
+        ev(&mut s, 2, None, st(AgentState::Idle));
+        ev(&mut s, 3, Some(old), ask(rule));
+        assert!(s.retires.is_empty(), "older stretch");
+        let now = s.agents[a].stretch().to_rfc3339();
+        ev(&mut s, 4, Some(now.clone()), ask(rule));
+        ev(&mut s, 5, Some(now), ask(rule));
+        assert_eq!(s.retires.len(), 1, "one open ask");
+        ev(&mut s, 6, None, ask(None));
+        assert_eq!(s.retires.len(), 2, "a person's ask is not the rule's");
+        // an older host names no stretch: its ask stands
+        s.retires.clear();
+        ev(&mut s, 7, None, ask(rule));
+        assert_eq!(s.retires.len(), 1);
+    }
+
+    #[test]
+    fn a_lead_answer_written_before_the_question_does_not_close_it() {
+        let t0: DateTime<Utc> = "2026-11-22T10:00:00Z".parse().unwrap();
+        let tell = |s: &mut State, m: i64, from: &str, to: &str, kind: &str| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: from.into(),
+            };
+            let body = Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let mut e = Envelope::new(actor, "p", body).into_event();
+            e.ts = t0 + chrono::Duration::minutes(m);
+            s.apply(&e);
+        };
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let mut s = State::default();
+        for id in [a, lead] {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: id.into(),
+            };
+            let up = Known::AgentUp(AgentUp {
+                agent: id.into(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+            });
+            s.apply(&Envelope::new(actor, "p", up).into_event());
+        }
+        tell(&mut s, 10, a, lead, "QUESTION");
+        tell(&mut s, 9, lead, a, "FIX");
+        assert!(s.waiting.contains_key(a));
+        tell(&mut s, 11, lead, a, "FIX");
+        assert!(!s.waiting.contains_key(a));
+    }
+
+    #[test]
+    fn a_tell_from_anyone_but_a_host_is_remembered() {
         let t0 = Utc::now();
         let at = |mins: i64, actor: &str, body| {
             let mut e = Envelope::new(
@@ -10823,8 +11125,30 @@ mod tests {
             },
         );
         s.apply(&at(1, peer, tell(a)));
-        assert!(s.told.is_empty(), "a peer is not the lead");
+        assert_eq!(s.told[a], t0 + chrono::Duration::minutes(1), "a peer too");
         s.apply(&at(2, lead, tell(a)));
+        assert_eq!(s.told[a], t0 + chrono::Duration::minutes(2));
+        // a broadcast is new work only from its lead
+        for (mins, from) in [(7, peer), (8, lead)] {
+            let mut e = at(mins, from, tell(a));
+            let Body::Known(Known::MsgSent(m)) = &mut e.body else {
+                unreachable!()
+            };
+            m.group = Some("g".into());
+            s.apply(&e);
+            let want = if from == lead { 8 } else { 2 };
+            assert_eq!(s.told[a], t0 + chrono::Duration::minutes(want), "{from}");
+        }
+        s.apply(&at(2, lead, tell(a)));
+        // neither its own tell nor one to an agent that is not up counts
+        s.apply(&at(2, a, tell(a)));
+        s.apply(&at(2, lead, tell("agent:h/s/ghost")));
+        assert_eq!(s.told.len(), 1);
+        for kind in [ActorKind::Host, ActorKind::Hub] {
+            let mut e = at(9, "host:h", tell(a));
+            e.actor.kind = kind;
+            s.apply(&e);
+        }
         assert_eq!(s.told[a], t0 + chrono::Duration::minutes(2));
         s.apply(&at(
             3,
@@ -10836,66 +11160,6 @@ mod tests {
             }),
         ));
         assert!(s.told.is_empty());
-    }
-
-    #[test]
-    fn with_no_declared_lead_the_coordinator_counts_as_the_lead() {
-        let t0 = Utc::now();
-        let at = |actor: &str, body| {
-            let mut e = Envelope::new(
-                Actor {
-                    kind: ActorKind::Agent,
-                    id: actor.into(),
-                },
-                "p",
-                body,
-            )
-            .into_event();
-            e.ts = t0;
-            e
-        };
-        let (a, co, peer) = ("agent:h/s/a", "agent:h/s/co", "agent:h/s/peer");
-        let tell = |to: &str| {
-            Known::MsgSent(MsgSent {
-                to: to.into(),
-                kind: "FIX".into(),
-                reference: "r".into(),
-                text: "t".into(),
-                closes: Vec::new(),
-                group: None,
-            })
-        };
-        let mut s = State::default();
-        for id in [a, co, peer] {
-            s.apply(&at(
-                id,
-                Known::AgentUp(AgentUp {
-                    agent: id.into(),
-                    host: "h".into(),
-                    kind: None,
-                    pane: None,
-                    state: AgentState::Idle,
-                }),
-            ));
-        }
-        s.roles.insert(
-            co.into(),
-            Role {
-                level: Level::RootCoordinator,
-                lead: None,
-                domain: None,
-                by: "x".into(),
-                since: t0,
-            },
-        );
-        s.apply(&at(peer, tell(a)));
-        assert!(s.told.is_empty());
-        // a tell to an agent that is not up, or to the `coordinator` alias, is not recorded
-        s.apply(&at(co, tell("agent:h/s/ghost")));
-        s.apply(&at(co, tell("coordinator")));
-        assert!(s.told.is_empty());
-        s.apply(&at(co, tell(a)));
-        assert_eq!(s.told[a], t0);
     }
 
     #[test]
@@ -16737,6 +17001,92 @@ mod tests {
             panic!("not running")
         };
         assert_eq!(*down_since, None, "the up did not clear the clock");
+    }
+
+    /// #533: a refused older `agent.up` is refused for the PR lifecycle too.
+    #[test]
+    fn a_stale_reviewer_up_does_not_clear_the_down_clock() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _) = running_review();
+        let up = || {
+            from(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                }),
+            )
+            .into_event()
+        };
+        let mut late = up();
+        late.id = ulid::Ulid::from_parts(1, 1).to_string();
+        s.apply(&up());
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentDown(AgentDown {
+                    agent: reviewer.clone(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&late);
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert!(
+            down_since.is_some(),
+            "a refused up stopped the review clock"
+        );
+    }
+
+    /// An older host's sample names no session, a newer one does, and a later one may carry more:
+    /// each parses and folds.
+    #[test]
+    fn old_and_new_shape_usage_samples_both_fold() {
+        let a = "agent:h/s/a";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        let mut s = State::fold([&up]);
+        for (cwd, extra) in [
+            ("/w/old", serde_json::json!({})),
+            ("/w/new", serde_json::json!({ "session": up.id })),
+            (
+                "/w/next",
+                serde_json::json!({ "session": up.id, "later": 1 }),
+            ),
+        ] {
+            let mut data = extra;
+            data["agent"] = a.into();
+            data["cwd"] = cwd.into();
+            let e = crate::event::parse_strict(&serde_json::json!({
+                "id": ulid::Ulid::new().to_string(),
+                "v": 1,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": { "kind": "host", "id": "host:h" },
+                "project": "p",
+                "type": "agent.usage",
+                "data": data,
+            }))
+            .unwrap_or_else(|_| panic!("{cwd} is refused"));
+            s.apply(&e.into_event());
+            let got = s.agents[a].usage.as_ref().and_then(|u| u.cwd.as_deref());
+            assert_eq!(got, Some(cwd));
+        }
     }
 
     #[test]

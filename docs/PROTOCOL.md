@@ -61,6 +61,10 @@ agent's own `AGENT_FLEET_PROJECT=<repo name> task add <issue>` name the same tas
 and the CLI on one machine read the same setting, so an agent's writes and its presence carry
 the same id. `actor.id` must start with its kind (`agent:`, `host:`).
 
+One process's event ids sort in the order it issued them, also within one millisecond. An
+`agent.up`'s id can therefore be compared as a session's opening time, as a decoded ULID (either
+case), never as text.
+
 `agent-fleet api schema` prints the JSON Schema of every event and of the state; it is committed as
 [`schema/agent-fleet.schema.json`](../schema/agent-fleet.schema.json) and a test fails when it goes stale.
 The schema describes the shape. The rules below are stricter: required envelope fields per type,
@@ -70,14 +74,14 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 
 | Family | Type | `data` | Envelope needs | Written by |
 |---|---|---|---|---|
-| presence | `agent.up` | agent, host, kind?, state, pane? — the agent is born: its event id opens the agent's session | | host |
+| presence | `agent.up` | agent, host, kind?, state, pane? — the agent is born: its event id opens the agent's session; one older than the session the agent is up in, or was last in before its down, changes nothing | | host |
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`), session? (the `agent.up` id it belongs to) — one naming another session changes nothing; one naming none is folded (older writers) | | host |
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down; one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
 | | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell), so the tells rung to it have had no ring; written by its host | | host |
 | | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
 | | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude profiles: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse), stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
-| | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
+| | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd?, session? (the `agent.up` id the sample is of; one naming another session changes nothing, one naming none is folded; read only for now, hosts write it once no hub they may roll back to refuses it) (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
 | | `worktree.gone` | host, path (a `worktree.state` not newer than it does not bring the tree back) | | host |
@@ -638,7 +642,7 @@ retries with backoff instead of misreading events; replica sync and delivery kee
 - `agent.list` gives `agent.up` for every agent, or `agent.seen` for one this host process
   still holds in that pane and the hub's own state has up there with the same program (its
   session). Without the hub's word it is `agent.up`, so an agent the hub lost comes back. A host
-  restart opens new sessions on purpose: the new process holds no pane yet. Agents the hub believes are up in this session but herdr
+  restart opens new sessions on purpose: the new process holds no pane yet. A host whose clock is behind the agent's last session numbers its `agent.up` just after that session, so the fold takes it. Agents the hub believes are up in this session but herdr
   no longer has are marked `agent.down`.
 - `events.subscribe` to `pane.agent_detected` drives `agent.up`, always a birth; `pane.closed`, `pane.exited`
   and `workspace.closed` drive `agent.down`.
@@ -954,7 +958,7 @@ the host sends ONE `ESCALATED` `msg.sent` to the lead's own lead, and so on up t
 `--stall-min` and dedupes like every tell: once per episode, by the log.
 
 A `BLOCKED` or `QUESTION` an agent sends is tracked (`State.waiting`) until its lead sends that agent
-any tell, or the agent works again. Past `--waiting-min` (default 10) with the agent not working, the
+any tell written after it, or the agent works again. Past `--waiting-min` (default 10) with the agent not working, the
 host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` = the ask), and
 `doctor` lists the agent as `unanswered` once that ring is out, until the lead answers. A `msg.read` ack is not an answer.
 
@@ -965,9 +969,13 @@ An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. The ring repeats every `2 x stale_min` while
 the agent stays idle, except that a `HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
-gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over
-(`held_streak`). `ref` is the agent's full id and the host's ring is what the reducer
-remembers (`idle_rung`), so a restart rings once. A ring is skipped while an earlier one of the
+gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over.
+`ref` is the agent's full id and the host's ring is what the reducer
+remembers (one ring per agent: quiet, idle, or held with its repeat count; on the wire still
+`idle_rung`, `lead_idled`, `held_streak`), so a restart
+rings once. The ring, and the rule's `retire.requested`, name in `re` the idle stretch they were
+decided in (when the agent was last seen `working`): the reducer drops one about an agent that is not
+up, works, or has worked since, and a second rule ask while one is open. A ring is skipped while an earlier one of the
 same kind and `ref` to the same lead is still queued or unread (a `HELD` with new text still
 goes), so a lead that cannot read gets one copy, not one per gap. "Its lead" is the agent's
 `role` lead. When that lead went down (`agent.down`) or was retired, the lead's own lead is
@@ -976,7 +984,7 @@ the same lookup. A lead the log never saw up is still addressed. With `auto_reti
 `MERGED` after it last worked (or every task it owns ended) and has idled 10 min gets a host
 `retire.requested` (`rule: idle.auto_retire`), asked once per idle stretch: the same locked retire, which stops on
 uncommitted work and rings the lead. A `DONE` alone does not finish it: agents send `DONE` for one step
-of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from its lead after that `MERGED` or the tasks ending (new work; the reducer's
+of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
 lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand)
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
