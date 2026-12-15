@@ -231,8 +231,12 @@ reports (`agent-fleet role`, and what keeps a lead from being idle) are only tho
 `agent.quota` is the usage quota of one agent program account on one host — each machine is
 logged in to its own accounts, so `kind` (`claude`, `codex`, `devin`, `agy`, or anything new) is
 scoped per host. A claude profile that exports `CLAUDE_CONFIG_DIR` is a separate account: its
-quota kind is `claude@<the configured value, percent-encoded>` rather than plain `claude`, so routing and `ps`
-never confuse it with the stock account. The host samples three file/cache sources every minute:
+quota kind is `claude@<the configured value, with non-path characters percent-encoded>` rather than plain `claude`, so routing and `ps`
+never confuse it with the stock account. The raw configured value is the account key, so different
+spellings of one directory are different keys, except the stock spelling `~/.claude` or an empty
+value, which stays plain `claude`. Only a value declared in the profile's `env` splits
+an account: a `CLAUDE_CONFIG_DIR` the pane merely inherits is outside fleet accounting, so a claude
+profile should set the variable or unset it. The host samples three file/cache sources every minute:
 the newest session log under `~/.codex/sessions` for codex, the machine-wide
 `claude-rate-limits.json` in the fleet data directory root for the stock claude account (written
 by `agent-fleet hook statusline`, the status-line wrapper that stores the `rate_limits` it is fed
@@ -411,7 +415,7 @@ attribution uses after the full spawn record prunes), `updates` (who asked, each
 `update.result`) keyed by `update.requested` id,
 kept for 24 h — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
 by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
-first showed the account out) keyed by `<host>:<kind>` (for a separate claude account, the `claude@<configured value, percent-encoded>` kind), `hogs` (the hot process-group report and
+first showed the account out) keyed by `<host>:<kind>` (for a separate claude account, the `claude@<configured value, with non-path characters percent-encoded>` kind), `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `proofs` (one
 process-attempt state — killable or report-only scan proof, keep or service claim, or the
 unproved tombstone; every scan or claim state carries the attempt's mandatory `started`, and
@@ -2074,10 +2078,12 @@ attempt-specific arithmetic confirmation whose expansion is valid only while tho
 unset. Bytes accepted by herdr are not enough: only the confirmation proves the scrubbed state,
 even if a terminal reply's semicolon split the typed command. On timeout the whole command is ctrl-c'd and retried, up to 5 tries.
 `env` entries follow as one `export` command, after the scrub and before the agent starts. Names
-obey the same variable-name rule; a name in both lists fails fleet.toml. Values are shell-quoted,
+obey the same variable-name rule; a name in both lists fails fleet.toml. Values are typed into the
+pane and stay visible there, so `env` is for paths and options, never secrets. Values are shell-quoted,
 with `~` exactly or a leading `~/` expanded to the host user's home (`~user` stays literal), and the same
 confirmed-line mechanism proves every variable holds its exact value before the spawn proceeds.
-`TMPDIR`, `TMP` and `TEMP` are exported there as the agent's scratch dir, outside any checkout:
+`TMPDIR`, `TMP` and `TEMP` are then exported as the agent's scratch dir, overriding profile `env`
+entries of those names, outside any checkout:
 `<cache dir>/agent-fleet/tmp/<session>/<name>` (`~/.cache/agent-fleet/tmp/...` on Linux,
 `~/Library/Caches/agent-fleet/tmp/...` on macOS), created by the same confirmed line. The host removes it when the agent's pane or workspace closes (not when
 the agent only leaves its pane, nor when a pane it left closes later), so `agent-fleet retire`,

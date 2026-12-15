@@ -310,28 +310,11 @@ profile = "sonnet"
         let wt = canon(&t.path().join("w")).to_string_lossy().into_owned();
         for c in [&keep, &del] {
             // None and a codex-profile agent have no claude leftovers to take.
-            assert!(
-                for_agent(c, None, &wt, t.path(), t.path(), |v| {
-                    std::env::var_os(v)
-                })
-                .is_empty()
-            );
-            assert!(
-                for_agent(c, Some("x"), &wt, t.path(), t.path(), |v| {
-                    std::env::var_os(v)
-                })
-                .is_empty()
-            );
+            assert!(for_agent(c, None, &wt, t.path(), t.path(), |_| None).is_empty());
+            assert!(for_agent(c, Some("x"), &wt, t.path(), t.path(), |_| None).is_empty());
         }
-        assert!(
-            for_agent(&keep, Some("sonnet"), &wt, t.path(), t.path(), |v| {
-                std::env::var_os(v)
-            })
-            .is_empty()
-        );
-        let got = for_agent(&del, Some("sonnet"), &wt, t.path(), t.path(), |v| {
-            std::env::var_os(v)
-        });
+        assert!(for_agent(&keep, Some("sonnet"), &wt, t.path(), t.path(), |_| None).is_empty());
+        let got = for_agent(&del, Some("sonnet"), &wt, t.path(), t.path(), |_| None);
         let name = encode(&wt);
         assert_eq!(
             got,

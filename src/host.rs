@@ -4351,10 +4351,6 @@ impl Host {
             };
             for profile in cfg.profiles.values() {
                 if profile.kind != "claude"
-                    || profile
-                        .host
-                        .as_ref()
-                        .is_some_and(|pin| pin != &self.cfg.host)
                     || !profile
                         .env
                         .get("CLAUDE_CONFIG_DIR")
@@ -11666,12 +11662,19 @@ profile = "work"
             Store::open(&dir.path().join("replica.db")).unwrap(),
         );
         let accounts = host.claude_account_sources();
-        assert_eq!(accounts.len(), 1, "{accounts:?}");
-        assert_eq!(accounts[0].0, "claude@~/.claude-work");
+        assert_eq!(
+            accounts
+                .iter()
+                .map(|(kind, _)| kind.as_str())
+                .collect::<Vec<_>>(),
+            ["claude@~/.claude-elsewhere", "claude@~/.claude-work"],
+            "an explicit --host can start even a pinned profile here"
+        );
         assert!(
-            accounts[0].1.ends_with(".claude-work"),
-            "{:?}",
-            accounts[0].1
+            accounts
+                .iter()
+                .all(|(_, dir)| dir.starts_with(directories::BaseDirs::new().unwrap().home_dir())),
+            "{accounts:?}"
         );
     }
 

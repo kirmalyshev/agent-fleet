@@ -346,16 +346,18 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
         })
 }
 
-/// Arithmetic guards proving each exported variable is set to its exact value. `test` turns
-/// equality into 0 and inequality into 1; `1 - that` is the divisor, so only an exact value is
-/// valid arithmetic. `x${VAR+x}$VAR` also separates an exported empty value from an unset one,
-/// and the comparison runs inside the arithmetic expansion itself: a terminal reply can split
-/// the print off the export, but cannot make the print skip the test.
+/// Arithmetic guards proving each exported variable is set to its exact value. POSIX `expr`
+/// prints `1` only when its two operands are equal and `0` when they are not, so the divisor is
+/// nonzero only on equality. `x:${VAR+x}$VAR` separates an exported empty value from an unset one;
+/// its colon also makes a corrupted one-operand `expr` print text arithmetic cannot even parse.
+/// Either
+/// way the arithmetic is invalid. The comparison runs inside the arithmetic expansion itself: a
+/// terminal reply can split the print off the export, but cannot make the print skip it.
 fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
     env.iter()
         .flat_map(|(name, value)| {
-            let expected = crate::rotate::sh_quote(&format!("xx{}", expand_tilde(value, home)));
-            let g = format!(" + 0/(1-$(test \"x${{{name}+x}}${name}\" = {expected}; echo $?))");
+            let expected = crate::rotate::sh_quote(&format!("x:x{}", expand_tilde(value, home)));
+            let g = format!(" + 0/$(expr \"x:${{{name}+x}}${name}\" = {expected})");
             [g.clone(), g]
         })
         .collect()
@@ -7355,6 +7357,7 @@ profile = "devin"
             ("SPACED".to_string(), "two words' worth".to_string()),
             ("CONFIG".to_string(), "~/cfg-root".to_string()),
             ("GLOB".to_string(), "a*?[x]".to_string()),
+            ("INJECT".to_string(), "a;b$(x)`y`".to_string()),
             ("EMPTY".to_string(), String::new()),
         ]
         .into_iter()
@@ -7368,26 +7371,26 @@ profile = "devin"
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "{line}; printf '%s|%s|%s|%s|%s' \"$CONFIG\" \"$PLAIN\" \"$SPACED\" \"$GLOB\" \"$EMPTY\""
+                "{line}; printf '%s|%s|%s|%s|%s|%s' \"$CONFIG\" \"$PLAIN\" \"$SPACED\" \"$GLOB\" \"$INJECT\" \"$EMPTY\""
             ))
             .output()
             .unwrap();
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
-            "/home/x/cfg-root|one|two words' worth|a*?[x]|"
+            "/home/x/cfg-root|one|two words' worth|a*?[x]|a;b$(x)`y`|"
         );
 
         let guard = env_arithmetic_guard(&vars, home);
-        for var in ["CONFIG", "EMPTY", "GLOB", "PLAIN", "SPACED"] {
+        for var in ["CONFIG", "EMPTY", "GLOB", "INJECT", "PLAIN", "SPACED"] {
             assert_eq!(
                 guard
-                    .matches(&format!("test \"x${{{var}+x}}${var}\""))
+                    .matches(&format!("expr \"x:${{{var}+x}}${var}\""))
                     .count(),
                 2,
                 "{guard}"
             );
         }
-        assert!(guard.contains("'xxtwo words'\\'' worth'"), "{guard}");
+        assert!(guard.contains("'x:xtwo words'\\'' worth'"), "{guard}");
         let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
         let run = |setup: &str| {
             std::process::Command::new("sh")
@@ -7413,6 +7416,18 @@ profile = "devin"
                 .trim(),
             marker,
             "an unset variable is not an exported empty value"
+        );
+        let no_rhs = print.replace(" = x:xone", "");
+        assert_ne!(no_rhs, print, "the comparison itself was not corrupted");
+        let corrupted_print = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{line}; {no_rhs}"))
+            .output()
+            .unwrap();
+        assert_ne!(
+            String::from_utf8(corrupted_print.stdout).unwrap().trim(),
+            marker,
+            "a comparison corrupted into a tautology cannot confirm the export"
         );
     }
 
@@ -8905,13 +8920,22 @@ profile = "devin"
 
     #[test]
     fn a_request_carries_no_executable_fields() {
-        let v = serde_json::to_value(req(None)).unwrap();
-        for k in ["kind", "args", "unset_env", "ready"] {
-            assert!(v.get(k).is_none(), "{k} leaked into spawn.requested");
+        let clean = serde_json::to_value(req(None)).unwrap();
+        for (k, v) in [
+            ("kind", json!("claude")),
+            ("args", json!([])),
+            ("unset_env", json!(["A"])),
+            ("env", json!({"A": "1"})),
+            ("ready", json!("ready.sh")),
+        ] {
+            assert!(clean.get(k).is_none(), "{k} leaked into spawn.requested");
+            let mut forged = clean.clone();
+            forged[k] = v;
+            assert!(
+                serde_json::from_value::<SpawnRequested>(forged).is_err(),
+                "{k} was accepted on the wire"
+            );
         }
-        let mut v = serde_json::to_value(req(None)).unwrap();
-        v["unset_env"] = json!(["A=1"]);
-        assert!(serde_json::from_value::<SpawnRequested>(v).is_err());
     }
 
     #[test]
@@ -9867,7 +9891,7 @@ profile = "devin"
         for var in ["CLAUDE_CONFIG_DIR", "GREETING"] {
             assert_eq!(
                 export
-                    .matches(&format!("test \"x${{{var}+x}}${var}\""))
+                    .matches(&format!("expr \"x:${{{var}+x}}${var}\""))
                     .count(),
                 2,
                 "{export}"

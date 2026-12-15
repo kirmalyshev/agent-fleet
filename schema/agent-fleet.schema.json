@@ -81,7 +81,7 @@
               "type": "string"
             },
             "kind": {
-              "description": "The quota account key: usually the agent program (`claude`); a claude profile with its own\n`CLAUDE_CONFIG_DIR` reports as `claude@<configured value, percent-encoded>`. A plain string, so a new program needs no schema change.",
+              "description": "The quota account key: usually the agent program (`claude`); a claude profile with its own\n`CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`. A plain string, so a new program needs no schema change.",
               "type": "string"
             },
             "plan": {

@@ -88,9 +88,11 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #   unset_env   variables cleared in the pane's shell before the agent starts
 #   env         variables exported there after unset_env, before the agent starts. A `~` exactly or a
 #               leading ~/ in a value expands to the host user's home. Names are shell variable
-#               names; one variable may not appear in both env and unset_env. A claude profile
-#               with env = { CLAUDE_CONFIG_DIR = "~/.claude-work" } is a separate account:
-#               its quota is read and routed apart from the stock one
+#               names; one variable may not appear in both env and unset_env. Values are typed
+#               into the pane and stay visible there, so use env for paths and options, never secrets.
+#               A claude profile with env = { CLAUDE_CONFIG_DIR = "~/.claude-work" } is a separate
+#               account: its quota is read and routed apart from the stock one. TMPDIR, TMP and
+#               TEMP are overridden afterwards by the agent's scratch isolation
 #   prefix      the default agent name is prefix + issue number; profiles never share a prefix
 #   cap         live agents of this profile per repository; absent = no cap
 #   fallback    the profile used when this one's quota is out, and `agent-fleet handoff`'s default
