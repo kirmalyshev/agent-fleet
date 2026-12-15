@@ -6600,17 +6600,6 @@
               "description": "The request's `ts`.",
               "format": "date-time",
               "type": "string"
-            },
-            "started": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/SpawnStart"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The host process and time while the spawn runs."
             }
           },
           "required": [
@@ -8074,6 +8063,14 @@
           },
           "default": {},
           "description": "The latest `agent.signal` per agent, keyed by agent id; cleared when a `prompt` or\n`turn_end` signal opens a new episode, and when the agent turns `working` or goes down.",
+          "type": "object"
+        },
+        "spawn_started": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SpawnStart"
+          },
+          "default": {},
+          "description": "The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).\nThe wire copy of `Running` (#573): older peers read it, `read_starts` reads it back.",
           "type": "object"
         },
         "spawned": {

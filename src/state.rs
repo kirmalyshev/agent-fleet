@@ -117,6 +117,10 @@ pub struct State {
     /// causal, so an early answer waits here and the request's fold applies the first valid one.
     #[serde(default)]
     pub early_spawn_results: BTreeMap<String, Vec<EarlySpawnResult>>,
+    /// The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).
+    /// The wire copy of `Running` (#573): older peers read it, `read_starts` reads it back.
+    #[serde(default)]
+    pub spawn_started: BTreeMap<String, SpawnStart>,
     /// Spawns refused for machine pressure and waiting to start, by their `spawn.queued` id;
     /// one that `Left` is kept `SPAWN_KEPT` like an answered spawn.
     #[serde(default)]
@@ -1255,8 +1259,8 @@ pub struct SpawnAnswer {
     pub at: DateTime<Utc>,
 }
 
-/// What `/state` shows: the answer fields older hubs wrote, plus `started` while the spawn runs.
-/// The wire shape stays readable by a mixed fleet; inside the reducer it is one phase.
+/// What `/state` shows: the shape older peers read and write; the start of a running spawn is
+/// `State::spawn_started`. Inside the reducer it is one phase.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "Spawn")]
 pub struct SpawnWire {
@@ -1271,9 +1275,6 @@ pub struct SpawnWire {
     /// The answering event's `ts`; finished spawns are pruned 24 h after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DateTime<Utc>>,
-    /// The host process and time while the spawn runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started: Option<SpawnStart>,
 }
 
 fn terminal_answer(result: SpawnResult, at: DateTime<Utc>) -> SpawnPhase {
@@ -1291,12 +1292,9 @@ fn terminal_answer(result: SpawnResult, at: DateTime<Utc>) -> SpawnPhase {
 
 impl From<SpawnWire> for Spawn {
     fn from(w: SpawnWire) -> Self {
-        let phase = if let Some(result) = w.result {
-            terminal_answer(result, w.answered.unwrap_or(w.since))
-        } else if let Some(start) = w.started {
-            SpawnPhase::Running { start }
-        } else {
-            SpawnPhase::Requested
+        let phase = match w.result {
+            Some(result) => terminal_answer(result, w.answered.unwrap_or(w.since)),
+            None => SpawnPhase::Requested,
         };
         Self {
             request: w.request,
@@ -1310,12 +1308,11 @@ impl From<SpawnWire> for Spawn {
 
 impl From<Spawn> for SpawnWire {
     fn from(s: Spawn) -> Self {
-        let (result, answered, started) = match s.phase {
+        let (result, answered) = match s.phase {
             SpawnPhase::Up { answer }
             | SpawnPhase::Failed { answer }
-            | SpawnPhase::Expired { answer } => (Some(answer.result), Some(answer.at), None),
-            SpawnPhase::Running { start } => (None, None, Some(start)),
-            SpawnPhase::Requested => (None, None, None),
+            | SpawnPhase::Expired { answer } => (Some(answer.result), Some(answer.at)),
+            SpawnPhase::Running { .. } | SpawnPhase::Requested => (None, None),
         };
         Self {
             request: s.request,
@@ -1324,7 +1321,6 @@ impl From<Spawn> for SpawnWire {
             result,
             since: s.since,
             answered,
-            started,
         }
     }
 }
@@ -5287,6 +5283,7 @@ impl State {
                         at: ts,
                     };
                     if let Some(s) = self.spawns.get_mut(re) {
+                        self.spawn_started.insert(re.clone(), start.clone());
                         s.phase = SpawnPhase::Running { start };
                     }
                 }
@@ -5586,6 +5583,8 @@ impl State {
                 || agents.returning(&s.request.agent)
                 || e.ts - s.answered().unwrap_or(s.since) <= SPAWN_KEPT
         });
+        self.spawn_started
+            .retain(|id, _| self.spawns.contains_key(id));
         // `Left` is the queue's proof of the outcome — a refused request, a won drop — for
         // SPAWN_KEPT after it closed; open entries stay (their `MAX_WAIT` is `due`'s business).
         self.queued.retain(|_, q| match &q.phase {
@@ -5863,6 +5862,19 @@ impl State {
                 if self.queue_request(re, &id, &ev.actor, ev.at) {
                     self.insert_spawn(&id, *request, ev.actor, project, ev.at);
                 }
+            }
+        }
+    }
+
+    /// Puts each unanswered spawn a received `/state` says was started back on `Running`.
+    pub fn read_starts(&mut self) {
+        for (id, start) in &self.spawn_started {
+            if let Some(s) = self.spawns.get_mut(id)
+                && s.phase == SpawnPhase::Requested
+            {
+                s.phase = SpawnPhase::Running {
+                    start: start.clone(),
+                };
             }
         }
     }
@@ -6613,9 +6625,13 @@ mod tests {
             sp.phase
         );
         assert!(sp.result().is_none() && sp.answered().is_none());
-        let wire = serde_json::to_value(sp).unwrap();
-        assert_eq!(wire["started"]["run"], "run1");
-        assert!(wire.get("result").is_none() && wire.get("answered").is_none());
+        // The wire keeps the old shape, and a reader of it gets the same record back.
+        let wire = serde_json::to_value(&running).unwrap();
+        assert!(wire["spawns"][&re].get("started").is_none());
+        assert_eq!(wire["spawn_started"][&re]["run"], "run1");
+        let mut read: State = serde_json::from_value(wire).unwrap();
+        read.read_starts();
+        assert_eq!(read.spawns[&re], *sp);
 
         let up = State::fold(&[req, start, answer]);
         let sp = &up.spawns[&re];
