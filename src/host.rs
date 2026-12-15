@@ -3961,10 +3961,22 @@ impl Host {
     /// Publishes a state change, then records it: a waiter that sees the record can rely on the
     /// event being in the log.
     async fn observe(&self, pane: &str, epoch: u64, state: AgentState) {
+        self.observe_from(pane, epoch, None, state).await;
+    }
+
+    /// `observe`; a screen verdict names the `was` it was reached from and is dropped when the
+    /// pane has moved on while the screen was read.
+    async fn observe_from(
+        &self,
+        pane: &str,
+        epoch: u64,
+        was: Option<AgentState>,
+        state: AgentState,
+    ) {
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
         let Some(l) = write.running(pane) else { return };
-        if l.epoch != epoch || l.state == state {
+        if l.epoch != epoch || l.state == state || was.is_some_and(|w| w != l.state) {
             return;
         }
         let logged = self
@@ -3986,20 +3998,6 @@ impl Host {
         drop(write);
         self.seen.notify_waiters();
         self.wake.notify_one();
-    }
-
-    /// `observe` of a screen verdict reached from `was`: dropped when herdr moved the pane on
-    /// while the screen was read.
-    async fn observe_from(&self, pane: &str, epoch: u64, was: AgentState, state: AgentState) {
-        if self
-            .panes
-            .lock()
-            .unwrap()
-            .get(pane)
-            .is_some_and(|l| l.state == was)
-        {
-            self.observe(pane, epoch, state).await;
-        }
     }
 
     /// Presence is push. If herdr goes away, restarts or speaks another protocol, presence
@@ -6565,7 +6563,8 @@ impl Host {
                     .map(crate::stuck::recorded_reset);
                 if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
                     eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
-                    self.observe_from(&pane, epoch, was, AgentState::Idle).await;
+                    self.observe_from(&pane, epoch, Some(was), AgentState::Idle)
+                        .await;
                 }
                 continue;
             };
@@ -6617,7 +6616,7 @@ impl Host {
             }
             if state != was {
                 eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
-                self.observe_from(&pane, epoch, was, state).await;
+                self.observe_from(&pane, epoch, Some(was), state).await;
             }
         }
     }
@@ -9270,14 +9269,14 @@ pub(crate) mod tests {
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("", false)).await;
         let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
         let (pane, epoch) = {
-            let panes = host.panes.lock().unwrap();
-            let (p, l) = panes.iter().next().unwrap();
+            let panes = host.panes.read();
+            let (p, l) = panes.agents().next().unwrap();
             (p.clone(), l.epoch)
         };
-        host.observe_from(&pane, epoch, AgentState::Idle, AgentState::Blocked)
+        host.observe_from(&pane, epoch, Some(AgentState::Idle), AgentState::Blocked)
             .await;
         assert_eq!(state(&host), AgentState::Working);
-        host.observe_from(&pane, epoch, AgentState::Working, AgentState::Blocked)
+        host.observe_from(&pane, epoch, Some(AgentState::Working), AgentState::Blocked)
             .await;
         assert_eq!(state(&host), AgentState::Blocked);
     }
