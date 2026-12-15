@@ -1784,12 +1784,12 @@ impl Host {
     /// The agent in `pane` changed session in place (`/clear`): a new `agent.up`, so a report
     /// stamped with the old one is refused.
     async fn born_again(&self, pane: &str, info: &Value) {
-        let Some((agent, state)) = self
+        let Some((agent, state, epoch)) = self
             .panes
             .lock()
             .unwrap()
             .get(pane)
-            .map(|l| (l.agent.clone(), l.state))
+            .map(|l| (l.agent.clone(), l.state, l.epoch))
         else {
             return;
         };
@@ -1804,7 +1804,7 @@ impl Host {
         let event = self.presence(Known::AgentUp(up));
         let id = event.id.clone();
         if self.publish(event).await {
-            self.birth_folded(&agent, pane, &id, None);
+            self.birth_folded(&agent, pane, &id, Some(epoch));
         }
     }
 
@@ -1968,14 +1968,10 @@ impl Host {
         if info["agent"].is_null() {
             return;
         }
-        let (old, old_session) = self
-            .panes
-            .lock()
-            .unwrap()
-            .get(pane)
-            .map_or_else(|| (self.agent_id(pane), None), |l| {
-                (l.agent.clone(), Some(l.session.clone()))
-            });
+        let (old, old_session) = self.panes.lock().unwrap().get(pane).map_or_else(
+            || (self.agent_id(pane), None),
+            |l| (l.agent.clone(), Some(l.session.clone())),
+        );
         let epoch = self.agent_up(pane, info).await;
         let new = self
             .panes
@@ -3753,6 +3749,12 @@ impl Host {
         for agent in &at_shell {
             self.ended(agent);
         }
+        // A pane that vanished speaks for its own incarnation, even when the fold has a newer
+        // one of the same agent up elsewhere.
+        let gone_sessions: HashMap<String, String> = gone
+            .iter()
+            .map(|(_, l)| (l.agent.clone(), l.session.clone()))
+            .collect();
         let down: BTreeSet<String> = gone
             .into_iter()
             .map(|(_, l)| l.agent)
@@ -3764,11 +3766,16 @@ impl Host {
             if at_shell.contains(&agent) {
                 self.publish_cleared(&agent).await;
             }
-            self.publish(self.presence(Known::AgentDown(AgentDown {
-                session: self.session_of(&agent),
-                agent,
-                reason: Some("gone from herdr".into()),
-            })))
+            self.publish(
+                self.presence(Known::AgentDown(AgentDown {
+                    session: gone_sessions
+                        .get(&agent)
+                        .cloned()
+                        .or_else(|| self.session_of(&agent)),
+                    agent,
+                    reason: Some("gone from herdr".into()),
+                })),
+            )
             .await;
         }
         // After every pane is up: a domain lead listed after the pane hears it too.
@@ -3845,9 +3852,7 @@ impl Host {
     /// event being in the log.
     async fn observe(&self, pane: &str, epoch: u64, state: AgentState) {
         let (agent, session) = match self.panes.lock().unwrap().get(pane) {
-            Some(l) if l.epoch == epoch && l.state != state => {
-                (l.agent.clone(), l.session.clone())
-            }
+            Some(l) if l.epoch == epoch && l.state != state => (l.agent.clone(), l.session.clone()),
             _ => return,
         };
         let logged = self
@@ -4514,13 +4519,9 @@ impl Host {
             let Some(local) = panes.get(pane) else {
                 continue;
             };
-            if !self
-                .panes
-                .lock()
-                .unwrap()
-                .get(pane)
-                .is_some_and(|l| l.epoch == local.epoch && l.agent == local.agent)
-            {
+            if !self.panes.lock().unwrap().get(pane).is_some_and(|l| {
+                l.epoch == local.epoch && l.agent == local.agent && l.session == local.session
+            }) {
                 continue;
             }
             let agent = local.agent.clone();
@@ -9799,6 +9800,19 @@ pub(crate) mod tests {
         assert_eq!(up_session(&host).as_deref(), Some(newer.id.as_str()));
     }
 
+    /// A pane that vanishes with a refused birth is taken down for its own incarnation only:
+    /// never for the replacement the fold has up elsewhere.
+    #[tokio::test]
+    async fn a_gone_panes_refused_birth_does_not_take_the_replacement_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        let newer = replacement(&host, "w:8");
+        host.replica.lock().unwrap().append(&newer).unwrap();
+        fake.list.lock().unwrap().clear();
+        host.inventory().await.unwrap();
+        assert_eq!(up_session(&host).as_deref(), Some(newer.id.as_str()));
+    }
+
     /// #502: when the hub's newer session is this very pane's, a refused birth adopts it so
     /// the pane's state and down still land.
     #[tokio::test]
@@ -9871,10 +9885,9 @@ pub(crate) mod tests {
         scan.await.unwrap().unwrap();
         let events = host.replica.lock().unwrap().all().unwrap();
         assert!(
-            !events.iter().any(|e| matches!(
-                &e.body,
-                Body::Known(Known::AgentUsage(_))
-            )),
+            !events
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::AgentUsage(_)))),
             "a sample across the replacement is nobody's"
         );
     }

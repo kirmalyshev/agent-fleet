@@ -151,12 +151,10 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
             }
             Some(Up(a))
         }
-        (Some(Up(a)), Move::Usage { session, usage }) if same(a, *session) => {
-            Some(Up(Agent {
-                usage: Some(usage.clone()),
-                ..a.clone()
-            }))
-        }
+        (Some(Up(a)), Move::Usage { session, usage }) if same(a, *session) => Some(Up(Agent {
+            usage: Some(usage.clone()),
+            ..a.clone()
+        })),
         (Some(Up(a)), Move::Down { session, left, at }) if same(a, *session) => Some(Away {
             since: *at,
             left: left.then_some(*at),
