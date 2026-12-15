@@ -4657,7 +4657,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut warned: HashSet<String> = HashSet::new();
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
-    let mut retire_served = crate::retire::Served::default();
+    let mut retire_served = crate::retire::Served::load(&host.cfg.data_dir);
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
@@ -6604,7 +6604,7 @@ profile = "agy"
         assert!(host.is_busy());
         drop(b);
         assert!(!host.is_busy());
-        host.drain();
+        host.drain("test".into(), tokio::time::Instant::now());
         assert!(host.is_draining());
         assert!(
             host.busy_guard("c").is_none(),
@@ -9906,7 +9906,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
         let id = asked(&host, &req(None));
-        host.drain();
+        host.drain("test".into(), tokio::time::Instant::now());
         let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,
