@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 
 use crate::client::{Client, Refused};
-use crate::event::{Known, MsgSent, UpdateRequested, UpdateResult};
+use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::host::Host;
 use crate::spawn::tail;
 use crate::state::State;
@@ -507,22 +507,44 @@ pub(crate) fn this_exe() -> Result<PathBuf> {
         .map_or(exe.clone(), PathBuf::from))
 }
 
-/// The requests that ask `me` (or every host), it has not answered, still fresh enough to run,
-/// with each request's time. The request id is the attempt id.
-fn pending_for(s: &State, me: &str, now: chrono::DateTime<Utc>) -> Vec<Pending> {
-    s.updates
+/// The requests that ask `me` (or every host) and it has not answered: still fresh enough to
+/// run, or — however old — whose `target` is the commit `running` already is, which want only
+/// the `current` answer (a restarted host proves its update took without pulling again).
+/// The request id is the attempt id.
+fn pending_for(
+    s: &State,
+    me: &str,
+    now: chrono::DateTime<Utc>,
+    running: Option<&str>,
+) -> Vec<Pending> {
+    let mut v: Vec<_> = s
+        .updates
         .iter()
         .filter(|(_, u)| {
             u.host.as_deref().is_none_or(|h| h == me)
                 && !u.results.contains_key(me)
-                && now - u.since < REQUEST_MAX_AGE
+                && (now - u.since < REQUEST_MAX_AGE
+                    || u.target.as_deref().is_some_and(|t| Some(t) == running))
         })
-        .map(|(id, u)| (id.clone(), u.since))
-        .collect()
+        .map(|(id, u)| Pending {
+            id: id.clone(),
+            since: u.since,
+            target: u.target.clone(),
+        })
+        .collect();
+    // Newest first: the freshest attempt supersedes and is answered before any revived stale.
+    v.sort_by_key(|p| std::cmp::Reverse(p.since));
+    v
 }
 
-/// A request id and its time.
-type Pending = (String, chrono::DateTime<Utc>);
+/// A request this host owes an answer to: its id, its time, and the `origin/main` commit it
+/// named, when it named one.
+#[derive(Debug, Clone, PartialEq)]
+struct Pending {
+    id: String,
+    since: chrono::DateTime<Utc>,
+    target: Option<String>,
+}
 
 /// The messages that tell the root coordinator a restart cut work off.
 fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
@@ -541,13 +563,16 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
 
 /// What a tick needs from its host, so the tick is testable with fakes.
 trait Io {
-    /// Requests not yet answered by this host, still fresh.
+    /// Requests not yet answered by this host, still fresh or already satisfied by `running`.
     /// `None` is a replica read error: it says nothing about the requests, so no local answer state may change on it.
     fn pending(&self) -> Option<Vec<Pending>>;
+    /// Whether the newest request for `target` that asks this host carries its answer: the
+    /// fold's memory of what was already asked. `None` is a replica read error.
+    fn answered(&self, target: &str) -> Option<bool>;
     /// Whether the answer was written.
     async fn publish(&self, id: &str, r: UpdateResult) -> bool;
-    /// Writes an `update.requested` that asks this host only; whether it was written.
-    async fn ask(&self) -> bool;
+    /// Writes an `update.requested` that asks this host only, for `target`; whether it was written.
+    async fn ask(&self, target: &str) -> bool;
     /// Spawn or handoff work in flight that an exit would cut short.
     fn busy(&self) -> bool;
     /// What that work is.
@@ -567,7 +592,29 @@ struct HostIo(Arc<Host>);
 impl Io for HostIo {
     fn pending(&self) -> Option<Vec<Pending>> {
         match self.0.view() {
-            Ok(v) => Some(pending_for(&v.state, &self.0.cfg.host, Utc::now())),
+            Ok(v) => Some(pending_for(&v.state, &self.0.cfg.host, Utc::now(), COMMIT)),
+            Err(err) => {
+                eprintln!("agent-fleet host: replica: {err}");
+                None
+            }
+        }
+    }
+
+    fn answered(&self, target: &str) -> Option<bool> {
+        match self.0.view() {
+            Ok(v) => {
+                let me = self.0.cfg.host.as_str();
+                let newest = v
+                    .state
+                    .updates
+                    .values()
+                    .filter(|u| {
+                        u.target.as_deref() == Some(target)
+                            && u.host.as_deref().is_none_or(|h| h == me)
+                    })
+                    .max_by_key(|u| u.since);
+                Some(newest.is_some_and(|u| u.results.contains_key(me)))
+            }
             Err(err) => {
                 eprintln!("agent-fleet host: replica: {err}");
                 None
@@ -581,10 +628,10 @@ impl Io for HostIo {
             .await
     }
 
-    async fn ask(&self) -> bool {
+    async fn ask(&self, target: &str) -> bool {
         let body = Known::UpdateRequested(UpdateRequested {
             host: Some(self.0.cfg.host.clone()),
-            target: None,
+            target: Some(target.to_string()),
         });
         self.0.publish(self.0.presence(body)).await
     }
@@ -728,13 +775,11 @@ impl HostUpdates {
     }
 }
 
-/// The timer's memory.
+/// The timer's memory. What it asked for is not kept here: the fold holds each request's
+/// `target` and this host's answer, so the memory survives a restart.
 #[derive(Default)]
 struct Timer {
     last: Option<tokio::time::Instant>,
-    /// The `origin/main` commit this host last asked itself to update to. A target that failed
-    /// to build is not asked for again until `origin/main` moves.
-    asked_for: Option<String>,
     /// Since when the fetch has found `origin/main` ahead of this binary's commit; `host.health`
     /// reports it, so `doctor` sees a fleet that agrees on an old commit.
     behind_since: Option<chrono::DateTime<Utc>>,
@@ -768,21 +813,27 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             updates.apply(&id, StepEvent::Published);
         }
     }
-    for (id, since) in pending {
-        if updates.started(&id) {
+    for p in pending {
+        if updates.started(&p.id) {
             continue;
         }
-        if !updates.apply(&id, StepEvent::Start { since }) {
+        if !updates.apply(&p.id, StepEvent::Start { since: p.since }) {
             continue;
         }
-        let done = match c.exe {
-            Ok(exe) => update(c.clone, exe, c.running).await,
-            Err(err) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
+        // A request whose `target` is the commit this binary already runs is answered `current`
+        // at any age: a stale request never starts an update, and a restarted host proves its
+        // update took without pulling again.
+        let done = match (p.target.as_deref(), c.exe) {
+            (Some(target), _) if Some(target) == c.running => {
+                Ok(Outcome::Current(target.to_string()))
+            }
+            (_, Ok(exe)) => update(c.clone, exe, c.running).await,
+            (_, Err(err)) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
         };
-        let (commit, error, replaced) = match done {
-            Ok(Outcome::Current(head)) => {
-                io.note(format!("update: already at {}", short(Some(&head))));
-                (Some(head), None, false)
+        let (outcome, replaced) = match done {
+            Ok(Outcome::Current(commit)) => {
+                io.note(format!("update: already at {}", short(Some(&commit))));
+                (UpdateOutcome::Current { commit }, false)
             }
             Ok(Outcome::Skipped { running, target }) => {
                 io.note(format!(
@@ -790,28 +841,37 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
                     short(Some(&target)),
                     short(Some(&running))
                 ));
-                (Some(running), None, false)
+                (UpdateOutcome::Skipped { running, target }, false)
             }
-            Ok(Outcome::Replaced(head)) => {
+            Ok(Outcome::Replaced(commit)) => {
                 io.note(format!(
                             "update: built and installed {} (was {}); restarting once spawns and handoffs in flight end",
-                            short(Some(&head)),
+                            short(Some(&commit)),
                             short(c.running)
                         ));
-                (Some(head), None, true)
+                (
+                    UpdateOutcome::Replaced {
+                        commit: Some(commit),
+                    },
+                    true,
+                )
             }
             // The commit it still runs: a failure leaves it as it was.
             Err(err) => {
                 let why = tail(&format!("{err:#}"));
                 io.note(format!("update: failed: {why}"));
-                (c.running.map(String::from), Some(why), false)
+                (
+                    UpdateOutcome::Failed {
+                        running: c.running.map(String::from),
+                        error: Some(why),
+                    },
+                    false,
+                )
             }
         };
         let result = UpdateResult {
             host: c.me.to_string(),
-            ok: error.is_none(),
-            commit,
-            error,
+            outcome,
         };
         let until = tokio::time::Instant::now() + c.drain_max;
         let event = if replaced {
@@ -824,27 +884,31 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
                 result: result.clone(),
             }
         };
-        updates.apply(&id, event);
-        let mut written = io.publish(&id, result.clone()).await;
+        updates.apply(&p.id, event);
+        let mut written = io.publish(&p.id, result.clone()).await;
         if !replaced {
             if written {
-                updates.apply(&id, StepEvent::Published);
+                updates.apply(&p.id, StepEvent::Published);
             } else {
-                eprintln!("agent-fleet host: update.result for {id} not written; retrying");
+                eprintln!(
+                    "agent-fleet host: update.result for {} not written; retrying",
+                    p.id
+                );
             }
             continue;
         }
         if !written {
             eprintln!(
-                "agent-fleet host: update.result for {id} not written; the restarted host answers it"
+                "agent-fleet host: update.result for {} not written; the restarted host answers it",
+                p.id
             );
         }
         // A spawn cut off by the exit is answered "host restarted" and not run again.
-        let for_commit = result.commit.clone().unwrap_or_default();
+        let for_commit = result.commit().unwrap_or_default().to_string();
         io.drain(for_commit, until);
         while io.busy() {
             if !written {
-                written = io.publish(&id, result.clone()).await;
+                written = io.publish(&p.id, result.clone()).await;
             }
             if tokio::time::Instant::now() >= until {
                 let text = format!(
@@ -861,10 +925,10 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         }
         // The last try: a request older than `REQUEST_MAX_AGE` is not answered after the restart.
         if !written {
-            io.publish(&id, result).await;
+            io.publish(&p.id, result).await;
         }
         eprintln!("agent-fleet host: binary replaced; exiting for the supervisor to restart");
-        updates.apply(&id, StepEvent::Exit);
+        updates.apply(&p.id, StepEvent::Exit);
         io.exit(RESTART_STATUS);
         return;
     }
@@ -897,7 +961,8 @@ async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
 }
 
 /// Every `check_every`: when this host's commit is behind `origin/main`, ask this host (and no
-/// other) to update, once per target. The request is run by `tick` like any other.
+/// other) to update, once per target the fold still owes an answer for. The request is run by
+/// `tick` like any other.
 async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
     let now = tokio::time::Instant::now();
     if t.last.is_some_and(|l| now - l < c.check_every) {
@@ -915,13 +980,15 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
     match behind(c.clone, c.running).await {
         Ok(Some(target)) => {
             t.behind_since.get_or_insert_with(Utc::now);
-            if t.asked_for.as_deref() != Some(target.as_str()) && io.ask().await {
+            // A target this host already answered — a failed build included — is not asked for
+            // again until `origin/main` moves. One it was asked for and never answered went
+            // stale and is asked again. A replica read error asks nothing.
+            if !io.answered(&target).unwrap_or(true) && io.ask(&target).await {
                 io.note(format!(
                     "update: running {}, origin/main is {}; asked this host to update",
                     short(c.running),
                     short(Some(&target))
                 ));
-                t.asked_for = Some(target);
             }
         }
         Ok(None) => t.behind_since = None,
@@ -1365,6 +1432,17 @@ chmod +x "$root/bin/agent-fleet"
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// Fresh requests with no target, as the replica would hold them.
+    fn pendings(v: &[&str]) -> Vec<Pending> {
+        v.iter()
+            .map(|id| Pending {
+                id: id.to_string(),
+                since: Utc::now(),
+                target: None,
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn a_failed_cargo_keeps_the_old_binary_and_leaves_nothing() {
         let (_t, origin, clone, exe) = fixture_with("echo 'error: boom' >&2; exit 101\n");
@@ -1484,10 +1562,15 @@ chmod +x "$root/bin/agent-fleet"
         assert!(t.path().join("keep").exists());
     }
 
-    /// A host with the log and the exit faked.
+    /// A host with the log and the exit faked. Its `requests` stand in for the replica's
+    /// updates: `publish` is the fold's record of an answer.
     #[derive(Default)]
     struct Fake {
-        pending: std::cell::RefCell<Vec<String>>,
+        requests: std::cell::RefCell<Vec<Pending>>,
+        answered_ids: std::cell::RefCell<std::collections::HashSet<String>>,
+        asked_targets: std::cell::RefCell<Vec<String>>,
+        /// The commit the binary runs, mirroring `Ctx::running`.
+        running: std::cell::RefCell<Option<String>>,
         replica_error: std::cell::Cell<bool>,
         log: std::cell::RefCell<Vec<String>>,
         busy: std::cell::Cell<bool>,
@@ -1498,34 +1581,77 @@ chmod +x "$root/bin/agent-fleet"
         results: std::cell::RefCell<Vec<UpdateResult>>,
     }
 
+    impl Fake {
+        /// Every request answered, as if the fold had seen each one's `update.result`.
+        fn answer_all(&self) {
+            let ids: Vec<String> = self
+                .requests
+                .borrow()
+                .iter()
+                .map(|p| p.id.clone())
+                .collect();
+            self.answered_ids.borrow_mut().extend(ids);
+        }
+    }
+
     impl Io for Fake {
         fn pending(&self) -> Option<Vec<Pending>> {
-            (!self.replica_error.get()).then(|| {
-                self.pending
+            if self.replica_error.get() {
+                return None;
+            }
+            let now = Utc::now();
+            let running = self.running.borrow();
+            Some(
+                self.requests
                     .borrow()
                     .iter()
-                    .map(|id| (id.clone(), Utc::now()))
-                    .collect()
-            })
+                    .filter(|p| {
+                        !self.answered_ids.borrow().contains(&p.id)
+                            && (now - p.since < REQUEST_MAX_AGE
+                                || p.target
+                                    .as_deref()
+                                    .is_some_and(|t| Some(t) == running.as_deref()))
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        }
+        fn answered(&self, target: &str) -> Option<bool> {
+            if self.replica_error.get() {
+                return None;
+            }
+            let newest = self
+                .requests
+                .borrow()
+                .iter()
+                .filter(|p| p.target.as_deref() == Some(target))
+                .max_by_key(|p| p.since)
+                .map(|p| p.id.clone());
+            Some(newest.is_some_and(|id| self.answered_ids.borrow().contains(&id)))
         }
         async fn publish(&self, id: &str, r: UpdateResult) -> bool {
             self.log
                 .borrow_mut()
-                .push(format!("publish {id} ok={}", r.ok));
+                .push(format!("publish {id} ok={}", r.ok()));
             self.results.borrow_mut().push(r);
             if !self.drop_publish.get() {
-                self.pending.borrow_mut().retain(|p| p != id);
+                self.answered_ids.borrow_mut().insert(id.to_string());
             }
             !self.drop_publish.get()
         }
-        async fn ask(&self) -> bool {
+        async fn ask(&self, target: &str) -> bool {
             self.log.borrow_mut().push("ask".into());
             if self.ask_fails.get() {
                 return false;
             }
             let n = self.asked.get() + 1;
             self.asked.set(n);
-            self.pending.borrow_mut().push(format!("own{n}"));
+            self.asked_targets.borrow_mut().push(target.to_string());
+            self.requests.borrow_mut().push(Pending {
+                id: format!("own{n}"),
+                since: Utc::now(),
+                target: Some(target.to_string()),
+            });
             true
         }
         fn busy(&self) -> bool {
@@ -1582,7 +1708,7 @@ chmod +x "$root/bin/agent-fleet"
         newer(&origin);
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         io.busy.set(true);
         let mut seen = HostUpdates::default();
         let c = ctx(&clone, &exe, None);
@@ -1607,7 +1733,7 @@ chmod +x "$root/bin/agent-fleet"
         newer(&origin);
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         io.busy.set(true);
         let c = Ctx {
             drain_max: Duration::from_millis(100),
@@ -1761,7 +1887,7 @@ chmod +x "$root/bin/agent-fleet"
         let exe = Ok(exe);
         let io = Fake::default();
         io.drop_publish.set(true);
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         tick(&io, &ctx(&clone, &exe, None), &mut HostUpdates::default()).await;
         // The new process finds the request unanswered and answers it: no second build here.
         assert_eq!(
@@ -1781,7 +1907,7 @@ chmod +x "$root/bin/agent-fleet"
         let head = sh(&clone, &["rev-parse", "HEAD"]);
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         io.drop_publish.set(true);
         let mut seen = HostUpdates::default();
         let c = ctx(&clone, &exe, Some(&head));
@@ -1808,7 +1934,7 @@ chmod +x "$root/bin/agent-fleet"
         newer(&origin);
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         io.drop_publish.set(true);
         let (mut seen, c) = (HostUpdates::default(), ctx(&clone, &exe, None));
         tick(&io, &c, &mut seen).await;
@@ -1843,7 +1969,7 @@ chmod +x "$root/bin/agent-fleet"
         newer(&origin);
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         io.drop_publish.set(true);
         let (mut seen, c) = (HostUpdates::default(), ctx(&clone, &exe, None));
         tick(&io, &c, &mut seen).await;
@@ -1857,13 +1983,7 @@ chmod +x "$root/bin/agent-fleet"
             3,
             "sent until written, then no more"
         );
-        assert!(
-            io.results.borrow()[2]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("boom")
-        );
+        assert!(io.results.borrow()[2].error().unwrap().contains("boom"));
     }
 
     #[tokio::test]
@@ -1887,7 +2007,7 @@ chmod +x "$root/bin/agent-fleet"
         commit_file(&origin, "README.md", "docs\n", "docs");
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         tick(
             &io,
             &ctx(&clone, &exe, Some(&first)),
@@ -1896,8 +2016,8 @@ chmod +x "$root/bin/agent-fleet"
         .await;
         assert_eq!(*io.log.borrow(), ["publish r1 ok=true"]);
         let r = &io.results.borrow()[0];
-        assert!(r.ok);
-        assert_eq!(r.commit.as_deref(), Some(first.as_str()));
+        assert!(r.ok());
+        assert_eq!(r.commit(), Some(first.as_str()));
         assert!(
             io.notes.borrow()[0].contains("does not change the binary"),
             "{:?}",
@@ -1921,7 +2041,7 @@ chmod +x "$root/bin/agent-fleet"
         assert_eq!(*io.log.borrow(), ["ask"], "behind: one request");
         let since = t.behind_since.expect("behind since the fetch saw it");
         // The request is answered; still behind (it built nothing, say): not asked again.
-        io.pending.borrow_mut().clear();
+        io.answer_all();
         timer(&io, &c, &mut t).await;
         assert_eq!(io.log.borrow().len(), 1, "same target: once");
         sh(&origin, &["commit", "-q", "--allow-empty", "-m", "three"]);
@@ -1930,7 +2050,7 @@ chmod +x "$root/bin/agent-fleet"
         assert_eq!(t.behind_since, Some(since), "behind since the first time");
         // origin/main went back (a revert, say) to the commit this binary runs: not behind.
         sh(&origin, &["reset", "-q", "--hard", &first]);
-        io.pending.borrow_mut().clear();
+        io.answer_all();
         timer(&io, &c, &mut t).await;
         assert!(t.behind_since.is_none(), "on origin/main again");
     }
@@ -1947,10 +2067,10 @@ chmod +x "$root/bin/agent-fleet"
             check_every: Duration::from_secs(3600),
             ..ctx(&clone, &exe, Some(&first))
         };
-        *io.pending.borrow_mut() = ids(&["other"]);
+        *io.requests.borrow_mut() = pendings(&["other"]);
         timer(&io, &slow, &mut t).await;
         assert!(io.log.borrow().is_empty(), "a request is waiting");
-        io.pending.borrow_mut().clear();
+        io.answer_all();
         timer(&io, &slow, &mut t).await;
         assert!(io.log.borrow().is_empty(), "the interval has not passed");
     }
@@ -1998,7 +2118,61 @@ chmod +x "$root/bin/agent-fleet"
         io.ask_fails.set(false);
         timer(&io, &c, &mut t).await;
         assert_eq!(*io.log.borrow(), ["ask", "ask"]);
-        assert_eq!(t.asked_for.as_deref().map(str::len), Some(40));
+        let target = sh(&clone, &["rev-parse", "origin/main"]);
+        assert_eq!(io.asked_targets.borrow().as_slice(), [target]);
+    }
+
+    #[tokio::test]
+    async fn a_stale_unanswered_request_for_a_target_is_asked_again() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let target = sh(&origin, &["rev-parse", "HEAD"]);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        // The request for the commit origin/main now names went stale without an answer.
+        *io.requests.borrow_mut() = vec![Pending {
+            id: "r0".into(),
+            since: Utc::now() - REQUEST_MAX_AGE - chrono::Duration::minutes(1),
+            target: Some(target.clone()),
+        }];
+        let mut t = Timer::default();
+        timer(&io, &ctx(&clone, &exe, Some(&first)), &mut t).await;
+        assert_eq!(*io.log.borrow(), ["ask"]);
+        assert_eq!(io.asked_targets.borrow().as_slice(), [target]);
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_target_the_binary_runs_is_answered_current_at_any_age() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        // origin/main moved on: running the update would build and restart, not answer current.
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        // The request went stale before the restarted host first saw it; its target is the
+        // commit the binary already runs.
+        *io.requests.borrow_mut() = vec![Pending {
+            id: "r1".into(),
+            since: Utc::now() - REQUEST_MAX_AGE - chrono::Duration::minutes(1),
+            target: Some(first.clone()),
+        }];
+        *io.running.borrow_mut() = Some(first.clone());
+        tick(
+            &io,
+            &ctx(&clone, &exe, Some(&first)),
+            &mut HostUpdates::default(),
+        )
+        .await;
+        assert_eq!(
+            *io.log.borrow(),
+            ["publish r1 ok=true"],
+            "answered, no build"
+        );
+        assert_eq!(
+            io.results.borrow()[0].outcome,
+            UpdateOutcome::Current { commit: first }
+        );
     }
 
     #[tokio::test]
@@ -2064,12 +2238,16 @@ chmod +x "$root/bin/agent-fleet"
             by: "host:x".into(),
             since: now,
             host: host.map(String::from),
+            target: None,
             results: BTreeMap::new(),
         };
         s.updates.insert("all".into(), ask(None));
         s.updates.insert("mine".into(), ask(Some("h")));
         s.updates.insert("yours".into(), ask(Some("other")));
-        let ids: Vec<_> = pending_for(&s, "h", now).into_iter().map(|p| p.0).collect();
+        let ids: Vec<_> = pending_for(&s, "h", now, None)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
         assert_eq!(ids, ["all", "mine"]);
     }
 
@@ -2079,7 +2257,7 @@ chmod +x "$root/bin/agent-fleet"
         std::fs::write(clone.join("f"), "dirty").unwrap();
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         tick(
             &io,
             &ctx(&clone, &exe, Some("abc1234")),
@@ -2087,8 +2265,8 @@ chmod +x "$root/bin/agent-fleet"
         )
         .await;
         let r = &io.results.borrow()[0];
-        assert!(!r.ok);
-        assert_eq!(r.commit.as_deref(), Some("abc1234"));
+        assert!(!r.ok());
+        assert_eq!(r.commit(), Some("abc1234"));
     }
 
     #[tokio::test]
@@ -2101,7 +2279,7 @@ chmod +x "$root/bin/agent-fleet"
         let mut t = Timer::default();
         // Up to date: the check says nothing, the update says it is current.
         timer(&io, &c, &mut t).await;
-        *io.pending.borrow_mut() = ids(&["r0"]);
+        *io.requests.borrow_mut() = pendings(&["r0"]);
         tick(&io, &c, &mut HostUpdates::default()).await;
         assert_eq!(io.notes.borrow().len(), 1);
         assert!(
@@ -2136,7 +2314,7 @@ chmod +x "$root/bin/agent-fleet"
         std::fs::write(clone.join("f"), "dirty").unwrap();
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         tick(&io, &ctx(&clone, &exe, None), &mut HostUpdates::default()).await;
         let notes = io.notes.borrow();
         assert_eq!(notes.len(), 1);
@@ -2152,13 +2330,12 @@ chmod +x "$root/bin/agent-fleet"
         std::fs::write(clone.join("f"), "dirty").unwrap();
         let exe = Ok(exe);
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r2"]);
+        *io.requests.borrow_mut() = pendings(&["r2"]);
         tick(&io, &ctx(&clone, &exe, None), &mut HostUpdates::default()).await;
         assert_eq!(*io.log.borrow(), ["publish r2 ok=false"]);
         assert!(
             io.results.borrow()[0]
-                .error
-                .as_deref()
+                .error()
                 .unwrap()
                 .contains("uncommitted")
         );
@@ -2169,16 +2346,10 @@ chmod +x "$root/bin/agent-fleet"
         let (_t, _origin, clone, _exe) = fixture();
         let exe: Result<PathBuf> = Err(anyhow!("no /proc"));
         let io = Fake::default();
-        *io.pending.borrow_mut() = ids(&["r1"]);
+        *io.requests.borrow_mut() = pendings(&["r1"]);
         tick(&io, &ctx(&clone, &exe, None), &mut HostUpdates::default()).await;
         assert_eq!(*io.log.borrow(), ["publish r1 ok=false"]);
-        assert!(
-            io.results.borrow()[0]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("no /proc")
-        );
+        assert!(io.results.borrow()[0].error().unwrap().contains("no /proc"));
     }
 
     #[test]
@@ -2189,6 +2360,7 @@ chmod +x "$root/bin/agent-fleet"
             by: "host:x".into(),
             since: now,
             host: None,
+            target: None,
             results: results
                 .iter()
                 .map(|h| {
@@ -2205,10 +2377,27 @@ chmod +x "$root/bin/agent-fleet"
         s.updates.insert("fresh".into(), fresh(&[]));
         s.updates.insert("mine".into(), fresh(&["h"]));
         s.updates.insert("theirs".into(), fresh(&["other"]));
-        let mut stale = fresh(&[]);
-        stale.since = now - REQUEST_MAX_AGE - chrono::Duration::seconds(1);
-        s.updates.insert("stale".into(), stale);
-        let ids: Vec<_> = pending_for(&s, "h", now).into_iter().map(|p| p.0).collect();
+        let stale = |target: Option<&str>| crate::state::Update {
+            since: now - REQUEST_MAX_AGE - chrono::Duration::seconds(1),
+            target: target.map(String::from),
+            ..fresh(&[])
+        };
+        s.updates.insert("stale".into(), stale(None));
+        // Stale but for the commit the binary runs: it still wants the `current` answer.
+        s.updates.insert("stale-ran".into(), stale(Some("abc1234")));
+        // Stale for another commit: never answered, never run.
+        s.updates
+            .insert("stale-other".into(), stale(Some("def5678")));
+        let ids: Vec<_> = pending_for(&s, "h", now, Some("abc1234"))
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, ["fresh", "theirs", "stale-ran"]);
+        // A binary that cannot name its commit revives nothing.
+        let ids: Vec<_> = pending_for(&s, "h", now, None)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
         assert_eq!(ids, ["fresh", "theirs"]);
     }
 
@@ -2249,6 +2438,7 @@ chmod +x "$root/bin/agent-fleet"
             by: "host:x".into(),
             since: ts,
             host: None,
+            target: None,
             results: BTreeMap::new(),
         };
         for (h, ok, commit) in results {

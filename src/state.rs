@@ -346,6 +346,12 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostUpdate {
     Asked,
+    /// The binary already runs `commit`, no restart needed; a skipped pull counts: it stays on
+    /// the commit it ran.
+    Current {
+        commit: Option<String>,
+    },
+    /// Built and installed; the host restarts onto `commit`.
     Updated {
         commit: Option<String>,
     },
@@ -360,12 +366,20 @@ impl HostUpdate {
     /// a second or late one. The caller owns the actor and target-host checks.
     fn next(&self, r: &UpdateResult) -> Option<Self> {
         match self {
-            Self::Asked if r.ok => Some(Self::Updated {
-                commit: r.commit.clone(),
-            }),
-            Self::Asked => Some(Self::Failed {
-                commit: r.commit.clone(),
-                error: r.error.clone(),
+            Self::Asked => Some(match &r.outcome {
+                crate::event::UpdateOutcome::Current { commit } => Self::Current {
+                    commit: Some(commit.clone()),
+                },
+                crate::event::UpdateOutcome::Skipped { running, .. } => Self::Current {
+                    commit: Some(running.clone()),
+                },
+                crate::event::UpdateOutcome::Replaced { commit } => Self::Updated {
+                    commit: commit.clone(),
+                },
+                crate::event::UpdateOutcome::Failed { running, error } => Self::Failed {
+                    commit: running.clone(),
+                    error: error.clone(),
+                },
             }),
             _ => None,
         }
@@ -373,7 +387,7 @@ impl HostUpdate {
 
     pub fn commit(&self) -> Option<&str> {
         match self {
-            Self::Updated { commit } => commit.as_deref(),
+            Self::Current { commit } | Self::Updated { commit } => commit.as_deref(),
             Self::Asked | Self::Failed { .. } => None,
         }
     }
@@ -393,7 +407,7 @@ impl HostUpdate {
     }
 
     pub fn ok(&self) -> bool {
-        matches!(self, Self::Updated { .. })
+        matches!(self, Self::Current { .. } | Self::Updated { .. })
     }
 }
 
@@ -463,6 +477,9 @@ pub struct Update {
     /// The one host it asks, or every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The `origin/main` commit the request named, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Each host's answer, by host name. A missing entry is `HostUpdate::Asked`.
     #[serde(with = "results_wire")]
     #[schemars(with = "BTreeMap<String, results_wire::Answer>")]
@@ -2402,21 +2419,23 @@ fn hang_rank(n: Option<HangNotice>) -> u8 {
 
 /// The transition table of one hung-process report, keyed by pid and process start. A report
 /// that names no `started`, or lands on a stored one that names none, is of the stored process
-/// (a tick that could not read the start time must not reset the episode); two different
-/// `started` values are two processes, and a report of another process starts a new episode
-/// (an older one too: a start time read a second off must not freeze the record). A clear
-/// naming an older `started` than the stored one is a late clear of a reused pid and is
+/// (a tick that could not read the start time must not reset the episode). Two different
+/// `started` values are two processes: a report of a newer one starts a new episode, and a
+/// report or clear naming an older one is a late event of the reused pid's earlier process —
 /// refused. Within one process the report dates from its first sighting and its notice only
 /// moves forward: `None` and `Untold` both mean untold, a higher step replaces the stored one
 /// (skipping `OwnerTold` is legal: a lead told while the owner's tell was lost), anything else
 /// keeps it, and a report without a notice (an older writer) keeps it. A clear that names no
 /// `started` (an older writer) clears whatever stands. `None`: refused.
 fn hang_next(stored: Option<&ProcessHung>, d: &ProcessHung, ts: DateTime<Utc>) -> Option<HangMove> {
+    let older = stored
+        .and_then(|h| h.started.zip(d.started))
+        .is_some_and(|(have, got)| got < have);
+    if older {
+        return None;
+    }
     if d.evidence.is_none() {
-        let older = stored
-            .and_then(|h| h.started.zip(d.started))
-            .is_some_and(|(have, got)| got < have);
-        return (!older).then_some(HangMove::Clear);
+        return Some(HangMove::Clear);
     }
     let same =
         stored.filter(|h| h.started.is_none() || d.started.is_none() || h.started == d.started);
@@ -3301,6 +3320,17 @@ impl State {
                 .flatten()
                 .map(|r| self.replaced_agent(r))
         })
+    }
+
+    /// The replacement `by` on `agent`'s latest spawn, when the handoff that record opened was
+    /// answered ok (#640, #652): the work moved on, so the tree the spawn handed over belongs
+    /// to the replacement's own retire — never again to this incarnation's. A still-up
+    /// incarnation is a leftover the retire closes, not a writer to protect.
+    pub(crate) fn superseded(&self, agent: &str) -> Option<&str> {
+        match &self.spawn_of(agent)?.handoff {
+            crate::handoff::Handoff::Replaced { by, .. } => Some(by.as_str()),
+            _ => None,
+        }
     }
 
     /// The newest agent whose successful spawn replaced `agent`, written by the host it names.
@@ -6518,6 +6548,7 @@ impl State {
                         by: e.actor.id.clone(),
                         since: ts,
                         host: d.host.clone(),
+                        target: d.target.clone(),
                         results: BTreeMap::new(),
                     },
                 );
@@ -6811,7 +6842,10 @@ impl State {
                     .is_some_and(&names)
                     || s.request.worktree.as_deref().is_some_and(&names));
             let pending = s.result().is_none() && s.request.worktree.as_deref().is_some_and(&names);
-            let up = self.agents.contains_key(&s.request.agent);
+            // A replaced incarnation still up is a leftover a handoff failed to close
+            // (#652), not a holder: the chain's last agent owns the tree and retires it.
+            let up = self.agents.contains_key(&s.request.agent)
+                && self.superseded(&s.request.agent).is_none();
             let borrowed_root = crate::review::borrowed_root(self, s);
             let borrows_agent = borrowed_root
                 .and_then(|sp| crate::review::made_parts(&sp.request.why))
@@ -10521,7 +10555,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_of_another_start_is_a_new_episode_and_one_naming_no_start_keeps_the_episode() {
+    fn a_late_report_of_an_older_process_on_a_reused_pid_changes_nothing() {
         let old = Utc::now() - chrono::Duration::hours(1);
         let new = Utc::now();
         let mut s = State::default();
@@ -10531,14 +10565,55 @@ mod tests {
             Some(HangNotice::Escalated { at: new }),
         ));
         let before = s.hung["h:30"].clone();
-        s.apply(&hang(Some("e"), None, None));
-        assert_eq!(s.hung["h:30"], before, "no start: the stored process");
         s.apply(&hang(Some("e"), Some(old), None));
+        assert_eq!(s.hung["h:30"], before, "a late report of the old process");
+        s.apply(&hang(Some("e"), Some(new), Some(HangNotice::Untold)));
         let h = &s.hung["h:30"];
         assert_eq!(
             (h.started, h.notice),
-            (Some(old), None),
-            "another start: new episode"
+            (Some(new), Some(HangNotice::Escalated { at: new })),
+            "the same process still folds"
+        );
+    }
+
+    #[test]
+    fn a_report_naming_a_start_on_a_record_that_names_none_keeps_the_episode() {
+        let t = Utc::now();
+        let mut s = State::default();
+        s.apply(&hang(
+            Some("e"),
+            None,
+            Some(HangNotice::OwnerTold { at: t }),
+        ));
+        let before = s.hung["h:30"].clone();
+        s.apply(&hang(Some("e"), Some(t), None));
+        let h = &s.hung["h:30"];
+        assert_eq!(
+            (h.started, h.since, h.notice),
+            (Some(t), before.since, before.notice),
+            "the reported start backfills the stored process's"
+        );
+    }
+
+    #[test]
+    fn a_report_of_a_newer_start_is_a_new_episode_and_one_naming_no_start_keeps_the_episode() {
+        let old = Utc::now() - chrono::Duration::hours(1);
+        let new = Utc::now();
+        let mut s = State::default();
+        s.apply(&hang(
+            Some("e"),
+            Some(old),
+            Some(HangNotice::Escalated { at: old }),
+        ));
+        let before = s.hung["h:30"].clone();
+        s.apply(&hang(Some("e"), None, None));
+        assert_eq!(s.hung["h:30"], before, "no start: the stored process");
+        s.apply(&hang(Some("e"), Some(new), None));
+        let h = &s.hung["h:30"];
+        assert_eq!(
+            (h.started, h.notice),
+            (Some(new), None),
+            "a newer start: new episode"
         );
     }
 
@@ -17121,9 +17196,9 @@ mod tests {
     fn update_result(host: &str, commit: &str) -> Known {
         Known::UpdateResult(UpdateResult {
             host: host.into(),
-            ok: true,
-            commit: Some(commit.into()),
-            error: None,
+            outcome: crate::event::UpdateOutcome::Replaced {
+                commit: Some(commit.into()),
+            },
         })
     }
 
@@ -17248,11 +17323,75 @@ mod tests {
     }
 
     #[test]
+    fn an_update_request_remembers_the_target_it_was_asked_for() {
+        let mut s = State::default();
+        let req = by(
+            "host:h",
+            Known::UpdateRequested(UpdateRequested {
+                host: Some("h".into()),
+                target: Some("abc".into()),
+            }),
+        );
+        let id = req.id.clone();
+        s.apply(&req.into_event());
+        assert_eq!(s.updates[&id].target.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn each_update_outcome_folds_its_own_state() {
+        let req = by(
+            "host:h",
+            Known::UpdateRequested(UpdateRequested {
+                host: Some("h".into()),
+                target: None,
+            }),
+        );
+        let id = req.id.clone();
+        for (data, want) in [
+            (
+                serde_json::json!({"host": "h", "outcome": {"status": "current", "commit": "abc"}}),
+                HostUpdate::Current {
+                    commit: Some("abc".into()),
+                },
+            ),
+            // A skipped pull leaves the host on the commit it ran: current, not updated.
+            (
+                serde_json::json!({"host": "h", "outcome": {"status": "skipped", "running": "abc", "target": "def"}}),
+                HostUpdate::Current {
+                    commit: Some("abc".into()),
+                },
+            ),
+            (
+                serde_json::json!({"host": "h", "outcome": {"status": "replaced", "commit": "def"}}),
+                HostUpdate::Updated {
+                    commit: Some("def".into()),
+                },
+            ),
+            (
+                serde_json::json!({"host": "h", "outcome": {"status": "failed", "running": "abc", "error": "boom"}}),
+                HostUpdate::Failed {
+                    commit: Some("abc".into()),
+                    error: Some("boom".into()),
+                },
+            ),
+        ] {
+            let mut wire =
+                serde_json::to_value(by("host:h", update_result("h", "x")).re(&id)).unwrap();
+            wire["data"] = data;
+            let mut s = State::default();
+            s.apply(&req.clone().into_event());
+            s.apply(&crate::event::parse_strict(&wire).unwrap().into_event());
+            assert_eq!(s.updates[&id].results["h"], want);
+        }
+    }
+
+    #[test]
     fn update_answers_in_state_keep_the_shape_old_binaries_read() {
         let u = Update {
             by: "host:h".into(),
             since: Utc::now(),
             host: None,
+            target: None,
             results: [(
                 "h".to_string(),
                 HostUpdate::Failed {
@@ -17268,6 +17407,29 @@ mod tests {
             serde_json::json!({"host": "h", "ok": false, "commit": "aaa", "error": "boom"})
         );
         assert_eq!(serde_json::from_value::<Update>(wire).unwrap(), u);
+        // `current` and `updated` share the one `ok` shape old binaries read; reading it back
+        // keeps `updated`, the answer the old fold made of it.
+        let u = Update {
+            results: [(
+                "h".to_string(),
+                HostUpdate::Current {
+                    commit: Some("aaa".into()),
+                },
+            )]
+            .into(),
+            ..u
+        };
+        let wire = serde_json::to_value(&u).unwrap();
+        assert_eq!(
+            wire["results"]["h"],
+            serde_json::json!({"host": "h", "ok": true, "commit": "aaa"})
+        );
+        assert_eq!(
+            serde_json::from_value::<Update>(wire).unwrap().results["h"],
+            HostUpdate::Updated {
+                commit: Some("aaa".into())
+            }
+        );
     }
 
     #[test]
@@ -17360,9 +17522,10 @@ mod tests {
             ActorKind::Host,
             Known::UpdateResult(UpdateResult {
                 host: "h".into(),
-                ok: false,
-                commit: Some("aaa".into()),
-                error: Some("boom".into()),
+                outcome: crate::event::UpdateOutcome::Failed {
+                    running: Some("aaa".into()),
+                    error: Some("boom".into()),
+                },
             }),
         )
         .re(&id);
@@ -17410,9 +17573,10 @@ mod tests {
                 ActorKind::Host,
                 Known::UpdateResult(UpdateResult {
                     host: "h".into(),
-                    ok: false,
-                    commit: Some("aaa".into()),
-                    error: Some("no".into()),
+                    outcome: crate::event::UpdateOutcome::Failed {
+                        running: Some("aaa".into()),
+                        error: Some("no".into()),
+                    },
                 }),
             )
             .re(&ids[ids.len() - 1]);
@@ -17480,6 +17644,7 @@ mod tests {
             by: "host:x".into(),
             since: now - chrono::Duration::hours(hours),
             host: None,
+            target: None,
             results: results.into_iter().collect(),
         };
         let mut s = State::default();
@@ -17541,6 +17706,7 @@ mod tests {
             by: "host:x".into(),
             since: now - chrono::Duration::hours(hours),
             host: None,
+            target: None,
             results: [(
                 "a".to_string(),
                 if ok {
