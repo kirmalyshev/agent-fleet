@@ -135,8 +135,19 @@ pub fn next(phase: &Phase, mv: &Move) -> Option<Phase> {
             attempt: *attempt,
             at: *at,
         }),
-        (Phase::Waiting { .. } | Phase::Trying { .. }, Started { spawn, at }) => {
-            Some(left(Unqueued::Started, *spawn, "", true, *at))
+        // `started` naming a request is that request folding. Without one it is a host's
+        // `spawn.unqueued`: it closes only an entry nothing claimed (a host older than
+        // `spawn.retry`); after a claim the request alone says it started, as the retry's
+        // child can exit 0 with its request still spooled.
+        (
+            Phase::Waiting { .. } | Phase::Trying { .. },
+            Started {
+                spawn: Some(id),
+                at,
+            },
+        ) => Some(left(Unqueued::Started, Some(id), "", true, *at)),
+        (Phase::Waiting { tries: 0 }, Started { spawn: None, at }) => {
+            Some(left(Unqueued::Started, None, "", true, *at))
         }
         // A drop lands while a retry runs: it wins unless the request folded first — refusing
         // the request below is what keeps a dropped spawn from starting.
@@ -453,9 +464,8 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
                             "agent-fleet host: queued spawn {} requested",
                             q.request.target
                         );
-                        // The child's `spawn.requested` (`re` = the entry) already closed it;
-                        // this is for a hub or CLI older than that, which drops the entry only
-                        // on `spawn.unqueued`.
+                        // For a hub or CLI that drops an entry only on `spawn.unqueued`: this
+                        // fold ignores it, the child's `spawn.requested` (`re`) closes it.
                         unqueue(host, &id, Unqueued::Started, String::new()).await;
                     }
                     Ok(o) if o.status.code() == Some(EXIT_OVER_LIMITS) => done = true,
@@ -565,6 +575,31 @@ mod tests {
             ),
             (left(Unqueued::Dropped, None, "", true), started, None),
             (left(Unqueued::Expired, None, "", false), started, None),
+            // `spawn.unqueued` alone never closes a claimed entry.
+            (
+                waiting(0),
+                Move::Started {
+                    spawn: None,
+                    at: t1,
+                },
+                Some(left(Unqueued::Started, None, "", true)),
+            ),
+            (
+                trying(1),
+                Move::Started {
+                    spawn: None,
+                    at: t1,
+                },
+                None,
+            ),
+            (
+                waiting(1),
+                Move::Started {
+                    spawn: None,
+                    at: t1,
+                },
+                None,
+            ),
             // A drop wins while Waiting or Trying — unless the request folded first.
             (
                 waiting(0),

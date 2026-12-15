@@ -3889,6 +3889,8 @@ async fn main() -> Result<()> {
                 d.profile, prof.kind, d.host, d.why
             );
             let me = me.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            // A queue retry that runs twice (its claim went stale with the hub unreachable)
+            // repeats the task writes below; only the first request counts.
             if !state.tasks.contains_key(&task) {
                 let created = Envelope::new(
                     me.clone(),

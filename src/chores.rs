@@ -1386,6 +1386,42 @@ mod tests {
         );
     }
 
+    /// The agent finished and retired before any pass saw it live: its request's ok result
+    /// still takes the line, so it is not spawned again.
+    #[tokio::test]
+    async fn a_line_whose_agent_already_retired_leaves_the_file_unspawned() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("q");
+        std::fs::write(&file, "o/r#1\n").unwrap();
+        save_slots(&file, &Slots::from([("o/r#1".into(), requested("S1"))]));
+        let mut st = State::default();
+        st.spawns.insert(
+            "S1".into(),
+            serde_json::from_value(serde_json::json!({
+                "request": {"name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+                    "repo": "o/r", "issue": 1, "branch": "a", "profile": "p", "brief": "",
+                    "why": ""},
+                "by": "", "project": "", "since": t(0), "answered": t(1),
+                "result": {"agent": "a", "ok": true}
+            }))
+            .unwrap(),
+        );
+        let cfg: QueueCfg = toml::from_str(&format!(
+            "file = {:?}\nprofile = \"d\"",
+            file.display().to_string()
+        ))
+        .unwrap();
+        // no program to run: nothing may be spawned
+        let bins = Bins {
+            exe: dir.path().join("none"),
+            gh: "none".into(),
+        };
+        let mut seen = Seen::default();
+        queue(&st, &cfg, 1, dir.path(), &mut seen, &bins, t(60)).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        assert!(load_slots(&file).is_empty());
+    }
+
     #[test]
     fn a_failed_answer_cools_and_keeps_the_line_and_an_unanswered_one_waits() {
         let spawn = |answered: serde_json::Value, result: serde_json::Value| {

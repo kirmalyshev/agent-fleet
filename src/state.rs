@@ -4737,7 +4737,7 @@ impl State {
                         );
                     }
                     Some(re) => {
-                        if self.queue_request(re, &e.id, &e.actor.id, d, ts) {
+                        if self.queue_request(re, &e.id, &e.actor.id, ts) {
                             self.insert_spawn(
                                 &e.id,
                                 (**d).clone(),
@@ -5536,19 +5536,13 @@ impl State {
     /// A `spawn.requested` naming the queue entry `re` closes it `started`, and so may exist;
     /// an entry already `Left` refuses it — a drop or a start that folded first wins, and no
     /// host ever runs a request that folded refused.
-    fn queue_request(
-        &mut self,
-        re: &str,
-        id: &str,
-        actor: &str,
-        request: &SpawnRequested,
-        at: DateTime<Utc>,
-    ) -> bool {
+    fn queue_request(&mut self, re: &str, id: &str, actor: &str, at: DateTime<Utc>) -> bool {
         let Some(q) = self.queued.get_mut(re) else {
             return false;
         };
-        // The retry is written as the requester, for the entry's host: no one else's counts.
-        if actor != q.by || request.host != q.request.host {
+        // The retry is written as the requester: no one else's counts. Its host may differ
+        // from the entry's: the retry's `decide` can reroute.
+        if actor != q.by {
             return false;
         }
         match crate::queued::next(
@@ -5669,7 +5663,7 @@ impl State {
                 request,
                 project,
             } => {
-                if self.queue_request(re, &id, &ev.actor, &request, ev.at) {
+                if self.queue_request(re, &id, &ev.actor, ev.at) {
                     self.insert_spawn(&id, *request, ev.actor, project, ev.at);
                 }
             }
@@ -14633,7 +14627,7 @@ mod tests {
         assert!(!s.spawns.contains_key(&ir), "a dropped spawn never starts");
     }
 
-    /// Only the entry's requester, asking for its host, starts it; only its host claims it.
+    /// Only the entry's requester starts it; only its host claims it.
     #[test]
     fn a_strangers_request_or_claim_moves_no_queue_entry() {
         let mut s = State::default();
@@ -14653,18 +14647,52 @@ mod tests {
         let req = by("agent:box/s/other", spawn_req()).re(&iq);
         let ir = req.id.clone();
         s.apply(&req.into_event());
-        let mut elsewhere = spawn_req();
-        if let Known::SpawnRequested(r) = &mut elsewhere {
-            r.host = "other".into();
-        }
-        let req = by("agent:box/s/lead", elsewhere).re(&iq);
-        let ie = req.id.clone();
-        s.apply(&req.into_event());
         assert_eq!(
             queue_phase(&s, &iq),
             crate::queued::Phase::Waiting { tries: 0 }
         );
-        assert!(!s.spawns.contains_key(&ir) && !s.spawns.contains_key(&ie));
+        assert!(!s.spawns.contains_key(&ir));
+    }
+
+    /// The retry's `decide` may reroute: the request starts whichever host it names, and the
+    /// retrying host's `started` (kept for older hubs) never stands in for the request.
+    #[test]
+    fn a_rerouted_retry_starts_and_only_its_request_says_started() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        s.apply(
+            &by(
+                "host:box",
+                Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
+            )
+            .re(&iq)
+            .into_event(),
+        );
+        // The fallback folds first (the request is still spooled): it must not close it.
+        s.apply(
+            &by("host:box", unqueue_ev(Unqueued::Started))
+                .re(&iq)
+                .into_event(),
+        );
+        assert!(queue_phase(&s, &iq).open(), "{:?}", queue_phase(&s, &iq));
+        let mut rerouted = spawn_req();
+        if let Known::SpawnRequested(r) = &mut rerouted {
+            r.host = "other".into();
+        }
+        let req = by("agent:box/s/lead", rerouted).re(&iq);
+        let ir = req.id.clone();
+        s.apply(&req.into_event());
+        assert_eq!(s.spawns[&ir].request.host, "other");
+        assert!(matches!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Left {
+                outcome: Unqueued::Started,
+                spawn: Some(_),
+                ..
+            }
+        ));
     }
 
     /// The retry's request may fold before its entry: it starts the entry on replay, unless
