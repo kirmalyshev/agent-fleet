@@ -2495,7 +2495,7 @@ const SPOOL_DIR: &str = "retire-spool";
 enum SpoolEntry {
     Running,
     Answer {
-        answer: Envelope<crate::event::Known>,
+        answer: Box<Envelope<crate::event::Known>>,
     },
 }
 
@@ -2546,7 +2546,7 @@ impl Served {
                     .and_then(|b| serde_json::from_slice::<SpoolEntry>(&b).map_err(Into::into));
                 match read {
                     Ok(SpoolEntry::Answer { answer }) => match answer.re.clone() {
-                        Some(id) => unsent.push((id, answer)),
+                        Some(id) => unsent.push((id, *answer)),
                         None => eprintln!(
                             "agent-fleet host: retire spool {} has an answer without re; ignored",
                             file.display()
@@ -2560,8 +2560,10 @@ impl Served {
                 }
             }
         }
+        // Also taken: a request whose answer still waits must not run again while the hub
+        // refuses it, though the fold still holds it open.
         Self {
-            seen: Default::default(),
+            seen: unsent.iter().map(|(id, _)| id.clone()).collect(),
             unsent,
             dir: data_dir.to_path_buf(),
         }
@@ -2584,7 +2586,7 @@ impl Served {
         self.write(
             id,
             &SpoolEntry::Answer {
-                answer: answer.clone(),
+                answer: Box::new(answer.clone()),
             },
             "its answer",
         );
@@ -3539,14 +3541,19 @@ profile = "p"
         }
     }
 
-    /// A hub that refuses the first write and accepts every later one.
     async fn hub_refusing_once() -> String {
+        hub_refusing(1).await
+    }
+
+    /// A hub that refuses the first `n` writes and accepts every later one.
+    async fn hub_refusing(mut n: u32) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
-            let mut status = "400 Bad Request";
             while let Ok((mut c, _)) = l.accept().await {
+                let status = if n > 0 { "400 Bad Request" } else { "200 OK" };
+                n = n.saturating_sub(1);
                 let mut req = Vec::new();
                 let mut buf = [0; 4096];
                 // A retire answer fits one request: read until its JSON body closes.
@@ -3562,7 +3569,6 @@ profile = "p"
                     body.len()
                 );
                 let _ = c.write_all(res.as_bytes()).await;
-                status = "200 OK";
             }
         });
         url
@@ -3614,22 +3620,51 @@ profile = "p"
     }
 
     #[tokio::test]
-    async fn a_running_journal_is_retaken_after_a_crash_before_the_answer() {
+    async fn a_restart_with_the_hub_still_down_keeps_the_journaled_answer() {
         let f = fx();
         let data = f.co.parent().unwrap().to_path_buf();
         let (sock, calls) = herdr(&data);
-        let (host, store) = serving_host_of(&f, sock, None);
+        let (host, store) = serving_host_of(&f, sock, hub_refusing(100).await);
         let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
         wrote_spawn(&store, &sp);
-        let mut up = up_of("agent:h/s/t-1", "p1");
-        up.cwd = Some(f.wt().into());
+        let id = wrote(&store, asked(None), 1);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let journal = data.join(SPOOL_DIR).join(format!("{id}.json"));
+        serve(&host, &mut Served::load(&data)).await;
+        let first = std::fs::read(&journal).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        assert_eq!(std::fs::read(&journal).unwrap(), first, "ran again");
+        assert!(calls.lock().unwrap().len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn a_running_journal_is_retaken_after_a_crash_before_the_answer() {
+        let f = fx();
+        configure(&f);
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, calls) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let up = crate::event::AgentUp {
+            agent: "agent:h/s/t-1".into(),
+            host: "h".into(),
+            kind: None,
+            state: crate::event::AgentState::Idle,
+            pane: Some("p1".into()),
+        };
         wrote(&store, crate::event::Known::AgentUp(up), 2);
         let id = wrote(&store, asked(None), 1);
         write_spool(&data, &id, &SpoolEntry::Running).unwrap();
         serve(&host, &mut Served::load(&data)).await;
         let view = host.view().unwrap();
         let closed = view.state.retires[&id].closed().map(|c| c.0);
-        assert_eq!(closed, Some(RetireOutcome::Retired));
+        assert_eq!(
+            closed,
+            Some(RetireOutcome::Retired),
+            "{:?}",
+            view.state.retires[&id]
+        );
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
     }
 
