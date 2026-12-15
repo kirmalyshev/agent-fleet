@@ -1113,6 +1113,46 @@ mod tests {
     }
 
     #[test]
+    fn only_a_ring_since_the_current_assignment_counts() {
+        let mut events = fixture();
+        events.push(slow_msg("old-worker", 121, WORKER));
+        let mut unassign = event(
+            "unassign",
+            130,
+            "r",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        );
+        unassign.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        unassign.task = Some(TASK.into());
+        unassign.re = Some("assign".into());
+        events.push(unassign);
+        events.push(slow_msg("gap-lead", 135, LEAD));
+        let mut again = assigned_with_expect(140, None);
+        again.id = "assign-again".into();
+        events.push(again);
+        let all = |events: &[Event]| {
+            due_at(&fold(events), events, 140 + 121)
+                .iter()
+                .map(|n| n.to.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            all(&events),
+            vec![WORKER, LEAD, ROOT],
+            "a partial earlier ring and one in the gap before the reassignment do not count"
+        );
+        events.push(slow_msg("at-assign", 140, WORKER));
+        assert_eq!(
+            all(&events),
+            vec![LEAD, ROOT],
+            "a ring stamped at the assignment instant counts for it"
+        );
+    }
+
+    #[test]
     fn age_is_the_current_assignment_not_the_tasks_age() {
         let mut events = fixture();
         let mut unassign = event(
