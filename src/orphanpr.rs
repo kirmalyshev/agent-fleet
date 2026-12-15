@@ -367,7 +367,7 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
         .filter(|id| crate::spawn::landed_tree(s, id).is_some());
     for id in s.agents.not_up_ids().chain(spawned) {
         use crate::presence::Life;
-        if matches!(s.life(id, now), Life::Up | Life::Retired | Life::Gone) {
+        if matches!(s.life(id, now), Life::Up | Life::Retired | Life::Gone { .. }) {
             continue;
         }
         let branch = crate::spawn::landed_tree(s, id).and_then(|(host, tree)| {

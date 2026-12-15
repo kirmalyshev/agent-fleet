@@ -159,8 +159,8 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
 /// through `next`: an agent up holds it, a spawn claims it, a down kills it. One owner up holds
 /// the tree; with none up, one claiming or booting keeps it alive; an owner nothing remembers
 /// (no spawn, no down) is unproven and makes it `Foreign`; otherwise it is `Dead` since the
-/// latest owner's death. A claim unanswered past `spawn::REQUEST_MAX_AGE`, or a boot that
-/// never came up for `DEAD_AFTER`, counts as dead since its last activity. No owners:
+/// latest owner's death. A claim nobody answered or a boot that never came up for
+/// `DEAD_AFTER` counts as dead since its last activity. No owners:
 /// `Foreign`.
 pub fn tree_of(s: &State, owners: &[String], now: DateTime<Utc>) -> Tree {
     let each: Vec<Tree> = owners.iter().map(|o| owner_tree(s, o, now)).collect();
@@ -248,16 +248,18 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
         };
         return fold(Tree::Held { owners: me() }, down);
     }
-    // No down since the spawn: an unanswered claim or a boot that never came up goes stale.
-    // An unstarted claim past `REQUEST_MAX_AGE` can only ever be answered "expired", so it
-    // stops holding the tree once the stale-claim sweep can reach it (#534); a claim its
-    // host already started is executing, and executing keeps the boot's `DEAD_AFTER`.
-    let last = sp.answered.unwrap_or(sp.since);
-    let stale = match t {
-        Tree::Claimed { .. } if !s.spawn_started.contains_key(id) => crate::spawn::REQUEST_MAX_AGE,
-        _ => DEAD_AFTER,
-    };
-    if now - last >= stale {
+    // No down since the spawn: an unanswered claim or a boot that never came up goes stale,
+    // counted from its last activity — the request, a `spawn.started`, or the answer (#536).
+    let last = [
+        Some(sp.since),
+        s.spawn_started.get(id).map(|st| st.at),
+        sp.answered,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(sp.since);
+    if now - last >= DEAD_AFTER {
         t = match t {
             Tree::Claimed { spawn } => fold(
                 Tree::Claimed {
@@ -615,6 +617,29 @@ mod tests {
         assert_eq!(of(&s, &["a"], 6), dead(4));
         s.spawns.insert("e2".into(), spawn_of("a", at(5), None));
         assert_eq!(of(&s, &["a"], 5), claimed("e2"));
+    }
+
+    /// #536: a `spawn.started` is the claim's last activity — the dead clock runs from it, not
+    /// from the request, so a spawn still executing past the request's hour is never dead.
+    #[test]
+    fn a_started_claim_is_dead_since_its_start_not_its_request() {
+        let mut s = crate::state::State::default();
+        let started = at(0) + Duration::minutes(50);
+        s.spawns.insert("e1".into(), spawn_of("a", at(0), None));
+        s.spawn_started.insert(
+            "e1".into(),
+            crate::state::SpawnStart {
+                run: "r".into(),
+                at: started,
+            },
+        );
+        // Past the request's `DEAD_AFTER`, not the start's: still claimed.
+        assert_eq!(of(&s, &["a"], 1), claimed("e1"));
+        assert_eq!(
+            of(&s, &["a"], 2),
+            Tree::Dead { since: started },
+            "dead an hour after the start"
+        );
     }
 
     #[test]

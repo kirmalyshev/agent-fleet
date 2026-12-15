@@ -260,11 +260,11 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
         Life::Retired => true,
         // Gone with its spawn answered: closed. A tree nobody spawned is nobody's, and with no
         // down on record nothing says a pane ever held it: deletion needs that proof.
-        Life::Gone => {
+        Life::Gone { .. } => {
             s.agents.away_since(agent).is_some()
                 && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result.is_some())
         }
-        Life::Unknown | Life::Requested { .. } | Life::Up | Life::Down => false,
+        Life::Unknown | Life::Requested { .. } | Life::Up | Life::Down { .. } => false,
     }
 }
 
@@ -4047,54 +4047,6 @@ mod tests {
             },
         );
         assert_eq!(dead_for(&s, a, now), None);
-    }
-
-    #[test]
-    fn a_request_past_its_age_limit_holds_no_tree_from_the_sweep() {
-        // #534: past `REQUEST_MAX_AGE` a request can only ever be answered "expired", so its
-        // claim stops holding the tree; the stale-claim sweep is what reaches it. Its caches
-        // are still in use while the record is open, though (#534).
-        let now = chrono::Utc::now();
-        let mut s = crate::state::State::default();
-        let a = "agent:h/s/x";
-        let asked = now - crate::spawn::REQUEST_MAX_AGE - chrono::Duration::minutes(1);
-        s.spawns.insert("e0".into(), spawn_of(a, asked));
-        assert_eq!(
-            dead_for(&s, a, now).unwrap(),
-            (now - asked).to_std().unwrap()
-        );
-        assert!(matches!(
-            crate::tree::tree_of(&s, &[a.to_string()], now),
-            crate::tree::Tree::Dead { .. }
-        ));
-        assert!(
-            crate::cache::in_use(&s, a),
-            "an open request still counts as in use"
-        );
-    }
-
-    #[test]
-    fn a_spawn_being_run_keeps_its_claim_until_the_boots_bound() {
-        // Once `spawn.started` is written the request is executing, not expirable: its
-        // claim holds for `DEAD_AFTER`, not the request's `REQUEST_MAX_AGE`, so the
-        // stale-claim sweep cannot resolve it mid-run.
-        let now = chrono::Utc::now();
-        let mut s = crate::state::State::default();
-        let a = "agent:h/s/x";
-        let asked = now - crate::spawn::REQUEST_MAX_AGE - chrono::Duration::minutes(1);
-        s.spawns.insert("e0".into(), spawn_of(a, asked));
-        s.spawn_started.insert(
-            "e0".into(),
-            crate::state::SpawnStart {
-                run: "r".into(),
-                at: asked,
-            },
-        );
-        assert_eq!(dead_for(&s, a, now), None);
-        assert!(matches!(
-            crate::tree::tree_of(&s, &[a.to_string()], now),
-            crate::tree::Tree::Claimed { .. }
-        ));
     }
 
     #[test]

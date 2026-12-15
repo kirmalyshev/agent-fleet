@@ -129,6 +129,30 @@ pub fn unknown_panes(
         .collect()
 }
 
+/// A devin's compactions count only from its `PostCompaction` hook (#651): without it its
+/// worn-out handoff is silently off. `home` is this host's.
+pub fn devin_hooks(s: &State, host: &str, home: &std::path::Path) -> Option<Finding> {
+    let devin = |a: &Agent| a.host == host && a.kind.as_deref() == Some("devin");
+    let wired = [".config/devin/config.json", ".claude/settings.json"]
+        .iter()
+        .filter_map(|f| std::fs::read(home.join(f)).ok())
+        .filter_map(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .any(|v| {
+            ["PostCompaction", "PostCompact"]
+                .iter()
+                .any(|e| v["hooks"][e].to_string().contains("hook signal"))
+        });
+    (s.agents.values().any(devin) && !wired).then(|| {
+        finding(
+            "hooks",
+            host,
+            "no devin PostCompaction hook runs `agent-fleet hook signal`: a devin worn out by \
+             compactions is never handed off; add it to ~/.config/devin/config.json"
+                .into(),
+        )
+    })
+}
+
 /// The attribution invariant's self-check (#449): a process a live agent's marker owns must
 /// never reach an ORPHAN finding — its own env's, or any ancestor's, up to init. When the
 /// proof got through anyway, the line says "fleet bug" instead of offering the kill — an
@@ -694,8 +718,8 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
     let dead = |l: &str| {
         matches!(
             s.life(l, now),
-            crate::presence::Life::Down
-                | crate::presence::Life::Gone
+            crate::presence::Life::Down { .. }
+                | crate::presence::Life::Gone { .. }
                 | crate::presence::Life::Retired
         )
     };
@@ -1743,7 +1767,7 @@ mod tests {
 
     #[test]
     fn a_lead_whose_spawn_can_no_longer_run_is_dead() {
-        // An unanswered request past `REQUEST_MAX_AGE` only ever resolves "expired":
+        // An unanswered request past `DEAD_AFTER` is dead:
         // the lead is dead for escalation rather than holding notices forever.
         let now = Utc::now();
         let worker = "agent:h/s/w";
@@ -1766,7 +1790,7 @@ mod tests {
         let mut sp = crate::cache::tests::spawn(lead, "h", true);
         sp.result = None;
         sp.answered = None;
-        sp.since = now - Duration::minutes(20);
+        sp.since = now - Duration::minutes(70);
         s.spawns.insert("sp".into(), sp);
         assert_eq!(escalate(&s, worker), Some(root));
         // Answered ok and never booted, for longer than a boot takes.
@@ -4391,5 +4415,38 @@ mod tests {
             "one finding, for the holder"
         );
         assert!(f[0].detail.starts_with("2 tell(s)"), "{}", f[0].detail);
+    }
+
+    #[test]
+    fn a_devin_without_its_post_compaction_hook_is_reported() {
+        let mut s = State::default();
+        let e = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            crate::event::Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        s.apply(&e);
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/devin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wire = |cmd: &str| {
+            let v = serde_json::json!({ "hooks": { "PostCompaction": [cmd] } });
+            std::fs::write(dir.join("config.json"), v.to_string()).unwrap();
+        };
+        wire("something else");
+        assert!(devin_hooks(&s, "h", home.path()).is_some());
+        assert!(devin_hooks(&s, "other", home.path()).is_none());
+        wire("agent-fleet hook signal || true");
+        assert!(devin_hooks(&s, "h", home.path()).is_none());
     }
 }
