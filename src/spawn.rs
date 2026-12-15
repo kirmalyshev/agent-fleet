@@ -7418,6 +7418,47 @@ profile = "devin"
             "a handoff is pending"
         );
     }
+    #[test]
+    fn a_replaced_incarnation_still_up_does_not_hold_the_tree() {
+        // #652: a handoff that could not close the old pane leaves its incarnation up in
+        // the tree it handed on — a leftover, not a holder. The chain's last agent retires
+        // it; an up agent nobody replaced still holds it.
+        let mut second = req(Some("/w".into()));
+        second.replaces = Some("agent:h/s/dv".into());
+        let mut third = req(Some("/w".into()));
+        third.replaces = Some("agent:h/s/dv-2".into());
+        let mut s = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/w", 0),
+            answered(second, "agent:h/s/dv-2", "/w", 10),
+            answered(third, "agent:h/s/s", "/w", 20),
+        ]);
+        // The replacements the log folded: the handoff state lives on the replaced record.
+        s.spawns.get_mut("e0").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/dv-2".into(),
+            old_closed: false,
+        };
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/s".into(),
+            old_closed: false,
+        };
+        for a in ["agent:h/s/dv", "agent:h/s/dv-2", "agent:h/s/s"] {
+            s.agents.insert(a.into(), live_agent());
+        }
+        assert_eq!(
+            s.retire_target("agent:h/s/s", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7))),
+            "the still-up replaced incarnations are leftovers, not holders"
+        );
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+        assert_eq!(s.retire_target("agent:h/s/dv-2", "h"), None);
+        // An up agent nobody replaced still holds it.
+        s.agents.insert("agent:h/s/x".into(), live_agent());
+        s.spawns.insert(
+            "e9".into(),
+            answered(req(Some("/w".into())), "agent:h/s/x", "/w", 30),
+        );
+        assert_eq!(s.retire_target("agent:h/s/s", "h"), None);
+    }
     fn live_agent() -> crate::state::Agent {
         crate::state::Agent {
             life: String::new(),
