@@ -1495,8 +1495,7 @@ pub fn handoff_request(
     if old.name == name || old.name.starts_with(&format!("{name}-")) {
         let taken = |id: &str| {
             id == old.agent
-                || state.agents.contains_key(id)
-                || state.agents.away_since(id).is_some()
+                || state.life(id, Utc::now()) != crate::presence::Life::Unknown
                 || state.spawns.values().any(|s| s.request.agent == id)
         };
         // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
@@ -3322,16 +3321,16 @@ fn tail_bytes(s: &str, n: usize) -> String {
 async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
     let r = &sp.request;
     host.publish(
-            host.presence(Known::SpawnResult(SpawnResult {
-                agent: r.agent.clone(),
-                ok: false,
-                pane: None,
-                worktree: None,
-                error: Some(error.to_string()),
-            }))
-            .re(id),
-        )
-        .await;
+        host.presence(Known::SpawnResult(SpawnResult {
+            agent: r.agent.clone(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some(error.to_string()),
+        }))
+        .re(id),
+    )
+    .await;
     let mut to: Vec<String> = [r.lead.clone(), Some(sp.by.clone())]
         .into_iter()
         .flatten()
@@ -9601,6 +9600,26 @@ profile = "devin"
         // A generation already used (down, or spawned) is skipped.
         let mut st = State::default();
         st.agents.insert_away("agent:h/s/dv-7-2".into(), Utc::now());
+        assert_eq!(to_own(&st, &sp).name, "dv-7-3");
+        // Retired is used too, though nothing else remembers it.
+        let mut st = State::default();
+        st.retires.insert(
+            "r".into(),
+            crate::state::Retire::requested(
+                crate::event::RetireRequested {
+                    agent: "agent:h/s/dv-7-2".into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                    replace_lead: None,
+                },
+                "agent:h/s/me".into(),
+                "p".into(),
+                Utc::now(),
+                None,
+            )
+            .answered(crate::event::RetireOutcome::Retired),
+        );
         assert_eq!(to_own(&st, &sp).name, "dv-7-3");
         // The fresh session's own handoff counts on from the base name.
         let mut next = sp.clone();

@@ -367,16 +367,20 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
         .filter(|id| crate::spawn::landed_tree(s, id).is_some());
     for id in s.agents.not_up_ids().chain(spawned) {
         use crate::presence::Life;
-        if matches!(s.life(id, now), Life::Up | Life::Retired | Life::Gone { .. }) {
+        if matches!(
+            s.life(id, now),
+            Life::Up | Life::Retired | Life::Gone { .. }
+        ) {
             continue;
         }
-        let branch = crate::spawn::landed_tree(s, id).and_then(|(host, tree)| {
-            s.worktrees.values().find_map(|w| {
-                (w.state.host == host
-                    && crate::scan::real(&w.state.path) == crate::scan::real(tree))
+        // No landing means the fleet put it in no tree (a hand-started agent): nothing to name.
+        let Some((host, tree)) = crate::spawn::landed_tree(s, id) else {
+            continue;
+        };
+        let branch = s.worktrees.values().find_map(|w| {
+            (w.state.host == host && crate::scan::real(&w.state.path) == crate::scan::real(tree))
                 .then(|| w.state.branch.clone())
                 .flatten()
-            })
         });
         match branch {
             Some(b) => {
@@ -1126,12 +1130,16 @@ esac
     }
 
     #[test]
-    fn a_briefly_down_agent_with_no_nameable_branch_makes_the_set_unknown() {
+    fn only_a_briefly_down_agent_the_fleet_landed_can_make_the_set_unknown() {
         let mut s = state_with(&[]);
         s.agents.insert_away(
-            "a".into(),
+            "agent:h/s/a".into(),
             chrono::Utc::now() - chrono::Duration::minutes(2),
         );
+        // Hand-started: the fleet put it in no tree, so one restart pauses no close.
+        assert!(!live_branches(&s).1);
+        // Landed in a tree nothing records a branch for.
+        s.spawns.insert("p".into(), down_spawn("agent:h/s/a"));
         assert!(live_branches(&s).1);
     }
 

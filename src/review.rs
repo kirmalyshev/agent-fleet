@@ -173,8 +173,11 @@ pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssi
             let task = task_of(sp);
             let t = s.tasks.get(&task)?;
             // A reviewer that came up and went down is not handed its task again.
-            let down = s.agents.away_since(&sp.request.agent).is_some()
-                && !s.agents.contains_key(&sp.request.agent);
+            use crate::presence::Life;
+            let down = matches!(
+                s.life(&sp.request.agent, chrono::Utc::now()),
+                Life::Down { .. } | Life::Gone { .. } | Life::Retired
+            );
             (t.owner().is_none() && !t.state().is_terminal() && !down).then(|| {
                 let a = TaskAssigned {
                     expect: None,
@@ -2056,6 +2059,14 @@ mod tests {
             unassigned(&s, "h", "s").is_empty(),
             "down: not handed again"
         );
+        // A new spawn under the id: that down was the previous life's (#534).
+        let mut again = s.clone();
+        for sp in again.spawns.values_mut() {
+            sp.result = None;
+            sp.answered = None;
+            sp.since = Utc::now();
+        }
+        assert_eq!(unassigned(&again, "h", "s").len(), 1, "respawn asked for");
         // Back up under the same id: handed again.
         s.apply(
             &Envelope::new(
