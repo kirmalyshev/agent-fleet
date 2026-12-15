@@ -6105,7 +6105,7 @@ profile = "agy"
         assert!(host.is_busy());
         drop(b);
         assert!(!host.is_busy());
-        host.drain();
+        host.drain("test".into(), tokio::time::Instant::now());
         assert!(host.is_draining());
         assert!(
             host.busy_guard("c").is_none(),
@@ -8885,7 +8885,7 @@ profile = "devin"
     async fn a_draining_host_writes_no_start_and_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
-        host.drain();
+        host.drain("test".into(), tokio::time::Instant::now());
         let mut seen = HashSet::from(["req1".to_string()]);
         start_and_run(
             &host,

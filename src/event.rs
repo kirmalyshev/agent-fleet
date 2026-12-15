@@ -1510,6 +1510,10 @@ pub struct UpdateRequested {
     /// Only this host runs it. Absent: every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The `origin/main` commit the requester saw. A restarted host that already runs it still
+    /// answers, however old the request is by then; without one, age alone decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// `agent-fleet sweep` asks a host (or every host) to run its disk sweep now (#226): the same
@@ -1531,18 +1535,93 @@ pub struct SweepResult {
     pub report: String,
 }
 
-/// One host's answer to the `update.requested` named by `re`.
+/// What one host did with an update request. The shape makes the old ambiguous combinations
+/// unrepresentable: a success carries the commit it means, a failure always carries its error.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UpdateOutcome {
+    /// The pulled head is the commit this binary already runs.
+    Current { commit: String },
+    /// The pull moved `main`, but no binary input changed, so `running` still runs.
+    Skipped { running: String, target: String },
+    /// The binary was replaced by `commit`; the process restarts into it.
+    Replaced { commit: String },
+    /// The update failed; `running` is the commit the host still runs when that is known.
+    Failed {
+        running: Option<String>,
+        error: String,
+    },
+}
+
+impl UpdateOutcome {
+    /// The commit the waiter expects `host.health` to report. A failure is never done.
+    pub fn commit(&self) -> Option<&str> {
+        match self {
+            Self::Current { commit } | Self::Replaced { commit } => Some(commit),
+            Self::Skipped { running, .. } => Some(running),
+            Self::Failed { .. } => None,
+        }
+    }
+}
+
+/// One host's answer to the `update.requested` named by `re`.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateResult {
     pub host: String,
-    pub ok: bool,
-    /// The commit the host runs once restarted (the one it runs now when nothing changed); on
-    /// failure, the one it still runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub outcome: UpdateOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateResultNow {
+    host: String,
+    outcome: UpdateOutcome,
+}
+
+/// The pre-#644 wire shape. It is read so an existing log still folds; nothing writes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateResultLegacy {
+    host: String,
+    ok: bool,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UpdateResultWire {
+    Now(UpdateResultNow),
+    Legacy(UpdateResultLegacy),
+}
+
+impl<'de> Deserialize<'de> for UpdateResult {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match UpdateResultWire::deserialize(d)? {
+            UpdateResultWire::Now(r) => Ok(Self {
+                host: r.host,
+                outcome: r.outcome,
+            }),
+            UpdateResultWire::Legacy(r) => {
+                let outcome = match (r.ok, r.commit, r.error) {
+                    (true, Some(commit), None) => UpdateOutcome::Current { commit },
+                    (false, running, Some(error)) => UpdateOutcome::Failed { running, error },
+                    (ok, commit, error) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "impossible legacy update.result: ok={ok}, commit={commit:?}, error={error:?}"
+                        )));
+                    }
+                };
+                Ok(Self {
+                    host: r.host,
+                    outcome,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2141,6 +2220,7 @@ mod tests {
                 "p",
                 Known::UpdateRequested(UpdateRequested {
                     host: host_field.map(String::from),
+                    target: None,
                 }),
             ))
             .unwrap()
@@ -2149,7 +2229,7 @@ mod tests {
         assert_eq!(one["data"]["host"], "h");
         assert!(matches!(
             parse_strict(&one),
-            Ok(Envelope { body: Known::UpdateRequested(UpdateRequested { host: Some(h) }), .. }) if h == "h"
+            Ok(Envelope { body: Known::UpdateRequested(UpdateRequested { host: Some(h), .. }), .. }) if h == "h"
         ));
         assert!(
             wire(None)["data"].get("host").is_none(),

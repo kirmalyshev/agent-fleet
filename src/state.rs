@@ -14,7 +14,7 @@ use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
     MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, SpawnQueued,
     SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION, TaskState, TreesRequested,
-    TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
+    TreesResult, WorktreeProcs, WorktreeState,
 };
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
@@ -326,6 +326,74 @@ impl Default for Limits {
     }
 }
 
+/// What one host's answer to an update request means in the fold. `Asked` is the input state:
+/// an all-host request cannot enumerate its future hosts, so a missing map entry means `Asked`;
+/// it is never written down as an answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HostUpdate {
+    Asked,
+    Current {
+        commit: String,
+    },
+    Updated {
+        commit: String,
+    },
+    Failed {
+        commit: Option<String>,
+        error: String,
+    },
+}
+
+impl HostUpdate {
+    /// The one transition table: `Asked` accepts the first well-formed result; every terminal
+    /// state refuses a second or late one. The caller owns the actor and target-host checks.
+    fn next(&self, outcome: &crate::event::UpdateOutcome) -> Option<Self> {
+        use crate::event::UpdateOutcome as O;
+        match (self, outcome) {
+            (Self::Asked, O::Current { commit }) => Some(Self::Current {
+                commit: commit.clone(),
+            }),
+            (Self::Asked, O::Skipped { running, .. }) => Some(Self::Current {
+                commit: running.clone(),
+            }),
+            (Self::Asked, O::Replaced { commit }) => Some(Self::Updated {
+                commit: commit.clone(),
+            }),
+            (Self::Asked, O::Failed { running, error }) => Some(Self::Failed {
+                commit: running.clone(),
+                error: error.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn commit(&self) -> Option<&str> {
+        match self {
+            Self::Current { commit } | Self::Updated { commit } => Some(commit),
+            Self::Asked | Self::Failed { .. } => None,
+        }
+    }
+
+    pub fn failed_on(&self) -> Option<&str> {
+        match self {
+            Self::Failed { commit, .. } => commit.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        !matches!(self, Self::Asked | Self::Failed { .. })
+    }
+}
+
 /// An `update.requested` and each host's `update.result`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Update {
@@ -337,8 +405,11 @@ pub struct Update {
     /// The one host it asks, or every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// Each host's answer, by host name.
-    pub results: BTreeMap<String, UpdateResult>,
+    /// The target the requester saw, when it knew one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Each host's answer, by host name. A missing entry is `HostUpdate::Asked`.
+    pub results: BTreeMap<String, HostUpdate>,
 }
 
 /// A `sweep.requested`, with each host's answer.
@@ -5067,6 +5138,7 @@ impl State {
                         by: e.actor.id.clone(),
                         since: ts,
                         host: d.host.clone(),
+                        target: d.target.clone(),
                         results: BTreeMap::new(),
                     },
                 );
@@ -5076,8 +5148,12 @@ impl State {
                 if e.actor.id == format!("host:{}", d.host)
                     && let Some(re) = &e.re
                     && let Some(u) = self.updates.get_mut(re)
+                    && u.host.as_deref().is_none_or(|asked| asked == d.host)
                 {
-                    u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
+                    let from = u.results.get(&d.host).cloned().unwrap_or(HostUpdate::Asked);
+                    if let Some(to) = from.next(&d.outcome) {
+                        u.results.insert(d.host.clone(), to);
+                    }
                 }
             }
             Known::SweepRequested(d) => {
@@ -5169,7 +5245,7 @@ impl State {
         // that host again until `origin/main` moves, and `doctor` reports it until then. That is
         // the newest update the host answered, and only if that answer failed: a later success
         // (even "already current") clears it, as in `doctor`.
-        let mut newest: BTreeMap<&str, (DateTime<Utc>, &str, &UpdateResult)> = BTreeMap::new();
+        let mut newest: BTreeMap<&str, (DateTime<Utc>, &str, &HostUpdate)> = BTreeMap::new();
         for (id, u) in &self.updates {
             for (h, r) in &u.results {
                 if newest.get(h.as_str()).is_none_or(|(t, _, _)| u.since > *t) {
@@ -5180,9 +5256,11 @@ impl State {
         let keep: HashSet<String> = newest
             .iter()
             .filter(|(h, (_, _, r))| {
-                !r.ok
-                    && r.commit.is_some()
-                    && self.hosts.get(**h).is_some_and(|x| x.commit == r.commit)
+                r.failed_on().is_some()
+                    && self
+                        .hosts
+                        .get(**h)
+                        .is_some_and(|x| x.commit.as_deref() == r.failed_on())
             })
             .map(|(_, (_, id, _))| id.to_string())
             .collect();
@@ -14200,9 +14278,9 @@ mod tests {
     fn update_result(host: &str, commit: &str) -> Known {
         Known::UpdateResult(UpdateResult {
             host: host.into(),
-            ok: true,
-            commit: Some(commit.into()),
-            error: None,
+            outcome: crate::event::UpdateOutcome::Replaced {
+                commit: commit.into(),
+            },
         })
     }
 
@@ -14249,6 +14327,7 @@ mod tests {
                 ActorKind::Host,
                 Known::UpdateRequested(UpdateRequested {
                     host: host.map(String::from),
+                    target: None,
                 }),
             )
             .into_event()
@@ -14282,7 +14361,7 @@ mod tests {
         let got: Vec<_> = s.updates[&id]
             .results
             .iter()
-            .map(|(h, r)| (h.as_str(), r.commit.as_deref().unwrap()))
+            .map(|(h, r)| (h.as_str(), r.commit().unwrap()))
             .collect();
         assert_eq!(
             got,
@@ -14293,6 +14372,26 @@ mod tests {
         late.ts += UPDATE_KEPT + chrono::Duration::seconds(1);
         s.apply(&late.into_event());
         assert!(s.updates.is_empty(), "pruned a day after the request");
+    }
+
+    #[test]
+    fn an_update_request_for_one_host_refuses_another_hosts_answer() {
+        let req = by(
+            "host:h",
+            Known::UpdateRequested(UpdateRequested {
+                host: Some("h".into()),
+                target: None,
+            }),
+        );
+        let id = req.id.clone();
+        let mut s = State::default();
+        s.apply(&req.into_event());
+        let answer = by("host:other", update_result("other", "abc")).re(&id);
+        s.apply(&answer.into_event());
+        assert!(
+            s.updates[&id].results.is_empty(),
+            "a request for h does not take other's answer"
+        );
     }
 
     #[test]
@@ -14365,9 +14464,10 @@ mod tests {
             ActorKind::Host,
             Known::UpdateResult(UpdateResult {
                 host: "h".into(),
-                ok: false,
-                commit: Some("aaa".into()),
-                error: Some("boom".into()),
+                outcome: crate::event::UpdateOutcome::Failed {
+                    running: Some("aaa".into()),
+                    error: "boom".into(),
+                },
             }),
         )
         .re(&id);
@@ -14415,9 +14515,10 @@ mod tests {
                 ActorKind::Host,
                 Known::UpdateResult(UpdateResult {
                     host: "h".into(),
-                    ok: false,
-                    commit: Some("aaa".into()),
-                    error: None,
+                    outcome: crate::event::UpdateOutcome::Failed {
+                        running: Some("aaa".into()),
+                        error: "no".into(),
+                    },
                 }),
             )
             .re(&ids[ids.len() - 1]);
@@ -14469,20 +14570,23 @@ mod tests {
             started: None,
         };
         let res = |h: &str, ok: bool, commit: Option<&str>| {
-            (
-                h.to_string(),
-                UpdateResult {
-                    host: h.into(),
-                    ok,
+            let r = if ok {
+                HostUpdate::Updated {
+                    commit: commit.unwrap_or("abc1234").to_string(),
+                }
+            } else {
+                HostUpdate::Failed {
                     commit: commit.map(String::from),
-                    error: None,
-                },
-            )
+                    error: "no".to_string(),
+                }
+            };
+            (h.to_string(), r)
         };
-        let up = |hours: i64, results: Vec<(String, UpdateResult)>| Update {
+        let up = |hours: i64, results: Vec<(String, HostUpdate)>| Update {
             by: "host:x".into(),
             since: now - chrono::Duration::hours(hours),
             host: None,
+            target: None,
             results: results.into_iter().collect(),
         };
         let mut s = State::default();
@@ -14544,13 +14648,18 @@ mod tests {
             by: "host:x".into(),
             since: now - chrono::Duration::hours(hours),
             host: None,
+            target: None,
             results: [(
                 "a".to_string(),
-                UpdateResult {
-                    host: "a".into(),
-                    ok,
-                    commit: Some("aaa".into()),
-                    error: None,
+                if ok {
+                    HostUpdate::Updated {
+                        commit: "aaa".to_string(),
+                    }
+                } else {
+                    HostUpdate::Failed {
+                        commit: Some("aaa".to_string()),
+                        error: "no".to_string(),
+                    }
                 },
             )]
             .into(),
