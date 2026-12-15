@@ -3353,7 +3353,7 @@ async fn start_and_run(
                     return;
                 }
                 if v.state.spawn_started.contains_key(id) {
-                    // Another run started it: the next scan's `lost` answers it if it is gone.
+                    // Another run started it: the next scan takes it as `lost`.
                     seen.remove(id);
                     return;
                 }
@@ -3369,6 +3369,7 @@ async fn start_and_run(
         },
         Err(e) => {
             eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
+            seen.remove(id);
             return;
         }
     }
@@ -9144,8 +9145,32 @@ profile = "devin"
         assert_eq!(results(&host).len(), 1, "the first answer stands");
     }
 
+    /// #536: a recheck that cannot read the log forgets the request, so the next scan retries
+    /// or expires it instead of skipping it for the life of the process.
+    #[tokio::test]
+    async fn a_request_whose_recheck_cannot_read_the_log_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let id = asked(&host, &req(None));
+        rusqlite::Connection::open(dir.path().join("replica.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE events")
+            .unwrap();
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(!seen.contains(&id), "the next scan takes it again");
+    }
+
     /// #536: a request another run of this host claimed by `spawn.started` is not run under
-    /// it. Out of `seen`, the next scan takes it `lost` if that run is gone.
+    /// it. Out of `seen`, the next scan takes it as `lost`.
     #[tokio::test]
     async fn a_request_another_run_started_is_not_run_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -9173,10 +9198,7 @@ profile = "devin"
         .await;
         assert_eq!(started_recorded(&host), ["another"], "no second start");
         assert!(result(&host).is_none(), "a live claim is not answered");
-        assert!(
-            !seen.contains(&id),
-            "the next scan takes it `lost` if that run is gone"
-        );
+        assert!(!seen.contains(&id), "the next scan takes it as `lost`");
     }
 
     #[test]
