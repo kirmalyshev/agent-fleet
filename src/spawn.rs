@@ -875,8 +875,10 @@ pub(crate) fn quota_block_reason(
         .agents
         .iter()
         .filter(|(_, a)| kind == "devin" && a.host == host && a.kind.as_deref() == Some(kind))
-        .filter_map(|(id, _)| state.signals.get(id))
-        .filter(|g| g.signal == "rate_limit")
+        .filter_map(|(id, _)| state.episodes.get(id))
+        .filter(|g| {
+            g.program.is_some() && matches!(g.cause, crate::state::EpisodeCause::RateLimit { .. })
+        })
         .map(crate::stuck::recorded_reset)
         .filter(|r| *r > now)
         .max();
@@ -4142,10 +4144,12 @@ async fn stuck(
         // A cause first classified this pass earns no push yet: a hold or queue record landing
         // between the verdict and the next pass turns the page into one a wait never earned.
         // Only a cause already in `agent.stuck` — seen before this pass — may page a lead.
-        if cause
-            .as_ref()
-            .is_none_or(|(c, _)| state.stuck.get(id).is_none_or(|w| w.cause != c.kind))
-        {
+        if cause.as_ref().is_none_or(|(c, _)| {
+            state
+                .episodes
+                .get(id)
+                .is_none_or(|w| w.cause.kind() != c.kind)
+        }) {
             continue;
         }
         // A deaf agent's episode starts at the unread tell's send: a ring's `working` blip
@@ -5229,14 +5233,15 @@ host = ["rule-a", "rule-b"]
         };
         s.agents.insert("agent:h/s/dv-1".into(), agent("h"));
         s.agents.insert("agent:g/s/dv-2".into(), agent("g"));
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/dv-1".into(),
-            crate::state::Signal {
-                signal: "rate_limit".into(),
-                detail: Some("rate limit resets in 30 minutes (at 15:01 UTC)".into()),
-                program: "devin".into(),
-                since: now,
-            },
+            crate::state::signalled(
+                "rate_limit",
+                Some("rate limit resets in 30 minutes (at 15:01 UTC)"),
+                "devin",
+                now,
+            )
+            .unwrap(),
         );
         // The free-model limit is the host's login: every devin there waits for its reset.
         let reason = quota_block_reason(&s, "h", "devin", now).unwrap();
@@ -5249,10 +5254,10 @@ host = ["rule-a", "rule-b"]
         let mut claude = agent("h");
         claude.kind = Some("claude".into());
         s.agents.insert("agent:h/s/c-1".into(), claude);
-        let mut sig = s.signals["agent:h/s/dv-1"].clone();
-        sig.program = "claude".into();
-        sig.detail = None;
-        s.signals.insert("agent:h/s/c-1".into(), sig);
+        let mut sig = s.episodes["agent:h/s/dv-1"].clone();
+        sig.program = Some("claude".into());
+        sig.detail = String::new();
+        s.episodes.insert("agent:h/s/c-1".into(), sig);
         assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
     }
 
@@ -7986,7 +7991,7 @@ profile = "devin"
     /// A fresh codex agent in `state` on the hook-review screen, with a lead.
     fn hook_screen_state(state: AgentState) -> State {
         let mut s = stalled_state(Some("agent:h/s/lead"));
-        s.stuck.clear();
+        s.episodes.clear();
         let a = s.agents.get_mut("agent:h/s/a").unwrap();
         a.kind = Some("codex".into());
         a.state = state;
@@ -8089,7 +8094,7 @@ profile = "devin"
             "› Explain this codebase\n\n  ? for shortcuts                100% context left\n";
         let (host, _stub) = run(dir.path(), &[("agent.read", vec![pane_read(screen)])]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
-        s.stuck.clear();
+        s.episodes.clear();
         let a = s.agents.get_mut("agent:h/s/a").unwrap();
         a.kind = Some("codex".into());
         a.since = Utc::now();
@@ -9932,14 +9937,9 @@ profile = "devin"
 
     /// An `agent.signal` folded straight into the state, as the hook's write would fold.
     fn signal(s: &mut State, id: &str, sig: &str, detail: Option<&str>) {
-        s.signals.insert(
+        s.episodes.insert(
             id.into(),
-            crate::state::Signal {
-                signal: sig.into(),
-                detail: detail.map(str::to_string),
-                program: "claude".into(),
-                since: Utc::now(),
-            },
+            crate::state::signalled(sig, detail, "claude", Utc::now()).unwrap(),
         );
     }
 
@@ -9962,14 +9962,14 @@ profile = "devin"
             },
         );
         // The push needs the cause already recorded on an earlier pass.
-        s.stuck.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Stuck {
-                cause: crate::event::StuckCause::Waiting,
-                detail: "idle".into(),
-                until: None,
-                since: Utc::now() - chrono::Duration::minutes(15),
-            },
+            crate::state::recorded(
+                crate::event::StuckCause::Waiting,
+                "idle",
+                None,
+                Utc::now() - chrono::Duration::minutes(15),
+            ),
         );
         if let Some(l) = lead {
             s.roles.insert(
@@ -10015,7 +10015,7 @@ profile = "devin"
             cwd: None,
             ts: Utc::now(),
         });
-        s.stuck.get_mut("agent:h/s/a").unwrap().cause = crate::event::StuckCause::Unknown;
+        s.episodes.get_mut("agent:h/s/a").unwrap().cause = crate::state::EpisodeCause::Unknown;
         s.hung.insert(
             "h:9".into(),
             crate::event::ProcessHung {
@@ -10075,15 +10075,15 @@ profile = "devin"
             if case == "blocked" {
                 a.state = AgentState::Blocked;
             }
-            s.stuck.get_mut("agent:h/s/a").unwrap().cause = crate::event::StuckCause::Account;
-            s.signals.insert(
+            s.episodes.insert(
                 "agent:h/s/a".into(),
-                crate::state::Signal {
-                    signal: "account".into(),
-                    detail: Some("authentication_failed".into()),
-                    program: "claude".into(),
-                    since: Utc::now() - chrono::Duration::minutes(20),
-                },
+                crate::state::signalled(
+                    "account",
+                    Some("authentication_failed"),
+                    "claude",
+                    Utc::now() - chrono::Duration::minutes(20),
+                )
+                .unwrap(),
             );
             if case == "closed" {
                 s.tasks.insert(
@@ -10533,7 +10533,7 @@ profile = "devin"
         let read = pane_read(screen);
         let (host, stub) = run_act(dir.path(), &[("agent.read", vec![read.clone(), read])]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
-        s.stuck.clear();
+        s.episodes.clear();
         {
             let a = s.agents.get_mut("agent:h/s/a").unwrap();
             a.kind = Some(kind.into());
@@ -10921,15 +10921,10 @@ profile = "devin"
             // Freshly stopped: without the exception the stall grace would defer every action.
             a.since = Utc::now() - chrono::Duration::minutes(1);
         }
-        s.stuck.clear();
-        s.signals.insert(
+        s.episodes.clear();
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Signal {
-                signal: "quota".into(),
-                detail: Some(detail.into()),
-                program: kind.into(),
-                since: Utc::now(),
-            },
+            crate::state::signalled("quota", Some(detail), kind, Utc::now()).unwrap(),
         );
         let mut r = req(None);
         r.agent = "agent:h/s/a".into();
@@ -11068,7 +11063,7 @@ profile = "devin"
         claude.since = now - min;
         assert!(crate::doctor::deaf(&s, "agent:h/s/a", &claude, now, min).is_some());
         // Pass 1: `done` was never stall-eligible; deaf, it is classified (no push yet).
-        s.stuck.clear();
+        s.episodes.clear();
         stuck(
             &host,
             &s,
@@ -11092,14 +11087,14 @@ profile = "devin"
         let recorded = recorded.expect("agent.stuck recorded");
         assert_eq!(recorded.cause, Some(crate::event::StuckCause::Waiting));
         assert!(recorded.detail.contains("ASK 4045"), "{}", recorded.detail);
-        s.stuck.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Stuck {
-                cause: crate::event::StuckCause::Waiting,
-                detail: recorded.detail,
-                until: None,
-                since: now,
-            },
+            crate::state::recorded(
+                crate::event::StuckCause::Waiting,
+                &recorded.detail,
+                None,
+                now,
+            ),
         );
         // Pass 2: the lead is told.
         stuck(
@@ -11152,7 +11147,7 @@ profile = "devin"
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
-        s.stuck.clear();
+        s.episodes.clear();
         stuck(
             &host,
             &s,
@@ -11163,14 +11158,14 @@ profile = "devin"
         .await;
         assert!(msgs(&host).is_empty(), "first seen this pass: no push");
         // The record stands from then on: the next pass tells the lead once.
-        s.stuck.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Stuck {
-                cause: crate::event::StuckCause::Waiting,
-                detail: "idle".into(),
-                until: None,
-                since: Utc::now() - chrono::Duration::minutes(15),
-            },
+            crate::state::recorded(
+                crate::event::StuckCause::Waiting,
+                "idle",
+                None,
+                Utc::now() - chrono::Duration::minutes(15),
+            ),
         );
         stuck(
             &host,
@@ -11193,7 +11188,7 @@ profile = "devin"
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = hung_state(Some("agent:h/s/lead"));
-        s.stuck.clear();
+        s.episodes.clear();
         stuck(
             &host,
             &s,
@@ -11205,14 +11200,14 @@ profile = "devin"
         assert!(msgs(&host).is_empty());
         // The queue record lands: the agent waits on `sim` from its worktree.
         let now = Utc::now();
-        s.stuck.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Stuck {
-                cause: crate::event::StuckCause::Unknown,
-                detail: "no known cause".into(),
-                until: None,
-                since: now - chrono::Duration::minutes(1),
-            },
+            crate::state::recorded(
+                crate::event::StuckCause::Unknown,
+                "no known cause",
+                None,
+                now - chrono::Duration::minutes(1),
+            ),
         );
         s.worktrees.insert(
             crate::state::worktree_key("h", "/w/a"),
@@ -12217,7 +12212,7 @@ profile = "devin"
         .await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() - chrono::Duration::minutes(5);
-        s.stuck.clear();
+        s.episodes.clear();
         stuck(
             &host,
             &s,
@@ -12392,21 +12387,15 @@ profile = "devin"
         let _co = checkout(dir.path());
         let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
-        signal(
-            &mut s,
-            "agent:h/s/a",
-            "rate_limit",
-            Some("resets in ~12 minutes"),
+        // The folded shape of signal → classified record: a program-provenanced stop.
+        let mut stop = crate::state::recorded(
+            crate::event::StuckCause::RateLimit,
+            "d",
+            Some(t0),
+            Utc::now() - chrono::Duration::minutes(5),
         );
-        s.stuck.insert(
-            "agent:h/s/a".into(),
-            crate::state::Stuck {
-                cause: crate::event::StuckCause::RateLimit,
-                detail: "d".into(),
-                until: Some(t0),
-                since: Utc::now() - chrono::Duration::minutes(5),
-            },
-        );
+        stop.program = Some("claude".into());
+        s.episodes.insert("agent:h/s/a".into(), stop);
         let a = s.agents["agent:h/s/a"].clone();
         let got = crate::stuck::check(
             &host,
@@ -12439,22 +12428,20 @@ profile = "devin"
         std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
         let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
-        signal(&mut s, "agent:h/s/a", "quota", None);
         let mut r = req(None);
         r.agent = "agent:h/s/a".into();
         r.name = "a".into();
         r.issue = None;
         r.worktree = Some("/w/a".into());
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
-        s.stuck.insert(
-            "agent:h/s/a".into(),
-            crate::state::Stuck {
-                cause: crate::event::StuckCause::Quota,
-                detail: "d".into(),
-                until: Some(t0),
-                since: Utc::now() - chrono::Duration::minutes(5),
-            },
+        let mut stop = crate::state::recorded(
+            crate::event::StuckCause::Quota,
+            "d",
+            Some(t0),
+            Utc::now() - chrono::Duration::minutes(5),
         );
+        stop.program = Some("claude".into());
+        s.episodes.insert("agent:h/s/a".into(), stop);
         let a = s.agents["agent:h/s/a"].clone();
         let got = crate::stuck::check(
             &host,
@@ -12578,14 +12565,15 @@ profile = "devin"
         // A rate_limit signal whose wait is already past earns a `continue` doorbell —
         // but only with --stuck-act; off, the lead gets a tell of what would be done.
         let signal_past = |s: &mut State| {
-            s.signals.insert(
+            s.episodes.insert(
                 "agent:h/s/a".into(),
-                crate::state::Signal {
-                    signal: "rate_limit".into(),
-                    detail: None,
-                    program: "claude".into(),
-                    since: Utc::now() - chrono::Duration::minutes(10),
-                },
+                crate::state::signalled(
+                    "rate_limit",
+                    None,
+                    "claude",
+                    Utc::now() - chrono::Duration::minutes(10),
+                )
+                .unwrap(),
             );
         };
         let dir = tempfile::tempdir().unwrap();
@@ -12660,14 +12648,15 @@ profile = "devin"
         let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut s = stalled_state(None);
         up_root(&mut s);
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Signal {
-                signal: "rate_limit".into(),
-                detail: None,
-                program: "claude".into(),
-                since: Utc::now() - chrono::Duration::minutes(10),
-            },
+            crate::state::signalled(
+                "rate_limit",
+                None,
+                "claude",
+                Utc::now() - chrono::Duration::minutes(10),
+            )
+            .unwrap(),
         );
         stuck(
             &host,

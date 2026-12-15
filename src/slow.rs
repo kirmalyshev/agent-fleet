@@ -700,7 +700,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             prs: prs_of(s, &r.agent, Some(&r.why)),
         });
     }
-    for (id, st) in &s.stuck {
+    for (id, st) in &s.episodes {
         let Some(a) = s.agents.get(id) else { continue };
         let program = a.kind.as_deref().unwrap_or("its program");
         // A fallback still starting or running took the work.
@@ -710,7 +710,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                     && sp.result.as_ref().is_none_or(|x| x.ok)
             })
         };
-        let key = match (st.cause, dialog(&st.detail)) {
+        let key = match (st.cause.kind(), dialog(&st.detail)) {
             (StuckCause::Quota, Some(kind)) if !fallback() => kind.to_string(),
             (StuckCause::Permission, Some(kind)) => kind.to_string(),
             (StuckCause::Account, _) => format!("login:{program}"),
@@ -720,7 +720,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
         };
         let sp = spawn_of(id);
         let card = out.entry(format!("{key}@{}", a.host)).or_default();
-        card.until = match (card.until, st.until) {
+        card.until = match (card.until, st.cause.until()) {
             (Some(x), Some(y)) => Some(x.min(y)),
             (x, y) => x.or(y),
         };
@@ -1774,6 +1774,7 @@ mod tests {
                     detail: "out of quota".into(),
                     until: Some(at(until)),
                     session: None,
+                    episode: None,
                 }),
             )
         };
@@ -1860,6 +1861,7 @@ mod tests {
                 detail: detail.into(),
                 until: None,
                 session: None,
+                episode: None,
             }),
         )
     }

@@ -34,7 +34,7 @@ impl Cause {
 /// its work moves to the profile's `on_quota`.
 pub const QUOTA_WAIT: Duration = Duration::minutes(30);
 /// A rate-limit line without a number waits this long before the `continue`.
-const RL_DEFAULT: Duration = Duration::minutes(5);
+pub(crate) const RL_DEFAULT: Duration = Duration::minutes(5);
 
 /// The reset of the spent window that matters to this program. agy's report carries the
 /// separate Claude/GPT buckets too; they never set the deadline for a Gemini quota stop.
@@ -478,14 +478,77 @@ fn task_closed(s: &State, id: &str) -> bool {
             .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
 }
 
-/// The cause the program's own signal names — the latest `agent.signal` stored for `id` —
-/// and for Devin, which has no hooks, the account-level quota read (`agent.quota` exhausted)
-/// while it sits idle. `prompt`/`turn_end`/`working` clear the stored signal in the fold, so
-/// whatever remains belongs to this episode. `resumed` and unmapped signals name no cause.
+/// The cause the agent's standing stop record names: a program's own signal, folded to a
+/// typed `Stop` (`program` set), or for Devin, which has no hooks, the account-level quota
+/// read (`agent.quota` exhausted) while it sits idle. A screen-read record (`program` unset)
+/// is the check's own output, not an input — it names no cause of its own.
 fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Cause> {
-    let sig = match s.signals.get(id) {
-        Some(sig) => sig,
-        None => {
+    match s.episodes.get(id) {
+        // A record speaks for the turn it arrived in: anything older than the last
+        // working stretch is a replay, not a live cause.
+        Some(stop) if stop.program.is_some() => {
+            if a.worked.is_some_and(|w| stop.since < w) {
+                return None;
+            }
+            // The host's record of this stop landed: `detail` is already the classified
+            // text — the signal's words were folded into it once.
+            if stop.recorded {
+                return Some(Cause {
+                    kind: stop.cause.kind(),
+                    detail: stop.detail.clone(),
+                    until: stop.cause.until(),
+                });
+            }
+            let with = |what: &str| match &stop.detail {
+                d if !d.is_empty() => format!("{what}: {d}"),
+                _ => what.to_string(),
+            };
+            Some(match &stop.cause {
+                crate::state::EpisodeCause::Quota { until } => Cause {
+                    kind: StuckCause::Quota,
+                    detail: "the program reported its quota exhausted".into(),
+                    until: *until,
+                },
+                crate::state::EpisodeCause::RateLimit { until } => Cause {
+                    kind: StuckCause::RateLimit,
+                    detail: with("rate limited"),
+                    until: *until,
+                },
+                crate::state::EpisodeCause::Permission => {
+                    Cause::simple(StuckCause::Permission, "a permission prompt waits")
+                }
+                crate::state::EpisodeCause::Question => Cause {
+                    kind: StuckCause::Question,
+                    detail: with("it asks the principal"),
+                    until: None,
+                },
+                crate::state::EpisodeCause::ContextFull => Cause {
+                    kind: StuckCause::ContextFull,
+                    detail: with("context nearly full"),
+                    until: None,
+                },
+                crate::state::EpisodeCause::Compacting => Cause::simple(
+                    StuckCause::ContextFull,
+                    "the program is compacting its context",
+                ),
+                crate::state::EpisodeCause::Error => Cause {
+                    kind: StuckCause::Error,
+                    detail: with("error"),
+                    until: None,
+                },
+                crate::state::EpisodeCause::Account => Cause {
+                    kind: StuckCause::Account,
+                    detail: with("account problem"),
+                    until: None,
+                },
+                _ => Cause {
+                    kind: stop.cause.kind(),
+                    detail: stop.detail.clone(),
+                    until: stop.cause.until(),
+                },
+            })
+        }
+        _ => {
             // Devin reports no hooks; its quota is account-level — `agent.quota` exhausted
             // plus a stopped agent IS the structured signal. But only an episode that began
             // at or after the account ran out can be stuck on it: an agent already idle
@@ -502,68 +565,9 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
                     until: None,
                 });
             }
-            return None;
+            None
         }
-    };
-    // A signal speaks for the turn it arrived in: anything older than the last working
-    // stretch is a replay, not a live cause.
-    if a.worked.is_some_and(|w| sig.since < w) {
-        return None;
     }
-    let with = |what: &str| match &sig.detail {
-        Some(d) => format!("{what}: {d}"),
-        None => what.to_string(),
-    };
-    Some(match sig.signal.as_str() {
-        "quota" => Cause {
-            kind: StuckCause::Quota,
-            detail: "the program reported its quota exhausted".into(),
-            until: sig
-                .detail
-                .as_deref()
-                .and_then(retry_in)
-                .map(|wait| sig.since + wait),
-        },
-        "rate_limit" => Cause {
-            kind: StuckCause::RateLimit,
-            detail: with("rate limited"),
-            until: Some(
-                sig.since
-                    + sig
-                        .detail
-                        .as_deref()
-                        .and_then(retry_in)
-                        .unwrap_or(RL_DEFAULT),
-            ),
-        },
-        "permission" => Cause::simple(StuckCause::Permission, "a permission prompt waits"),
-        "question" => Cause {
-            kind: StuckCause::Question,
-            detail: with("it asks the principal"),
-            until: None,
-        },
-        "context_full" => Cause {
-            kind: StuckCause::ContextFull,
-            detail: with("context nearly full"),
-            until: None,
-        },
-        "compacting" => Cause::simple(
-            StuckCause::ContextFull,
-            "the program is compacting its context",
-        ),
-        "error" => Cause {
-            kind: StuckCause::Error,
-            detail: with("error"),
-            until: None,
-        },
-        "account" => Cause {
-            kind: StuckCause::Account,
-            detail: with("account problem"),
-            until: None,
-        },
-        "idle" => Cause::simple(StuckCause::Waiting, "the program reports it is idle"),
-        _ => return None,
-    })
 }
 
 /// What a Devin screen says about the program, when herdr's own status cannot be trusted:
@@ -738,17 +742,18 @@ pub(crate) fn codex_screen(
     Some(screen(state, until, until.is_some()))
 }
 
-/// When a limit a screen recorded as `sig` lifts: its detail's countdown from when it was
-/// first seen; with none, 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice
-/// with no time is re-checked, never held for good).
-pub(crate) fn recorded_reset(sig: &crate::state::Signal) -> DateTime<Utc> {
-    let wait = sig.detail.as_deref().and_then(retry_in);
-    sig.since
-        + wait.unwrap_or(if sig.signal == "rate_limit" {
-            Duration::minutes(5)
-        } else {
-            QUOTA_WAIT
-        })
+/// When a limit the recorded `stop` names lifts: the reset its cause carries; with none,
+/// 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice with no time is re-checked,
+/// never held for good).
+pub(crate) fn recorded_reset(stop: &crate::state::Stop) -> DateTime<Utc> {
+    stop.cause.until().unwrap_or_else(|| {
+        stop.since
+            + if matches!(stop.cause, crate::state::EpisodeCause::RateLimit { .. }) {
+                RL_DEFAULT
+            } else {
+                QUOTA_WAIT
+            }
+    })
 }
 
 /// `until` re-read off a screen names the recorded reset `r` again: the same minute, or that
@@ -1497,24 +1502,28 @@ pub async fn check(
     {
         cause.until = Some(spent);
     }
-    // The deadline is first-seen: while the cause stands, `s.stuck`'s `until` wins — a
+    // The deadline is first-seen: while the cause stands, the record's `until` wins — a
     // recomputed countdown would republish `agent.stuck` every pass and push the wait out
     // forever (or lose it on a restart and turn a near quota wait into a handoff).
-    if let Some(prev) = s.stuck.get(id)
-        && prev.cause == cause.kind
+    if let Some(prev) = s.episodes.get(id)
+        && prev.cause.kind() == cause.kind
     {
-        cause.until = prev.until.or(cause.until);
+        cause.until = prev.cause.until().or(cause.until);
     }
-    if s.stuck
-        .get(id)
-        .is_none_or(|w| w.cause != cause.kind || minute(w.until) != minute(cause.until))
-    {
+    // A signal-written stop still owes the host's classified record (`recorded` unset):
+    // it publishes once — the fold then sets `recorded` — not every pass.
+    if s.episodes.get(id).is_none_or(|w| {
+        !w.recorded
+            || w.cause.kind() != cause.kind
+            || minute(w.cause.until()) != minute(cause.until)
+    }) {
         host.publish(host.presence(Known::AgentStuck(AgentStuck {
             agent: id.to_string(),
             cause: Some(cause.kind),
             detail: cause.detail.clone(),
             until: cause.until,
             session: s.session_of(id),
+            episode: Some(a.since),
         })))
         .await;
     }
@@ -1535,8 +1544,10 @@ pub async fn check(
         && (notice.is_some()
             || picker
             || matches!(a.kind.as_deref(), Some("agy" | "codex"))
-                && s.signals.get(id).is_some_and(|sig| {
-                    sig.signal == "quota" && a.worked.is_none_or(|w| sig.since >= w)
+                && s.episodes.get(id).is_some_and(|stop| {
+                    matches!(stop.cause, crate::state::EpisodeCause::Quota { .. })
+                        && stop.program.is_some()
+                        && a.worked.is_none_or(|w| stop.since >= w)
                 }))
         // Devin's rate limit is read off its own notice and lasts minutes: the grace would
         // outlast it.
@@ -1590,13 +1601,14 @@ pub async fn check(
 
 /// The agent is not stopped: clear its `agent.stuck` record and its episode.
 async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episode>, id: &str) {
-    if s.stuck.contains_key(id) {
+    if s.episodes.contains_key(id) {
         host.publish(host.presence(Known::AgentStuck(AgentStuck {
             agent: id.to_string(),
             cause: None,
             detail: "back at work".into(),
             until: None,
             session: s.session_of(id),
+            episode: s.agents.get(id).map(|a| a.since),
         })))
         .await;
     }
@@ -1749,17 +1761,13 @@ pub fn worn_out<'a>(
 /// Whether a rate limit that has not reset yet holds `id`: its own signal or stuck record, or
 /// (`quota_block_reason`) its account's, which for devin any agent of the host may have shown.
 fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
-    s.signals
-        .get(id)
-        .is_some_and(|g| g.signal == "rate_limit" && recorded_reset(g) > now)
-        || s.stuck
-            .get(id)
-            .is_some_and(|k| k.cause == StuckCause::RateLimit && k.until.is_none_or(|u| u > now))
-        || s.agents.get(id).is_some_and(|a| {
-            a.kind
-                .as_deref()
-                .is_some_and(|k| crate::spawn::quota_block_reason(s, &a.host, k, now).is_some())
-        })
+    s.episodes.get(id).is_some_and(|e| {
+        matches!(e.cause, crate::state::EpisodeCause::RateLimit { until } if until.is_none_or(|u| u > now))
+    }) || s.agents.get(id).is_some_and(|a| {
+        a.kind
+            .as_deref()
+            .is_some_and(|k| crate::spawn::quota_block_reason(s, &a.host, k, now).is_some())
+    })
 }
 
 /// Whether a PR `id` sent a `READY` for has ended its merge lifecycle (`merge.done`): its work
@@ -1812,11 +1820,11 @@ pub fn account_resumes(
             a.host == host && id.starts_with(prefix) && s.in_tree(id) && s.stopped_on_account(id)
         })
         .filter_map(|(id, _)| {
-            let sig = &s.signals[id];
+            let stop = s.episodes.get(id)?;
             let fixed = s
                 .turns
-                .get(&format!("{host}:{}", sig.program))
-                .is_some_and(|t| *t > sig.since);
+                .get(&format!("{host}:{}", stop.program.as_deref().unwrap_or_default()))
+                .is_some_and(|t| *t > stop.since);
             // One resume until the agent ends a turn of its own: a login broken for this agent
             // alone fails each CONTINUE anew, and each failure is a new stop (#460).
             let own = events
@@ -1880,14 +1888,10 @@ mod tests {
         .unwrap();
         s.agents.insert("agent:h/s/a".into(), a.clone());
         assert!(!eligible(&s, "agent:h/s/a", &a, false, now));
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Signal {
-                signal: "account".into(),
-                detail: Some("authentication_failed".into()),
-                program: "claude".into(),
-                since: now,
-            },
+            crate::state::signalled("account", Some("authentication_failed"), "claude", now)
+                .unwrap(),
         );
         assert!(eligible(&s, "agent:h/s/a", &a, false, now));
     }
@@ -2042,7 +2046,11 @@ mod tests {
         dv.extend((0..16).map(|_| devin(3, "compacting")));
         let st = State::fold(&dv);
         assert!(!st.compactions.contains_key(a), "attempts are not counted");
-        assert_eq!(st.signals[a].signal, "rate_limit", "nor hide the limit");
+        assert_eq!(
+            st.episodes[a].cause.kind(),
+            StuckCause::RateLimit,
+            "nor hide the limit"
+        );
         dv.extend((4..7).map(|m| devin(m, "compacted")));
         assert!(worn(&dv).is_empty(), "never while rate limited");
         dv.push(devin(6, "idle"));
@@ -2058,6 +2066,7 @@ mod tests {
                 detail: "rate limited".into(),
                 until: None,
                 session: None,
+                episode: None,
             }),
         ));
         assert!(
@@ -2092,9 +2101,12 @@ mod tests {
         }
         let st = State::fold(&cl);
         assert_eq!(st.compactions[a].count, 1);
-        assert!(!st.signals.contains_key(a));
+        assert!(!st.episodes.contains_key(a));
         cl.extend([limited(3, "90 minutes"), devin(4, "compacted")]);
-        assert_eq!(State::fold(&cl).signals[a].signal, "rate_limit");
+        assert_eq!(
+            State::fold(&cl).episodes[a].cause.kind(),
+            StuckCause::RateLimit
+        );
         // Finished work, or a retire under way, is not handed on.
         let mut st = State::fold(&log);
         st.tasks.insert(
@@ -2406,11 +2418,8 @@ mod tests {
 
     #[test]
     fn a_recorded_limit_lifts_at_its_reset_and_a_day_shift_is_the_same_reset() {
-        let sig = |signal: &str, detail: Option<&str>| crate::state::Signal {
-            signal: signal.into(),
-            detail: detail.map(str::to_string),
-            program: "codex".into(),
-            since: utc(17, 0),
+        let sig = |signal: &str, detail: Option<&str>| {
+            crate::state::signalled(signal, detail, "codex", utc(17, 0)).unwrap()
         };
         let quota = sig(
             "quota",
@@ -3254,14 +3263,9 @@ mod tests {
         let mut s = state_with_lead();
         let id = "agent:h/s/a";
         let sig = |s: &mut State, since: DateTime<Utc>| {
-            s.signals.insert(
+            s.episodes.insert(
                 id.into(),
-                crate::state::Signal {
-                    signal: "rate_limit".into(),
-                    detail: None,
-                    program: "claude".into(),
-                    since,
-                },
+                crate::state::signalled("rate_limit", None, "claude", since).unwrap(),
             );
         };
         // The agent worked AFTER the signal arrived — a replayed event, not this turn's.

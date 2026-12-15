@@ -424,14 +424,16 @@ pub(crate) fn remember(file: &Path, session: &str) {
     }
 }
 
-/// The stored signals for `waiting`-style views: `question` signals are questions for the
+/// The signalled stops for `waiting`-style views: `question` signals are questions for the
 /// principal — (agent, since, text).
 pub fn questions(s: &State) -> Vec<(&str, chrono::DateTime<chrono::Utc>, &str)> {
-    s.signals
+    s.episodes
         .iter()
         .filter(|(id, _)| s.agents.contains_key(id))
-        .filter(|(_, sig)| sig.signal == "question")
-        .map(|(id, sig)| (id.as_str(), sig.since, sig.detail.as_deref().unwrap_or("")))
+        .filter(|(_, stop)| {
+            stop.program.is_some() && stop.cause.kind() == crate::event::StuckCause::Question
+        })
+        .map(|(id, stop)| (id.as_str(), stop.since, stop.detail.as_str()))
         .collect()
 }
 

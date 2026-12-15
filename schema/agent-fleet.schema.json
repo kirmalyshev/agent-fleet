@@ -284,6 +284,14 @@
               "description": "What the screen showed, or what was done about it.",
               "type": "string"
             },
+            "episode": {
+              "description": "The `since` of the agent's current state at the writer's snapshot — the episode the\nrecord is about. One naming a state the agent has since left is refused, so a stale\nrecord cannot mark a working agent stuck.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "session": {
               "description": "The session (`agent.up` id) the record is about; the fold refuses another one's (#477).",
               "type": [
@@ -6316,34 +6324,6 @@
           ],
           "type": "object"
         },
-        "Signal": {
-          "description": "An agent's latest program-reported signal.",
-          "properties": {
-            "detail": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "program": {
-              "description": "The program that reported it.",
-              "type": "string"
-            },
-            "signal": {
-              "type": "string"
-            },
-            "since": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          "required": [
-            "signal",
-            "program",
-            "since"
-          ],
-          "type": "object"
-        },
         "Spawn": {
           "description": "A `spawn.requested` and the `spawn.result` that answered it. `by` and `project` come from the\nrequest's envelope.",
           "properties": {
@@ -6588,100 +6568,225 @@
           ],
           "type": "object"
         },
-        "Stuck": {
-          "description": "An agent's current stuck record: the latest `agent.stuck` with a cause.",
+        "Stop": {
+          "description": "An agent's stopped episode — the one record `agent.stuck` and `agent.signal` write.\n`until` lives on the cause; `session` is the `agent.up` the stop belongs to.",
+          "oneOf": [
+            {
+              "description": "The program's account is out of quota: `until` its reset when one is known.",
+              "properties": {
+                "cause": {
+                  "const": "quota",
+                  "type": "string"
+                },
+                "until": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A short rate-limit wait: `until` when to retry.",
+              "properties": {
+                "cause": {
+                  "const": "rate_limit",
+                  "type": "string"
+                },
+                "until": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A prompt sits in the input box, never sent.",
+              "properties": {
+                "cause": {
+                  "const": "unsent",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The program's context is nearly full.",
+              "properties": {
+                "cause": {
+                  "const": "context_full",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The program is compacting its context (a `compacting` signal; reads as `ContextFull`).",
+              "properties": {
+                "cause": {
+                  "const": "compacting",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An error on screen waits on a nudge or a human.",
+              "properties": {
+                "cause": {
+                  "const": "error",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A permission or trust prompt waits.",
+              "properties": {
+                "cause": {
+                  "const": "permission",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The program is asking the operator something.",
+              "properties": {
+                "cause": {
+                  "const": "question",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The program reports an account problem (billing, hold, auth).",
+              "properties": {
+                "cause": {
+                  "const": "account",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Its worktree holds or waits on a resource.",
+              "properties": {
+                "cause": {
+                  "const": "resource",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Its task is deliberately held.",
+              "properties": {
+                "cause": {
+                  "const": "held",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Idle after working, nothing blocking.",
+              "properties": {
+                "cause": {
+                  "const": "waiting",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "None of the above matched.",
+              "properties": {
+                "cause": {
+                  "const": "unknown",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            }
+          ],
           "properties": {
-            "cause": {
-              "$ref": "#/$defs/StuckCause"
-            },
             "detail": {
-              "description": "What the screen showed, or what was done about it.",
+              "description": "What the screen showed, or what the program said.",
               "type": "string"
             },
-            "since": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "until": {
-              "description": "When the condition lifts, if the cause names one.",
-              "format": "date-time",
+            "program": {
+              "description": "The program whose signal reported the stop; absent on a pure screen read. A record\nlanding on a signal's stop keeps it: `program` is who said it, `recorded` whether the\nhost's classified `agent.stuck` has been written yet (a stop with `recorded` unset is\nalways a program's).",
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "recorded": {
+              "default": false,
+              "description": "The host's classified record of this stop has folded: signal-written stops publish\nonce, then dedupe on the cause like any record.",
+              "type": "boolean"
+            },
+            "session": {
+              "default": "",
+              "description": "The `agent.up` id of the session the stop belongs to.",
+              "type": "string"
+            },
+            "since": {
+              "description": "When this record was written.",
+              "format": "date-time",
+              "type": "string"
             }
           },
           "required": [
-            "cause",
-            "detail",
             "since"
           ],
           "type": "object"
-        },
-        "StuckCause": {
-          "description": "Why an agent is stuck, as its host reads it off the screen.",
-          "oneOf": [
-            {
-              "const": "quota",
-              "description": "The program's account is out of quota.",
-              "type": "string"
-            },
-            {
-              "const": "rate_limit",
-              "description": "A short rate-limit wait: `until` is when to retry.",
-              "type": "string"
-            },
-            {
-              "const": "unsent",
-              "description": "A prompt sits in the input box, never sent.",
-              "type": "string"
-            },
-            {
-              "const": "context_full",
-              "description": "The program's context is nearly full.",
-              "type": "string"
-            },
-            {
-              "const": "error",
-              "description": "An error on screen waits on a nudge or a human.",
-              "type": "string"
-            },
-            {
-              "const": "permission",
-              "description": "A permission or trust prompt (herdr reports `blocked`, or the program signaled one).",
-              "type": "string"
-            },
-            {
-              "const": "question",
-              "description": "The program is asking the operator something.",
-              "type": "string"
-            },
-            {
-              "const": "account",
-              "description": "The program reports an account problem (billing, hold, auth).",
-              "type": "string"
-            },
-            {
-              "const": "resource",
-              "description": "Its worktree holds or waits on a resource; a legitimate wait, not a hang.",
-              "type": "string"
-            },
-            {
-              "const": "held",
-              "description": "Its task is deliberately held: an open blocker or an unfinished dep.",
-              "type": "string"
-            },
-            {
-              "const": "waiting",
-              "description": "Idle after working, nothing blocking on screen.",
-              "type": "string"
-            },
-            {
-              "const": "unknown",
-              "description": "None of the above matched.",
-              "type": "string"
-            }
-          ]
         },
         "Sweep": {
           "description": "A `trees.requested` and the `trees.result` that answered it.",
@@ -7554,6 +7659,14 @@
           "description": "Answers whose request has not folded yet, by that request's id: replica order is not\ncausal, so an early answer waits here and the request's fold applies the first valid one.",
           "type": "object"
         },
+        "episodes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Stop"
+          },
+          "default": {},
+          "description": "Each stopped agent's episode — the one record `agent.stuck` and `agent.signal` write,\nkeyed by agent id; `next_episode` is its only transition table. A running agent has\nno row. `prompt`/`turn_end`/`resumed` signals and a `working` state end the stop; an\n`agent.down` or another incarnation ends the episode.",
+          "type": "object"
+        },
         "escalated": {
           "default": [],
           "description": "Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.",
@@ -7800,14 +7913,6 @@
           "description": "Each agent's coordinator-rotation projection this incarnation. Events of an older\nsession or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.",
           "type": "object"
         },
-        "signals": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Signal"
-          },
-          "default": {},
-          "description": "The latest `agent.signal` per agent, keyed by agent id; cleared when a `prompt` or\n`turn_end` signal opens a new episode, and when the agent turns `working` or goes down.",
-          "type": "object"
-        },
         "spawn_started": {
           "additionalProperties": {
             "$ref": "#/$defs/SpawnStart"
@@ -7831,14 +7936,6 @@
           },
           "default": {},
           "description": "Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.",
-          "type": "object"
-        },
-        "stuck": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Stuck"
-          },
-          "default": {},
-          "description": "Why a stopped agent is stopped, as its host read it off the screen, keyed by agent id.",
           "type": "object"
         },
         "sweeps": {
