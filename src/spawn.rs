@@ -4169,23 +4169,27 @@ async fn idle(host: &Host, state: &State) {
         if waiting {
             continue;
         }
+        // What the decision saw: the reducer drops it if the agent worked since.
+        let Some(stretch) = state.agents.get(&agent).map(|a| a.stretch().to_rfc3339()) else {
+            continue;
+        };
         match act {
             crate::idle::Act::Ring { to, kind, text } => {
-                host.publish(host.presence(Known::MsgSent(MsgSent {
+                let ring = host.presence(Known::MsgSent(MsgSent {
                     to,
                     kind: kind.into(),
                     reference: agent.clone(),
                     text,
                     closes: Vec::new(),
                     group: None,
-                })))
-                .await;
+                }));
+                host.publish(ring.re(stretch)).await;
             }
             crate::idle::Act::Retire => {
                 let Some(sp) = find_spawn(state, &agent) else {
                     continue;
                 };
-                host.publish(Envelope::new(
+                let ask = Envelope::new(
                     host.actor(),
                     &sp.project,
                     Known::RetireRequested(crate::event::RetireRequested {
@@ -4195,8 +4199,8 @@ async fn idle(host: &Host, state: &State) {
                         rule: Some(crate::idle::AUTO_RETIRE_RULE.into()),
                         replace_lead: None,
                     }),
-                ))
-                .await;
+                );
+                host.publish(ask.re(stretch)).await;
             }
         }
     }
@@ -4552,7 +4556,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut warned: HashSet<String> = HashSet::new();
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
-    let mut retire_served = crate::retire::Served::default();
+    let mut retire_served = crate::retire::Served::load(&host.cfg.data_dir);
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
@@ -6496,7 +6500,7 @@ profile = "agy"
         assert!(host.is_busy());
         drop(b);
         assert!(!host.is_busy());
-        host.drain();
+        host.drain("test".into(), tokio::time::Instant::now());
         assert!(host.is_draining());
         assert!(
             host.busy_guard("c").is_none(),
@@ -9711,7 +9715,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
         let id = asked(&host, &req(None));
-        host.drain();
+        host.drain("test".into(), tokio::time::Instant::now());
         let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,

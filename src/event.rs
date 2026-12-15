@@ -146,6 +146,18 @@ impl std::fmt::Display for Level {
     }
 }
 
+/// A new event id. Ids of one process sort in the order they were issued, also within one
+/// millisecond: an `agent.up` is refused when it is older than the session it would replace.
+pub fn new_id() -> String {
+    static IDS: std::sync::Mutex<Option<ulid::Generator>> = std::sync::Mutex::new(None);
+    let mut ids = IDS.lock().unwrap_or_else(|p| p.into_inner());
+    ids.get_or_insert_with(ulid::Generator::new)
+        .generate()
+        // 2^80 ids in one millisecond.
+        .unwrap_or_else(|_| ulid::Ulid::new())
+        .to_string()
+}
+
 /// Every event: the envelope fields plus a `type` tag and its `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "Event")]
@@ -555,7 +567,6 @@ pub struct HostStats {
 
 /// What an agent's processes cost: the pane's whole process tree, sampled by its host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct AgentUsage {
     pub agent: String,
     /// Memory, CPU and process count are measured on Linux only; elsewhere just `cwd` is sent.
@@ -569,6 +580,10 @@ pub struct AgentUsage {
     /// Where the agent works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).
+    /// Read only: hosts write it once every hub they may roll back to reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// An agent's declared level and the lead it reports to. Without `level` the agent's role is
@@ -1524,6 +1539,10 @@ pub struct UpdateRequested {
     /// Only this host runs it. Absent: every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The `origin/main` commit the requester saw. Read only: no release writes it yet, as an
+    /// older hub refuses the unknown field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// `agent-fleet sweep` asks a host (or every host) to run its disk sweep now (#226): the same
@@ -1546,7 +1565,11 @@ pub struct SweepResult {
 }
 
 /// One host's answer to the `update.requested` named by `re`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+///
+/// Written in the shape every running binary reads (`deny_unknown_fields`, required `ok`). Also
+/// read in the `{host, outcome}` shape a later release will write (two-phase wire change).
+/// A legacy answer with no commit or no error still folds.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateResult {
     pub host: String,
@@ -1557,6 +1580,80 @@ pub struct UpdateResult {
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// The shape the next release writes; read only.
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum UpdateOutcome {
+    Current {
+        commit: String,
+    },
+    Skipped {
+        running: String,
+        #[allow(dead_code)]
+        target: String,
+    },
+    Replaced {
+        commit: String,
+    },
+    Failed {
+        running: Option<String>,
+        error: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateResultNext {
+    host: String,
+    outcome: UpdateOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateResultNow {
+    host: String,
+    ok: bool,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UpdateResultWire {
+    Now(UpdateResultNow),
+    Next(UpdateResultNext),
+}
+
+impl<'de> Deserialize<'de> for UpdateResult {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match UpdateResultWire::deserialize(d)? {
+            UpdateResultWire::Now(r) => Self {
+                host: r.host,
+                ok: r.ok,
+                commit: r.commit,
+                error: r.error,
+            },
+            UpdateResultWire::Next(r) => {
+                let (ok, commit, error) = match r.outcome {
+                    UpdateOutcome::Current { commit } | UpdateOutcome::Replaced { commit } => {
+                        (true, Some(commit), None)
+                    }
+                    UpdateOutcome::Skipped { running, .. } => (true, Some(running), None),
+                    UpdateOutcome::Failed { running, error } => (false, running, Some(error)),
+                };
+                Self {
+                    host: r.host,
+                    ok,
+                    commit,
+                    error,
+                }
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1745,7 +1842,7 @@ impl Known {
 impl Envelope<Known> {
     pub fn new(actor: Actor, project: impl Into<String>, body: Known) -> Self {
         Self {
-            id: ulid::Ulid::new().to_string(),
+            id: new_id(),
             v: TYPE_VERSION,
             ts: Utc::now(),
             actor,
@@ -1954,6 +2051,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_shapes_of_an_update_answer_and_ask_parse_strictly_and_the_old_one_is_written() {
+        let answer = |data: serde_json::Value| {
+            let mut v = serde_json::to_value(Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::UpdateRequested(UpdateRequested::default()),
+            ))
+            .unwrap();
+            v["type"] = "update.result".into();
+            v["re"] = v["id"].clone();
+            v["data"] = data;
+            match parse_strict(&v).map(|e| e.body) {
+                Ok(Known::UpdateResult(r)) => r,
+                other => panic!("{v}: {other:?}"),
+            }
+        };
+        let old = serde_json::json!({"host": "h", "ok": true, "commit": "abc"});
+        let next =
+            serde_json::json!({"host": "h", "outcome": {"status": "replaced", "commit": "abc"}});
+        for data in [old.clone(), next] {
+            assert_eq!(serde_json::to_value(answer(data)).unwrap(), old);
+        }
+        // Combinations no writer made, which the old reader took: still read.
+        assert!(answer(serde_json::json!({"host": "h", "ok": true})).ok);
+        assert!(!answer(serde_json::json!({"host": "h", "ok": false})).ok);
+        for data in [
+            serde_json::json!({"host": "h"}),
+            serde_json::json!({"host": "h", "target": "abc"}),
+        ] {
+            let ask: UpdateRequested = serde_json::from_value(data).unwrap();
+            assert_eq!(ask.host.as_deref(), Some("h"));
+        }
+    }
+
+    #[test]
     fn in_place_defaults_to_false_and_is_only_written_when_true() {
         let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
             "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
@@ -2029,6 +2164,28 @@ mod tests {
         assert_eq!(v["data"]["title"], "t");
         assert_eq!(v["v"], 1);
         assert!(parse_strict(&v).is_ok());
+    }
+
+    #[test]
+    fn event_ids_are_issued_in_the_order_they_are_made() {
+        let ids: Vec<String> = (0..50)
+            .map(|_| {
+                Envelope::new(
+                    agent(),
+                    "p",
+                    Known::TaskCreated(TaskCreated {
+                        title: "t".into(),
+                        url: None,
+                    }),
+                )
+                .id
+            })
+            .collect();
+        assert!(ids.is_sorted(), "ids issued in one process sort in order");
+        assert!(
+            ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len(),
+            "no id repeats"
+        );
     }
 
     #[test]
@@ -2158,6 +2315,7 @@ mod tests {
                 "p",
                 Known::UpdateRequested(UpdateRequested {
                     host: host_field.map(String::from),
+                    target: None,
                 }),
             ))
             .unwrap()
@@ -2166,7 +2324,7 @@ mod tests {
         assert_eq!(one["data"]["host"], "h");
         assert!(matches!(
             parse_strict(&one),
-            Ok(Envelope { body: Known::UpdateRequested(UpdateRequested { host: Some(h) }), .. }) if h == "h"
+            Ok(Envelope { body: Known::UpdateRequested(UpdateRequested { host: Some(h), .. }), .. }) if h == "h"
         ));
         assert!(
             wire(None)["data"].get("host").is_none(),

@@ -381,7 +381,6 @@
           "type": "object"
         },
         "AgentUsage": {
-          "additionalProperties": false,
           "description": "What an agent's processes cost: the pane's whole process tree, sampled by its host.",
           "properties": {
             "agent": {
@@ -417,6 +416,13 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "session": {
+              "description": "The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).\nRead only: hosts write it once every hub they may roll back to reads it.",
+              "type": [
+                "string",
                 "null"
               ]
             }
@@ -2422,13 +2428,20 @@
                 "string",
                 "null"
               ]
+            },
+            "target": {
+              "description": "The `origin/main` commit the requester saw. Read only: no release writes it yet, as an\nolder hub refuses the unknown field.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": "object"
         },
         "UpdateResult": {
           "additionalProperties": false,
-          "description": "One host's answer to the `update.requested` named by `re`.",
+          "description": "One host's answer to the `update.requested` named by `re`.\n\nWritten in the shape every running binary reads (`deny_unknown_fields`, required `ok`). Also\nread in the `{host, outcome}` shape a later release will write (two-phase wire change).\nA legacy answer with no commit or no error still folds.",
           "properties": {
             "commit": {
               "description": "The commit the host runs once restarted (the one it runs now when nothing changed); on\nfailure, the one it still runs.",
@@ -3901,6 +3914,33 @@
           ],
           "type": "string"
         },
+        "Answer": {
+          "properties": {
+            "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "host",
+            "ok"
+          ],
+          "type": "object"
+        },
         "Answered": {
           "description": "An ask the operator answered on the board, and how far the answer got.",
           "properties": {
@@ -4336,6 +4376,31 @@
             "by",
             "at"
           ],
+          "type": "object"
+        },
+        "Episode": {
+          "description": "One incarnation of an agent: gone with `agent.down` or a new one.",
+          "properties": {
+            "asked_once": {
+              "default": false,
+              "description": "Rung `IDLE` since it came up: a standing lead is asked once.",
+              "type": "boolean"
+            },
+            "ring": {
+              "$ref": "#/$defs/Ring",
+              "default": {
+                "ring": "quiet"
+              }
+            },
+            "unmanaged": {
+              "description": "When the host said it runs with no spawn record; said once.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "Expect": {
@@ -6352,6 +6417,67 @@
             }
           ]
         },
+        "Ring": {
+          "oneOf": [
+            {
+              "properties": {
+                "ring": {
+                  "const": "quiet",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ring"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "ring": {
+                  "const": "idle",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ring",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The same `HELD` text rung `n` times in a row: the host backs off.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "n": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "ring": {
+                  "const": "held",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ring",
+                "text",
+                "n",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Role": {
           "description": "An agent's declared level and the lead it reports to; `by` and `since` record the\n`agent.role` event that set it.",
           "properties": {
@@ -7290,9 +7416,9 @@
             },
             "results": {
               "additionalProperties": {
-                "$ref": "#/$defs/UpdateResult"
+                "$ref": "#/$defs/Answer"
               },
-              "description": "Each host's answer, by host name.",
+              "description": "Each host's answer, by host name. A missing entry is `HostUpdate::Asked`.",
               "type": "object"
             },
             "since": {
@@ -7305,36 +7431,6 @@
             "by",
             "since",
             "results"
-          ],
-          "type": "object"
-        },
-        "UpdateResult": {
-          "additionalProperties": false,
-          "description": "One host's answer to the `update.requested` named by `re`.",
-          "properties": {
-            "commit": {
-              "description": "The commit the host runs once restarted (the one it runs now when nothing changed); on\nfailure, the one it still runs.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "error": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "host": {
-              "type": "string"
-            },
-            "ok": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "host",
-            "ok"
           ],
           "type": "object"
         },
@@ -7863,7 +7959,7 @@
             "type": "array"
           },
           "default": {},
-          "description": "The last `HELD` text rung per agent and how many times in a row: the host backs off an\nunchanged one. Gone once the agent works, changes state, goes down or is rung `IDLE`.",
+          "description": "The last `HELD` text rung per agent and how many times in a row.",
           "type": "object"
         },
         "hogs": {
@@ -7888,13 +7984,23 @@
           "description": "Hung processes by `<host>:<pid>` of the topmost one, `since` always set.",
           "type": "object"
         },
+        "idle": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Episode"
+          },
+          "type": [
+            "object",
+            "null"
+          ],
+          "writeOnly": true
+        },
         "idle_rung": {
           "additionalProperties": {
             "format": "date-time",
             "type": "string"
           },
           "default": {},
-          "description": "When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`\n(key: the id + `UNMANAGED_KEY`); gone once the agent works or goes down.",
+          "description": "When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`\n(key: the id + `#unmanaged`).",
           "type": "object"
         },
         "job_sessions": {
@@ -7914,7 +8020,7 @@
         },
         "lead_idled": {
           "default": [],
-          "description": "Agents the host has rung `IDLE` since they came up. A standing lead is asked once: this\noutlives a state change, unlike `idle_rung`. Gone on `agent.down`.",
+          "description": "Agents rung `IDLE` since they came up.",
           "items": {
             "type": "string"
           },
@@ -8118,7 +8224,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "When each agent's lead last told it anything: new work after a `MERGED`, so `auto_retire`\nwaits for a fresh one. Gone when the agent goes down.",
+          "description": "When anyone but a host last told each agent anything: new work after a `MERGED`, so\n`auto_retire` waits for a fresh report. Gone when the agent goes down.",
           "type": "object"
         },
         "turns": {
