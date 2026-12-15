@@ -367,7 +367,7 @@ fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
             let bytes = format!("x:{}\ny", expand_tilde(value, home));
             let expected = format!("h{}", bytes.bytes().map(|b| format!("{b:02x}")).collect::<String>());
             let probe = format!(
-                "printf h; {{ printf x:; /usr/bin/printenv {name}; printf y; }} | od -An -v -tx1 | tr -d ' \\n'"
+                "printf h; {{ printf x:; /usr/bin/printenv {name}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
             );
             let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
             [g.clone(), g]
@@ -8000,6 +8000,39 @@ profile = "devin"
     }
 
     #[test]
+    fn the_env_guard_tells_values_apart_that_differ_only_in_whitespace() {
+        let vars: BTreeMap<String, String> =
+            [("NL", "line\n"), ("PAD", " lead trail "), ("DBL", "a  b")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        let home = Path::new("/home/x");
+        let line = env_export_line(&vars, home);
+        let guard = env_arithmetic_guard(&vars, home);
+        let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
+        let run = |setup: &str| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{setup}; {print}"))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_eq!(run(&line), marker);
+        for (name, value, altered) in [
+            ("NL", "line\n", "line"),
+            ("PAD", " lead trail ", "lead trail"),
+            ("DBL", "a  b", "a b"),
+        ] {
+            let was = format!("{name}={}", crate::rotate::sh_quote(value));
+            let now = format!("{name}={}", crate::rotate::sh_quote(altered));
+            let wrong = line.replacen(&was, &now, 1);
+            assert_ne!(wrong, line, "{name} was not altered");
+            assert_ne!(run(&wrong), marker, "{name}: a whitespace change must fail");
+        }
+    }
+
+    #[test]
     fn a_profile_env_line_quotes_values_expands_home_and_confirms_the_names_set() {
         let vars = [
             ("PLAIN".to_string(), "one".to_string()),
@@ -8043,6 +8076,10 @@ profile = "devin"
             );
         }
         assert!(guard.contains("h783a74776f"), "{guard}");
+        assert!(
+            guard.contains("| /usr/bin/od ") && guard.contains("| /usr/bin/tr "),
+            "{guard}"
+        );
         let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
         let run = |setup: &str| {
             std::process::Command::new("sh")
