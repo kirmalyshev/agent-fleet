@@ -3,8 +3,7 @@
 //! reviewer of that profile for the PR at that sha. It borrows the worker's own worktree when
 //! that tree can hold the PR (#569), including through an initialized submodule checkout at the
 //! PR commit in it (#617), and otherwise gets a fresh worktree of the PR head (#616). The
-//! reviewer posts one PR
-//! comment ending
+//! reviewer posts one PR comment ending
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), writes the durable `review.posted`, marks
 //! its task done and tells the worker's lead `DONE`; the lead still decides and merges, and
 //! `auto_retire` retires it.
@@ -117,27 +116,31 @@ pub(crate) fn reviewer_name(
     }
 }
 
-/// Whether `sp` is a reviewer that works in its author's tree (#569), or a handoff of one
-/// (`replaces`, followed back through the fold): that borrowed tree is the author's, never the
-/// reviewer's to retire or to be counted against. A fresh reviewer owns its own tree (#616).
-pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
+/// The reviewer spawn at the root of `sp`'s handoff chain when it borrows its author's tree.
+pub(crate) fn borrowed_root<'a>(
+    s: &'a State,
+    sp: &'a crate::state::Spawn,
+) -> Option<&'a crate::state::Spawn> {
     let mut at = sp;
     loop {
         if made(at) && at.request.worktree.is_some() {
-            return true;
+            return Some(at);
         }
         // Each step goes to an older spawn, so the walk ends.
-        match at
+        at = at
             .request
             .replaces
             .as_deref()
             .and_then(|r| find_spawn(s, r))
-            .filter(|p| p.since < at.since)
-        {
-            Some(p) => at = p,
-            None => return false,
-        }
+            .filter(|p| p.since < at.since)?;
     }
+}
+
+/// Whether `sp` is a reviewer that works in its author's tree (#569), or a handoff of one
+/// (`replaces`, followed back through the fold): that borrowed tree is the author's, never the
+/// reviewer's to retire or to be counted against. A fresh reviewer owns its own tree (#616).
+pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
+    borrowed_root(s, sp).is_some()
 }
 
 /// The deterministic task id `serve` gives the reviewer spawn.
@@ -484,9 +487,10 @@ pub(crate) fn reviewer_place(
 
 /// The checkout inside `tree` of the submodule whose repository is `slug`, when `tree` is a
 /// checkout of `parent`. Only an initialized gitlink checkout whose top level is that path and
-/// whose HEAD is `sha` counts: an unregistered directory inside the parent would otherwise answer
-/// as the parent repository, and a checkout at another commit would only block the review. Paths
-/// escaping the worker's tree are never borrowed; the canonical path is the one borrowed.
+/// whose HEAD is `sha` counts: a nested repository the parent's index does not register as this
+/// submodule's gitlink would otherwise pass as the checkout, and a checkout at another commit
+/// would only block the review. Paths escaping the worker's tree are never borrowed; the
+/// canonical path is the one borrowed.
 pub(crate) fn submodule_checkout(
     tree: &str,
     parent: &str,
@@ -600,13 +604,9 @@ pub(crate) fn submodule_checkout(
         if !gitlink {
             continue;
         }
+        let real_at = real.to_string_lossy().into_owned();
         let top = std::process::Command::new("git")
-            .args([
-                "-C",
-                &candidate.to_string_lossy(),
-                "rev-parse",
-                "--show-toplevel",
-            ])
+            .args(["-C", &real_at, "rev-parse", "--show-toplevel"])
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -618,7 +618,7 @@ pub(crate) fn submodule_checkout(
                     .is_ok_and(|top| top == real)
         }) {
             let head = std::process::Command::new("git")
-                .args(["-C", &candidate.to_string_lossy(), "rev-parse", "HEAD"])
+                .args(["-C", &real_at, "rev-parse", "HEAD"])
                 .env("GIT_OPTIONAL_LOCKS", "0")
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
@@ -1571,7 +1571,7 @@ mod tests {
             sp.request.repo = "o/super".into();
             sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
         }
-        tell(&mut s, "READY", "o/sub#12", &sha);
+        tell(&mut s, "READY", "O/Sub#12", &sha);
         let mut rr = repos(TOML, None);
         let repo = rr.remove("o/r").unwrap();
         rr.insert("o/super".into(), repo);
@@ -1640,6 +1640,29 @@ mod tests {
             "{}",
             w.request.brief
         );
+    }
+
+    /// A review profile pinned away cannot use the worker's local submodule checkout: the same
+    /// READY gets the pinned fresh form instead.
+    #[test]
+    fn a_pinned_review_does_not_borrow_a_worktree_submodule() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let (_d, tree, _sub, sha) = submodule_tree();
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.request.repo = "o/super".into();
+            sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
+        }
+        tell(&mut s, "READY", "o/sub#12", &sha);
+        health(&mut s, "h2", &["o/super"], &[]);
+        let mut rr = repos(&pinned, None);
+        let repo = rr.remove("o/r").unwrap();
+        rr.insert("o/super".into(), repo);
+
+        let w = due(&s, "h", "s", &rr).remove(0).unwrap();
+        assert_eq!(w.request.host, "h2");
+        assert_eq!(w.request.worktree, None);
+        assert_eq!(w.request.branch, w.request.name);
     }
 
     /// The resolver never follows a submodule path out of the worker's tree, and even a nested

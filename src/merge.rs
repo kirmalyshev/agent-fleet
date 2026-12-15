@@ -495,7 +495,8 @@ fn reviewer_candidate(
         };
     }
     // The tree is the worker spawn's answered one, when there is one. Whether its absence is
-    // fatal is placement-specific: a borrowed same-repository review needs it; a fresh one does not.
+    // fatal is placement-specific: a borrowed review — the worker's tree or a submodule
+    // checkout inside it — needs it; a fresh one does not.
     let sp = crate::spawn::find_spawn(state, worker);
     let worker_repo = sp
         .map(|sp| sp.request.repo.as_str())
@@ -527,7 +528,8 @@ fn reviewer_candidate(
     let running_host = pinned.unwrap_or(worker_host);
     // Away from the worker this process cannot inspect its tree for a borrowed checkout, so it
     // judges the fresh placement instead. That keeps a cross-repository merge bounded when no
-    // fresh reviewer can start; only the borrowed-placement detail is approximate (#617).
+    // fresh reviewer can start; only the borrowed-placement detail is approximate (#617), as is
+    // the base-branch copy of the review profile's pin.
     let connected = |host: &str, slug: &str| {
         state.hosts.get(host).and_then(|h| {
             h.repos
@@ -2246,6 +2248,57 @@ esac
         verdict_state_at(crate::event::Verdict::Ready, sha)
     }
 
+    /// A parent checkout with `src/platform` initialized as an `o/sub` gitlink submodule, and
+    /// the submodule HEAD's sha.
+    fn submodule_tree() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("tree");
+        let sub = tree.join("src/platform");
+        std::fs::create_dir_all(&sub).unwrap();
+        sh(&tree, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            tree.join(".gitmodules"),
+            "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
+        )
+        .unwrap();
+        sh(
+            &tree,
+            &[
+                "config",
+                "submodule.src/platform.url",
+                "https://github.com/o/sub.git",
+            ],
+        );
+        sh(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("f"), "f\n").unwrap();
+        sh(&sub, &["add", "f"]);
+        sh(&sub, &["commit", "-qm", "sub"]);
+        let sha = sh(&sub, &["rev-parse", "HEAD"]);
+        let cacheinfo = format!("160000,{sha},src/platform");
+        sh(&tree, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        (d, tree, sub, sha)
+    }
+
+    /// The worker's READY in `o/sub#7`, with its spawn of `o/super` answered at `tree`.
+    fn submodule_ready(tree: &Path, sha: &str) -> crate::state::State {
+        let mut state = worker_ready(sha);
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+                sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
+            }
+        }
+        let open = state.prs.remove("o/r#7").unwrap();
+        state.prs.insert("o/sub#7".into(), open);
+        match state.prs.get_mut("o/sub#7").unwrap() {
+            crate::pr_lifecycle::PrLifecycle::Open(open) => {
+                open.as_mut().ready.as_mut().unwrap().repo = Some("o/super".into());
+            }
+            crate::pr_lifecycle::PrLifecycle::Ended(_) => panic!("the PR lifecycle ended"),
+        }
+        state
+    }
+
     /// A worker spawn of profile devin, up and folded through its READY at `sha`, before any
     /// verdict is written.
     fn worker_ready_unjudged(sha: &str) -> crate::state::State {
@@ -2965,47 +3018,8 @@ esac
     /// Claude's trust question is about that submodule repository.
     #[test]
     fn a_due_review_in_a_worktree_submodule_waits_for_its_reviewer() {
-        let d = tempfile::tempdir().unwrap();
-        let tree = d.path().join("tree");
-        let sub = tree.join("src/platform");
-        std::fs::create_dir_all(&sub).unwrap();
-        sh(&tree, &["init", "-q", "-b", "main"]);
-        std::fs::write(
-            tree.join(".gitmodules"),
-            "[submodule \"src/platform\"]\n\tpath = src/platform\n\turl = https://github.com/o/sub.git\n",
-        )
-        .unwrap();
-        sh(
-            &tree,
-            &[
-                "config",
-                "submodule.src/platform.url",
-                "https://github.com/o/sub.git",
-            ],
-        );
-        sh(&sub, &["init", "-q", "-b", "main"]);
-        std::fs::write(sub.join("f"), "f\n").unwrap();
-        sh(&sub, &["add", "f"]);
-        sh(&sub, &["commit", "-qm", "sub"]);
-        let sha = sh(&sub, &["rev-parse", "HEAD"]);
-        let cacheinfo = format!("160000,{sha},src/platform");
-        sh(&tree, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
-
-        let mut state = worker_ready(&sha);
-        for sp in state.spawns.values_mut() {
-            if sp.request.name == "dv-7" {
-                sp.request.repo = "o/super".into();
-                sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
-            }
-        }
-        let open = state.prs.remove("o/r#7").unwrap();
-        state.prs.insert("o/sub#7".into(), open);
-        match state.prs.get_mut("o/sub#7").unwrap() {
-            crate::pr_lifecycle::PrLifecycle::Open(open) => {
-                open.as_mut().ready.as_mut().unwrap().repo = Some("o/super".into());
-            }
-            crate::pr_lifecycle::PrLifecycle::Ended(_) => panic!("the PR lifecycle ended"),
-        }
+        let (_d, tree, _sub, sha) = submodule_tree();
+        let mut state = submodule_ready(&tree, &sha);
         let cfg = review_config_of(
             "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
         )
@@ -3025,6 +3039,64 @@ esac
             ),
             "the checkout opened is the submodule's, so its trust decides here too"
         );
+    }
+
+    /// The gate mirrors the spawn's stale-checkout fallback: a submodule at another commit is
+    /// not borrowed, so the fresh placement decides instead.
+    #[test]
+    fn a_due_review_whose_submodule_checkout_is_stale_keeps_the_fresh_judgment() {
+        let (_d, tree, _sub, sha) = submodule_tree();
+        assert_ne!(
+            sha, H,
+            "the fixture must not accidentally use the READY sha"
+        );
+        let mut state = submodule_ready(&tree, H);
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "a fresh tree can start while its checkout repository is trusted"
+        );
+        state.hosts.get_mut("h").unwrap().claude_untrusted = Some(vec!["o/super".into()]);
+        assert!(
+            matches!(
+                review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h"),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "the fresh tree would be of untrusted o/super here, so no reviewer can start"
+        );
+    }
+
+    /// A pin away cannot use the worker's local submodule checkout. Even with that checkout at
+    /// the PR commit, the gate predicts the pinned fresh reviewer.
+    #[test]
+    fn a_due_review_pinned_elsewhere_does_not_borrow_a_worktree_submodule() {
+        let (_d, tree, _sub, sha) = submodule_tree();
+        let mut state = submodule_ready(&tree, &sha);
+        state.hosts.insert(
+            "h2".into(),
+            serde_json::from_value(json!({
+                "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/super"],
+                "claude_untrusted": [], "ts": chrono::Utc::now(),
+            }))
+            .unwrap(),
+        );
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\nhost = \"h2\"\n",
+        )
+        .unwrap();
+        match review_due(&state, "o/sub", 7, &cfg, Utc::now(), "h") {
+            Some(ReviewDue::Waiting { agent, spawned, .. }) => {
+                assert_eq!(agent, format!("agent:h2/s/s-rv7-{}", &sha[..8]));
+                assert!(!spawned);
+            }
+            got => panic!("{got:?}"),
+        }
     }
 
     /// A merge running away from the worker cannot inspect the worker's tree for a borrowed
