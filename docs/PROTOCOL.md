@@ -134,8 +134,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `proc.detached` | host, pid, agent, cmd?, started?, sid? (the job's own session, Linux: `run --detach` starts it with `setsid`, so sid == pid; kept in `State.job_sessions` past the record's clear, until the agent's `agent.down` or the host's clear with `sid`, sent once no live process holds that session and its number may be reused, or its pid already leads a process newer than the job; neither clear judges a job started after the host's process-table read; a clear with `sid` ends the session and leaves the group records alone; the same agent's later leader record, `sid == pid` and started after the session's job, takes its reused session over; another agent's record never moves a session, as its `started` is its own claim: only the host's end clear does, handing the session to the group record at that pid when it started after the ended session, #477) — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
 | | `agent.stuck` | agent, cause?, detail, until?, session? — no `cause` clears the record. One for an agent that is not up, naming another session than the agent's current one (#477), or a `cause` written before the agent last started working, is dropped | | host |
 | | `agent.signal` | agent, program, signal, detail? — a stop kind (`rate_limit`, `quota`, `error`, `account`, `permission`, `question`, `context_full`, `compacting`) stops the agent; `compacted` ends a `compacting` stop only; `idle` changes nothing; `prompt`, `turn_end`, `resumed` and unmapped ones end the stop. Dropped: of an agent that is not up, or written before the current incarnation's `agent.up` | | agent, host |
-| update | `update.requested` | host?, target? (read only, no release writes it yet) — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
-| | `update.result` | host, ok, commit?, error? (`{host, outcome}` with `current`, `skipped`, `replaced` or `failed` is also read, for the next release to write) — folded only from the host actor it names, only for a host the request asks (any host when it names none), first answer per host | re = the request | host |
+| update | `update.requested` | host?, target? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; `target` names the `origin/main` head it asks for; written by `agent-fleet self-update` as `host:<this machine>` (no `target`: the head is read when the host answers), and by a host's own timer for itself | | host |
+| | `update.result` | host, outcome — `{status: current, commit}` (the binary already runs it, or the request's `target` is the commit it runs — answered however old the request), `{status: skipped, running, target}` (the pull changed nothing the binary is built from; it still runs `running`), `{status: replaced, commit?}`, `{status: failed, running?, error?}`; a legacy `{host, ok, commit?, error?}` is still read and folds as `replaced`/`failed` — folded only from the host actor it names, only for a host the request asks (any host when it names none), first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, first answer per host | re = the request | host |
 | rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor and only while `agent` holds the root-coordinator role, into `State.rotations` | | host |
@@ -447,10 +447,11 @@ keyed by agent id, `spawns` (the request, who asked, the result and answer time)
 is still up — `early_spawn_results` (answers whose request has not folded yet, kept the same 24 h)
 — `spawned` (every agent a spawn answered `ok`, the compact indefinite proof cache
 attribution uses after the full spawn record prunes), `updates` (who asked, each host's
-`update.result` as one explicit state per host — `asked` (no answer yet), `updated`
-or `failed` with the commit each names, and the error on a failure; a terminal state refuses a
-second answer; `/state` carries each as `{host, ok, commit?, error?}`) keyed by
-`update.requested` id,
+`update.result` as one explicit state per host — `asked` (no answer yet), `current`,
+`updated` or `failed` with the commit each names, and the error on a failure; a terminal state refuses a
+second answer; `/state` carries each as `{host, ok, commit?, error?}` with `current` and `updated` both
+as `ok`) keyed by
+`update.requested` id (with the `target` it named, when it named one),
 kept for 24 h — unless a host still runs the commit its failed answer reports — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
 by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
 first showed the account out) keyed by `<host>:<kind>` (for a separate claude account, the `claude@<configured value, with non-path characters percent-encoded>` kind), `hogs` (the hot process-group report and
@@ -2380,22 +2381,24 @@ after the crate version, and `doctor` reports `build` when live hosts disagree, 
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
 `agent-fleet self-update` writes `update.requested`. Each host that sees it within 15 min and
-has not answered it yet, in the clone its binary was built from: refuses a clone not on `main`
+has not answered it yet — or however old, when its `target` is the commit the binary already
+runs — in the clone its binary was built from: refuses a clone not on `main`
 or with uncommitted changes to tracked files, fetches `origin/main` and merges it with
-`git merge --ff-only`. Unless the pulled head is the commit it already runs, it compares the
+`git merge --ff-only`. When the pulled head is the commit it already runs — or the request's
+`target` is — it answers `current` with that commit and does nothing else. Otherwise it compares the
 commit its binary reports with that head. When every changed path is outside `src/`, is not a
 root `Cargo.*` file and is not `build.rs`, the update ends there: the clone has fast-forwarded, but the
-host does not build, replace its binary or restart, and its ok answer names the commit it still
-runs. Anything not proved to be outside those paths rebuilds. The comparison starts at the
+host does not build, replace its binary or restart, and its `skipped` answer names the commit it still
+runs and the `target` it pulled. Anything not proved to be outside those paths rebuilds. The comparison starts at the
 binary's own commit, not merely at the clone's `HEAD`, because a failed or skipped update can
 already have moved `HEAD`; a source change pulled once is never forgotten. Otherwise it runs
 `cargo install --locked --path <clone> --root <tmp>` (the `cargo` beside its own binary, else the
 one on `PATH`) with `<tmp>` in its binary's directory, runs the build's `--version` and refuses
 one that does not name the pulled head (the old binary stays, the answer is not ok), and renames
 the build over its binary — never overwriting it in place, which kills a running binary on
-macOS. A skipped update answers `update.result` and keeps running. Otherwise the host answers
-`update.result` (ok, the commit it will run, or on failure the commit it still runs, and the
-error). When it replaced its binary it then exits with status 75 so its supervisor (systemd
+macOS. Otherwise the host answers
+`update.result` (`replaced` with the commit it will run, or `failed` with the commit it still
+runs and the error). When it replaced its binary it then exits with status 75 so its supervisor (systemd
 `Restart=on-failure` or launchd
 `KeepAlive`) starts the new binary. The CLI waits (20 min) until each host that sent
 `host.health` in the last 3 min has refused, or reports in `host.health` the commit it named,
@@ -2413,9 +2416,12 @@ write it, as any other event. Treat the token as the right to restart the fleet.
 **Automatic trigger.** Every 5 minutes a host fetches `origin/main` of its clone. When the commit
 its binary was built from is an ancestor of `origin/main`, not equal to it, and the difference
 touches `src/`, a root `Cargo.*` file or `build.rs`, it writes `update.requested` with `host`
-set to itself, so no other host runs it; it runs like any other request. A target without such a
+set to itself and `target` to that `origin/main` head, so no other host runs it; it runs like
+any other request. A target without such a
 change is not behind and does not start `behind_since`. It asks once per `origin/main` commit: a
-build that failed is not asked for again until `origin/main` moves. It asks nothing while a
+build that failed is not asked for again until `origin/main` moves, but a request for that
+`target` that stays unanswered past 15 min is asked again (the answer may have been lost to a
+restart). It asks nothing while a
 request for this host waits, while an update holds
 the clone's lock, or when its commit is not an ancestor of `origin/main` (a build from
 elsewhere) or unknown. From the first fetch that finds it behind until one finds it is not, its
