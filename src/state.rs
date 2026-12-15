@@ -2391,28 +2391,32 @@ fn hang_rank(n: Option<HangNotice>) -> u8 {
 }
 
 /// The transition table of one hung-process report, keyed by pid and process start. A report
-/// of the stored process dates from its first sighting and moves its notice only forward
-/// (`Untold`, `OwnerTold`, `Escalated`); a report without a notice (an older writer) keeps the
-/// stored one. A report or clear naming an older `started` than the stored one is a late event
-/// of a reused pid and changes nothing; a newer `started` starts a new episode. A clear that
-/// names no `started` (an older writer) clears whatever stands. `None`: refused.
+/// that names no `started`, or lands on a stored one that names none, is of the stored process
+/// (a tick that could not read the start time must not reset the episode); two different
+/// `started` values are two processes, and a report of another process starts a new episode
+/// (an older one too: a start time read a second off must not freeze the record). A clear
+/// naming an older `started` than the stored one is a late clear of a reused pid and is
+/// refused. Within one process the report dates from its first sighting and its notice only
+/// moves forward: `None` and `Untold` both mean untold, a higher step replaces the stored one
+/// (skipping `OwnerTold` is legal: a lead told while the owner's tell was lost), anything else
+/// keeps it, and a report without a notice (an older writer) keeps it. A clear that names no
+/// `started` (an older writer) clears whatever stands. `None`: refused.
 fn hang_next(stored: Option<&ProcessHung>, d: &ProcessHung, ts: DateTime<Utc>) -> Option<HangMove> {
-    let older = stored
-        .and_then(|h| h.started.zip(d.started))
-        .is_some_and(|(have, got)| got < have);
-    if older {
-        return None;
-    }
     if d.evidence.is_none() {
-        return Some(HangMove::Clear);
+        let older = stored
+            .and_then(|h| h.started.zip(d.started))
+            .is_some_and(|(have, got)| got < have);
+        return (!older).then_some(HangMove::Clear);
     }
-    let same = stored.filter(|h| h.started == d.started);
+    let same =
+        stored.filter(|h| h.started.is_none() || d.started.is_none() || h.started == d.started);
     let notice = match same {
-        Some(h) if hang_rank(d.notice) <= hang_rank(h.notice) => h.notice,
+        Some(h) if h.notice.is_some() && hang_rank(d.notice) <= hang_rank(h.notice) => h.notice,
         _ => d.notice,
     };
     Some(HangMove::Store(ProcessHung {
         since: same.and_then(|h| h.since).or(d.since).or(Some(ts)),
+        started: d.started.or(same.and_then(|h| h.started)),
         notice,
         ..d.clone()
     }))
@@ -10087,7 +10091,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hung_event_of_an_older_process_on_a_reused_pid_changes_nothing() {
+    fn a_late_clear_of_an_older_process_on_a_reused_pid_changes_nothing() {
         let old = Utc::now() - chrono::Duration::hours(1);
         let new = Utc::now();
         let mut s = State::default();
@@ -10096,8 +10100,6 @@ mod tests {
             Some(new),
             Some(HangNotice::OwnerTold { at: new }),
         ));
-        s.apply(&hang(Some("late"), Some(old), None));
-        assert_eq!(s.hung["h:30"].evidence.as_deref(), Some("e"));
         s.apply(&hang(None, Some(old), None));
         assert!(
             s.hung.contains_key("h:30"),
@@ -10133,6 +10135,104 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ProcessHung>(n).unwrap().notice,
             Some(HangNotice::Untold)
+        );
+    }
+
+    #[test]
+    fn every_stored_notice_meets_every_reported_one_against_the_written_moves() {
+        let t = Utc::now();
+        let t2 = t + chrono::Duration::minutes(5);
+        let (u, o, o2, e) = (
+            HangNotice::Untold,
+            HangNotice::OwnerTold { at: t },
+            HangNotice::OwnerTold { at: t2 },
+            HangNotice::Escalated { at: t },
+        );
+        // (stored, reported, result): forward moves and fills land, everything else keeps stored.
+        let moves = [
+            (None, None, None),
+            (None, Some(u), Some(u)),
+            (None, Some(o), Some(o)),
+            (None, Some(e), Some(e)),
+            (Some(u), None, Some(u)),
+            (Some(u), Some(u), Some(u)),
+            (Some(u), Some(o), Some(o)),
+            (Some(u), Some(e), Some(e)),
+            (Some(o), None, Some(o)),
+            (Some(o), Some(u), Some(o)),
+            (Some(o), Some(o2), Some(o)),
+            (Some(o), Some(e), Some(e)),
+            (Some(e), None, Some(e)),
+            (Some(e), Some(u), Some(e)),
+            (Some(e), Some(o), Some(e)),
+            (Some(e), Some(e), Some(e)),
+        ];
+        let rec = |notice| ProcessHung {
+            host: "h".into(),
+            pid: 30,
+            pids: vec![30],
+            agent: None,
+            command: None,
+            started: Some(t),
+            evidence: Some("e".into()),
+            since: None,
+            checked: None,
+            notice,
+        };
+        for (stored, reported, want) in moves {
+            let got = hang_next(Some(&rec(stored)), &rec(reported), t2);
+            assert_eq!(
+                got,
+                Some(HangMove::Store(ProcessHung {
+                    since: Some(t2),
+                    ..rec(want)
+                })),
+                "stored {stored:?}, reported {reported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_of_another_start_is_a_new_episode_and_one_naming_no_start_keeps_the_episode() {
+        let old = Utc::now() - chrono::Duration::hours(1);
+        let new = Utc::now();
+        let mut s = State::default();
+        s.apply(&hang(
+            Some("e"),
+            Some(new),
+            Some(HangNotice::Escalated { at: new }),
+        ));
+        let before = s.hung["h:30"].clone();
+        s.apply(&hang(Some("e"), None, None));
+        assert_eq!(s.hung["h:30"], before, "no start: the stored process");
+        s.apply(&hang(Some("e"), Some(old), None));
+        let h = &s.hung["h:30"];
+        assert_eq!(
+            (h.started, h.notice),
+            (Some(old), None),
+            "another start: new episode"
+        );
+    }
+
+    #[test]
+    fn an_old_binarys_event_line_folds_and_a_notice_round_trips() {
+        let line = serde_json::to_string(&hang(Some("0% CPU"), Some(Utc::now()), None)).unwrap();
+        assert!(!line.contains("notice"), "{line}");
+        let e: Event = serde_json::from_str(&line).expect("the old shape parses");
+        let mut s = State::default();
+        s.apply(&e);
+        assert_eq!(s.hung["h:30"].notice, None);
+        for n in [
+            HangNotice::Untold,
+            HangNotice::OwnerTold { at: Utc::now() },
+            HangNotice::Escalated { at: Utc::now() },
+        ] {
+            let j = serde_json::to_string(&n).unwrap();
+            assert_eq!(serde_json::from_str::<HangNotice>(&j).unwrap(), n);
+        }
+        assert_eq!(
+            serde_json::to_string(&HangNotice::Untold).unwrap(),
+            r#"{"state":"untold"}"#
         );
     }
 
