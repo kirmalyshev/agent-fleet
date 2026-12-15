@@ -3330,10 +3330,14 @@ async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
     }
 }
 
-/// Starts one spawn this process runs (#503). Takes the busy guard first, writes
-/// `spawn.started` while holding it, and runs the spawn only once the start is recorded, so a
-/// drain that begins meanwhile waits for it and never strands a start. A start that is not
-/// recorded runs nothing, and is removed from `seen` so the next scan tries it again.
+/// Starts one spawn this process runs (#503). The batch came from one snapshot and runs
+/// serially, so the request is read from the log again first (#536): answered meanwhile —
+/// a retire's stale-claim resolution among them — it is left alone; claimed by another run's
+/// `spawn.started`, or its agent up, the same; past its 15 minutes it is answered `expired`,
+/// never run. Then the busy guard is taken, `spawn.started` written while holding it, and the
+/// spawn runs only once the start is recorded, so a drain that begins meanwhile waits for it
+/// and never strands a start. A start that is not recorded runs nothing, and is removed from
+/// `seen` so the next scan tries it again.
 async fn start_and_run(
     host: &Host,
     id: &str,
@@ -3342,6 +3346,33 @@ async fn start_and_run(
     run: &str,
     seen: &mut HashSet<String>,
 ) {
+    match host.view() {
+        Ok(v) => match v.state.spawns.get(id) {
+            Some(fresh) => {
+                if fresh.result.is_some() || v.state.agents.contains_key(&fresh.request.agent) {
+                    return;
+                }
+                if v.state.spawn_started.contains_key(id) {
+                    // Another run started it: the next scan takes it as `lost`.
+                    seen.remove(id);
+                    return;
+                }
+                if Utc::now() - fresh.since > REQUEST_MAX_AGE {
+                    reject(host, id, fresh, SPAWN_EXPIRED, &v.state).await;
+                    return;
+                }
+            }
+            None => {
+                seen.remove(id);
+                return;
+            }
+        },
+        Err(e) => {
+            eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
+            seen.remove(id);
+            return;
+        }
+    }
     // A restart that began meanwhile takes no new spawn: the new process runs it.
     let Some(busy) = host.busy_guard(format!("spawn of {}", sp.request.agent)) else {
         return;
@@ -4066,7 +4097,7 @@ async fn stuck(
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.
-    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix) {
+    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix, chrono::Utc::now()) {
         if !host.cfg.stuck_act {
             let m = crate::stuck::handoff_suggestion(
                 state,
@@ -6578,6 +6609,73 @@ profile = "devin"
             "a reviewer that is down holds nothing: still the author's"
         );
     }
+    /// #617: a reviewer borrowing the submodule checkout inside the author's tree still holds
+    /// that tree: retiring the author would remove the checkout from under the reviewer.
+    #[test]
+    fn a_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/w/src/platform".into());
+        rv.result.as_mut().unwrap().worktree = Some("/w/src/platform".into());
+        let mut s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+        let rv = "agent:h/s/s-rv12-01234567";
+        s.agents
+            .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(20));
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7))),
+            "once the reviewer is down the author's tree is its own again"
+        );
+    }
+
+    /// Canonical and recorded path spellings can differ across a symlinked component. The
+    /// reviewer spawn's own author metadata still proves which tree it borrowed.
+    #[test]
+    fn a_borrowing_reviewer_holds_the_tree_named_in_its_spawn_even_across_path_spelling() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/private/w/src/platform".into());
+        rv.result.as_mut().unwrap().worktree = Some("/private/w/src/platform".into());
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+
+    /// #617: containment is by path components, never a string prefix: a nested worktree holds
+    /// its outer tree, while a sibling whose name only starts with the tree's does not.
+    #[test]
+    fn path_containment_holds_a_nested_tree_but_not_a_sibling_prefix() {
+        let nested = answered(
+            req(Some("/w/nested".into())),
+            "agent:h/s/x",
+            "/w/nested",
+            10,
+        );
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), nested]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+
+        let sibling = answered(
+            req(Some("/w2/src/platform".into())),
+            "agent:h/s/x",
+            "/w2/src/platform",
+            10,
+        );
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), sibling]);
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7)))
+        );
+    }
+
+    /// #617: the written-not-answered window holds the author's tree for a nested checkout too:
+    /// the reviewer's pane may still be about to open there.
+    #[test]
+    fn an_unanswered_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/w/src/platform".into());
+        rv.result = None;
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+
     /// #569: written, not answered yet: the reviewer is about to open in the tree.
     #[test]
     fn an_unanswered_borrowing_reviewer_holds_the_author_s_tree() {
@@ -6939,11 +7037,18 @@ profile = "devin"
 
     /// Appends spawn request `r` to the host's replica; returns its id.
     fn asked(host: &Host, r: &SpawnRequested) -> String {
+        asked_at(host, r, Utc::now())
+    }
+
+    /// As `asked`, with the request's `ts` — the record's age — set.
+    fn asked_at(host: &Host, r: &SpawnRequested, ts: DateTime<Utc>) -> String {
         let agent = Actor {
             kind: ActorKind::Agent,
             id: "agent:h/s/me".into(),
         };
-        let e = Envelope::new(agent, "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let mut e =
+            Envelope::new(agent, "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        e.ts = ts;
         let id = e.id.clone();
         host.replica.lock().unwrap().append(&e).unwrap();
         id
@@ -8885,11 +8990,12 @@ profile = "devin"
     async fn a_draining_host_writes_no_start_and_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let id = asked(&host, &req(None));
         host.drain("test".into(), tokio::time::Instant::now());
-        let mut seen = HashSet::from(["req1".to_string()]);
+        let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,
-            "req1",
+            &id,
             &spawn_of(req(None)),
             &State::default(),
             RUN,
@@ -8916,10 +9022,11 @@ profile = "devin"
             ),
             Store::open(&dir.path().join("replica.db")).unwrap(),
         ));
-        let mut seen = HashSet::from(["req1".to_string()]);
+        let id = asked(&host, &req(None));
+        let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,
-            "req1",
+            &id,
             &spawn_of(req(None)),
             &State::default(),
             RUN,
@@ -8927,7 +9034,7 @@ profile = "devin"
         )
         .await;
         assert!(
-            !seen.contains("req1"),
+            !seen.contains(&id),
             "a refused start is forgotten, so the next scan retries it"
         );
         assert!(started_recorded(&host).is_empty());
@@ -8938,10 +9045,11 @@ profile = "devin"
     async fn a_recorded_start_comes_before_the_spawn_it_runs() {
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
-        let mut seen = HashSet::from(["req1".to_string()]);
+        let id = asked(&host, &req(None));
+        let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,
-            "req1",
+            &id,
             &spawn_of(req(None)),
             &State::default(),
             RUN,
@@ -8968,6 +9076,129 @@ profile = "devin"
             })
             .collect();
         assert_eq!(order, ["started", "result"]);
+    }
+
+    /// #536: the batch is picked from one snapshot and run serially. A request that aged past
+    /// its 15 minutes while earlier spawns of the batch ran is answered `expired`, never
+    /// started — the sweep would count it dead mid-execution otherwise.
+    #[tokio::test]
+    async fn a_request_aged_out_since_the_batch_was_picked_is_expired_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let id = asked_at(
+            &host,
+            &req(None),
+            Utc::now() - REQUEST_MAX_AGE - chrono::Duration::minutes(1),
+        );
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(
+            started_recorded(&host).is_empty(),
+            "an aged-out request is never started"
+        );
+        let r = result(&host).expect("the request is still answered");
+        assert!(!r.ok && r.error.as_deref() == Some(SPAWN_EXPIRED), "{r:?}");
+    }
+
+    /// #536: an answer that landed since the batch was picked — a retire's stale-claim
+    /// resolution among them — stands; the request is not run under it.
+    #[tokio::test]
+    async fn a_request_answered_since_the_batch_was_picked_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let r = req(None);
+        let id = asked(&host, &r);
+        let failed = host.presence(Known::SpawnResult(SpawnResult {
+            agent: r.agent.clone(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("the agent is gone; its stale claim is resolved".into()),
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&failed.re(&id).into_event())
+            .unwrap();
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(
+            started_recorded(&host).is_empty(),
+            "nothing starts over an answer"
+        );
+        assert_eq!(results(&host).len(), 1, "the first answer stands");
+    }
+
+    /// #536: a recheck that cannot read the log forgets the request, so the next scan retries
+    /// or expires it instead of skipping it for the life of the process.
+    #[tokio::test]
+    async fn a_request_whose_recheck_cannot_read_the_log_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let id = asked(&host, &req(None));
+        rusqlite::Connection::open(dir.path().join("replica.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE events")
+            .unwrap();
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(!seen.contains(&id), "the next scan takes it again");
+    }
+
+    /// #536: a request another run of this host claimed by `spawn.started` is not run under
+    /// it. Out of `seen`, the next scan takes it as `lost`.
+    #[tokio::test]
+    async fn a_request_another_run_started_is_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let r = req(None);
+        let id = asked(&host, &r);
+        let started = host.presence(Known::SpawnStarted(SpawnStarted {
+            agent: r.agent.clone(),
+            run: "another".into(),
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&started.re(&id).into_event())
+            .unwrap();
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert_eq!(started_recorded(&host), ["another"], "no second start");
+        assert!(result(&host).is_none(), "a live claim is not answered");
+        assert!(!seen.contains(&id), "the next scan takes it as `lost`");
     }
 
     #[test]
@@ -11489,6 +11720,158 @@ profile = "devin"
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("retire never ran");
+    }
+
+    /// #536: the close retire owns the tree while it runs — a `worktree.retiring` claim,
+    /// ended `done` when the tree is gone — so a spawn landing meanwhile is refused by the
+    /// claim, and its success never folds under the retire.
+    #[tokio::test]
+    async fn a_close_retire_claims_the_tree_then_runs_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        retire_cfg(&co, "#!/bin/sh\nrm -rf \"$1\"\n");
+        std::fs::write(co.join("r.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let rq =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        host.replica.lock().unwrap().append(&rq).unwrap();
+        execute(
+            &host,
+            &rq.id,
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        host.agent_up(
+            "w:1",
+            &json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" }),
+        )
+        .await;
+        host.agent_down("w:1", "pane closed").await;
+        let t = crate::scan::real(wt.to_str().unwrap());
+        let ends = |h: &Host| -> Vec<bool> {
+            h.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::WorktreeRetireEnded(d)) if d.path == t => Some(d.done),
+                    _ => None,
+                })
+                .collect()
+        };
+        for _ in 0..50 {
+            if !ends(&host).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            ends(&host),
+            [true],
+            "the claim ends done once the tree is gone"
+        );
+        assert!(!wt.exists(), "the hook ran and removed the tree");
+        let order: Vec<String> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::WorktreeRetiring(d)) if d.path == t => Some("claim".into()),
+                Body::Known(Known::WorktreeRetireEnded(d)) if d.path == t => {
+                    Some(format!("ended-done:{}", d.done))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["claim", "ended-done:true"], "{order:?}");
+    }
+
+    /// #536: the close's `retire_target` decided on a snapshot; a spawn request standing on
+    /// the tree when the retire claims it refuses the retire — the hook never runs under it
+    /// and the claim ends not done. (Too old for `held_by_another` to have stopped the
+    /// decision: it counts only a newer spawn's handover.)
+    #[tokio::test]
+    async fn a_close_retire_leaves_a_tree_another_spawn_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        retire_cfg(&co, "#!/bin/sh\nrm -rf \"$1\"\n");
+        std::fs::write(co.join("r.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let rq =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        host.replica.lock().unwrap().append(&rq).unwrap();
+        execute(
+            &host,
+            &rq.id,
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        host.agent_up(
+            "w:1",
+            &json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" }),
+        )
+        .await;
+        // A request claiming the same tree stands, unanswered: registered before dv-7's own,
+        // so the close's `retire_target` does not count it a newer handover.
+        let repl: SpawnRequested = serde_json::from_value(json!({
+            "name": "r-2", "agent": "agent:h/s/r-2", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "r-2", "profile": "devin", "brief": "x", "why": "t",
+            "worktree": wt.to_str().unwrap()
+        }))
+        .unwrap();
+        let mut rq2 =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(repl))).into_event();
+        rq2.ts = rq.ts - chrono::Duration::minutes(1);
+        host.replica.lock().unwrap().append(&rq2).unwrap();
+        host.agent_down("w:1", "pane closed").await;
+        let t = crate::scan::real(wt.to_str().unwrap());
+        let mut ends = Vec::new();
+        for _ in 0..50 {
+            ends = host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::WorktreeRetireEnded(d)) if d.path == t => Some(d.done),
+                    _ => None,
+                })
+                .collect();
+            if !ends.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(ends, [false], "the claim ends not done: {ends:?}");
+        assert!(
+            wt.exists(),
+            "the hook never ran; the tree stays for the claim"
+        );
     }
     fn blockers(h: &Host) -> Vec<String> {
         h.replica
