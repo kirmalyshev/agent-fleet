@@ -3996,6 +3996,7 @@ profile = "p"
             "s",
             crate::event::Known::AgentUsage(crate::event::AgentUsage {
                 agent: id.into(),
+                session: None,
                 rss_kb: None,
                 cpu_pct: None,
                 procs: None,
