@@ -4102,6 +4102,11 @@ async fn main() -> Result<()> {
                 eprintln!("standing lead; leads are not retired");
                 std::process::exit(1);
             }
+            if let Some(why) =
+                retire::unheard(&state, &target_agent, &target_host, chrono::Utc::now())
+            {
+                bail!("{agent}: {why}");
+            }
             let e = Envelope::new(ctx.me().await?, &project, body);
             let (ty, id) = (e.body.type_name(), e.id.clone());
             // The hub's append order is the life-pinning order: a spooled request the host has
@@ -4110,15 +4115,6 @@ async fn main() -> Result<()> {
                 format!("{ty} {id}: if the hub did take it, {target_host} still runs it")
             })?;
             println!("{ty} {id}");
-            let heard = state
-                .hosts
-                .get(&target_host)
-                .is_some_and(|h| chrono::Utc::now() - h.ts <= chrono::Duration::minutes(3));
-            if !heard {
-                eprintln!(
-                    "no health from {target_host} in 3 min: without its host agent nothing answers"
-                );
-            }
             eprintln!("{agent}: asked host {target_host} to retire it");
             let done = retire::wait_result(&ctx.client()?, &id).await?;
             if done.ok {

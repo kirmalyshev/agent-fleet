@@ -210,7 +210,9 @@ standing lead the refused `retire.result` is the logged refusal, and the request
 replacement's reason as `replace_lead`. The host journals a taken request before running it and
 the exact answer and its follow-up events before publishing them (`retire-spool` in the instance
 data dir): after a restart it sends them again rather than run the retire again, while a crash
-before the answer was complete takes the request up again. A host that cannot write that journal
+before the answer was complete takes the request up again. The CLI asks nothing of a host that
+has sent no health for 3 min and says to restart it. The journal gives up after 24 h on an event
+the hub keeps refusing and on an unfinished entry whose request is closed. A host that cannot write that journal
 refuses the request.
 
 `agent-fleet task rm --orphaned` is the coded backlog sweep for logs written before that rule:

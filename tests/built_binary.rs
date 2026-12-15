@@ -253,6 +253,16 @@ fn http(addr: &str, method: &str, token: &str, body: &str) -> (String, String) {
 /// request from the agent and the result from the host, which alone may write it (#546).
 #[test]
 fn a_local_retire_with_an_agent_token_is_asked_and_answered_through_the_hub() {
+    local_retire(true);
+}
+
+/// The host is down: nothing is asked and the CLI says how to restart it, at once.
+#[test]
+fn a_retire_on_a_host_not_heard_from_fails_at_once() {
+    local_retire(false);
+}
+
+fn local_retire(host_heard: bool) {
     use std::time::{Duration, Instant};
     struct Kill(std::process::Child);
     impl Drop for Kill {
@@ -264,9 +274,11 @@ fn a_local_retire_with_an_agent_token_is_asked_and_answered_through_the_hub() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     let agent = "agent:h/s/t-1";
+    // Dated now: a fresh host.health ages a month-old spawn record out of the fold.
+    let now = chrono::Utc::now().to_rfc3339();
     let row = |id: &str, ty: &str, actor: &str, data: &str, re: &str| {
         format!(
-            r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"2026-11-16T12:00:00Z","actor":{{"kind":"{}","id":"{actor}"}},"project":"p",{re}"data":{data}}}"#,
+            r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"{}","id":"{actor}"}},"project":"p",{re}"data":{data}}}"#,
             actor.split(':').next().unwrap()
         )
     };
@@ -295,6 +307,21 @@ fn a_local_retire_with_an_agent_token_is_asked_and_answered_through_the_hub() {
             (res, "spawn.result", &spawned),
         ],
     );
+    if host_heard {
+        let health = row(
+            "01J0000000000000000000000F",
+            "host.health",
+            "host:h",
+            r#"{"host":"h","disk_free":1,"disk_total":1,"agents":1}"#,
+            "",
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO events (id, type, json) VALUES (?1, 'host.health', ?2)",
+            ["01J0000000000000000000000F", &health],
+        )
+        .unwrap();
+    }
     let token = h.join("agent-token");
     let minted = run(
         h,
@@ -335,7 +362,7 @@ fn a_local_retire_with_an_agent_token_is_asked_and_answered_through_the_hub() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let shared = std::fs::read_to_string(&host_token).unwrap();
-    let cli = spawn_bin(&[
+    let mut cli = spawn_bin(&[
         "--hub",
         &format!("http://{addr}"),
         "--token-file",
@@ -347,8 +374,27 @@ fn a_local_retire_with_an_agent_token_is_asked_and_answered_through_the_hub() {
         "retire",
         "t-1",
     ]);
+    if !host_heard {
+        let out = cli.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("agent-fleet host"), "{err}");
+        assert!(Instant::now() < until, "it waited");
+        let state = http(&addr, "GET", shared.trim(), "").1;
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let none = state["retires"].as_object().is_none_or(|r| r.is_empty());
+        assert!(none, "{state}");
+        return;
+    }
     let id = loop {
-        assert!(Instant::now() < until, "no retire.requested");
+        if Instant::now() >= until || cli.try_wait().unwrap().is_some() {
+            let _ = cli.kill();
+            let out = cli.wait_with_output().unwrap();
+            panic!(
+                "no retire.requested: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         let state = http(&addr, "GET", shared.trim(), "").1;
         let state: serde_json::Value = serde_json::from_str(&state).unwrap();
         let found = state["retires"].as_object().and_then(|r| r.keys().next());
@@ -363,8 +409,7 @@ fn a_local_retire_with_an_agent_token_is_asked_and_answered_through_the_hub() {
         "host:h",
         &format!(r#"{{"agent":"{agent}","ok":true,"outcome":"retired","text":"retired by h"}}"#),
         &format!(r#""re":"{id}","#),
-    )
-    .replace("2026-11-16T12:00:00Z", &chrono::Utc::now().to_rfc3339());
+    );
     let posted = http(&addr, "POST", shared.trim(), &answer);
     assert!(posted.0.contains("200"), "{posted:?}");
     let out = cli.wait_with_output().unwrap();

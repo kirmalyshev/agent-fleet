@@ -1911,6 +1911,27 @@ pub fn request(
     ))
 }
 
+/// Why `retire <name>` must not ask `host` now: only its host agent can answer, and it has sent
+/// no health lately. `agent` is the full id, which names the herdr session to restart it for.
+pub fn unheard(
+    state: &crate::state::State,
+    agent: &str,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if state
+        .hosts
+        .get(host)
+        .is_some_and(|h| now - h.ts <= chrono::Duration::minutes(3))
+    {
+        return None;
+    }
+    let session = agent.split('/').nth(1).unwrap_or("<session>");
+    Some(format!(
+        "no health from {host} in 3 min, so nothing was asked. Restart its host agent on {host} (its service, or `agent-fleet host --herdr-socket <socket> --session {session}`), then run this again"
+    ))
+}
+
 /// Whether the latest ok spawn of `agent` on `host` handed it `tree` from a predecessor, and no
 /// newer spawn handed it on to another. With the marker (which names the chain's first agent,
 /// whose record may be gone) this shows the fleet's own tree now belongs to `agent` (#507).
@@ -2486,6 +2507,7 @@ pub fn due(
 
 /// The host's retire journal directory, under the instance data dir.
 const SPOOL_DIR: &str = "retire-spool";
+const SPOOL_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
 
 /// What is durable about one taken request. `running` (with the tree of an unrecorded agent,
 /// once known: a rerun can no longer find it after the pane closed) is replaced by `answer`
@@ -2590,8 +2612,6 @@ impl Served {
 
     /// Journals `send`, publishes it in order, and keeps what the hub refused for the next
     /// tick (and, journaled, for the next process). A journal write that failed is retried then.
-    // ponytail: a follow-up the hub refuses for good is retried every tick; give it an age
-    // limit if that ever happens.
     async fn deliver(
         &mut self,
         host: &crate::host::Host,
@@ -2605,7 +2625,16 @@ impl Served {
         let _ = self.write(&id, &entry(&send));
         let mut left = Vec::new();
         for e in send {
-            if !host.publish(e.clone()).await {
+            if host.publish(e.clone()).await {
+                continue;
+            }
+            if chrono::Utc::now() - e.ts > SPOOL_MAX_AGE {
+                eprintln!(
+                    "agent-fleet host: retire {id}: giving up on {} after {} h refused",
+                    e.body.type_name(),
+                    SPOOL_MAX_AGE.num_hours()
+                );
+            } else {
                 left.push(e);
             }
         }
@@ -2614,6 +2643,27 @@ impl Served {
         } else {
             let _ = self.write(&id, &entry(&left));
             self.unsent.push((id, left));
+        }
+    }
+
+    /// Removes old `running` files whose request will not be taken up again.
+    fn prune(&self, state: &crate::state::State) {
+        let Ok(files) = std::fs::read_dir(self.dir.join(SPOOL_DIR)) else {
+            return;
+        };
+        for file in files.flatten().map(|f| f.path()) {
+            let id = file.file_stem().and_then(|x| x.to_str()).unwrap_or("");
+            let old = std::fs::metadata(&file)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| {
+                    chrono::Utc::now() - chrono::DateTime::<chrono::Utc>::from(t) > SPOOL_MAX_AGE
+                });
+            if old
+                && !state.retires.get(id).is_some_and(|r| r.open())
+                && matches!(read_spool(&file), Ok(SpoolEntry::Running { .. }))
+            {
+                self.clear(id);
+            }
         }
     }
 
@@ -2634,6 +2684,7 @@ impl Served {
 /// tick, one at a time, so a retire never overlaps another on this host.
 pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     let Ok(view) = host.view() else { return };
+    served.prune(&view.state);
     // What the hub did not take is sent again, never worked out again: the retire ran.
     for (id, mut send) in std::mem::take(&mut served.unsent) {
         // An answer to a request that no longer takes one is dropped; the follow-ups are not.
@@ -2667,7 +2718,15 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
         // Nothing irreversible runs before the journal can say this host took the request:
         // without even that local write it is refused rather than run untracked.
         let interrupted = served.interrupted(&id);
-        let tree = interrupted.clone().flatten();
+        let journaled = interrupted.clone().flatten();
+        let found = match crate::spawn::find_spawn(state, &req.request.agent) {
+            Some(_) => None,
+            None => unrecorded(state, &req.request.agent, &host.cfg.host)
+                .ok()
+                .flatten()
+                .map(|u| u.tree),
+        };
+        let tree = found.or_else(|| journaled.clone());
         let unjournaled = served
             .write(&id, &SpoolEntry::Running { tree: tree.clone() })
             .err();
@@ -2677,14 +2736,33 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 format!("not run: this host cannot journal the retire ({e:#})"),
             ))
         } else if expired(req, chrono::Utc::now()) {
-            let ran = match interrupted {
-                Some(_) => "a host restart interrupted it, so it may have run in part",
-                None => "not run",
+            let why = "older than a retire request may be; ask again";
+            let text = match interrupted {
+                None => format!("not run: {why}"),
+                Some(_) => {
+                    let next = tree
+                        .clone()
+                        .or_else(|| {
+                            crate::spawn::find_spawn(state, &req.request.agent)?
+                                .result
+                                .as_ref()?
+                                .worktree
+                                .clone()
+                        })
+                        .filter(|t| Path::new(t).exists())
+                        .map(|t| {
+                            format!(
+                                ", or run `agent-fleet retire --worktree {t}` on {}",
+                                host.cfg.host
+                            )
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "a host restart interrupted it, so it may have run in part: {why}{next}"
+                    )
+                }
             };
-            Some(done(
-                RetireOutcome::Expired,
-                format!("{ran}: older than a retire request may be; ask again"),
-            ))
+            Some(done(RetireOutcome::Expired, text))
         } else {
             stale(state, req).map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
         };
@@ -2698,8 +2776,6 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .and_then(|d| d.parse::<Decide>().ok());
                 match unrecorded(state, &req.request.agent, &host.cfg.host) {
                     Ok(Some(u)) => {
-                        let tree = Some(u.tree.clone());
-                        let _ = served.write(&id, &SpoolEntry::Running { tree });
                         let recheck = || match host.view() {
                             Ok(v) => void(&v.state, &id),
                             Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
@@ -2723,8 +2799,8 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             req.project.clone(),
                         )
                     }
-                    Ok(None) if tree.is_some() => {
-                        let tree = tree.expect("checked");
+                    Ok(None) if journaled.is_some() => {
+                        let tree = journaled.expect("checked");
                         let done = if Path::new(&tree).exists() {
                             done(
                                 RetireOutcome::Refused,
@@ -3738,6 +3814,58 @@ profile = "p"
             assert_eq!(closed.0, want);
             assert!(closed.1.contains(f.wt()), "{}", closed.1);
         }
+    }
+
+    #[tokio::test]
+    async fn an_expired_interrupted_retire_names_the_worktree_command() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, _) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let id = wrote(&store, asked(None), 20);
+        let tree = Some(f.wt().to_string());
+        write_spool(&data, &id, &SpoolEntry::Running { tree }).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&id].closed().unwrap();
+        assert_eq!(closed.0, RetireOutcome::Expired);
+        let want = format!("agent-fleet retire --worktree {}", f.wt());
+        assert!(closed.1.contains(&want), "{}", closed.1);
+    }
+
+    #[tokio::test]
+    async fn the_spool_drops_what_is_too_old_to_matter() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, _) = herdr(&data);
+        let (host, _) = serving_host_of(&f, sock, hub_refusing(100).await);
+        let old = chrono::Utc::now() - SPOOL_MAX_AGE - chrono::Duration::hours(1);
+        let running = |id: &str| write_spool(&data, id, &SpoolEntry::Running { tree: None });
+        running("stale").unwrap();
+        running("fresh").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(spool_file(&data, "stale"))
+            .unwrap()
+            .set_modified(old.into())
+            .unwrap();
+        let mut follow = host.presence(crate::event::Known::TreesRequested(
+            crate::event::TreesRequested {
+                agent: "agent:h/s/t-1".into(),
+                host: "h2".into(),
+                repo: "o/r".into(),
+            },
+        ));
+        follow.ts = old;
+        let entry = SpoolEntry::Answer {
+            id: "refused".into(),
+            send: vec![follow],
+        };
+        write_spool(&data, "refused", &entry).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        assert!(!spool_file(&data, "stale").exists());
+        assert!(spool_file(&data, "fresh").exists());
+        assert!(!spool_file(&data, "refused").exists());
     }
 
     #[tokio::test]
