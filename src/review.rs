@@ -572,6 +572,7 @@ pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option
                 tree,
                 "ls-files",
                 "-s",
+                "-z",
                 "--",
                 &format!(":(top,literal){rel}"),
             ])
@@ -583,8 +584,11 @@ pub(crate) fn submodule_checkout(tree: &str, parent: &str, slug: &str) -> Option
             .is_ok_and(|out| {
                 out.status.success()
                     && String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .any(|l| l.starts_with("160000 "))
+                        .split_terminator('\0')
+                        .any(|l| {
+                            l.starts_with("160000 ")
+                                && l.split_once('\t').is_some_and(|(_, path)| path == rel)
+                        })
             });
         if !gitlink {
             continue;
@@ -1614,6 +1618,17 @@ mod tests {
                 ],
             );
         }
+        // A gitlink below the path is not a gitlink at the path: without an exact index match
+        // this ordinary nested repository would masquerade as the submodule.
+        sh(
+            &tree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,0123456789012345678901234567890123456789,src/plain/nested",
+            ],
+        );
         assert_eq!(
             submodule_checkout(tree.to_str().unwrap(), "o/super", "o/sub"),
             None
