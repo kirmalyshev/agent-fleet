@@ -329,8 +329,7 @@ impl Default for Limits {
 /// What one host's answer to an update request means in the fold. `Asked` is the input state:
 /// an all-host request cannot enumerate its future hosts, so a missing map entry means `Asked`;
 /// it is never written down as an answer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum HostUpdate {
     Asked,
     Current {
@@ -394,6 +393,63 @@ impl HostUpdate {
     }
 }
 
+/// `Update.results` in `/state`, kept in the shape old binaries read (they refuse an unknown key),
+/// so a hub and hosts on different builds still read each other's state.
+mod results_wire {
+    use std::collections::BTreeMap;
+
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::HostUpdate;
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    pub(super) struct Answer {
+        host: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        results: &BTreeMap<String, HostUpdate>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_map(results.iter().map(|(host, r)| {
+            let answer = Answer {
+                host: host.clone(),
+                ok: r.ok(),
+                commit: r.commit().or(r.failed_on()).map(String::from),
+                error: r.error().map(String::from),
+            };
+            (host, answer)
+        }))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, HostUpdate>, D::Error> {
+        Ok(BTreeMap::<String, Answer>::deserialize(d)?
+            .into_iter()
+            .map(|(host, a)| {
+                let r = if a.ok {
+                    HostUpdate::Updated {
+                        commit: a.commit.unwrap_or_default(),
+                    }
+                } else {
+                    HostUpdate::Failed {
+                        commit: a.commit,
+                        error: a.error.unwrap_or_default(),
+                    }
+                };
+                (host, r)
+            })
+            .collect())
+    }
+}
+
 /// An `update.requested` and each host's `update.result`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Update {
@@ -409,6 +465,8 @@ pub struct Update {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Each host's answer, by host name. A missing entry is `HostUpdate::Asked`.
+    #[serde(with = "results_wire")]
+    #[schemars(with = "BTreeMap<String, results_wire::Answer>")]
     pub results: BTreeMap<String, HostUpdate>,
 }
 
@@ -14418,6 +14476,30 @@ mod tests {
         late.ts += UPDATE_KEPT + chrono::Duration::seconds(1);
         s.apply(&late.into_event());
         assert!(s.updates.is_empty(), "pruned a day after the request");
+    }
+
+    #[test]
+    fn update_answers_in_state_keep_the_shape_old_binaries_read() {
+        let u = Update {
+            by: "host:h".into(),
+            since: Utc::now(),
+            host: None,
+            target: None,
+            results: [(
+                "h".to_string(),
+                HostUpdate::Failed {
+                    commit: Some("aaa".into()),
+                    error: "boom".into(),
+                },
+            )]
+            .into(),
+        };
+        let wire = serde_json::to_value(&u).unwrap();
+        assert_eq!(
+            wire["results"]["h"],
+            serde_json::json!({"host": "h", "ok": false, "commit": "aaa", "error": "boom"})
+        );
+        assert_eq!(serde_json::from_value::<Update>(wire).unwrap(), u);
     }
 
     #[test]

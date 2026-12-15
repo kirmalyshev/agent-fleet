@@ -406,7 +406,8 @@ is still up — `early_spawn_results` (answers whose request has not folded yet,
 attribution uses after the full spawn record prunes), `updates` (who asked, each host's
 `update.result` as one explicit state per host — `asked` (no answer yet), `current`, `updated`
 or `failed` with the commit each names, and the error on a failure; a terminal state refuses a
-second answer) keyed by `update.requested` id,
+second answer; `/state` carries each as `{host, ok, commit?, error?}`) keyed by
+`update.requested` id,
 kept for 24 h — unless a host still runs the commit its failed answer reports — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
 by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
@@ -2319,8 +2320,8 @@ The update is hardened:
   its run mode from `serving` to `draining` — one explicit state behind the one lock the work
   list lives in, so a guard's registration and the mode change cannot slip apart. No new guard
   is handed out: not to a spawn or handoff, not to a removal task (a worktree retire, the disk
-  sweep, the repos' cleans) or a doorbell typing, each of which the restarted process's scan or
-  delivery loop takes up again. The host waits until the running ones end, then moves to
+  sweep, the repos' cleans) or a doorbell typing, The restarted process's sweep and
+  delivery loop take these up again; a retire refused here waits for its dead-tree sweep. The host waits until the running ones end, then moves to
   `exiting` and exits. It waits at most 10 minutes (under the
   15 at which a spawn request is answered `expired`, so one that arrived as the drain began is
   still fresh for the new process), then tells the root coordinator what was cut off and exits

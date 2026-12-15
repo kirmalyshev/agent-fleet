@@ -2048,8 +2048,9 @@ impl Host {
     ) {
         let host = self.clone();
         tokio::spawn(async move {
-            // A restart that cuts the retire short leaves a half-removed tree; in `Draining`
-            // the new process's scan finds the tree again and retries it there.
+            // A restart that cuts the retire short leaves a half-removed tree. Refused in
+            // `Draining`: the pane is not closed again, so the tree waits for the restarted
+            // host's dead-tree sweep.
             let Some(_busy) = host.busy_guard(format!("retire of {wt}")) else {
                 eprintln!("agent-fleet host: draining: retire of {wt} left for the restarted host");
                 return;
@@ -2369,6 +2370,11 @@ impl Host {
             .ok()
             .and_then(|c| c.every().ok())
             .unwrap_or(crate::sweep::DAILY);
+        // `due` and `clean_due` save their claims: a claim for a job the drain refuses would
+        // make the restarted host wait out the interval.
+        if self.is_draining() {
+            return;
+        }
         let why = sw.schedule.due(
             disk,
             retired,
@@ -12937,6 +12943,20 @@ pub(crate) mod tests {
 
     /// #226: a `sweep.requested` for this host runs a sweep at once, past the interval, and the
     /// finished sweep answers it with its report and the free space per filesystem, once.
+    #[tokio::test]
+    async fn a_draining_host_claims_no_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        host.drain("test".into(), tokio::time::Instant::now());
+        let mut sw = Sweeps::load(dir.path());
+        let none = BTreeMap::new();
+        let state = crate::state::State::default();
+        host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
+            .await;
+        assert!(sw.job.is_none() && sw.clean_job.is_none());
+        assert!(!dir.path().join("sweep-last.json").exists(), "no claim");
+    }
+
     #[tokio::test]
     async fn an_asked_sweep_runs_at_once_and_answers_the_ask_once() {
         let dir = tempfile::tempdir().unwrap();

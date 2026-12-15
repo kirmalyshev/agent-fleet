@@ -3946,6 +3946,33 @@
           ],
           "type": "string"
         },
+        "Answer": {
+          "properties": {
+            "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "host",
+            "ok"
+          ],
+          "type": "object"
+        },
         "Answered": {
           "description": "An ask the operator answered on the board, and how far the answer got.",
           "properties": {
@@ -4470,77 +4497,6 @@
             "ts"
           ],
           "type": "object"
-        },
-        "HostUpdate": {
-          "description": "What one host's answer to an update request means in the fold. `Asked` is the input state:\nan all-host request cannot enumerate its future hosts, so a missing map entry means `Asked`;\nit is never written down as an answer.",
-          "oneOf": [
-            {
-              "properties": {
-                "state": {
-                  "const": "asked",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state"
-              ],
-              "type": "object"
-            },
-            {
-              "properties": {
-                "commit": {
-                  "type": "string"
-                },
-                "state": {
-                  "const": "current",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state",
-                "commit"
-              ],
-              "type": "object"
-            },
-            {
-              "properties": {
-                "commit": {
-                  "type": "string"
-                },
-                "state": {
-                  "const": "updated",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state",
-                "commit"
-              ],
-              "type": "object"
-            },
-            {
-              "properties": {
-                "commit": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "error": {
-                  "type": "string"
-                },
-                "state": {
-                  "const": "failed",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "state",
-                "error"
-              ],
-              "type": "object"
-            }
-          ]
         },
         "JobSession": {
           "description": "The session a detached job started in (#470).",
@@ -7192,7 +7148,7 @@
             },
             "results": {
               "additionalProperties": {
-                "$ref": "#/$defs/HostUpdate"
+                "$ref": "#/$defs/Answer"
               },
               "description": "Each host's answer, by host name. A missing entry is `HostUpdate::Asked`.",
               "type": "object"

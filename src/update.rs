@@ -572,10 +572,13 @@ fn pending_for(
 
 /// Whether the fold already carries this host's ask for `target`: the restart-surviving form of
 /// the old process-local `asked_for` memory.
-fn already_asked(s: &State, me: &str, target: &str) -> bool {
-    s.updates
-        .values()
-        .any(|u| u.host.as_deref() == Some(me) && u.target.as_deref() == Some(target))
+fn already_asked(s: &State, me: &str, target: &str, now: chrono::DateTime<Utc>) -> bool {
+    s.updates.values().any(|u| {
+        u.host.as_deref() == Some(me)
+            && u.target.as_deref() == Some(target)
+            // An old request without my answer died with a restart and nothing runs it.
+            && (u.results.contains_key(me) || now - u.since < REQUEST_MAX_AGE)
+    })
 }
 
 /// The messages that tell the root coordinator a restart cut work off.
@@ -632,9 +635,14 @@ impl Io for HostIo {
     }
 
     fn already_asked(&self, target: &str) -> bool {
-        self.0
-            .view()
-            .is_ok_and(|v| already_asked(&v.state, &self.0.cfg.host, target))
+        match self.0.view() {
+            Ok(v) => already_asked(&v.state, &self.0.cfg.host, target, Utc::now()),
+            // Unknown: do not ask, a repeat would rebuild a target that may have failed.
+            Err(err) => {
+                eprintln!("agent-fleet host: replica: {err}");
+                true
+            }
+        }
     }
 
     async fn publish(&self, id: &str, r: UpdateResult) -> bool {
@@ -906,7 +914,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             }
         };
         updates.apply(&id, event);
-        let written = io.publish(&id, result.clone()).await;
+        let mut written = io.publish(&id, result.clone()).await;
         if !replaced {
             if written {
                 updates.apply(&id, StepEvent::Published);
@@ -924,6 +932,9 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         let for_commit = result.outcome.commit().unwrap_or_default().to_string();
         io.drain(for_commit, until);
         while io.busy() {
+            if !written {
+                written = io.publish(&id, result.clone()).await;
+            }
             if tokio::time::Instant::now() >= until {
                 let text = format!(
                     "{}: self-update restarts this host after {} min with work still running: {}. A spawn cut off by it is answered \"host restarted\" and must be re-requested; its worktree may stay.",
@@ -936,6 +947,10 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
                 break;
             }
             tokio::time::sleep(c.poll).await;
+        }
+        // The last try: a request older than `REQUEST_MAX_AGE` is not answered after the restart.
+        if !written {
+            io.publish(&id, result).await;
         }
         eprintln!("agent-fleet host: binary replaced; exiting for the supervisor to restart");
         updates.apply(&id, StepEvent::Exit);
@@ -1862,7 +1877,15 @@ chmod +x "$root/bin/agent-fleet"
         *io.pending.borrow_mut() = ids(&["r1"]);
         tick(&io, &ctx(&clone, &exe, None), &mut HostUpdates::default()).await;
         // The new process finds the request unanswered and answers it: no second build here.
-        assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
+        assert_eq!(
+            *io.log.borrow(),
+            [
+                "publish r1 ok=true",
+                "drain",
+                "publish r1 ok=true",
+                "exit 75"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2114,6 +2137,35 @@ chmod +x "$root/bin/agent-fleet"
             "origin unreachable: logged, no request"
         );
         assert_eq!(t.behind_since, Some(since), "neither resets the clock");
+    }
+
+    #[test]
+    fn an_abandoned_ask_for_a_target_is_asked_again_and_an_answered_one_is_not() {
+        let now = Utc::now();
+        let up = |mins: i64, answered: bool| {
+            let mut s = State::default();
+            let failed = crate::state::HostUpdate::Failed {
+                commit: None,
+                error: "boom".into(),
+            };
+            s.updates.insert(
+                "r".into(),
+                crate::state::Update {
+                    by: "host:h".into(),
+                    since: now - chrono::Duration::minutes(mins),
+                    host: Some("h".into()),
+                    target: Some("t".into()),
+                    results: answered
+                        .then(|| ("h".to_string(), failed))
+                        .into_iter()
+                        .collect(),
+                },
+            );
+            already_asked(&s, "h", "t", now)
+        };
+        assert!(up(1, false), "waiting: not asked twice");
+        assert!(up(60, true), "answered: not asked again");
+        assert!(!up(60, false), "abandoned by a restart: asked again");
     }
 
     #[tokio::test]
