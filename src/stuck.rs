@@ -2210,8 +2210,8 @@ profile = "work"
         let mut s = State::default();
         s.spawns.insert(
             "req1".into(),
-            crate::state::Spawn {
-                request: crate::event::SpawnRequested {
+            crate::state::Spawn::requested(
+                crate::event::SpawnRequested {
                     name: "w-7".into(),
                     agent: "agent:h/s/w-7".into(),
                     host: "h".into(),
@@ -2229,12 +2229,10 @@ profile = "work"
                     expect: None,
                     why: String::new(),
                 },
-                by: "agent:h/s/lead".into(),
-                project: String::new(),
-                result: None,
-                since: Utc::now(),
-                answered: None,
-            },
+                "agent:h/s/lead".into(),
+                String::new(),
+                Utc::now(),
+            ),
         );
         assert_eq!(
             agent_quota_kind(&host, &s, "agent:h/s/w-7", "claude"),
