@@ -353,9 +353,9 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
 /// Arithmetic guards proving each exported variable is visible to a child process at its exact
 /// value. `printenv` is that child process: it sees only exported variables, without a shell
 /// rewriting shell-special names first. Its output is wrapped in `x:` and `y` sentinels (the final
-/// `y` keeps every newline of the value intact, and the prefix makes a corrupted one-operand
-/// `expr` unparseable arithmetic); `expr` prints `1` only when the wrapped output is exact
-/// and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
+/// `y` keeps every newline of the value intact) and compared as `h` plus lowercase hex: some
+/// `expr` builds ignore whitespace in `=`, and the `h` keeps a numeric-looking hex string a
+/// string. `expr` prints `1` only when the output is exact and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
 /// reply can split the print off the export, but cannot make the print skip it.
 fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
     #[cfg(target_os = "macos")]
@@ -364,8 +364,11 @@ fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
     let expr = "/usr/bin/expr";
     env.iter()
         .flat_map(|(name, value)| {
-            let expected = crate::rotate::sh_quote(&format!("x:{}\ny", expand_tilde(value, home)));
-            let probe = format!("printf x:; /usr/bin/printenv {name}; printf y");
+            let bytes = format!("x:{}\ny", expand_tilde(value, home));
+            let expected = format!("h{}", bytes.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+            let probe = format!(
+                "printf h; {{ printf x:; /usr/bin/printenv {name}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
+            );
             let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
             [g.clone(), g]
         })
@@ -8005,6 +8008,39 @@ profile = "devin"
     }
 
     #[test]
+    fn the_env_guard_tells_values_apart_that_differ_only_in_whitespace() {
+        let vars: BTreeMap<String, String> =
+            [("NL", "line\n"), ("PAD", " lead trail "), ("DBL", "a  b")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        let home = Path::new("/home/x");
+        let line = env_export_line(&vars, home);
+        let guard = env_arithmetic_guard(&vars, home);
+        let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
+        let run = |setup: &str| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{setup}; {print}"))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        assert_eq!(run(&line), marker);
+        for (name, value, altered) in [
+            ("NL", "line\n", "line"),
+            ("PAD", " lead trail ", "lead trail"),
+            ("DBL", "a  b", "a b"),
+        ] {
+            let was = format!("{name}={}", crate::rotate::sh_quote(value));
+            let now = format!("{name}={}", crate::rotate::sh_quote(altered));
+            let wrong = line.replacen(&was, &now, 1);
+            assert_ne!(wrong, line, "{name} was not altered");
+            assert_ne!(run(&wrong), marker, "{name}: a whitespace change must fail");
+        }
+    }
+
+    #[test]
     fn a_profile_env_line_quotes_values_expands_home_and_confirms_the_names_set() {
         let vars = [
             ("PLAIN".to_string(), "one".to_string()),
@@ -8047,7 +8083,11 @@ profile = "devin"
                 "{guard}"
             );
         }
-        assert!(guard.contains("x:two words"), "{guard}");
+        assert!(guard.contains("h783a74776f"), "{guard}");
+        assert!(
+            guard.contains("| /usr/bin/od ") && guard.contains("| /usr/bin/tr "),
+            "{guard}"
+        );
         let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
         let run = |setup: &str| {
             std::process::Command::new("sh")
@@ -12535,16 +12575,11 @@ profile = "devin"
             HOST_CFG.replacen("brief = \"b.md\"", "brief = \"b.md\"\nready = \"r.sh\"", 1),
         )
         .unwrap();
-        std::fs::write(co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n").unwrap();
+        crate::write_script(&co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n");
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
         // A worktree copy that would fail proves the checkout's copy is the one that runs.
         std::fs::write(wt.join("r.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-        let st = std::process::Command::new("chmod")
-            .args(["+x", &co.join("r.sh").to_string_lossy()])
-            .status()
-            .unwrap();
-        assert!(st.success());
         let (host, _stub) = run(
             dir.path(),
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
@@ -12599,14 +12634,8 @@ profile = "devin"
             ),
         )
         .unwrap();
-        std::fs::write(co.join("x.sh"), script).unwrap();
-        std::fs::write(co.join("r.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-        for f in ["x.sh", "r.sh"] {
-            std::process::Command::new("chmod")
-                .args(["+x", &co.join(f).to_string_lossy()])
-                .status()
-                .unwrap();
-        }
+        crate::write_script(&co.join("x.sh"), script);
+        crate::write_script(&co.join("r.sh"), "#!/bin/sh\nexit 1\n");
     }
     #[tokio::test]
     async fn retire_in_runs_the_host_checkouts_script_and_is_quiet_without_one() {
@@ -14023,13 +14052,11 @@ profile = "devin"
     /// entry; the tell is the next pass's, from the folded state.
     #[tokio::test]
     async fn a_queue_retry_claims_before_its_child_and_closes_on_failure() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
         let exe = dir.path().join("fleet");
-        std::fs::write(&exe, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&exe, "#!/bin/sh\necho boom >&2\nexit 1\n");
         let mut s = State::default();
         s.queued.insert(
             "Q1".into(),
