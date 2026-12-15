@@ -614,7 +614,7 @@ retries with backoff instead of misreading events; replica sync and delivery kee
 - `agent.list` gives `agent.up` for every agent, or `agent.seen` for one this host process
   still holds in that pane and the hub's own state has up there with the same program (its
   session). Without the hub's word it is `agent.up`, so an agent the hub lost comes back. A host
-  restart opens new sessions on purpose: the new process holds no pane yet. A birth the fold refuses as older than the agent's last session never becomes what the pane speaks for; when the hub has the agent up in that same pane, the host adopts that session. Agents the hub believes are up in this session but herdr
+  restart opens new sessions on purpose: the new process holds no pane yet. A host whose clock is behind the agent's last session numbers its `agent.up` just after that session, so the fold takes it. Agents the hub believes are up in this session but herdr
   no longer has are marked `agent.down`.
 - `events.subscribe` to `pane.agent_detected` drives `agent.up`, always a birth; `pane.closed`, `pane.exited`
   and `workspace.closed` drive `agent.down`.

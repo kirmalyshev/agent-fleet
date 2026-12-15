@@ -73,7 +73,7 @@ fn same(a: &Agent, session: Option<&str>) -> bool {
 /// Whether `session` was opened before `last`. Ids are ULIDs (either case) from the one host
 /// that opens an agent's sessions, issued in order (`event::new_id`). An id that is no ULID is
 /// never older.
-fn older(session: &str, last: &str) -> bool {
+pub(crate) fn older(session: &str, last: &str) -> bool {
     let id = ulid::Ulid::from_string;
     matches!((id(session), id(last)), (Ok(s), Ok(l)) if s < l)
 }
@@ -339,6 +339,17 @@ impl<'a> IntoIterator for &'a Agents {
     type IntoIter = Iter<'a>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+impl Agents {
+    /// The session `agent` is up in, or was last in before its down.
+    pub(crate) fn last_session(&self, agent: &str) -> Option<&str> {
+        match self.0.get(agent)? {
+            Presence::Up(a) => Some(&a.session),
+            Presence::Away { last_session, .. } => Some(last_session),
+            Presence::LeftUnseen { .. } => None,
+        }
     }
 }
 
