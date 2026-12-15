@@ -351,21 +351,22 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
 }
 
 /// Arithmetic guards proving each exported variable is visible to a child process at its exact
-/// value. A child `/bin/sh` sees only exported variables; its `case` prints `1` only for the exact
-/// value and nothing otherwise, so the divisor is nonzero only on equality. `x:${VAR+x}$VAR`
-/// separates an exported empty value from an unset one. The comparison runs inside the arithmetic
-/// expansion itself: a terminal reply can split the print off the export, but cannot make the
-/// print skip it.
+/// value. `printenv` is that child process: it sees only exported variables, without a shell
+/// rewriting shell-special names first. Its output is wrapped in `x:` and `y` sentinels (the final
+/// `y` keeps every newline of the value intact, and the prefix makes a corrupted one-operand
+/// `expr` unparseable arithmetic); `expr` prints `1` only when the wrapped output is exact
+/// and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
+/// reply can split the print off the export, but cannot make the print skip it.
 fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
+    #[cfg(target_os = "macos")]
+    let expr = "/bin/expr";
+    #[cfg(not(target_os = "macos"))]
+    let expr = "/usr/bin/expr";
     env.iter()
         .flat_map(|(name, value)| {
-            let expected = crate::rotate::sh_quote(&format!("x:x{}", expand_tilde(value, home)));
-            let comparison =
-                format!("case \"x:${{{name}+x}}${name}\" in {expected}) echo 1;; esac");
-            let g = format!(
-                " + 0/$(/bin/sh -c {})",
-                crate::rotate::sh_quote(&comparison)
-            );
+            let expected = crate::rotate::sh_quote(&format!("x:{}\ny", expand_tilde(value, home)));
+            let probe = format!("printf x:; /usr/bin/printenv {name}; printf y");
+            let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
             [g.clone(), g]
         })
         .collect()
@@ -7382,6 +7383,11 @@ profile = "devin"
         assert!(line.contains("CONFIG=/home/x/cfg-root"), "{line}");
         assert!(line.contains("PLAIN=one"), "{line}");
         assert!(line.contains("SPACED='two words'\\'' worth'"), "{line}");
+        assert_eq!(
+            crate::rotate::sh_quote("=printf"),
+            "'=printf'",
+            "zsh expands an unquoted leading equals as a command path"
+        );
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
@@ -7397,14 +7403,12 @@ profile = "devin"
         let guard = env_arithmetic_guard(&vars, home);
         for var in ["CONFIG", "EMPTY", "GLOB", "INJECT", "PLAIN", "SPACED"] {
             assert_eq!(
-                guard
-                    .matches(&format!("case \"x:${{{var}+x}}${var}\""))
-                    .count(),
+                guard.matches(&format!("/usr/bin/printenv {var}")).count(),
                 2,
                 "{guard}"
             );
         }
-        assert!(guard.contains("x:xtwo words"), "{guard}");
+        assert!(guard.contains("x:two words"), "{guard}");
         let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
         let run = |setup: &str| {
             std::process::Command::new("sh")
@@ -7441,7 +7445,7 @@ profile = "devin"
             marker,
             "a shell variable without the export attribute cannot satisfy the confirmation"
         );
-        let no_rhs = print.replace("x:xone)", ")");
+        let no_rhs = print.replace(" = ", " ");
         assert_ne!(no_rhs, print, "the comparison itself was not corrupted");
         let corrupted_print = std::process::Command::new("sh")
             .arg("-c")
@@ -9926,9 +9930,7 @@ profile = "devin"
         assert!(export.contains(&guard), "{export}");
         for var in ["CLAUDE_CONFIG_DIR", "GREETING"] {
             assert_eq!(
-                export
-                    .matches(&format!("case \"x:${{{var}+x}}${var}\""))
-                    .count(),
+                export.matches(&format!("/usr/bin/printenv {var}")).count(),
                 2,
                 "{export}"
             );
