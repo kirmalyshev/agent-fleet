@@ -314,6 +314,14 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   task list, no task moves and the tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent.
+- **One handoff state per incarnation (#640).** The state is on the replaced agent's own spawn:
+  `none`, `requested`, `replaced` (`old_closed`), `failed`, `suggested`; the table is
+  `handoff::next`. `replaces` is read as that spawn's request id or the agent id, and `handoff`
+  as who asked (`quota`, `worn`, `manual`; absent reads as `manual`). Writers still send the
+  agent id and no `handoff`, so an older peer takes the event; the new shape ships later.
+  A request is never spooled: the hub
+  answers `409` to a second one while one is open or done. A host asks nothing on its own after
+  `HANDOFF?`. A failed or expired spawn allows a retry.
   The PR lifecycle's implementer binding moves at that successful spawn too — never at a mere `agent.up` a failed
   handoff may have reached first — so even the replaced worker's late `READY` binds the
   replacement; the predecessor remains an implementer of the same work for verdict independence.
@@ -728,11 +736,14 @@ low.
   rewritten by write-then-rename, and replay is idempotent, so a crash mid-replay is harmless.
   Only a verdict (400, 403, 409, 413, 415, 422 with the hub's error body) or an unreadable line
   moves an event to `spool.rejected.jsonl`. While events wait, every later write says why.
+  A refusal also goes to `spool.verdicts.jsonl` (id, status, reason), for the host's replica.
 - **Exclusive writes never spool.** `agent-fleet task add` with the hub unreachable fails: two
   partitioned copies cannot both grant the same task. It also waits for the spool to drain, so
   it never overtakes a spooled release.
 - **Replica.** The host agent pulls `GET /events?after=<cursor>` and then follows the SSE feed
-  into its own SQLite copy. Its own writes go into the replica at once, unless they could not
+  into its own SQLite copy. Each row of the host's own writes has a standing: `local` (spooled,
+  folded), accepted (the hub echoed it) or refused (a verdict on its replay: no longer folded).
+  A local row moves to accepted or refused; both are final. Its own writes go into the replica at once, unless they could not
   be written. Copies merge by event id, with no conflicts. If the hub answers `410` (its log was
   replaced), the host re-reads the whole log. Read commands (`ps`, `task ls/show`, `state`,
   `ui`) ask the hub and fall back to the replica only when the hub is unreachable, saying how
@@ -988,9 +999,11 @@ decided in (when the agent was last seen `working`): the reducer drops one about
 up, works, or has worked since, and a second rule ask while one is open. A ring is skipped while an earlier one of the
 same kind and `ref` to the same lead is still queued or unread (a `HELD` with new text still
 goes), so a lead that cannot read gets one copy, not one per gap. "Its lead" is the agent's
-`role` lead. When that lead went down (`agent.down`) or was retired, the lead's own lead is
-used, and so on up the chain; then the newest up root coordinator. Notices from the watch use
-the same lookup. A lead the log never saw up is still addressed. With `auto_retire`, an agent that reported
+`role` lead. When that lead is down, gone or retired, the lead's own lead is used, and so on up
+the chain; then the newest up root coordinator. Notices from the watch use the same lookup. A lead
+is down or gone when it is not up and its latest incarnation ended: its `agent.down`, a failed
+spawn, or a spawn nobody answered or that never booted for an hour. A lead with a spawn
+requested or booting, or one the log knows nothing of, is still addressed. With `auto_retire`, an agent that reported
 `MERGED` after it last worked (or every task it owns ended) and has idled 10 min gets a host
 `retire.requested` (`rule: idle.auto_retire`), asked once per idle stretch: the same locked retire, which stops on
 uncommitted work and rings the lead. A `DONE` alone does not finish it: agents send `DONE` for one step
@@ -1594,7 +1607,8 @@ agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
 when its agent is down.
 
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
-`[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch and that has had no
+`[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch (an up agent's, or the last
+tree a fleet-spawned agent landed in while it is down under an hour, respawning or booting) and that has had no
 update for `days` (default 3) is named with its age, the issues it closes and their state. `doctor --apply` closes it, with a comment and the branch kept, only when every issue it closes is closed or closed by a newer
 merged PR in the same repo; anything else is reported. A draft, or a PR touching a `guarded` path, is never
 closed; `--apply` tells the root coordinator of each orphan it does not close, again on a later run once the earlier
@@ -2558,7 +2572,7 @@ hub, with nothing set in their environment.
 
 Everything of an instance lives in one data directory: `AGENT_FLEET_HOME`, or the platform data
 directory (`directories` crate) for the default instance and `instances/<name>` under it for
-the others: `hub.db`, `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `token`,
+the others: `hub.db`, `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
 `hub-tokens` (the hub's scoped tokens), `hub` (the
 hub's URL), and the lock files `spool.lock` and `spool.flush`. `AGENT_FLEET_TOKEN_FILE` and `agent-fleet hub --db` move
 the token and the hub database elsewhere.

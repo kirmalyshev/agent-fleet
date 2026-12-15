@@ -2088,16 +2088,19 @@ async fn try_path(
     }
     // A spawn in flight keeps its claim too: a handoff's request names the tree; a fresh
     // spawn's marker names the agent while its path is still unrecorded; and an answered
-    // spawn whose agent is not up yet has a tree still being landed in. An agent that went
-    // down after that record lands no more: its stale claim blocks nothing (#438). One that
-    // was down BEFORE the spawn — the record is newer than the death — is still claimed: a
-    // respawn was asked for and may come up.
+    // spawn whose agent is not up yet has a tree still being landed in. An agent `State::life`
+    // reads dead since that record lands no more: its stale claim blocks nothing (#438,
+    // #534). One that was down BEFORE the spawn is still claimed: a respawn was asked for.
     let marked = crate::scan::marked_agent(&wt);
+    let now = chrono::Utc::now();
     let dead = |s: &crate::state::Spawn| {
-        h.state
-            .agents
-            .away_since(&s.request.agent)
-            .is_some_and(|t| t >= s.answered().unwrap_or(s.since))
+        use crate::presence::Life;
+        match h.state.life(&s.request.agent, now) {
+            // Dead since this record, not an earlier life.
+            Life::Down { since } | Life::Gone { since } => since >= s.answered().unwrap_or(s.since),
+            Life::Retired => true,
+            Life::Unknown | Life::Requested { .. } | Life::Up => false,
+        }
     };
     if let Some(s) = h.state.spawns.values().find(|s| match s.result() {
         None => {
@@ -3127,6 +3130,7 @@ mod tests {
                     lead: None,
                     worktree: None,
                     replaces: None,
+                    handoff: None,
                     in_place: false,
                     why: String::new(),
                 },
@@ -5268,6 +5272,7 @@ profile = "p"
                     worktree: None,
                     in_place: false,
                     replaces: None,
+                    handoff: None,
                     why: String::new(),
                 },
                 "x".into(),
@@ -5332,6 +5337,7 @@ profile = "p"
                         worktree: None,
                         in_place: false,
                         replaces: None,
+                        handoff: None,
                         why: why.into(),
                     },
                     by.into(),
@@ -5389,6 +5395,7 @@ profile = "p"
                     worktree,
                     in_place: false,
                     replaces: None,
+                    handoff: None,
                     why: why.into(),
                 },
                 by.into(),
@@ -5491,6 +5498,7 @@ profile = "p"
             lead: None,
             worktree: wt,
             replaces: None,
+            handoff: None,
             in_place: false,
             why: String::new(),
         };
@@ -5602,6 +5610,7 @@ profile = "p"
                         lead: None,
                         worktree,
                         replaces: None,
+                        handoff: None,
                         in_place: false,
                         why: String::new(),
                     },
@@ -5648,6 +5657,7 @@ profile = "p"
                     lead: None,
                     worktree: Some(f.wt().to_string()),
                     replaces: None,
+                    handoff: None,
                     in_place: false,
                     why: String::new(),
                 },
@@ -5672,6 +5682,20 @@ profile = "p"
         assert!(!done.ok, "{}", done.text);
         assert!(done.text.contains("a spawn in flight"), "{}", done.text);
         assert!(f.wt.exists());
+        // Nobody answered for `DEAD_AFTER` and no down on record: the claim is dead, as
+        // `tree::tree_of` reads it (#534), so the stale-claim sweep's retire can reach it.
+        s.spawns.get_mut("e1").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(3);
+        s.agents = Default::default();
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(!done.text.contains("a spawn in flight"), "{}", done.text);
     }
 
     #[tokio::test]

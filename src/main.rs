@@ -7,6 +7,7 @@ mod client;
 mod dev;
 mod doctor;
 mod event;
+mod handoff;
 mod hog;
 mod host;
 mod hub;
@@ -1111,7 +1112,7 @@ impl Ctx {
             Ok(s) => Ok((s, None)),
             // Only an unreachable hub falls back; a 401 or a 500 is a problem to see, not hide.
             Err(err) if unreachable(&err) && self.paths.replica().exists() => {
-                let s = State::fold(&Store::open(&self.paths.replica())?.all()?);
+                let s = State::fold(&self.replica_events()?);
                 let age = s
                     .last
                     .as_deref()
@@ -1125,6 +1126,13 @@ impl Ctx {
         }
     }
 
+    /// The local replica's log, without what the hub has refused since the host last ran.
+    fn replica_events(&self) -> Result<Vec<Event>> {
+        let replica = Store::open(&self.paths.replica())?;
+        self.client()?.apply_verdicts(&replica)?;
+        replica.all()
+    }
+
     /// The hub's event log, or the local replica's when the hub is unreachable.
     async fn events(&self) -> Result<Vec<Event>> {
         let unreachable = |err: &anyhow::Error| {
@@ -1133,9 +1141,7 @@ impl Ctx {
         };
         match self.client()?.all_events().await {
             Ok(events) => Ok(events),
-            Err(err) if unreachable(&err) && self.paths.replica().exists() => {
-                Ok(Store::open(&self.paths.replica())?.all()?)
-            }
+            Err(err) if unreachable(&err) && self.paths.replica().exists() => self.replica_events(),
             Err(err) => Err(err),
         }
     }
@@ -1169,6 +1175,20 @@ impl Ctx {
 
     async fn write(&self, e: Envelope<Known>) -> Result<String> {
         let (ty, id) = (e.body.type_name(), e.id.clone());
+        // A handoff request is a state-machine move: it is decided against the hub's present
+        // and never spooled into a future the table may already have moved on (#640).
+        if matches!(&e.body, Known::SpawnRequested(r) if r.replaces.is_some()) {
+            let duplicate = self.client()?.write_exclusive(&e).await?;
+            println!(
+                "{ty} {id}{}",
+                if duplicate {
+                    " (already in the log)"
+                } else {
+                    ""
+                }
+            );
+            return Ok(id);
+        }
         match self.client()?.write(&e).await? {
             Sent::Accepted { duplicate: false } => println!("{ty} {id}"),
             Sent::Accepted { duplicate: true } => println!("{ty} {id} (already in the log)"),
@@ -3932,6 +3952,7 @@ async fn main() -> Result<()> {
                 lead: Some(lead),
                 worktree: None,
                 replaces: None,
+                handoff: None,
                 in_place: *in_place,
                 expect: Some(expect),
                 why: d.why.clone(),
@@ -3994,11 +4015,17 @@ async fn main() -> Result<()> {
         }
         Cmd::Handoff { agent, to, note } => {
             let state = ctx.state().await?;
-            let Some(sp) = spawn::find_spawn(&state, agent).cloned() else {
+            let Some((_, sp)) =
+                spawn::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
+            else {
                 bail!("{agent} has no spawn record; it was not spawned by the fleet");
             };
-            if spawn::replacement_open(&state, &sp.request.agent) {
-                bail!("{} was already handed off", sp.request.name);
+            if !crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Manual) {
+                bail!(
+                    "{} cannot be handed off now ({:?})",
+                    sp.request.name,
+                    sp.handoff
+                );
             }
             let (cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &sp.request.repo)?;
             let to = match to {
