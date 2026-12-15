@@ -875,10 +875,8 @@ pub(crate) fn quota_block_reason(
         .agents
         .iter()
         .filter(|(_, a)| kind == "devin" && a.host == host && a.kind.as_deref() == Some(kind))
-        .filter_map(|(id, _)| state.episodes.get(id))
-        .filter(|g| {
-            g.program.is_some() && matches!(g.cause, crate::state::EpisodeCause::RateLimit { .. })
-        })
+        .filter_map(|(id, _)| state.episodes.get(id)?.program.as_ref())
+        .filter(|p| matches!(p.cause, crate::state::EpisodeCause::RateLimit { .. }))
         .map(crate::stuck::recorded_reset)
         .filter(|r| *r > now)
         .max();
@@ -5259,8 +5257,9 @@ host = ["rule-a", "rule-b"]
         claude.kind = Some("claude".into());
         s.agents.insert("agent:h/s/c-1".into(), claude);
         let mut sig = s.episodes["agent:h/s/dv-1"].clone();
-        sig.program = Some("claude".into());
-        sig.detail = String::new();
+        let p = sig.program.as_mut().unwrap();
+        p.name = "claude".into();
+        p.detail = String::new();
         s.episodes.insert("agent:h/s/c-1".into(), sig);
         assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
     }
@@ -12398,7 +12397,9 @@ profile = "devin"
             Some(t0),
             Utc::now() - chrono::Duration::minutes(5),
         );
-        stop.program = Some("claude".into());
+        stop.program = crate::state::signalled("rate_limit", None, "claude", stop.since)
+            .unwrap()
+            .program;
         s.episodes.insert("agent:h/s/a".into(), stop);
         let a = s.agents["agent:h/s/a"].clone();
         let got = crate::stuck::check(
@@ -12444,7 +12445,9 @@ profile = "devin"
             Some(t0),
             Utc::now() - chrono::Duration::minutes(5),
         );
-        stop.program = Some("claude".into());
+        stop.program = crate::state::signalled("quota", None, "claude", stop.since)
+            .unwrap()
+            .program;
         s.episodes.insert("agent:h/s/a".into(), stop);
         let a = s.agents["agent:h/s/a"].clone();
         let got = crate::stuck::check(

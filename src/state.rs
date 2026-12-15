@@ -1142,7 +1142,12 @@ pub(crate) fn signalled(
         .map(|cause| Stop {
             cause,
             detail: detail.unwrap_or_default().to_string(),
-            program: Some(program.to_string()),
+            program: Some(Program {
+                name: program.to_string(),
+                cause,
+                detail: detail.unwrap_or_default().to_string(),
+                since: at,
+            }),
             recorded: false,
             since: at,
             session: String::new(),
@@ -1230,6 +1235,17 @@ impl SignalKind {
     }
 }
 
+/// A program's own stop signal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Program {
+    pub name: String,
+    #[serde(flatten)]
+    pub cause: EpisodeCause,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    pub since: DateTime<Utc>,
+}
+
 /// An agent's stopped episode — the one record `agent.stuck` and `agent.signal` write.
 /// `until` lives on the cause; `session` is the `agent.up` the stop belongs to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1239,14 +1255,11 @@ pub struct Stop {
     /// What the screen showed, or what the program said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
-    /// The program whose signal reported the stop; absent on a pure screen read. A record
-    /// landing on a signal's stop keeps it: `program` is who said it, `recorded` whether the
-    /// host's classified `agent.stuck` has been written yet (a stop with `recorded` unset is
-    /// always a program's).
+    /// What the program's own signal said, kept apart from the host's classification so that
+    /// a hold or a dialog recorded over it does not lose it; absent on a pure screen read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub program: Option<String>,
-    /// The host's classified record of this stop has folded: signal-written stops publish
-    /// once, then dedupe on the cause like any record.
+    pub program: Option<Program>,
+    /// The host's classified `agent.stuck` of this stop has folded.
     #[serde(default)]
     pub recorded: bool,
     /// When this record was written.
@@ -1277,8 +1290,9 @@ pub(crate) enum EpisodeInput {
     },
     /// `agent.stuck` cleared the stop.
     Unstuck { at: DateTime<Utc> },
-    /// `agent.signal`. Signals name no session: `run` is the agent's current state start —
-    /// an earlier signal is a replay of a stretch already left — and `session` the live
+    /// `agent.signal`. Signals name no session: `run` is when the agent last started working —
+    /// an earlier signal is a replay of a stretch already left (one written just before the
+    /// agent turned idle may fold after that state, and counts) — and `session` the live
     /// `agent.up` id. A previous incarnation's hook is refused at the fold: the event's own
     /// id predates the incarnation's `agent.up` id, whatever `ts` claims.
     Signal {
@@ -1312,7 +1326,20 @@ pub(crate) fn next_episode(from: &Episode, input: &EpisodeInput) -> Option<Episo
         (E::Running, I::ReUp { .. }) => None,
         (E::Stopped(_), I::Working) => Some(E::Running),
         (E::Running, I::Working) => None,
-        (E::Stopped(s), I::Unstuck { at }) if at >= &s.since => Some(E::Running),
+        // The host's classification goes; what the program said stands. With no record
+        // folded there is nothing of the host's to clear.
+        (E::Stopped(s), I::Unstuck { at }) if s.recorded && at >= &s.since => {
+            Some(match &s.program {
+                Some(p) => E::Stopped(Stop {
+                    cause: p.cause,
+                    detail: p.detail.clone(),
+                    recorded: false,
+                    since: p.since,
+                    ..s.clone()
+                }),
+                None => E::Running,
+            })
+        }
         (_, I::Unstuck { .. }) => None,
         (E::Stopped(s), I::Stuck { at, .. }) if at < &s.since => None,
         (
@@ -1345,10 +1372,18 @@ pub(crate) fn next_episode(from: &Episode, input: &EpisodeInput) -> Option<Episo
                 ..
             },
         ) => None,
-        (E::Stopped(s), I::Signal { at, .. }) if at < &s.since => None,
+        (E::Stopped(s), I::Signal { at, .. })
+            if s.program.as_ref().is_some_and(|p| at < &p.since) =>
+        {
+            None
+        }
         (
             E::Stopped(Stop {
-                cause: EpisodeCause::Compacting,
+                program:
+                    Some(Program {
+                        cause: EpisodeCause::Compacting,
+                        ..
+                    }),
                 ..
             }),
             I::Signal {
@@ -1386,7 +1421,12 @@ pub(crate) fn next_episode(from: &Episode, input: &EpisodeInput) -> Option<Episo
             E::Stopped(Stop {
                 cause,
                 detail: detail.clone().unwrap_or_default(),
-                program: Some(program.clone()),
+                program: Some(Program {
+                    name: program.clone(),
+                    cause,
+                    detail: detail.clone().unwrap_or_default(),
+                    since: *at,
+                }),
                 recorded: false,
                 since: *at,
                 session: session.clone(),
@@ -2843,7 +2883,8 @@ impl State {
     pub fn stopped_on_account(&self, id: &str) -> bool {
         self.episodes
             .get(id)
-            .filter(|e| e.cause.kind() == StuckCause::Account)
+            .and_then(|e| e.program.as_ref())
+            .filter(|p| p.cause == EpisodeCause::Account)
             .is_some_and(|e| {
                 self.agents
                     .get(id)
@@ -4560,7 +4601,7 @@ impl State {
                     .map(|a| {
                         (
                             Self::ulid_ts(&e.id) < Self::ulid_ts(&a.life),
-                            a.since,
+                            a.worked.unwrap_or_default(),
                             a.session.clone(),
                         )
                     })
@@ -6127,6 +6168,30 @@ mod tests {
         );
     }
 
+    /// A stop signal is written as the agent goes idle: it may fold after that state. And
+    /// the host's "back at work" clears its own record, never a signal it has not recorded.
+    #[test]
+    fn a_stop_signal_survives_a_later_state_and_an_unrecorded_clear() {
+        let now = Utc::now();
+        let p = Stop {
+            program: signalled("account", None, "claude", now).unwrap().program,
+            recorded: false,
+            ..recorded(StuckCause::Account, "", None, now)
+        };
+        let from = Episode::Stopped(p);
+        assert!(next_episode(&from, &EpisodeInput::Unstuck { at: now }).is_none());
+        let late = EpisodeInput::Signal {
+            kind: SignalKind::Account,
+            detail: None,
+            program: "claude".into(),
+            // Never worked since: the state change after the signal is no replay mark.
+            run: DateTime::<Utc>::default(),
+            session: "up1".into(),
+            at: now,
+        };
+        assert!(next_episode(&Episode::Running, &late).is_some());
+    }
+
     /// The stopped-episode table: every (state, input) pair it does not list is refused.
     #[test]
     fn an_episode_allows_only_the_listed_moves() {
@@ -6198,6 +6263,12 @@ mod tests {
             }),
             _ => unreachable!(),
         };
+        let older_limit = Episode::Stopped(Stop {
+            since: now - chrono::Duration::minutes(1),
+            ..stop(EpisodeCause::RateLimit {
+                until: Some(now + chrono::Duration::minutes(4)),
+            })
+        });
         let legal: &[(usize, usize, Episode)] = &[
             (0, 0, stopped(EpisodeCause::Waiting)),
             // A record writes the stop it names; with none standing its own ts is the start.
@@ -6244,6 +6315,9 @@ mod tests {
                     })
                 }),
             ),
+            // A program's first word on a stop the host read, spooled behind that record.
+            (1, 8, older_limit.clone()),
+            (2, 8, older_limit.clone()),
             (1, 6, Episode::Running),
             (1, 7, Episode::Running),
             (2, 6, Episode::Running),

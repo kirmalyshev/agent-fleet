@@ -6370,11 +6370,10 @@ impl Host {
                     "rate_limit" => StuckCause::RateLimit,
                     _ => StuckCause::Quota,
                 };
-                s.episodes.get(&agent).filter(|g| {
-                    g.program.is_some()
-                        && g.cause.kind() == kind
-                        && worked.is_none_or(|w| g.since >= w)
-                })
+                s.episodes
+                    .get(&agent)
+                    .and_then(|e| e.program.as_ref())
+                    .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
             };
             let Some(crate::stuck::Screen {
                 mut state,
@@ -9165,7 +9164,10 @@ pub(crate) mod tests {
         let v = host.view().unwrap();
         let sig = &v.state.episodes["agent:h/s/a"];
         assert_eq!(
-            (sig.cause.kind(), sig.program.as_deref()),
+            (
+                sig.cause.kind(),
+                sig.program.as_ref().map(|p| p.name.as_str())
+            ),
             (crate::event::StuckCause::Quota, Some("codex"))
         );
         let detail = sig.detail.as_str();

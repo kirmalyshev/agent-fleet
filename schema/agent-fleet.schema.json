@@ -5303,6 +5303,211 @@
           ],
           "type": "object"
         },
+        "Program": {
+          "description": "A program's own stop signal.",
+          "oneOf": [
+            {
+              "description": "The program's account is out of quota: `until` its reset when one is known.",
+              "properties": {
+                "cause": {
+                  "const": "quota",
+                  "type": "string"
+                },
+                "until": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A short rate-limit wait: `until` when to retry.",
+              "properties": {
+                "cause": {
+                  "const": "rate_limit",
+                  "type": "string"
+                },
+                "until": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A prompt sits in the input box, never sent.",
+              "properties": {
+                "cause": {
+                  "const": "unsent",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The program's context is nearly full.",
+              "properties": {
+                "cause": {
+                  "const": "context_full",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The program is compacting its context (a `compacting` signal; reads as `ContextFull`).",
+              "properties": {
+                "cause": {
+                  "const": "compacting",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An error on screen waits on a nudge or a human.",
+              "properties": {
+                "cause": {
+                  "const": "error",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A permission or trust prompt waits.",
+              "properties": {
+                "cause": {
+                  "const": "permission",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The program is asking the operator something.",
+              "properties": {
+                "cause": {
+                  "const": "question",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The program reports an account problem (billing, hold, auth).",
+              "properties": {
+                "cause": {
+                  "const": "account",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Its worktree holds or waits on a resource.",
+              "properties": {
+                "cause": {
+                  "const": "resource",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Its task is deliberately held.",
+              "properties": {
+                "cause": {
+                  "const": "held",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Idle after working, nothing blocking.",
+              "properties": {
+                "cause": {
+                  "const": "waiting",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "None of the above matched.",
+              "properties": {
+                "cause": {
+                  "const": "unknown",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cause"
+              ],
+              "type": "object"
+            }
+          ],
+          "properties": {
+            "detail": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "since"
+          ],
+          "type": "object"
+        },
         "ProofState": {
           "description": "The state, with each state's data on that state. `Orphan` is killable proof;\n`ReportOnly` is the same scan visibility for a stray in a live tree and never permits a\nkill. `Kept` and `Service` are live claims that win over a scan proof of the same process.",
           "oneOf": [
@@ -6761,15 +6966,19 @@
               "type": "string"
             },
             "program": {
-              "description": "The program whose signal reported the stop; absent on a pure screen read. A record\nlanding on a signal's stop keeps it: `program` is who said it, `recorded` whether the\nhost's classified `agent.stuck` has been written yet (a stop with `recorded` unset is\nalways a program's).",
-              "type": [
-                "string",
-                "null"
-              ]
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Program"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the program's own signal said, kept apart from the host's classification so that\na hold or a dialog recorded over it does not lose it; absent on a pure screen read."
             },
             "recorded": {
               "default": false,
-              "description": "The host's classified record of this stop has folded: signal-written stops publish\nonce, then dedupe on the cause like any record.",
+              "description": "The host's classified `agent.stuck` of this stop has folded.",
               "type": "boolean"
             },
             "session": {

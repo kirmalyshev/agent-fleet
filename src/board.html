@@ -404,7 +404,7 @@ function kanbanCards(s) {
     const a = id && s.agents[id], stuck = id && s.episodes?.[id], t = task?.[1];
     const ask = (task && asks[task[0]]) || (id && asks[id]);
     if (ask) return ["you", ask.question, ask.since];
-    if (stuck?.cause === "question" && stuck.program) return ["you", stuck.detail || "asks a question", stuck.since];
+    if (stuck?.program?.cause === "question") return ["you", stuck.program.detail || "asks a question", stuck.program.since];
     if (taskState(t) === "input-required") return ["you", "input required", t.since];
     if (stuck && FOR_YOU.includes(stuck.cause)) return ["you", stuck.cause + (stuck.detail ? ": " + stuck.detail : ""), stuck.since];
     const bs = task ? ix.blockers[task[0]] || [] : [];
@@ -692,8 +692,8 @@ function render() {
   // Waiting for the principal: question signals and asks — the principal's only channel is
   // this board, so they surface here, never as a push.
   const waits = [
-    ...Object.entries(s.episodes || {}).filter(([id, stop]) => stop.cause === "question" && stop.program && s.agents[id])
-      .map(([id, stop]) => ({ who: id, since: stop.since, text: stop.detail || "" })),
+    ...Object.entries(s.episodes || {}).filter(([id, stop]) => stop.program?.cause === "question" && s.agents[id])
+      .map(([id, stop]) => ({ who: id, since: stop.program.since, text: stop.program.detail || "" })),
     ...Object.entries(s.asks || {}).map(([id, a]) => ({ who: a.by || id, since: a.since, text: a.question })),
   ];
   for (const w of waits) alerts.unshift(

@@ -486,18 +486,12 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
     match s.episodes.get(id) {
         // A record speaks for the turn it arrived in: anything older than the last
         // working stretch is a replay, not a live cause.
-        Some(stop) if stop.program.is_some() => {
+        Some(crate::state::Stop {
+            program: Some(stop),
+            ..
+        }) => {
             if a.worked.is_some_and(|w| stop.since < w) {
                 return None;
-            }
-            // The host's record of this stop landed: `detail` is already the classified
-            // text — the signal's words were folded into it once.
-            if stop.recorded {
-                return Some(Cause {
-                    kind: stop.cause.kind(),
-                    detail: stop.detail.clone(),
-                    until: stop.cause.until(),
-                });
             }
             let with = |what: &str| match &stop.detail {
                 d if !d.is_empty() => format!("{what}: {d}"),
@@ -745,7 +739,7 @@ pub(crate) fn codex_screen(
 /// When a limit the recorded `stop` names lifts: the reset its cause carries; with none,
 /// 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice with no time is re-checked,
 /// never held for good).
-pub(crate) fn recorded_reset(stop: &crate::state::Stop) -> DateTime<Utc> {
+pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
     stop.cause.until().unwrap_or_else(|| {
         stop.since
             + if matches!(stop.cause, crate::state::EpisodeCause::RateLimit { .. }) {
@@ -900,6 +894,8 @@ pub enum Episode {
         told: bool,
         continued: bool,
         retried: bool,
+        /// A `continue` is what failed, so giving up gives up on it.
+        stuck_continue: bool,
     },
     /// Its acts landed: `told` — a tell or a handoff went; `continued` — a rate limit's
     /// `continue` went (only a RateLimit episode ever sets it).
@@ -916,6 +912,7 @@ pub enum Episode {
         told: bool,
         continued: bool,
         retried: bool,
+        stuck_continue: bool,
     },
 }
 
@@ -957,28 +954,30 @@ impl Episode {
     /// Move the standing state to `Acting` — the act `run` is about to attempt. `told`,
     /// `continued` and the retry budget carry over from whatever stands.
     fn begin(&mut self, cause: StuckCause) {
-        let (id, told, continued, retried) = match self {
-            Self::Seen { id, .. } => (id.clone(), false, false, false),
+        let (id, told, continued, retried, stuck_continue) = match self {
+            Self::Seen { id, .. } => (id.clone(), false, false, false, false),
             Self::Acting {
                 id,
                 told,
                 continued,
                 retried,
+                stuck_continue,
                 ..
-            } => (id.clone(), *told, *continued, *retried),
+            } => (id.clone(), *told, *continued, *retried, *stuck_continue),
             Self::Acted {
                 id,
                 told,
                 continued,
                 ..
-            } => (id.clone(), *told, *continued, false),
+            } => (id.clone(), *told, *continued, false, false),
             // Retrying a failure spends the budget: this attempt is the retry.
             Self::Failed {
                 id,
                 told,
                 continued,
+                stuck_continue,
                 ..
-            } => (id.clone(), *told, *continued, true),
+            } => (id.clone(), *told, *continued, true, *stuck_continue),
             Self::Clear => return,
         };
         *self = Self::Acting {
@@ -987,6 +986,7 @@ impl Episode {
             told,
             continued,
             retried,
+            stuck_continue,
         };
     }
 
@@ -999,6 +999,7 @@ impl Episode {
             told,
             continued,
             retried,
+            stuck_continue,
         } = self
         else {
             return;
@@ -1017,6 +1018,7 @@ impl Episode {
                 told: *told,
                 continued: *continued,
                 retried: *retried,
+                stuck_continue: *stuck_continue || matches!(act, Act::Continue),
             }
         };
     }
@@ -1024,14 +1026,15 @@ impl Episode {
     /// No act could be built at all — nobody to tell — so the act is owed; a retry already
     /// spent stays spent.
     fn fail(&mut self) {
-        let (id, cause, told, continued, retried) = match self {
-            Self::Seen { id, cause } => (id.clone(), *cause, false, false, false),
+        let (id, cause, told, continued, retried, stuck_continue) = match self {
+            Self::Seen { id, cause } => (id.clone(), *cause, false, false, false, false),
             Self::Acting {
                 id,
                 cause,
                 told,
                 continued,
                 retried,
+                stuck_continue,
             }
             | Self::Failed {
                 id,
@@ -1039,7 +1042,15 @@ impl Episode {
                 told,
                 continued,
                 retried,
-            } => (id.clone(), *cause, *told, *continued, *retried),
+                stuck_continue,
+            } => (
+                id.clone(),
+                *cause,
+                *told,
+                *continued,
+                *retried,
+                *stuck_continue,
+            ),
             Self::Acted { .. } | Self::Clear => return,
         };
         *self = Self::Failed {
@@ -1048,6 +1059,7 @@ impl Episode {
             told,
             continued,
             retried,
+            stuck_continue,
         };
     }
 }
@@ -1114,7 +1126,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
         } => (*told, *continued),
         // The act failed twice: the lead hears of the failure once, then the episode ends.
         Episode::Failed { retried: true, .. } => {
-            let act = tell(
+            let mut act = tell(
                 s,
                 id,
                 cause.kind,
@@ -1124,9 +1136,18 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                     cause.kind.name()
                 ),
             );
+            // Its own kind: the log dedupe would take the cause's earlier tell for it.
+            if let Some(Act::Tell { kind, .. }) = &mut act {
+                kind.push_str("_FAILED");
+            }
             ep.begin(cause.kind);
-            // Once the lead heard of it, nothing more is attempted.
-            if let Episode::Acting { continued, .. } = ep
+            // Once the lead heard that the `continue` failed, it is not attempted again; a
+            // failed tell leaves the `continue` still to come.
+            if let Episode::Acting {
+                continued,
+                stuck_continue: true,
+                ..
+            } = ep
                 && act.is_some()
             {
                 *continued = true;
@@ -1754,10 +1775,9 @@ pub async fn check(
         && (notice.is_some()
             || picker
             || matches!(a.kind.as_deref(), Some("agy" | "codex"))
-                && s.episodes.get(id).is_some_and(|stop| {
-                    matches!(stop.cause, crate::state::EpisodeCause::Quota { .. })
-                        && stop.program.is_some()
-                        && a.worked.is_none_or(|w| stop.since >= w)
+                && s.episodes.get(id).and_then(|e| e.program.as_ref()).is_some_and(|p| {
+                    matches!(p.cause, crate::state::EpisodeCause::Quota { .. })
+                        && a.worked.is_none_or(|w| p.since >= w)
                 }))
         // Devin's rate limit is read off its own notice and lasts minutes: the grace would
         // outlast it.
@@ -1821,7 +1841,7 @@ pub async fn check(
 
 /// The agent is not stopped: clear its `agent.stuck` record and its episode.
 async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episode>, id: &str) {
-    if s.episodes.contains_key(id) {
+    if s.episodes.get(id).is_some_and(|e| e.recorded) {
         host.publish(host.presence(Known::AgentStuck(AgentStuck {
             agent: id.to_string(),
             cause: None,
@@ -1991,6 +2011,10 @@ pub fn worn_out<'a>(
 fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     s.episodes.get(id).is_some_and(|e| {
         matches!(e.cause, crate::state::EpisodeCause::RateLimit { until } if until.is_none_or(|u| u > now))
+            || e.program.as_ref().is_some_and(|p| {
+                matches!(p.cause, crate::state::EpisodeCause::RateLimit { .. })
+                    && recorded_reset(p) > now
+            })
     }) || s.agents.get(id).is_some_and(|a| {
         a.kind
             .as_deref()
@@ -2048,10 +2072,10 @@ pub fn account_resumes(
             a.host == host && id.starts_with(prefix) && s.in_tree(id) && s.stopped_on_account(id)
         })
         .filter_map(|(id, _)| {
-            let stop = s.episodes.get(id)?;
+            let stop = s.episodes.get(id)?.program.as_ref()?;
             let fixed = s
                 .turns
-                .get(&format!("{host}:{}", stop.program.as_deref().unwrap_or_default()))
+                .get(&format!("{host}:{}", stop.name))
                 .is_some_and(|t| *t > stop.since);
             // One resume until the agent ends a turn of its own: a login broken for this agent
             // alone fails each CONTINUE anew, and each failure is a new stop (#460).
@@ -2647,7 +2671,10 @@ mod tests {
     #[test]
     fn a_recorded_limit_lifts_at_its_reset_and_a_day_shift_is_the_same_reset() {
         let sig = |signal: &str, detail: Option<&str>| {
-            crate::state::signalled(signal, detail, "codex", utc(17, 0)).unwrap()
+            crate::state::signalled(signal, detail, "codex", utc(17, 0))
+                .unwrap()
+                .program
+                .unwrap()
         };
         let quota = sig(
             "quota",
@@ -3212,6 +3239,57 @@ mod tests {
             );
         }
         s
+    }
+
+    /// The host's record never replaces what the program said: once the hold ends, the
+    /// signalled cause is back.
+    #[test]
+    fn a_held_record_does_not_swallow_the_programs_signal() {
+        let now = Utc::now();
+        let a = agent(AgentState::Idle, true);
+        let id = "agent:h/s/a";
+        let mut s = State::default();
+        let mut stop =
+            crate::state::signalled("error", Some("boom"), "claude", now + Duration::hours(1))
+                .unwrap();
+        stop.cause = crate::state::EpisodeCause::Held;
+        stop.detail = "held".into();
+        stop.recorded = true;
+        s.episodes.insert(id.into(), stop);
+        let c = signal_cause(&s, id, &a, now).expect("the signal stands");
+        assert_eq!(c.kind, StuckCause::Error);
+        assert!(c.detail.contains("boom"), "{}", c.detail);
+    }
+
+    /// Giving up on a failed tell does not give up the `continue` that was never tried.
+    #[test]
+    fn a_twice_failed_rate_limit_tell_still_continues() {
+        let now = Utc::now();
+        let s = state_with_lead();
+        let a = agent(AgentState::Idle, true);
+        let c = |now| Ctx {
+            s: &s,
+            id: "agent:h/s/a",
+            a: &a,
+            hint: "",
+            now,
+            handoff: None,
+        };
+        let rl = cause(StuckCause::RateLimit, Some(now + Duration::minutes(5)));
+        let mut ep = Episode::default();
+        let ep = ep.for_cause(&a, a.since, StuckCause::RateLimit);
+        for _ in 0..2 {
+            let act = step(&c(now), &rl, ep).expect("tell");
+            ep.resolve(&act, false);
+        }
+        let notice = step(&c(now), &rl, ep).expect("notice");
+        assert!(
+            matches!(&notice, Act::Tell { kind, .. } if kind == "RATE_LIMIT_FAILED"),
+            "{notice:?}"
+        );
+        ep.resolve(&notice, true);
+        let later = now + Duration::minutes(6);
+        assert!(matches!(step(&c(later), &rl, ep), Some(Act::Continue)));
     }
 
     /// `step`, with the act landing — what `check` does when the write succeeds.
