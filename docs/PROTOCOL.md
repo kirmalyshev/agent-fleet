@@ -106,7 +106,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
-| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is answered `host restarted`, never run again; one no process started is run | re = the request | host |
+| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr, its worktree from the request or the request branch), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. With no agent up it is answered `host restarted`, never run again; one no process started is run | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
 | | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused | re = the `spawn.queued` | host |
@@ -411,7 +411,8 @@ ULID that arrives late is still returned after the cursor, so a follower never m
 ## State
 
 `GET /state` returns `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
-keyed by agent id, `spawns` (the request, who asked, the result) keyed by `spawn.requested` id
+keyed by agent id, `spawns` (the request, who asked, the result and answer time) keyed by
+`spawn.requested` id, `spawn_started` (the run and time of each started one)
 — kept for 24 h after its answer (or its request, when unanswered), and never while the agent
 is still up — `early_spawn_results` (answers whose request has not folded yet, kept the same 24 h)
 — `spawned` (every agent a spawn answered `ok`, the compact indefinite proof cache
@@ -433,6 +434,13 @@ also carries the flat `state`, `owner` and `assigned_at` compatibility view read
 event id, every tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated`
 (tells handed back to their sender as `UNREAD`, while queued), `gone` (when each agent not up
 went down, 24 h), the id of the `last` event folded, and the `unknown` count.
+
+A spawn is one stored phase — `requested`, `running`, `up`, `failed` or `expired` — not a set
+of independently nullable fields. Its fold moves `requested` to `running` on the one legal
+`spawn.started`; `running` to `up`, `failed` or `expired` on the one legal answer; and a
+`failed` or `expired` answer to `up` when the same host later corrects it with an ok result.
+The wire keeps the older shape (`result`, `answered`, `spawn_started`) so mixed-version peers
+can read one another, but the reducer carries each phase's data only on that phase.
 
 A tell's state, with the only moves the fold makes (any other event leaves it as it is):
 
@@ -941,7 +949,7 @@ the host sends ONE `ESCALATED` `msg.sent` to the lead's own lead, and so on up t
 `--stall-min` and dedupes like every tell: once per episode, by the log.
 
 A `BLOCKED` or `QUESTION` an agent sends is tracked (`State.waiting`) until its lead sends that agent
-any tell, or the agent works again. Past `--waiting-min` (default 10) with the agent not working, the
+any tell written after it, or the agent works again. Past `--waiting-min` (default 10) with the agent not working, the
 host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` = the ask), and
 `doctor` lists the agent as `unanswered` once that ring is out, until the lead answers. A `msg.read` ack is not an answer.
 
@@ -952,9 +960,13 @@ An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
 `HELD <agent>: <reason>` when its open task is held. The ring repeats every `2 x stale_min` while
 the agent stays idle, except that a `HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
-gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over
-(`held_streak`). `ref` is the agent's full id and the host's ring is what the reducer
-remembers (`idle_rung`), so a restart rings once. A ring is skipped while an earlier one of the
+gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over.
+`ref` is the agent's full id and the host's ring is what the reducer
+remembers (one ring per agent: quiet, idle, or held with its repeat count; on the wire still
+`idle_rung`, `lead_idled`, `held_streak`), so a restart
+rings once. The ring, and the rule's `retire.requested`, name in `re` the idle stretch they were
+decided in (when the agent was last seen `working`): the reducer drops one about an agent that is not
+up, works, or has worked since, and a second rule ask while one is open. A ring is skipped while an earlier one of the
 same kind and `ref` to the same lead is still queued or unread (a `HELD` with new text still
 goes), so a lead that cannot read gets one copy, not one per gap. "Its lead" is the agent's
 `role` lead. When that lead went down (`agent.down`) or was retired, the lead's own lead is
@@ -963,7 +975,7 @@ the same lookup. A lead the log never saw up is still addressed. With `auto_reti
 `MERGED` after it last worked (or every task it owns ended) and has idled 10 min gets a host
 `retire.requested` (`rule: idle.auto_retire`), asked once per idle stretch: the same locked retire, which stops on
 uncommitted work and rings the lead. A `DONE` alone does not finish it: agents send `DONE` for one step
-of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from its lead after that `MERGED` or the tasks ending (new work; the reducer's
+of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
 lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand)
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
