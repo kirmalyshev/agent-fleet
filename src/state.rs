@@ -10545,6 +10545,25 @@ mod tests {
     }
 
     #[test]
+    fn a_report_naming_a_start_on_a_record_that_names_none_keeps_the_episode() {
+        let t = Utc::now();
+        let mut s = State::default();
+        s.apply(&hang(
+            Some("e"),
+            None,
+            Some(HangNotice::OwnerTold { at: t }),
+        ));
+        let before = s.hung["h:30"].clone();
+        s.apply(&hang(Some("e"), Some(t), None));
+        let h = &s.hung["h:30"];
+        assert_eq!(
+            (h.started, h.since, h.notice),
+            (Some(t), before.since, before.notice),
+            "the reported start backfills the stored process's"
+        );
+    }
+
+    #[test]
     fn a_report_of_a_newer_start_is_a_new_episode_and_one_naming_no_start_keeps_the_episode() {
         let old = Utc::now() - chrono::Duration::hours(1);
         let new = Utc::now();
