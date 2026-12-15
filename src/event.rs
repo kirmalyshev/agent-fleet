@@ -1152,11 +1152,6 @@ pub struct AgentStuck {
     /// The session (`agent.up` id) the record is about; the fold refuses another one's (#477).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// The `since` of the agent's current state at the writer's snapshot — the episode the
-    /// record is about. One naming a state the agent has since left is refused, so a stale
-    /// record cannot mark a working agent stuck.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub episode: Option<DateTime<Utc>>,
 }
 
 /// A structured signal from the agent's own program — a harness hook (`agent-fleet hook

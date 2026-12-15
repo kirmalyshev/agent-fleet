@@ -1774,7 +1774,6 @@ mod tests {
                     detail: "out of quota".into(),
                     until: Some(at(until)),
                     session: None,
-                    episode: None,
                 }),
             )
         };
@@ -1861,7 +1860,6 @@ mod tests {
                 detail: detail.into(),
                 until: None,
                 session: None,
-                episode: None,
             }),
         )
     }

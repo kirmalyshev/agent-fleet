@@ -1754,7 +1754,6 @@ pub async fn check(
             detail: cause.detail.clone(),
             until: cause.until,
             session: s.session_of(id),
-            episode: Some(a.since),
         })))
         .await;
     }
@@ -1848,7 +1847,6 @@ async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episod
             detail: "back at work".into(),
             until: None,
             session: s.session_of(id),
-            episode: s.agents.get(id).map(|a| a.since),
         })))
         .await;
     }
@@ -2318,7 +2316,6 @@ mod tests {
                 detail: "rate limited".into(),
                 until: None,
                 session: None,
-                episode: None,
             }),
         ));
         assert!(

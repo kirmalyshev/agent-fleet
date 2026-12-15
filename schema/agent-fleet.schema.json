@@ -284,14 +284,6 @@
               "description": "What the screen showed, or what was done about it.",
               "type": "string"
             },
-            "episode": {
-              "description": "The `since` of the agent's current state at the writer's snapshot — the episode the\nrecord is about. One naming a state the agent has since left is refused, so a stale\nrecord cannot mark a working agent stuck.",
-              "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "session": {
               "description": "The session (`agent.up` id) the record is about; the fold refuses another one's (#477).",
               "type": [
@@ -6750,6 +6742,33 @@
           ],
           "type": "object"
         },
+        "Signal": {
+          "description": "The served `signals` row of an older binary.",
+          "properties": {
+            "detail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "program": {
+              "type": "string"
+            },
+            "signal": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "signal",
+            "program",
+            "since"
+          ],
+          "type": "object"
+        },
         "Spawn": {
           "description": "A `spawn.requested` and the `spawn.result` that answered it. `by` and `project` come from the\nrequest's envelope.",
           "properties": {
@@ -7217,6 +7236,99 @@
             "since"
           ],
           "type": "object"
+        },
+        "Stuck": {
+          "description": "The served `stuck` row of an older binary.",
+          "properties": {
+            "cause": {
+              "$ref": "#/$defs/StuckCause"
+            },
+            "detail": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "until": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cause",
+            "detail",
+            "since"
+          ],
+          "type": "object"
+        },
+        "StuckCause": {
+          "description": "Why an agent is stuck, as its host reads it off the screen.",
+          "oneOf": [
+            {
+              "const": "quota",
+              "description": "The program's account is out of quota.",
+              "type": "string"
+            },
+            {
+              "const": "rate_limit",
+              "description": "A short rate-limit wait: `until` is when to retry.",
+              "type": "string"
+            },
+            {
+              "const": "unsent",
+              "description": "A prompt sits in the input box, never sent.",
+              "type": "string"
+            },
+            {
+              "const": "context_full",
+              "description": "The program's context is nearly full.",
+              "type": "string"
+            },
+            {
+              "const": "error",
+              "description": "An error on screen waits on a nudge or a human.",
+              "type": "string"
+            },
+            {
+              "const": "permission",
+              "description": "A permission or trust prompt (herdr reports `blocked`, or the program signaled one).",
+              "type": "string"
+            },
+            {
+              "const": "question",
+              "description": "The program is asking the operator something.",
+              "type": "string"
+            },
+            {
+              "const": "account",
+              "description": "The program reports an account problem (billing, hold, auth).",
+              "type": "string"
+            },
+            {
+              "const": "resource",
+              "description": "Its worktree holds or waits on a resource; a legitimate wait, not a hang.",
+              "type": "string"
+            },
+            {
+              "const": "held",
+              "description": "Its task is deliberately held: an open blocker or an unfinished dep.",
+              "type": "string"
+            },
+            {
+              "const": "waiting",
+              "description": "Idle after working, nothing blocking on screen.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "None of the above matched.",
+              "type": "string"
+            }
+          ]
         },
         "Sweep": {
           "description": "A `trees.requested` and the `trees.result` that answered it.",
@@ -8379,6 +8491,13 @@
           "description": "Each agent's coordinator-rotation projection this incarnation. Events of an older\nsession or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.",
           "type": "object"
         },
+        "signals": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Signal"
+          },
+          "default": {},
+          "type": "object"
+        },
         "spawn_started": {
           "additionalProperties": {
             "$ref": "#/$defs/SpawnStart"
@@ -8402,6 +8521,14 @@
           },
           "default": {},
           "description": "Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.",
+          "type": "object"
+        },
+        "stuck": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Stuck"
+          },
+          "default": {},
+          "description": "`episodes` in the shape served before it, so an older `ps`, `tui` or board still reads\nthis hub. Written by `episode_move` only; nothing here reads them.",
           "type": "object"
         },
         "sweeps": {

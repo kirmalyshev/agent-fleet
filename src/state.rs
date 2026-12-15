@@ -180,6 +180,12 @@ pub struct State {
     /// `agent.down` or another incarnation ends the episode.
     #[serde(default)]
     pub episodes: BTreeMap<String, Stop>,
+    /// `episodes` in the shape served before it, so an older `ps`, `tui` or board still reads
+    /// this hub. Written by `episode_move` only; nothing here reads them.
+    #[serde(default)]
+    pub stuck: BTreeMap<String, Stuck>,
+    #[serde(default)]
+    pub signals: BTreeMap<String, Signal>,
     /// When an agent of each program on each host last ended a turn (`agent.signal` `turn_end`),
     /// by `<host>:<program>`: one host's program runs on one login, so a turn ending after an
     /// agent stopped on its account proves that login works again (#460).
@@ -1248,6 +1254,26 @@ pub struct Program {
     pub cause: EpisodeCause,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    pub since: DateTime<Utc>,
+}
+
+/// The served `stuck` row of an older binary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Stuck {
+    pub cause: StuckCause,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    pub since: DateTime<Utc>,
+}
+
+/// The served `signals` row of an older binary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Signal {
+    pub signal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub program: String,
     pub since: DateTime<Utc>,
 }
 
@@ -2509,6 +2535,45 @@ impl State {
                 self.episodes.remove(agent);
             }
             None => {}
+        }
+        self.serve_old_shape(agent);
+    }
+
+    fn serve_old_shape(&mut self, agent: &str) {
+        let stop = self.episodes.get(agent);
+        match stop.filter(|s| s.recorded) {
+            Some(s) => {
+                let row = Stuck {
+                    cause: s.cause.kind(),
+                    detail: s.detail.clone(),
+                    until: s.cause.until(),
+                    since: s.since,
+                };
+                self.stuck.insert(agent.to_string(), row);
+            }
+            None => {
+                self.stuck.remove(agent);
+            }
+        }
+        match stop.and_then(|s| s.program.as_ref()) {
+            Some(p) => {
+                // The cause's tag is the signal's name.
+                let tag = serde_json::to_value(p.cause).ok();
+                let row = Signal {
+                    signal: tag
+                        .as_ref()
+                        .and_then(|v| v["cause"].as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    detail: Some(p.detail.clone()).filter(|d| !d.is_empty()),
+                    program: p.name.clone(),
+                    since: p.since,
+                };
+                self.signals.insert(agent.to_string(), row);
+            }
+            None => {
+                self.signals.remove(agent);
+            }
         }
     }
 
@@ -4644,14 +4709,18 @@ impl State {
                 }
             }
             // A stuck record of an agent that is not up names no live episode (#455), nor does
-            // one of a state the agent has since left — a record published off a snapshot whose
-            // `a.since` moved must not mark a working agent stuck.
+            // one of a stretch the agent has since left.
             Known::AgentStuck(d)
                 if !self.agents.contains_key(&d.agent)
                     || !self.same_session(&d.agent, d.session.as_deref())
-                    || d.episode.is_some_and(|ep| {
-                        self.agents.get(&d.agent).is_some_and(|a| ep != a.since)
-                    }) => {}
+                    // Written before the agent last started working: a spooled record of a
+                    // stop it has left.
+                    || (d.cause.is_some()
+                        && self
+                            .agents
+                            .get(&d.agent)
+                            .and_then(|a| a.worked)
+                            .is_some_and(|w| ts < w)) => {}
             Known::AgentStuck(d) => {
                 let session = self
                     .agents
@@ -9357,6 +9426,86 @@ mod tests {
         assert!(s.agents.is_empty());
     }
 
+    /// A record written before the agent last started working names a stop it has left. The
+    /// event carries no field for it, so an older binary reads the same log.
+    #[test]
+    fn a_stuck_record_older_than_the_last_working_stretch_is_refused() {
+        let a = "agent:h/s/a".to_string();
+        let host = |k| ev(ActorKind::Host, k).into_event();
+        let up = host(Known::AgentUp(AgentUp {
+            agent: a.clone(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Working,
+            pane: None,
+        }));
+        let idle = host(Known::AgentState(AgentStateChanged {
+            agent: a.clone(),
+            state: AgentState::Idle,
+            session: None,
+        }));
+        let record = host(Known::AgentStuck(AgentStuck {
+            agent: a.clone(),
+            cause: Some(StuckCause::Waiting),
+            detail: "q".into(),
+            until: None,
+            session: None,
+        }));
+        let mut s = State::fold([&up, &idle]);
+        let mut old = record.clone();
+        old.ts = s.agents[&a].worked.unwrap() - chrono::Duration::minutes(1);
+        s.apply(&old);
+        assert!(s.episodes.is_empty());
+        s.apply(&record);
+        assert!(s.episodes.contains_key(&a));
+    }
+
+    /// The wire rule: events an older host writes parse and fold, and the served state still
+    /// carries `stuck` and `signals` in the shape an older `ps`, `tui` or board reads.
+    #[test]
+    fn old_shape_events_fold_and_the_state_keeps_the_old_maps() {
+        let a = "agent:h/s/a";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        let old = |ty: &str, data: serde_json::Value| {
+            let mut v = serde_json::to_value(&up).unwrap();
+            v["id"] = ulid::Ulid::new().to_string().into();
+            v["type"] = ty.into();
+            v["data"] = data;
+            v["ts"] = serde_json::to_value(Utc::now()).unwrap();
+            serde_json::from_value::<Event>(v).unwrap()
+        };
+        let signal = old(
+            "agent.signal",
+            serde_json::json!({"agent": a, "program": "claude", "signal": "error", "detail": "boom"}),
+        );
+        let stuck = old(
+            "agent.stuck",
+            serde_json::json!({"agent": a, "cause": "error", "detail": "error: boom"}),
+        );
+        let mut s = State::fold([&up, &signal, &stuck]);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["signals"][a]["signal"], "error");
+        assert_eq!(v["signals"][a]["program"], "claude");
+        assert_eq!(v["signals"][a]["detail"], "boom");
+        assert_eq!(v["stuck"][a]["cause"], "error");
+        assert_eq!(v["stuck"][a]["detail"], "error: boom");
+        s.apply(&old(
+            "agent.signal",
+            serde_json::json!({"agent": a, "program": "claude", "signal": "prompt"}),
+        ));
+        assert!(s.stuck.is_empty() && s.signals.is_empty());
+    }
+
     /// #455 part 3: `agent.down` and `agent.state` that name an older session change nothing;
     /// one naming none (an older writer) still applies. `agent.stuck` of an agent that is not up
     /// is dropped; an `agent.up` in another pane or of another program ends the previous one's
@@ -9408,7 +9557,6 @@ mod tests {
                     detail: "q".into(),
                     until: None,
                     session: session.map(str::to_string),
-                    episode: None,
                 }),
             )
             .into_event()

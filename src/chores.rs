@@ -521,7 +521,7 @@ const CONTINUE_EVERY: Duration = Duration::minutes(5);
 const BLOCKED_EVERY: Duration = Duration::minutes(10);
 const HUNG: Duration = Duration::minutes(15);
 
-/// What has been typed at one pane's current sight. `next` is its transition table.
+/// What has been typed at one pane's current sight. `next_nudge` is its transition table.
 #[derive(Debug, Default, Clone, PartialEq)]
 enum Nudge {
     #[default]
@@ -544,7 +544,7 @@ enum Nudge {
 
 /// Where `sight` moves `from` at `now`, and what to type. The caller keeps `from` when the
 /// typing fails.
-fn next(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge, Option<Act>) {
+fn next_nudge(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge, Option<Act>) {
     match sight {
         None => (Nudge::Clear, None),
         Some(Sight::Unsent { text, busy }) => match from {
@@ -662,7 +662,7 @@ impl Nudger {
                 _ => self.spin = Some((h, now)),
             },
         }
-        let (nudge, act) = next(&self.nudge, sight, now);
+        let (nudge, act) = next_nudge(&self.nudge, sight, now);
         self.nudge = nudge;
         act
     }
