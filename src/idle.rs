@@ -286,6 +286,7 @@ mod tests {
                 result: None,
                 since: t0(),
                 answered: None,
+                handoff: crate::handoff::Handoff::None,
             },
         );
     }

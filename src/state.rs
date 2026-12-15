@@ -1121,6 +1121,10 @@ pub struct Spawn {
     /// The answering event's `ts`; finished spawns are pruned 24 h after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DateTime<Utc>>,
+    /// The replacement of this spawn's agent incarnation (#640), keyed on this record so a
+    /// later incarnation of the same agent id starts at `None`.
+    #[serde(default)]
+    pub handoff: crate::handoff::Handoff,
 }
 
 /// A `spawn.result` that folded before the request it answers. Whether its writer may answer is
@@ -2123,6 +2127,7 @@ impl State {
             (s.request.agent == agent && by == format!("host:{}", s.request.host))
                 .then_some(s.request.replaces.as_deref())
                 .flatten()
+                .map(|r| self.replaced_agent(r))
         })
     }
 
@@ -2133,7 +2138,10 @@ impl State {
         self.spawns
             .values()
             .filter(|sp| {
-                sp.request.replaces.as_deref() == Some(agent)
+                sp.request
+                    .replaces
+                    .as_deref()
+                    .is_some_and(|r| self.replaced_agent(r) == agent)
                     && sp.by == format!("host:{}", sp.request.host)
                     && sp.result.as_ref().is_some_and(|r| r.ok)
             })
@@ -2583,12 +2591,80 @@ impl State {
         self.agents.contains_key(id) && !self.in_tree(id)
     }
 
+    /// The latest `spawn.requested` for `agent`, with its request id, if the fleet spawned it.
+    pub fn spawn_entry_of(&self, agent: &str) -> Option<(&String, &Spawn)> {
+        self.spawns
+            .iter()
+            .filter(|(_, s)| s.request.agent == agent)
+            .max_by_key(|(_, s)| s.since)
+    }
+
     /// The latest `spawn.requested` for `agent`, if the fleet spawned it.
     pub fn spawn_of(&self, agent: &str) -> Option<&Spawn> {
+        self.spawn_entry_of(agent).map(|(_, s)| s)
+    }
+
+    /// The spawn a handoff's `replaces` names. Since #640 that is the replaced incarnation's
+    /// spawn request id; events written before it name the agent id, and resolve to its latest
+    /// spawn.
+    pub fn replacement_target(&self, replaces: &str) -> Option<(&String, &Spawn)> {
+        if let Some((id, sp)) = self.spawns.get_key_value(replaces) {
+            return Some((id, sp));
+        }
+        self.spawn_entry_of(replaces)
+    }
+
+    /// The agent id a handoff's `replaces` refers to: through its spawn id on #640 events,
+    /// or the legacy value itself, which already was the agent id.
+    pub fn replaced_agent<'a>(&'a self, replaces: &'a str) -> &'a str {
+        self.replacement_target(replaces)
+            .map(|(_, sp)| sp.request.agent.as_str())
+            .unwrap_or(replaces)
+    }
+
+    fn replacement_target_before(
+        &self,
+        replaces: &str,
+        before: DateTime<Utc>,
+    ) -> Option<(&String, &Spawn)> {
+        if let Some((id, sp)) = self.spawns.get_key_value(replaces)
+            && sp.since <= before
+        {
+            return Some((id, sp));
+        }
         self.spawns
-            .values()
-            .filter(|s| s.request.agent == agent)
-            .max_by_key(|s| s.since)
+            .iter()
+            .filter(|(_, s)| s.request.agent == replaces && s.since <= before)
+            .max_by_key(|(_, s)| s.since)
+    }
+
+    /// Whether the hub must refuse this `spawn.requested` under the handoff table (#640).
+    /// Like the ownership writes, the check runs under the hub lock, making the check and the
+    /// append one step.
+    pub fn refuses_handoff_request(&self, e: &Event) -> Option<String> {
+        let crate::event::Body::Known(Known::SpawnRequested(d)) = &e.body else {
+            return None;
+        };
+        let replaces = d.replaces.as_deref()?;
+        let Some((_, target)) = self.replacement_target(replaces) else {
+            return Some(format!(
+                "handoff target {replaces} has no spawn record"
+            ));
+        };
+        let input = crate::handoff::Input::Request {
+            spawn: e.id.clone(),
+            to: d.profile.clone(),
+            why: d.handoff.unwrap_or(crate::handoff::Why::Manual),
+            at: e.ts,
+        };
+        if crate::handoff::next(&target.handoff, &input).is_some() {
+            None
+        } else {
+            Some(format!(
+                "{} already has a replacement {:?}",
+                target.request.agent, target.handoff
+            ))
+        }
     }
 
     /// The profile the latest `spawn.requested` for `agent` named, for cap counting.
@@ -3862,7 +3938,7 @@ impl State {
                         .values()
                         .filter(|s| s.request.agent == d.agent)
                         .filter_map(|s| s.request.replaces.as_ref())
-                        .find_map(|r| self.delivered.get(r))
+                        .find_map(|r| self.delivered.get(self.replaced_agent(r)))
                 {
                     self.delivered.insert(d.agent.clone(), was.clone());
                 }
@@ -4111,9 +4187,13 @@ impl State {
                 if !self.agents.allows(&d.agent, &down) {
                     break 'down;
                 }
+                let closed_pane = self.agents.get(&d.agent).and_then(|a| a.pane.clone());
                 // The trees whose last worker this was start their agentless clock.
                 let worked = crate::doctor::workers(self);
                 self.agents.apply(&d.agent, down);
+                if let Some(pane) = closed_pane {
+                    self.close_handed_off(&d.agent, &pane);
+                }
                 clear_asks(
                     &mut self.waiting,
                     &mut self.idle_rung,
@@ -4413,6 +4493,17 @@ impl State {
                 }
             }
             Known::MsgSent(d) => {
+                if d.kind == "HANDOFF?"
+                    && let Some((target, _)) = self.spawn_entry_of(&d.reference)
+                {
+                    let target = target.clone();
+                    let input = crate::handoff::Input::Suggest { at: ts };
+                    if let Some(sp) = self.spawns.get_mut(&target)
+                        && let Some(next) = crate::handoff::next(&sp.handoff, &input)
+                    {
+                        sp.handoff = next;
+                    }
+                }
                 match e.actor.kind {
                     ActorKind::Agent => {
                         let window = crate::broadcast::LOOP_WINDOW;
@@ -4644,6 +4735,14 @@ impl State {
                 }
             }
             Known::SpawnRequested(d) => {
+                // Resolve the target before inserting this request: `replaces` names the
+                // replaced incarnation's spawn id (or, before #640, its agent id), never this
+                // replacement's own id.
+                let target = d
+                    .replaces
+                    .as_deref()
+                    .and_then(|r| self.replacement_target_before(r, ts))
+                    .map(|(id, _)| id.clone());
                 let spawn = Spawn {
                     request: *d.clone(),
                     by: e.actor.id.clone(),
@@ -4651,12 +4750,28 @@ impl State {
                     result: None,
                     since: ts,
                     answered: None,
+                    handoff: crate::handoff::Handoff::None,
                 };
                 self.spawns.insert(e.id.clone(), spawn);
+                if let Some(target) = target {
+                    let input = crate::handoff::Input::Request {
+                        spawn: e.id.clone(),
+                        to: d.profile.clone(),
+                        why: d.handoff.unwrap_or(crate::handoff::Why::Manual),
+                        at: ts,
+                    };
+                    if let Some(sp) = self.spawns.get_mut(&target)
+                        && let Some(next) = crate::handoff::next(&sp.handoff, &input)
+                    {
+                        sp.handoff = next;
+                    }
+                }
                 let mut early = self.early_spawn_results.remove(&e.id).unwrap_or_default();
                 early.sort_by_key(|answer| answer.at);
                 for answer in early {
-                    self.answer_spawn(&e.id, &answer.by, &answer.result, answer.at);
+                    if self.answer_spawn(&e.id, &answer.by, &answer.result, answer.at) {
+                        self.apply_handoff_result(&e.id, &answer.result, answer.at);
+                    }
                 }
             }
             Known::SpawnQueued(d) => {
@@ -4959,7 +5074,9 @@ impl State {
             Known::SpawnResult(d) => {
                 if let Some(re) = &e.re {
                     if self.spawns.contains_key(re) {
-                        self.answer_spawn(re, &e.actor.id, d, ts);
+                        if self.answer_spawn(re, &e.actor.id, d, ts) {
+                            self.apply_handoff_result(re, d, ts);
+                        }
                     } else {
                         self.early_spawn_results
                             .entry(re.clone())
@@ -5284,14 +5401,13 @@ impl State {
         let mut seen: HashSet<&str> = [mine.request.agent.as_str()].into();
         let mut at = mine;
         while let Some(replaced) = at.request.replaces.as_deref() {
-            if !seen.insert(replaced) {
+            let agent = self.replaced_agent(replaced);
+            if !seen.insert(agent) {
                 break;
             }
-            let Some(prev) = self
-                .spawns
-                .values()
-                .filter(|s| s.request.agent == replaced && s.since < at.since)
-                .max_by_key(|s| s.since)
+            let Some((_, prev)) = self
+                .replacement_target(replaced)
+                .filter(|(_, s)| s.since < at.since)
             else {
                 break;
             };
@@ -5358,7 +5474,7 @@ impl State {
     /// Folds `by`'s answer `d` at `at` into spawn `id`: only the host it names may answer, for
     /// the agent it asked for, only where the spawn table lists the move (#503), and never a
     /// success for a tree a retire owns (#505).
-    fn answer_spawn(&mut self, id: &str, by: &str, d: &SpawnResult, at: DateTime<Utc>) {
+    fn answer_spawn(&mut self, id: &str, by: &str, d: &SpawnResult, at: DateTime<Utc>) -> bool {
         let step = if d.ok {
             SpawnStep::Ok
         } else if d.error.as_deref() == Some(SPAWN_EXPIRED) {
@@ -5380,6 +5496,53 @@ impl State {
             }
             s.result = Some(d.clone());
             s.answered = Some(at);
+            return true;
+        }
+        false
+    }
+
+    /// The down of the pane a replaced incarnation's own spawn result named closes that
+    /// incarnation. A down of another session is refused before this is called, and a pane the
+    /// handoff did not name never closes it (#640).
+    fn close_handed_off(&mut self, agent: &str, pane: &str) {
+        for sp in self.spawns.values_mut() {
+            if sp.request.agent != agent
+                || sp.result.as_ref().and_then(|r| r.pane.as_deref()) != Some(pane)
+            {
+                continue;
+            }
+            if let Some(next) = crate::handoff::next(&sp.handoff, &crate::handoff::Input::OldClosed)
+            {
+                sp.handoff = next;
+            }
+        }
+    }
+
+    /// Fold a replacement spawn's accepted result into the handoff state of the spawn it
+    /// replaces. The input names the replacement request's id, so a result of any other
+    /// attempt is refused by the table.
+    fn apply_handoff_result(&mut self, replacement: &str, d: &SpawnResult, at: DateTime<Utc>) {
+        let Some(replacing) = self.spawns.get(replacement) else {
+            return;
+        };
+        let Some(replaces) = replacing.request.replaces.as_deref() else {
+            return;
+        };
+        let Some((target, _)) = self.replacement_target(replaces) else {
+            return;
+        };
+        let target = target.clone();
+        let input = crate::handoff::Input::Result {
+            spawn: replacement.to_string(),
+            agent: d.agent.clone(),
+            ok: d.ok,
+            error: d.error.clone(),
+            at,
+        };
+        if let Some(sp) = self.spawns.get_mut(&target)
+            && let Some(next) = crate::handoff::next(&sp.handoff, &input)
+        {
+            sp.handoff = next;
         }
     }
 
@@ -5442,6 +5605,7 @@ impl State {
                 .request
                 .replaces
                 .as_deref()
+                .map(|old| self.replaced_agent(old))
                 .and_then(|old| lineage.get(old))
                 .is_some_and(|(old_tree, home)| *home && *old_tree == tree);
             let home = s.request.in_place || inherited;
@@ -6333,6 +6497,7 @@ mod tests {
                 result: Some(res(true, Some("/w/mine"))),
                 since: now,
                 answered: Some(now),
+                handoff: crate::handoff::Handoff::None,
             },
         );
         let want = vec![("agent:h/s/a".to_string(), Some("/w/mine".to_string()))];
@@ -6421,6 +6586,7 @@ mod tests {
             }),
             since,
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         s.spawns.insert("e1".into(), spawn(req.clone(), now));
         assert_eq!(
@@ -6466,6 +6632,7 @@ mod tests {
                 }),
                 since,
                 answered: None,
+                handoff: crate::handoff::Handoff::None,
             }
         };
         let live = || Agent {
@@ -6595,6 +6762,7 @@ mod tests {
             }),
             since: Utc::now(),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         s.spawns.insert("e1".into(), spawn(true));
         assert_eq!(
@@ -11843,6 +12011,7 @@ mod tests {
                     result: None,
                     since: t0,
                     answered: Some(t0),
+                    handoff: crate::handoff::Handoff::None,
                 },
             );
         };
@@ -15023,6 +15192,7 @@ mod tests {
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {}; profile devin has review = \"sonnet\"",
@@ -15064,6 +15234,7 @@ mod tests {
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {}; profile devin has review = \"sonnet\"",
@@ -15124,6 +15295,7 @@ mod tests {
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""

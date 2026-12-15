@@ -400,6 +400,7 @@ pub(crate) mod tests {
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: "test".into(),
             },
@@ -414,6 +415,7 @@ pub(crate) mod tests {
             }),
             since: Utc::now(),
             answered: Some(Utc::now()),
+            handoff: crate::handoff::Handoff::None,
         }
     }
 

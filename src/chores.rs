@@ -967,6 +967,7 @@ mod tests {
             lead: None,
             worktree: None,
             replaces: None,
+            handoff: None,
             in_place: false,
             why: String::new(),
         };
@@ -981,6 +982,7 @@ mod tests {
                     result: None,
                     since: t(-age),
                     answered: None,
+                    handoff: crate::handoff::Handoff::None,
                 },
             );
         }
@@ -1051,6 +1053,7 @@ mod tests {
                 lead: None,
                 worktree: None,
                 replaces: None,
+                handoff: None,
                 in_place: false,
                 why: String::new(),
             };
@@ -1067,6 +1070,7 @@ mod tests {
                 }),
                 since: t(since),
                 answered: result.map(|_| t(since + 1)),
+                handoff: crate::handoff::Handoff::None,
             }
         };
         let mut st = State::default();

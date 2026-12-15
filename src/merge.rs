@@ -2240,6 +2240,7 @@ esac
                 }),
                 since: chrono::Utc::now(),
                 answered: Some(chrono::Utc::now()),
+                handoff: crate::handoff::Handoff::None,
             },
         );
         state.hosts.insert(
@@ -2551,6 +2552,7 @@ esac
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {sha8}; profile devin has review = \"sonnet\""
@@ -2561,6 +2563,7 @@ esac
             result,
             since: chrono::Utc::now() - chrono::Duration::minutes(7),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         }
     }
 

@@ -129,7 +129,7 @@ pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
             .request
             .replaces
             .as_deref()
-            .and_then(|r| find_spawn(s, r))
+            .and_then(|r| s.replacement_target(r).map(|(_, sp)| sp))
             .filter(|p| p.since < at.since)
         {
             Some(p) => at = p,
@@ -632,6 +632,7 @@ After posting the review comment and before closing the task, record its evidenc
             worktree: tree,
             in_place: false,
             replaces: None,
+            handoff: None,
             expect: None,
             why: format!(
                 "{worker} READY {slug}#{pr} at {sha}; profile {}{MADE}{rv:?}",

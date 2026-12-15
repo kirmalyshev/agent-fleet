@@ -1208,9 +1208,15 @@ pub struct SpawnRequested {
     /// checkout forward sets both: `worktree` pins the checkout the replaced agent used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place: bool,
-    /// An agent to close once the new one has taken its brief (a handoff).
+    /// The spawn request id of the agent incarnation to close once the new one has taken its
+    /// brief (a handoff). Events written before #640 name the agent id instead; the fold reads
+    /// both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// Which initiator asked for the handoff, when `replaces` is set. Absent on events written
+    /// before #640.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::handoff::Why>,
     /// How long the task is expected to stay open; fixed here so a later config or profile
     /// change does not rewrite history.
     #[serde(default, skip_serializing_if = "Option::is_none")]

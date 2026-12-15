@@ -413,6 +413,7 @@ mod tests {
                     result: Some(res),
                     since: now(),
                     answered: Some(now()),
+                    handoff: crate::handoff::Handoff::None,
                 },
             );
         }

@@ -2544,6 +2544,7 @@ mod tests {
             result: None,
             since: chrono::Utc::now(),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         let state = State::default(); // agent not up: nothing to close
         let data = std::env::temp_dir();
@@ -2591,6 +2592,7 @@ mod tests {
             }),
             since: chrono::Utc::now(),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         assert!(crate::review::borrowed(
             &crate::state::State::default(),
@@ -2645,6 +2647,7 @@ mod tests {
             result: None,
             since: chrono::Utc::now(),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         let mut state = State::default();
         state.roles.insert(
@@ -2768,6 +2771,7 @@ mod tests {
                     lead: None,
                     worktree: None,
                     replaces: None,
+                    handoff: None,
                     in_place: false,
                     why: String::new(),
                 },
@@ -2776,6 +2780,7 @@ mod tests {
                 result: None,
                 since: now,
                 answered: None,
+                handoff: crate::handoff::Handoff::None,
             },
         );
         let mut seen = std::collections::HashSet::new();
@@ -2911,6 +2916,7 @@ mod tests {
             }),
             since: chrono::Utc::now(),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         s.spawns.insert("e1".into(), sp);
         let u = unrecorded(&s, id, "h")
@@ -3065,6 +3071,7 @@ mod tests {
             }),
             since: chrono::Utc::now(),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         let mut s = s;
         s.spawns.insert("e1".into(), sp.clone());
@@ -4492,6 +4499,7 @@ profile = "p"
             }),
             since: chrono::Utc::now(),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         s.spawns.insert("e1".into(), sp.clone());
         assert!(s.retire_target(id, "h").is_none());
@@ -4599,6 +4607,7 @@ profile = "p"
                     worktree: None,
                     in_place: false,
                     replaces: None,
+                    handoff: None,
                     why: String::new(),
                 },
                 by: "x".into(),
@@ -4612,6 +4621,7 @@ profile = "p"
                 }),
                 since: chrono::Utc::now(),
                 answered: None,
+                handoff: crate::handoff::Handoff::None,
             },
         );
         let done = run_path(&PathArgs {
@@ -4661,6 +4671,7 @@ profile = "p"
                         worktree: None,
                         in_place: false,
                         replaces: None,
+                        handoff: None,
                         why: why.into(),
                     },
                     by: by.into(),
@@ -4674,6 +4685,7 @@ profile = "p"
                     }),
                     since: chrono::Utc::now(),
                     answered: None,
+                    handoff: crate::handoff::Handoff::None,
                 },
             );
             let done = run_path(&PathArgs {
@@ -4716,6 +4728,7 @@ profile = "p"
                     worktree,
                     in_place: false,
                     replaces: None,
+                    handoff: None,
                     why: why.into(),
                 },
                 by: by.into(),
@@ -4729,6 +4742,7 @@ profile = "p"
                 }),
                 since: chrono::Utc::now() + chrono::Duration::seconds(secs),
                 answered: Some(chrono::Utc::now()),
+                handoff: crate::handoff::Handoff::None,
             }
         };
         s.spawns.insert(
@@ -4816,6 +4830,7 @@ profile = "p"
             lead: None,
             worktree: wt,
             replaces: None,
+            handoff: None,
             in_place: false,
             why: String::new(),
         };
@@ -4826,6 +4841,7 @@ profile = "p"
             result,
             since: chrono::Utc::now(),
             answered: None,
+            handoff: crate::handoff::Handoff::None,
         };
         macro_rules! run {
             () => {
@@ -4925,6 +4941,7 @@ profile = "p"
                         lead: None,
                         worktree,
                         replaces: None,
+                        handoff: None,
                         in_place: false,
                         why: String::new(),
                     },
@@ -4933,6 +4950,7 @@ profile = "p"
                     result,
                     since: chrono::Utc::now(),
                     answered: None,
+                    handoff: crate::handoff::Handoff::None,
                 },
             );
             s.agents
@@ -4972,6 +4990,7 @@ profile = "p"
                     lead: None,
                     worktree: Some(f.wt().to_string()),
                     replaces: None,
+                    handoff: None,
                     in_place: false,
                     why: String::new(),
                 },
@@ -4980,6 +4999,7 @@ profile = "p"
                 result: None,
                 since: chrono::Utc::now(),
                 answered: None,
+                handoff: crate::handoff::Handoff::None,
             },
         );
         s.agents.insert_away(
@@ -5804,6 +5824,7 @@ profile = "p"
                 }),
                 since: chrono::Utc::now(),
                 answered: Some(chrono::Utc::now()),
+                handoff: crate::handoff::Handoff::None,
             },
         );
         // The leader and the marked stray read `AGENT_FLEET_JOB` of the agent: the record

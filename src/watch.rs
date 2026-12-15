@@ -2419,6 +2419,7 @@ mod tests {
                 }),
                 since: at(0),
                 answered: Some(at(0)),
+                handoff: crate::handoff::Handoff::None,
             },
         );
         // 40: recorded, still reads its job mark → walked. 41: recorded, but its leader's

@@ -1045,9 +1045,6 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
 pub struct Seen {
     pub reported: HashSet<String>,
     pub episodes: HashMap<String, Episode>,
-    /// #457: worn-out agents this host process tried to hand off: one try each, so a handoff
-    /// that fails is logged once, not every pass.
-    pub worn: HashSet<String>,
 }
 
 /// The agent's visible screen, or `None` when herdr cannot read it.
@@ -1350,6 +1347,9 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
         return None;
     }
     let sp = s.spawn_of(id)?;
+    if !crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Quota) {
+        return None;
+    }
     let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
     let (cfg, _) = crate::spawn::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
     let prof = cfg.profiles.get(&sp.request.profile)?;
@@ -1391,7 +1391,6 @@ pub async fn check(
     s: &State,
     events: &[Event],
     eps: &mut HashMap<String, Episode>,
-    handed: &HashSet<String>,
     id: &str,
     a: &Agent,
     now: DateTime<Utc>,
@@ -1522,10 +1521,9 @@ pub async fn check(
     // Never act on an agent whose work is finished. An account stop still gets its one tell: it
     // is the only notice such an agent gets (#460), and a tell acts on nothing.
     let closed = task_closed(s, id) && cause.kind != StuckCause::Account;
-    // An agent `handoffs` just handed this pass is busy: its `spawn.requested` has not
-    // folded back yet, so `replacement_open` alone would let a cause hand it off twice.
-    let busy = handed.contains(id)
-        || (cause.kind == StuckCause::Quota && crate::spawn::replacement_open(s, id));
+    // The replacement state lives on this incarnation's spawn record. A second automatic
+    // request in the same pass is still refused by the hub's sequenced table (#640).
+    let busy = cause.kind == StuckCause::Quota && crate::spawn::replacement_open(s, id);
     // A grace stretch: the cause is classified and recorded from the first pass, but the
     // host acts or tells only once the agent has sat in this state for --stall-min.
     // agy's quota line and Codex's usage-limit notice (#335) are the program's own final
@@ -1684,8 +1682,17 @@ async fn run(
             .await;
         }
         Act::Handoff { to, extra } => {
-            if let Some(sp) = s.spawn_of(id)
-                && let Err(e) = crate::spawn::hand_off(host, s, sp, &to, &extra).await
+            if let Some((old_spawn, sp)) = s.spawn_entry_of(id)
+                && let Err(e) = crate::spawn::hand_off(
+                    host,
+                    s,
+                    old_spawn,
+                    sp,
+                    &to,
+                    &extra,
+                    crate::handoff::Why::Quota,
+                )
+                .await
             {
                 eprintln!(
                     "agent-fleet host: handoff for {id} on {}: {e:#}",
@@ -1718,8 +1725,13 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
                 && s.roles
                     .get(*id)
                     .is_some_and(|r| r.level == crate::event::Level::Implementer)
-                && s.spawn_of(id).is_some()
-                && !crate::spawn::replacement_open(s, id)
+                && s.spawn_of(id).is_some_and(|sp| {
+                    !matches!(
+                        sp.handoff,
+                        crate::handoff::Handoff::Requested { .. }
+                            | crate::handoff::Handoff::Replaced { .. }
+                    ) && !matches!(sp.handoff, crate::handoff::Handoff::Suggested { at } if at >= c.last)
+                })
                 // Finished work, a merged PR, or a retire under way is nobody's to continue.
                 && !task_closed(s, id)
                 && !merged(s, events, id)
@@ -1727,11 +1739,6 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
                     .retires
                     .values()
                     .any(|r| &r.request.agent == *id && r.open())
-                && !events.iter().any(|e| {
-                    e.ts > c.last
-                        && matches!(&e.body, Body::Known(Known::MsgSent(m))
-                            if m.kind == "HANDOFF?" && &m.reference == *id)
-                })
         })
         .map(|(id, _)| id)
         .collect()
@@ -1937,6 +1944,7 @@ mod tests {
                     lead: Some(c.into()),
                     worktree: None,
                     replaces: None,
+                    handoff: None,
                     in_place: false,
                     why: "t".into(),
                 })),

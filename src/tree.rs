@@ -562,6 +562,7 @@ mod tests {
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: String::new(),
             },
@@ -576,6 +577,7 @@ mod tests {
             }),
             since,
             answered: answered.map(|(_, t)| t),
+            handoff: crate::handoff::Handoff::None,
         }
     }
 

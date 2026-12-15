@@ -1830,6 +1830,7 @@ mod tests {
             }),
             since: now,
             answered: Some(now),
+            handoff: crate::handoff::Handoff::None,
         }
     }
 
@@ -3563,6 +3564,7 @@ mod tests {
                 result: None,
                 since: now,
                 answered: None,
+                handoff: crate::handoff::Handoff::None,
             },
         );
         assert!(
@@ -4152,6 +4154,7 @@ mod tests {
             }),
             since,
             answered: Some(since),
+            handoff: crate::handoff::Handoff::None,
         };
         let failed = now - Duration::minutes(10);
         let mut s = State::default();
