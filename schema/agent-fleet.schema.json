@@ -71,7 +71,7 @@
         },
         "AgentQuota": {
           "additionalProperties": false,
-          "description": "The usage quota one agent program reports on a host, e.g. claude's `5h` and `week` windows.\nEach machine is logged in to its own account, so the quota is per host. Sent when anything\nbut `read_at` changes, and once at host start; agy's probe is the exception, republished so\nits `read_at` keeps proving freshness.",
+          "description": "The usage quota one agent program account reports on a host, e.g. claude's `5h` and `week`\nwindows. Each machine is logged in to its own accounts, so the quota is per host. Sent when anything\nbut `read_at` changes, and once at host start; agy's probe is the exception, republished so\nits `read_at` keeps proving freshness.",
           "properties": {
             "exhausted": {
               "description": "The program reports it is out of quota.",
@@ -81,7 +81,7 @@
               "type": "string"
             },
             "kind": {
-              "description": "The agent program, e.g. `claude`; a plain string, so a new program needs no schema change.",
+              "description": "The quota account key: usually the agent program (`claude`); a claude profile with its own\n`CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`. A plain string, so a new program needs no schema change.",
               "type": "string"
             },
             "plan": {
@@ -2029,7 +2029,7 @@
               "type": "string"
             },
             "profile": {
-              "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`\nand the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
+              "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`,\n`env` and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
               "type": "string"
             },
             "replaces": {
@@ -2106,6 +2106,22 @@
           "required": [
             "agent",
             "ok"
+          ],
+          "type": "object"
+        },
+        "SpawnRetry": {
+          "additionalProperties": false,
+          "description": "The entry's host begins attempt `attempt` of the retry on the `spawn.queued` named by `re`:\nwritten before the retry's child runs, so a host that stops mid-attempt can tell it from a\nretry nobody ran. Only the entry's host may write one, and only a newer attempt than the\nentry's moves it.",
+          "properties": {
+            "attempt": {
+              "description": "The 1-based attempt the host is starting.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "attempt"
           ],
           "type": "object"
         },
@@ -3328,6 +3344,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/SpawnRetry"
+            },
+            "type": {
+              "const": "spawn.retry",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/RetireRequested"
             },
             "type": {
@@ -4193,6 +4225,96 @@
           ],
           "type": "object"
         },
+        "EarlyQueueEvent": {
+          "description": "A `re`-linked event held for a `spawn.queued` that has not folded yet; `actor` and `at`\nare its envelope's, so the writer check and the replay order match the log.",
+          "properties": {
+            "actor": {
+              "type": "string"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/EarlyQueueKind"
+            }
+          },
+          "required": [
+            "at",
+            "actor",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "EarlyQueueKind": {
+          "description": "What an `EarlyQueueEvent` carries.",
+          "oneOf": [
+            {
+              "description": "`spawn.retry`: the host's claim of attempt `attempt`.",
+              "properties": {
+                "attempt": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "const": "retry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "attempt"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`spawn.unqueued`: an outcome for the entry.",
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "unqueued",
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/Unqueued"
+                }
+              },
+              "required": [
+                "kind",
+                "outcome"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The retry's `spawn.requested`: inserted as a spawn only while the entry is open.",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "requested",
+                  "type": "string"
+                },
+                "project": {
+                  "type": "string"
+                },
+                "request": {
+                  "$ref": "#/$defs/SpawnRequested"
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "request",
+                "project"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "EarlySpawnResult": {
           "description": "A `spawn.result` that folded before the request it answers. Whether its writer may answer is\ndecidable only once the request is known, so every early answer carries writer and time.",
           "properties": {
@@ -5014,6 +5136,92 @@
           "type": "object"
         },
         "Phase": {
+          "description": "The one state a queued spawn moves through; every writer goes through `next`.",
+          "oneOf": [
+            {
+              "description": "In the queue. `tries` counts the retries the host already began, so an attempt's\n`spawn.retry` that lands twice is refused.",
+              "properties": {
+                "phase": {
+                  "const": "waiting",
+                  "type": "string"
+                },
+                "tries": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "phase",
+                "tries"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Attempt `attempt` is running (`spawn.retry` folded `at`): a `spawn.requested` naming\nthe entry ends it `started`, and a stale one retries as a newer attempt.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "attempt": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "const": "trying",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "attempt",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The outcome. `spawn` is the `spawn.requested` a start wrote; `told` is whether the\nrequester's tell folded — `started` and `dropped` are owed none.",
+              "properties": {
+                "at": {
+                  "description": "The ending event's `ts`; `Left` entries prune `SPAWN_KEPT` after it.",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "What the retry printed, or why it was dropped.",
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/Unqueued"
+                },
+                "phase": {
+                  "const": "left",
+                  "type": "string"
+                },
+                "spawn": {
+                  "description": "The `spawn.requested` a `started` wrote.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "told": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "phase",
+                "outcome",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "Phase2": {
           "oneOf": [
             {
               "description": "`life`: `Agent::life` of the agent when it was asked; `None` when it was not up.",
@@ -5416,11 +5624,19 @@
           ]
         },
         "Queued": {
-          "description": "A `spawn.queued` not yet answered by `spawn.unqueued`.",
+          "description": "A `spawn.queued` and what became of it.",
           "properties": {
             "by": {
-              "description": "Who asked (the request's actor id): the retry is written as it.",
+              "description": "Who asked (the request's actor id): the retry is written as it, and only it may drop.",
               "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/Phase",
+              "default": {
+                "phase": "waiting",
+                "tries": 0
+              },
+              "description": "Where it is; absent from an older hub's state, it waited with no tries yet."
             },
             "project": {
               "type": "string"
@@ -5429,9 +5645,14 @@
               "$ref": "#/$defs/SpawnQueued"
             },
             "since": {
-              "description": "The request's `ts`.",
+              "description": "The `spawn.queued`'s `ts`.",
               "format": "date-time",
               "type": "string"
+            },
+            "tell_sent": {
+              "default": false,
+              "description": "The host's `SPAWN-FAILED` naming this target but no entry (tells had no `re` before):\na close that owes a tell has then had it.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -5802,7 +6023,7 @@
               "type": "string"
             },
             "phase": {
-              "$ref": "#/$defs/Phase",
+              "$ref": "#/$defs/Phase2",
               "default": {
                 "phase": "requested",
                 "superseded": false
@@ -6576,7 +6797,7 @@
               "type": "string"
             },
             "profile": {
-              "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`\nand the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
+              "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`,\n`env` and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
               "type": "string"
             },
             "replaces": {
@@ -7114,6 +7335,31 @@
           ],
           "type": "object"
         },
+        "Unqueued": {
+          "description": "How a queued spawn left the queue.",
+          "oneOf": [
+            {
+              "const": "started",
+              "description": "`spawn.requested` was written.",
+              "type": "string"
+            },
+            {
+              "const": "dropped",
+              "description": "The requester took it out (`agent-fleet unqueue`).",
+              "type": "string"
+            },
+            {
+              "const": "expired",
+              "description": "It could not start within `queued::MAX_WAIT`; its lead was told.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "The retry failed for a reason other than the limits; its lead was told.",
+              "type": "string"
+            }
+          ]
+        },
         "Update": {
           "description": "An `update.requested` and each host's `update.result`.",
           "properties": {
@@ -7567,6 +7813,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "`State.idle` on the wire, phase one of two (#642): the old three fields are written, so an\nolder peer and a rollback read them; `idle` is read and not written yet.",
       "properties": {
         "agents": {
           "additionalProperties": {
@@ -7629,6 +7876,17 @@
           "description": "Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.",
           "type": "object"
         },
+        "early_queue_events": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/EarlyQueueEvent"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "description": "Events naming a `spawn.queued` in `re` that folded before it did (replica order is not\ncausal): they replay, oldest first, when the entry itself folds.",
+          "type": "object"
+        },
         "early_spawn_results": {
           "additionalProperties": {
             "items": {
@@ -7675,6 +7933,25 @@
           "description": "When each tree was last reported gone (`worktree.gone`), by `<host>:<path>`: a\n`worktree.state` observed before it does not bring the tree back (the table's `Gone`\nrefuses a revival).",
           "type": "object"
         },
+        "held_streak": {
+          "additionalProperties": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "default": {},
+          "type": "object"
+        },
         "hogs": {
           "additionalProperties": {
             "$ref": "#/$defs/Hog"
@@ -7701,8 +7978,18 @@
           "additionalProperties": {
             "$ref": "#/$defs/Episode"
           },
+          "type": [
+            "object",
+            "null"
+          ],
+          "writeOnly": true
+        },
+        "idle_rung": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
           "default": {},
-          "description": "What each up agent's idle episode has said to its lead (see `idle_state`).",
           "type": "object"
         },
         "job_sessions": {
@@ -7719,6 +8006,14 @@
             "string",
             "null"
           ]
+        },
+        "lead_idled": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "left_pane": {
           "additionalProperties": {
@@ -7773,7 +8068,7 @@
             "$ref": "#/$defs/Queued"
           },
           "default": {},
-          "description": "Spawns refused for machine pressure and waiting to start, by their `spawn.queued` id.",
+          "description": "Spawns refused for machine pressure and waiting to start, by their `spawn.queued` id;\none that `Left` is kept `SPAWN_KEPT` like an answered spawn.",
           "type": "object"
         },
         "quotas": {
@@ -7781,7 +8076,7 @@
             "$ref": "#/$defs/Quota"
           },
           "default": {},
-          "description": "Usage quotas of the agent programs by `<host>:<kind>`.",
+          "description": "Usage quotas of the agent program accounts by `<host>:<kind>`.",
           "type": "object"
         },
         "recent_tells": {

@@ -105,11 +105,12 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `msg.delivered` | to, observed, rung?, attempts?, session? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
-| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | | agent, host |
+| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
 | | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is answered `host restarted`, never run again; one no process started is run | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands | re = the request | host |
-| | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry | | agent, host |
-| | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the queued spawn leaves the queue; `dropped` only from its requester, the rest only from its host | re = the `spawn.queued` | agent, host |
+| | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
+| | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused | re = the `spawn.queued` | host |
+| | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
@@ -228,13 +229,24 @@ name or a pane. A role can be declared before the agent's first `agent.up`, surv
 going down and coming back, and only an `agent.role` without `level` removes it. An agent's
 reports (`agent-fleet role`, and what keeps a lead from being idle) are only those that are up.
 
-`agent.quota` is the usage quota of one agent program on one host — each machine is logged in to
-its own account, so `kind` (`claude`, `codex`, `devin`, `agy`, or anything new) is scoped per host.
-The host samples three file/cache sources every minute: the newest session log under
-`~/.codex/sessions` for codex, the machine-wide `claude-rate-limits.json` in the fleet data
-directory root for claude (written by `agent-fleet hook statusline`, the status-line wrapper
-that stores the `rate_limits` it is fed and passes the input on to the command it wraps), and
-the newest cached `devin auth status` under `~/.cache/devin/cli` for devin. For agy (Google
+`agent.quota` is the usage quota of one agent program account on one host — each machine is
+logged in to its own accounts, so `kind` (`claude`, `codex`, `devin`, `agy`, or anything new) is
+scoped per host. A claude profile that exports `CLAUDE_CONFIG_DIR` is a separate account: its
+quota kind is `claude@<the configured value, with non-path characters percent-encoded>` rather than plain `claude`, so routing and `ps`
+never confuse it with the stock account. The raw configured value is the account key, so different
+spellings of one directory are different keys, except an empty value or the stock directory
+spelled `~/.claude`), which stays plain `claude`. The same directory as an absolute path keeps its
+own key and reads the stock file. Only a value declared in the profile's `env` splits
+an account: a `CLAUDE_CONFIG_DIR` the pane merely inherits counts toward plain `claude`, so a claude
+profile should set the variable or unset it. A pane herdr restores after a restart is a fresh shell
+without the profile's exports, so an agent resumed there runs on the account that shell names. The host samples three file/cache sources every minute:
+the newest session log under `~/.codex/sessions` for codex, the
+`claude-rate-limits*.json` files in the fleet data directory root for claude (written by
+`agent-fleet hook statusline`, the status-line wrapper that stores the `rate_limits` it is fed
+and passes the input on to the command it wraps; the hook picks the file by the
+`CLAUDE_CONFIG_DIR` it inherits, `claude-rate-limits.json` for the stock directory and a digested
+name for any other; a configured account reads its own file, and plain `claude` reads the newest
+file no profile's account claims, or only the stock file while some profiles cannot be loaded), and the newest cached `devin auth status` under `~/.cache/devin/cli` for devin. For agy (Google
 Antigravity CLI) it runs a 20-second `agy -p "/usage" --output-format json` probe every five
 minutes, with stdin closed so a logged-out CLI cannot wait for an authentication code and with
 `--log-file` pointed at the null device so the probe itself does not fill agy's log directory.
@@ -349,7 +361,7 @@ and each runs in the host agent, not in the agents' CLI:
   permissions or leave files the agents cannot change, and git refuses a repository another user
   owns unless `safe.directory` names it.
 - **Quotas.** The host reads `~/.codex/sessions`, `~/.cache/devin/cli` and
-  `claude-rate-limits.json` in its own data directory, and runs `devin auth status`, all as its own
+  the claude rate-limit files in its own data directory, and runs `devin auth status`, all as its own
   user. As another user it reads another account, or nothing.
 - **Device orphans (macOS).** `simctl list devices booted` lists the caller's simulators. As
   another user the list is empty, so a tool on a booted simulator looks orphaned when it is not.
@@ -407,7 +419,7 @@ attribution uses after the full spawn record prunes), `updates` (who asked, each
 `update.result`) keyed by `update.requested` id,
 kept for 24 h — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
 by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
-first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
+first showed the account out) keyed by `<host>:<kind>` (for a separate claude account, the `claude@<configured value, with non-path characters percent-encoded>` kind), `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `proofs` (one
 process-attempt state — killable or report-only scan proof, keep or service claim, or the
 unproved tombstone; every scan or claim state carries the attempt's mandatory `started`, and
@@ -861,8 +873,8 @@ whose log line is the program's final answer for the turn and is acted on on the
 pass:
 
 - `quota` with `until` KNOWN and more than 30 min away: hand the work to the profile's
-  `on_quota` (a fleet.toml key), but only when that profile's kind still has quota on this
-  host. `until` within 30 min or unknown: tell the lead it is out of quota until `until` —
+  `on_quota` (a fleet.toml key), but only when that profile's quota account still has quota on
+  this host. `until` within 30 min or unknown: tell the lead it is out of quota until `until` —
   an unknown reset is not a reason to move the work. A target whose kind is the agent's own
   is never a quota handoff —
   a `haiku` profile's kind is `claude`, it shares the Claude account's limits, so a Claude
@@ -935,7 +947,8 @@ An agent not `working` for `stale_min` gets its lead one
 the agent stays idle, except that a `HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
 gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over
 `ref` is the agent's full id and the host's ring is what the reducer
-remembers (`State.idle`, one `ring`: `quiet`, `idle` or `held` with its repeat count), so a restart
+remembers (one ring per agent: quiet, idle, or held with its repeat count; on the wire still
+`idle_rung`, `lead_idled`, `held_streak`), so a restart
 rings once. The ring, and the rule's `retire.requested`, name in `re` the idle stretch they were
 decided in (when the agent was last seen `working`): the reducer drops one about an agent that is not
 up, works, or has worked since, and a second rule ask while one is open. A ring is skipped while an earlier one of the
@@ -949,7 +962,7 @@ the same lookup. A lead the log never saw up is still addressed. With `auto_reti
 uncommitted work and rings the lead. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
-lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`asked_once`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand)
+lead is still rung `IDLE` and can retire it by hand). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand)
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
 chain (its role's lead, else its spawn record's) reaches the root: its lead gets one `UNMANAGED`
 ring and `doctor` lists it
@@ -1049,8 +1062,8 @@ the host re-reads it each minute.
 - `[chores.queue]` (`file`, `profile`, `aliases`: a short prefix for a repository, `"dv-" = "owner/repo"` makes `dv-12` mean `owner/repo#12`; the agent and branch are then named `dv-12`; `on`: only the host of that `--host-name` drains the queue (another host logs it once); `spawn_host`: where it spawns; `as`: the agent the spawns are written as and so the new agent's lead, `agent:<host>/<session>/<name>`: the host has no identity of its own, so without it `spawn` refuses): `owner/repo#N [scope]` per line, other lines left alone.
   While the profile has fewer live or pending agents for this repository than its `cap` (one spawn per minute at most), the host runs
   `agent-fleet spawn <ref> --no-wait --profile <profile>` in the project checkout. A line whose issue is closed (`gh issue view`) is dropped unspawned; one whose state cannot be read is held 10 min like a failed spawn and gives its seat to the next line. The line stays while
-  the request is in flight and leaves only when its agent is live, so a request nobody answers
-  (a host down 15 min) loses nothing; an issue whose request failed, expired unanswered, or whose agent is gone is not tried again for 10
+  the request is in flight and leaves when that request is answered ok or its agent is live, so a request nobody answers
+  (a host down 15 min) loses nothing. Each line's state is kept in `<file>.state` by target: `requested` (the id of its `spawn.requested`; only that request's result moves it) or `cooling` (until when); no record is queued. An issue whose request failed, expired unanswered, or whose agent is gone is not tried again for 10
   min and gives its seat to the next line. The file is re-read before it is rewritten.
 - `[chores.sweep]` (`run` as an argument list, no shell; `every_min`, default 5; `on`: only that host runs it): run in the
   checkout, in the background, with a 15 min limit.
@@ -1077,8 +1090,9 @@ the host re-reads it each minute.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, never a
   tree the fleet did not make — once every agent the record or marker names has been down that
-  long (`agent.down`, or the last spawn activity of an agent never up; a newer spawn means it
-  may come back, and an up agent's or an unnamed tree is never touched), its HEAD has no
+  long (`agent.down`, or the last spawn activity of an agent never up — request,
+  `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
+  unnamed tree is never touched), its HEAD has no
   commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
   branch (an open PR keeps it), and every process rooted in it is the login shell of a pane
   no agent runs in, childless — any other process keeps it. Such a tree's pane is closed,
@@ -1835,7 +1849,7 @@ the caller's process group instead: a signal sent to the caller's group (a Ctrl-
 `agent-fleet retire`) reaches it too, so an interrupted retire leaves no hook still holding
 the lock fd — and its timeout can only kill the hook itself. `[merge]` for `agent-fleet merge` (see Merging),
 `[vars]` for extra tokens, `[profiles]` —
-a `kind` (the `agent.start`/`agent.quota` program), `args`, `unset_env`, a `prefix` for agent
+a `kind` (the `agent.start` program), `args`, `unset_env` and `env`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY), and `browser` (see Browser
 tools) — and `[[rules]]`, first
@@ -1987,19 +2001,34 @@ the decision line says why. A low-disk reason includes the largest entries of th
 `spawn.queued` (the target, its `spawn` arguments, this host, the directory it ran in and the
 reason), prints `queued <target> (<id>, place <n>): <reason>` and exits 0 (the arguments keep
 `--instance` and `--project`); `--no-queue` exits 75
-instead. Every 2 min the host it ran on retries its queue oldest first, as the requester
-(`--as`), with `--no-queue --no-wait`, and starts at most one per pass so the next sees the load
-it adds: a start writes `spawn.unqueued` `started`; exit 75 keeps it queued; any other failure
-writes `failed` and tells the requester `SPAWN-FAILED`. One still queued after 2 h is `expired`
-and the requester is told the same way. `agent-fleet ps` lists the queue (place, age, requester,
-reason) and `agent-fleet unqueue <id>` lets the requester drop one; a drop while a retry runs
-does not stop that retry. A refusal is queued only when `agent-fleet host` is up on this host
+instead. The entry is one state machine: `Waiting` (with its try count) → `Trying` (one claimed
+attempt) → `Left` (the outcome, and whether the requester was told); `Left` is kept a day, like
+an answered spawn, then pruned. Every 2 min the host it ran on passes over its queue: first the
+tells a `Left` still owes, then the entries that waited out the 2 h, then the retries, oldest
+first, at most one start per pass so the next sees the load it adds. Before a retry the host
+writes `spawn.retry` `re` = the entry with the next attempt number — the claim is in the log
+ahead of the child it covers, so a host that stops mid-attempt leaves `Trying`, never an
+unwritten retry; the fold accepts only a newer attempt, and a `Trying` claim older than ~90 s is
+stale and retried as a newer one. The retry itself is the same `spawn` run as the requester
+(`--as`) with `--no-queue --no-wait --queued <id>`: its `spawn.requested` carries `re` = the
+entry, so the fold that takes the request is the one that moves the entry to `Left` `started` —
+a lost write after it cannot start it twice (the host also writes `spawn.unqueued` `started`, for hubs and CLIs that drop an entry only on that) — only a request by the entry's requester counts, whichever host it names (the retry can reroute), and one naming a `Left` entry is refused, so whichever
+of a drop and a start folds first wins and a dropped spawn cannot start. Exit 75 leaves the
+attempt `Trying` (stale, retried); any other failure, a wrong-shaped entry or a missing
+directory writes `spawn.unqueued` `failed`; the next pass sends the requester's `SPAWN-FAILED`
+tell, `re` = the entry, from the folded `Left`, so a close the fold refused tells nobody, and the
+tell's own fold marks `told`, so a lost tell is re-sent.
+`agent-fleet ps` lists the open entries (place, age, requester, reason) and `agent-fleet
+unqueue <id>` lets the requester drop one; a drop while a retry runs does not stop that retry —
+if the request folded first the drop is refused. A refusal is queued only when `agent-fleet host`
+is up on this host
 (a `host.health` in the last 3 min) and the target is an issue; the same target already queued on
 this host is named, not queued twice. The host stops a pass at the first refusal for the limits,
-so nothing younger jumps the queue, and a retry it could not run (or cut off at 60 s) stays
-queued. The `[chores.queue]` passes `--no-queue`: it has its own retry. The host runs an entry only in
+so nothing younger jumps the queue. The `[chores.queue]` passes `--no-queue`: it has its own
+retry. The host runs an entry only in
 the shape `spawn` writes — `--instance`/`--project` with values, then `spawn <target>` with the
-entry's target, no `--as` — in a directory that exists; anything else is `failed` and told,
+entry's target, no `--as` or `--queued` — in a directory that exists; anything else is `failed`
+and told,
 never run. A profile at `cap`
 (live agents of the profile for this repo plus pending requests) has no seat: the spawn is
 refused, never moved to another profile. A profile whose kind's quota on the target host is
@@ -2042,7 +2071,7 @@ connected after the host started is served without a restart, merged with `--rep
 <owner/repo>=<dir>` flags (a bare `--repo <dir>` watches a checkout and derives the slug from its
 `origin` remote). A flag wins over `[repos]` for the same repository. With neither, the request
 fails with `no checkout for <owner/repo> on this host: run agent-fleet repo add`. A request names
-the `profile`; the host reads `kind`, `args`, `unset_env`, `base` and `ready` from that
+the `profile`; the host reads `kind`, `args`, `unset_env`, `env`, `base` and `ready` from that
 checkout's `.agent-fleet/fleet.toml`, else the machine's — a request never carries executable
 configuration, and a handoff's worktree is not a config source — and refuses
 (`ok=false`) a `name` or `branch` that starts with `-`, or a `branch` `git check-ref-format
@@ -2078,7 +2107,14 @@ Required `unset_env` entries are then typed as one idempotent `unset` command en
 attempt-specific arithmetic confirmation whose expansion is valid only while those variables are
 unset. Bytes accepted by herdr are not enough: only the confirmation proves the scrubbed state,
 even if a terminal reply's semicolon split the typed command. On timeout the whole command is ctrl-c'd and retried, up to 5 tries.
-`TMPDIR`, `TMP` and `TEMP` are exported there as the agent's scratch dir, outside any checkout:
+`env` entries follow as one `export` command, after the scrub and before the agent starts. Names
+obey the same variable-name rule; a name in both lists fails fleet.toml. Values are typed into the
+pane and stay visible there, so `env` is for paths and options, never secrets. Values are shell-quoted
+(NUL is impossible in any environment value and fails fleet.toml),
+with `~` exactly or a leading `~/` expanded to the host user's home (`~user` stays literal), and the same
+confirmed-line mechanism proves every variable holds its exact value before the spawn proceeds.
+`TMPDIR`, `TMP` and `TEMP` are then exported as the agent's scratch dir, overriding profile `env`
+entries of those names, outside any checkout:
 `<cache dir>/agent-fleet/tmp/<session>/<name>` (`~/.cache/agent-fleet/tmp/...` on Linux,
 `~/Library/Caches/agent-fleet/tmp/...` on macOS), created by the same confirmed line. The host removes it when the agent's pane or workspace closes (not when
 the agent only leaves its pane, nor when a pane it left closes later), so `agent-fleet retire`,
@@ -2113,12 +2149,17 @@ sends the requester `SPAWN-FAILED` and the lead `NEVER_STARTED` (one message whe
 agent). `retire` runs (5 min) when an agent's
 last pane is closed (`pane.closed`, `pane.exited`, `workspace.closed`; not an agent that left its
 pane, not a herdr listing gap), and on a failed spawn's new worktree before it is removed; only for
-a worktree a spawn made, and not while another agent holds it (a handoff, a reviewer). The script must itself refuse an
+a worktree a spawn made, and not while another agent holds it (a handoff, a reviewer). A closed pane's
+retire first claims the tree with `worktree.retiring`; the log is then read again, and a spawn or
+agent that claimed it or came alive since the close ends the claim `done: false` without the hook
+running. The script must itself refuse an
 occupied or dirty tree; the host does not look while it runs, except that it waits up to 5 s
 for processes rooted in the tree to leave before the script runs: a closed pane's own hooks
 (a statusline script) outlive it by a second or so. A refusal becomes a
 `blocker.raised` naming the agent, and nothing is forced. Any failure undoes what the spawn
-took and answers `ok=false`; a request older than 15 min when first seen is answered `expired`.
+took and answers `ok=false`. The host reads each request again immediately before `spawn.started`:
+one answered meanwhile, claimed by another run or whose agent came up is left alone; one older than
+15 min is answered `expired`, never run.
 
 `agent-fleet handoff <agent> [--to <profile>] [--note TEXT]` gives the agent's issue, branch and
 existing worktree to a new agent of `--to` (default: its profile's fallback) with a HANDOFF note.
@@ -2152,8 +2193,9 @@ out of the browser (their tabs are not attributed). With `browser = false` the h
 - other programs start unchanged.
 
 The file is the one the pane's agent reads: `$CLAUDE_CONFIG_DIR/.claude.json` and
-`$CODEX_HOME/config.toml` when the host has the variable and the profile does not `unset_env`
-it, else `~/.claude.json` and `~/.codex/config.toml`. A browser server is one whose name,
+`$CODEX_HOME/config.toml` when the profile's `env` sets the variable, or when the host has it and
+the profile does not `unset_env` it, else `~/.claude.json` and `~/.codex/config.toml`. A browser
+server is one whose name,
 `command`, `args` or `url` holds `chrome-devtools`, `claude-in-chrome`, `playwright`,
 `puppeteer`, `browser`, `node_repl` or `cua_node` (Codex's computer-use REPL, which drives
 the operator's Chrome), in any case; the host logs the dropped ones by name. A config file

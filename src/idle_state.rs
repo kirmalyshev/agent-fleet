@@ -4,9 +4,11 @@
 //! goes down (`Episode` itself is dropped with the incarnation). Asking to retire is not kept
 //! here: it is the `Retire` of `retire_state`. `finished` is derived, not stored.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "ring", rename_all = "snake_case")]
@@ -102,9 +104,106 @@ impl Episode {
     }
 }
 
+/// Suffix of the `idle_rung` key of an `UNMANAGED` ring.
+const UNMANAGED_KEY: &str = "#unmanaged";
+
+/// `State.idle` on the wire, phase one of two (#642): the old three fields are written, so an
+/// older peer and a rollback read them; `idle` is read and not written yet.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+pub struct Wire {
+    #[serde(default)]
+    idle_rung: BTreeMap<String, DateTime<Utc>>,
+    #[serde(default)]
+    lead_idled: BTreeSet<String>,
+    #[serde(default)]
+    held_streak: BTreeMap<String, (String, u32)>,
+    #[serde(default, skip_serializing)]
+    idle: Option<BTreeMap<String, Episode>>,
+}
+
+pub mod wire {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        idle: &BTreeMap<String, Episode>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut w = Wire::default();
+        for (id, e) in idle {
+            if let Some(at) = e.ring.at() {
+                w.idle_rung.insert(id.clone(), at);
+            }
+            if let Ring::Held { text, n, .. } = &e.ring {
+                w.held_streak.insert(id.clone(), (text.clone(), *n));
+            }
+            if e.asked_once {
+                w.lead_idled.insert(id.clone());
+            }
+            if let Some(at) = e.unmanaged {
+                w.idle_rung.insert(format!("{id}{UNMANAGED_KEY}"), at);
+            }
+        }
+        w.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, Episode>, D::Error> {
+        let mut w = Wire::deserialize(d)?;
+        if let Some(idle) = w.idle {
+            return Ok(idle);
+        }
+        let mut out: BTreeMap<String, Episode> = BTreeMap::new();
+        for (key, at) in w.idle_rung {
+            if let Some(id) = key.strip_suffix(UNMANAGED_KEY) {
+                out.entry(id.into()).or_default().unmanaged = Some(at);
+                continue;
+            }
+            let ring = match w.held_streak.remove(&key) {
+                Some((text, n)) => Ring::Held { text, n, at },
+                None => Ring::Idle { at },
+            };
+            out.entry(key).or_default().ring = ring;
+        }
+        for id in w.lead_idled {
+            out.entry(id).or_default().asked_once = true;
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_wire_shape_is_read_and_written_and_the_new_one_read() {
+        #[derive(Serialize, Deserialize)]
+        struct Holder {
+            #[serde(flatten, with = "wire")]
+            idle: BTreeMap<String, Episode>,
+        }
+        let old = serde_json::json!({
+            "idle_rung": {
+                "a": "2026-11-22T10:00:00Z",
+                "b": "2026-11-22T10:00:00Z",
+                "a#unmanaged": "2026-11-22T09:00:00Z",
+            },
+            "lead_idled": ["b", "c"],
+            "held_streak": {"a": ["a: held: x", 3]},
+        });
+        let h: Holder = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(h.idle["a"].ring, Ring::Held { n: 3, .. }));
+        assert!(h.idle["a"].unmanaged.is_some() && !h.idle["a"].asked_once);
+        assert!(matches!(h.idle["b"].ring, Ring::Idle { .. }) && h.idle["b"].asked_once);
+        assert_eq!(h.idle["c"].ring, Ring::Quiet);
+        assert_eq!(serde_json::to_value(&h).unwrap(), old);
+        let new: Holder = serde_json::from_value(serde_json::json!({
+            "idle": {"a": {"ring": {"ring": "idle", "at": "2026-11-22T10:00:00Z"}}},
+        }))
+        .unwrap();
+        assert!(matches!(new.idle["a"].ring, Ring::Idle { .. }));
+    }
 
     #[test]
     fn the_table() {

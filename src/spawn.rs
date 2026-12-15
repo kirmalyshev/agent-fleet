@@ -225,7 +225,7 @@ pub fn disk_floor_bytes(gb: f64) -> u64 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
-    /// The agent program: `agent.start`'s kind and `agent.quota`'s kind.
+    /// The agent program: `agent.start`'s kind; a claude `env` can give `agent.quota` a separate account key.
     pub kind: String,
     /// Extra arguments for `agent.start`.
     #[serde(default)]
@@ -233,6 +233,10 @@ pub struct Profile {
     /// Variables unset in the pane's shell before the agent starts.
     #[serde(default)]
     pub unset_env: Vec<String>,
+    /// Variables exported in the pane's shell before the agent starts. A `~` exactly or a leading `~/`
+    /// in a value expands to the host user's home directory.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// The default agent name is prefix + issue number.
     #[serde(default)]
     pub prefix: String,
@@ -314,6 +318,104 @@ fn is_env_name(s: &str) -> bool {
         && s.bytes()
             .enumerate()
             .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
+}
+
+/// `value` with `~` exactly or a leading `~/` expanded against `home`. Shell-style `~user` forms are
+/// literal here: a profile values reproducibility over the host's user database.
+pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
+    if value == "~" {
+        return home.to_string_lossy().into_owned();
+    }
+    value
+        .strip_prefix("~/")
+        .map(|rest| {
+            home.join(rest.trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// One POSIX-shell export line for a profile's `env`, values quoted after tilde expansion.
+pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> String {
+    env.iter()
+        .map(|(name, value)| {
+            format!(
+                "{name}={}",
+                crate::rotate::sh_quote(&expand_tilde(value, home))
+            )
+        })
+        .fold("export".to_string(), |line, assignment| {
+            format!("{line} {assignment}")
+        })
+}
+
+/// Arithmetic guards proving each exported variable is visible to a child process at its exact
+/// value. `printenv` is that child process: it sees only exported variables, without a shell
+/// rewriting shell-special names first. Its output is wrapped in `x:` and `y` sentinels (the final
+/// `y` keeps every newline of the value intact, and the prefix makes a corrupted one-operand
+/// `expr` unparseable arithmetic); `expr` prints `1` only when the wrapped output is exact
+/// and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
+/// reply can split the print off the export, but cannot make the print skip it.
+fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
+    #[cfg(target_os = "macos")]
+    let expr = "/bin/expr";
+    #[cfg(not(target_os = "macos"))]
+    let expr = "/usr/bin/expr";
+    env.iter()
+        .flat_map(|(name, value)| {
+            let expected = crate::rotate::sh_quote(&format!("x:{}\ny", expand_tilde(value, home)));
+            let probe = format!("printf x:; /usr/bin/printenv {name}; printf y");
+            let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
+            [g.clone(), g]
+        })
+        .collect()
+}
+
+/// The effective value `var` has in the pane: the profile's own `env` first, else the inherited
+/// environment unless the profile unsets it. Empty values name no directory or account override.
+pub(crate) fn profile_env_value(
+    profile_env: &BTreeMap<String, String>,
+    unset_env: &[String],
+    home: &Path,
+    var: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    if let Some(value) = profile_env.get(var) {
+        return (!value.is_empty()).then(|| expand_tilde(value, home).into());
+    }
+    env(var).filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
+}
+
+/// `raw` as a reversible-ish quota-account label: printable path characters stay readable,
+/// everything else percent-encodes so whitespace or separators cannot corrupt views.
+fn quota_account_label(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || "._-~/".contains(c) {
+            out.push(c);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The quota key a profile uses. Most profiles share their program's one account; a claude
+/// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
+/// configured value, so the key needs no knowledge of the target host's home directory.
+pub(crate) fn quota_kind(profile: &Profile) -> String {
+    if profile.kind == "claude"
+        && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
+        && !dir.is_empty()
+        // `Path` equality ignores a trailing slash. Only the tilde spelling: every machine
+        // must compute the same key, and an absolute home path means something on one of them.
+        && Path::new(dir) != Path::new("~/.claude")
+    {
+        return format!("claude@{}", quota_account_label(dir));
+    }
+    profile.kind.clone()
 }
 
 /// A `ready` path is relative and made only of normal components — no `..`, no root.
@@ -446,6 +548,28 @@ impl FleetConfig {
                 if !is_env_name(v) {
                     bail!(
                         "fleet.toml: profile {name:?} unset_env {v:?} is not a valid name{}",
+                        line_of(src, &format!("\"{v}\""))
+                    );
+                }
+            }
+            for (v, value) in &p.env {
+                if !is_env_name(v) {
+                    bail!(
+                        "fleet.toml: profile {name:?} env {v:?} is not a valid name{}",
+                        line_of(src, &format!("\"{v}\""))
+                    );
+                }
+                // A value is typed into a terminal: the line editor acts on a control character
+                // before the quoting does.
+                if value.chars().any(char::is_control) {
+                    bail!(
+                        "fleet.toml: profile {name:?} env {v:?} contains a control character{}",
+                        line_of(src, &format!("\"{v}\""))
+                    );
+                }
+                if p.unset_env.iter().any(|u| u == v) {
+                    bail!(
+                        "fleet.toml: profile {name:?} names {v:?} in both env and unset_env{}",
                         line_of(src, &format!("\"{v}\""))
                     );
                 }
@@ -981,8 +1105,8 @@ fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
 }
 
 /// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
-/// one reroutes to a fresh-reporting allowed host under the limits where this profile's kind is
-/// not out of quota. Missing measurements never condemn the preferred host (the fleet may be
+/// one reroutes to a fresh-reporting allowed host under the limits where this profile's quota
+/// account is not out. Missing measurements never condemn the preferred host (the fleet may be
 /// mid-upgrade), but an alternate must have machine stats to be provably under the limit.
 fn choose_host(
     cfg: &FleetConfig,
@@ -1154,7 +1278,12 @@ pub fn decide(
     };
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
-        quota_block_reason(state, &host, &cfg.profiles[profile].kind, Utc::now())
+        quota_block_reason(
+            state,
+            &host,
+            &quota_kind(&cfg.profiles[profile]),
+            Utc::now(),
+        )
     };
     // A rule that lists several profiles: the least-loaded one with a seat and quota; the list
     // order breaks ties. Load counts this repo's agents and pending requests on every host,
@@ -1191,7 +1320,7 @@ pub fn decide(
                 cfg,
                 state,
                 &issue.repo,
-                &cfg.profiles[&profile].kind,
+                &quota_kind(&cfg.profiles[&profile]),
                 &rule_for(&profile),
                 &mut why,
             )?;
@@ -1244,7 +1373,7 @@ pub fn decide(
         cfg,
         state,
         &issue.repo,
-        &cfg.profiles[&profile].kind,
+        &quota_kind(&cfg.profiles[&profile]),
         &rule_for(&profile),
         &mut why,
     )?;
@@ -2156,7 +2285,8 @@ async fn pane_ready(sock: &Path, pane: &str, agent: &str) -> Result<()> {
 /// Run one shell setup line and require its own arithmetic confirmation before believing it.
 /// `unset_env` is security-relevant: herdr accepting the bytes is not enough, because a late
 /// terminal-control reply can still corrupt or consume the line after readiness. On a timeout the
-/// whole line is cleared and retried. The caller's operations are idempotent, so a partial or
+/// whole line is cleared and retried. `env` is correctness-relevant the same way. The caller's
+/// operations are idempotent, so a partial or
 /// corrupted attempt is corrected by a later one; the confirmation defines what must be true.
 async fn pane_run_confirmed(
     sock: &Path,
@@ -2489,14 +2619,12 @@ fn is_browser_server(name: &str, spec: &Value) -> bool {
 fn agent_config(
     kind: &str,
     unset_env: &[String],
+    profile_env: &BTreeMap<String, String>,
     home: &Path,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    let dir = |var: &str| {
-        env(var)
-            .filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
-            .map(PathBuf::from)
-    };
+    let dir =
+        |var: &str| profile_env_value(profile_env, unset_env, home, var, &env).map(PathBuf::from);
     match kind {
         "claude" => Some(
             dir("CLAUDE_CONFIG_DIR")
@@ -2550,7 +2678,7 @@ pub(crate) fn claude_untrusted(
                     .values()
                     .filter(|p| p.kind == "claude")
                     .any(|p| {
-                        agent_config("claude", &p.unset_env, home, &env)
+                        agent_config("claude", &p.unset_env, &p.env, home, &env)
                             .is_some_and(|c| !claude_trusts(&c, dir))
                     })
             })
@@ -2808,7 +2936,7 @@ async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
 }
 
 /// The profile the request names, read from the host's checkout's fleet.toml, or the machine's
-/// when it has none: the host decides `kind`, `args`, `unset_env` and `ready` itself — a request
+/// when it has none: the host decides `kind`, `args`, `unset_env`, `env` and `ready` itself — a request
 /// never carries them. Errors name the file that was used.
 fn host_profile(
     checkout: &Path,
@@ -3002,6 +3130,34 @@ async fn run_spawn(
         .await
         .context("env scrub")?;
     }
+    if !prof.env.is_empty() {
+        let home = if cfg!(test) {
+            crate::tmpdir::base()
+        } else {
+            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        };
+        let needs_home = prof.env.values().any(|v| v == "~" || v.starts_with("~/"));
+        if needs_home && home.is_none() {
+            bail!(
+                "profile {:?} env uses ~ but the host has no home directory",
+                r.profile
+            );
+        }
+        let home = home.unwrap_or_else(|| PathBuf::from("/"));
+        // Repeat each guard, as the scrub does: one corrupted copy still leaves the other.
+        let setup = env_export_line(&prof.env, &home);
+        let arithmetic_guard = env_arithmetic_guard(&prof.env, &home);
+        pane_run_confirmed(
+            &host.cfg.herdr_socket,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+            "env export",
+            &setup,
+            &arithmetic_guard,
+        )
+        .await
+        .context("env export")?;
+    }
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
@@ -3066,7 +3222,7 @@ async fn run_spawn(
         directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
     };
     let config = home.and_then(|h| {
-        agent_config(&prof.kind, &prof.unset_env, &h, |v| {
+        agent_config(&prof.kind, &prof.unset_env, &prof.env, &h, |v| {
             std::env::var_os(v).filter(|_| !cfg!(test))
         })
     });
@@ -3330,10 +3486,14 @@ async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
     }
 }
 
-/// Starts one spawn this process runs (#503). Takes the busy guard first, writes
-/// `spawn.started` while holding it, and runs the spawn only once the start is recorded, so a
-/// drain that begins meanwhile waits for it and never strands a start. A start that is not
-/// recorded runs nothing, and is removed from `seen` so the next scan tries it again.
+/// Starts one spawn this process runs (#503). The batch came from one snapshot and runs
+/// serially, so the request is read from the log again first (#536): answered meanwhile —
+/// a retire's stale-claim resolution among them — it is left alone; claimed by another run's
+/// `spawn.started`, or its agent up, the same; past its 15 minutes it is answered `expired`,
+/// never run. Then the busy guard is taken, `spawn.started` written while holding it, and the
+/// spawn runs only once the start is recorded, so a drain that begins meanwhile waits for it
+/// and never strands a start. A start that is not recorded runs nothing, and is removed from
+/// `seen` so the next scan tries it again.
 async fn start_and_run(
     host: &Host,
     id: &str,
@@ -3342,6 +3502,33 @@ async fn start_and_run(
     run: &str,
     seen: &mut HashSet<String>,
 ) {
+    match host.view() {
+        Ok(v) => match v.state.spawns.get(id) {
+            Some(fresh) => {
+                if fresh.result.is_some() || v.state.agents.contains_key(&fresh.request.agent) {
+                    return;
+                }
+                if v.state.spawn_started.contains_key(id) {
+                    // Another run started it: the next scan takes it as `lost`.
+                    seen.remove(id);
+                    return;
+                }
+                if Utc::now() - fresh.since > REQUEST_MAX_AGE {
+                    reject(host, id, fresh, SPAWN_EXPIRED, &v.state).await;
+                    return;
+                }
+            }
+            None => {
+                seen.remove(id);
+                return;
+            }
+        },
+        Err(e) => {
+            eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
+            seen.remove(id);
+            return;
+        }
+    }
     // A restart that began meanwhile takes no new spawn: the new process runs it.
     let Some(busy) = host.busy_guard(format!("spawn of {}", sp.request.agent)) else {
         return;
@@ -3543,7 +3730,7 @@ fn never_started(
     // did not stop for quota — it is the plain never-started case below.
     if let Some(q) = state
         .quotas
-        .get(&format!("{host}:{}", prof.kind))
+        .get(&format!("{host}:{}", quota_kind(prof)))
         .filter(|q| q.exhausted_at(now) && q.exhausted_since.is_none_or(|t| a.since >= t))
     {
         let until = q
@@ -3556,7 +3743,7 @@ fn never_started(
         return Some((
             StuckCause::Quota,
             until,
-            format!("{} quota on {host} is exhausted", prof.kind),
+            format!("{} quota on {host} is exhausted", quota_kind(prof)),
         ));
     }
     let min = chrono::Duration::minutes(prof.handoff_min.unwrap_or(5) as i64);
@@ -5055,6 +5242,35 @@ min_disk_free_gb = 0.5
         );
         let e = e.to_string();
         assert!(e.contains("no allowed host can take it"), "{e}");
+
+        // A claude profile with its own config dir keeps its own quota account on a reroute:
+        // the stock account being out on the alternate does not condemn it.
+        s.hosts.get_mut("backup").unwrap().repos = vec!["o/r".into()];
+        let work = cfg(r#"session = "s"
+brief = "b.md"
+[profiles.work]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+prefix = "w-"
+[[rules]]
+profile = "work"
+host = ["laptop", "backup"]
+"#)
+        .unwrap();
+        let now = Utc::now();
+        s.quotas.insert(
+            "backup:claude".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now),
+            },
+        );
+        let d = decide(&work, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup");
     }
 
     #[test]
@@ -5227,6 +5443,42 @@ host = ["rule-a", "rule-b"]
         sig.detail = None;
         s.signals.insert("agent:h/s/c-1".into(), sig);
         assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
+    }
+
+    #[test]
+    fn a_claude_profile_envs_quota_is_separate_from_the_stock_accounts() {
+        let src = r#"
+session = "s"
+brief = "b.md"
+[profiles.work]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+prefix = "w-"
+[[rules]]
+profile = "work"
+"#;
+        let c = cfg(src).unwrap();
+        let now = Utc::now();
+        let quota = |exhausted| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now),
+        };
+        let mut s = State::default();
+        s.quotas.insert("h:claude".into(), quota(true));
+        s.quotas
+            .insert("h:claude@~/.claude-work".into(), quota(false));
+        let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h").unwrap();
+        assert_eq!(d.profile, "work");
+        s.quotas
+            .insert("h:claude@~/.claude-work".into(), quota(true));
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("claude@~/.claude-work quota exhausted"), "{e}");
     }
 
     #[test]
@@ -5823,11 +6075,11 @@ profile = ["devin", "codex", "agy"]
     }
 
     fn claude_cfg(home: &tempfile::TempDir) -> PathBuf {
-        agent_config("claude", &[], home.path(), |_| None).unwrap()
+        agent_config("claude", &[], &BTreeMap::new(), home.path(), |_| None).unwrap()
     }
 
     fn codex_cfg(home: &tempfile::TempDir) -> PathBuf {
-        agent_config("codex", &[], home.path(), |_| None).unwrap()
+        agent_config("codex", &[], &BTreeMap::new(), home.path(), |_| None).unwrap()
     }
 
     #[test]
@@ -5977,24 +6229,32 @@ profile = ["devin", "codex", "agy"]
             _ => None,
         };
         assert_eq!(
-            agent_config("claude", &[], home, env),
+            agent_config("claude", &[], &BTreeMap::new(), home, env),
             Some(PathBuf::from("/cc/.claude.json"))
         );
         assert_eq!(
-            agent_config("codex", &[], home, env),
+            agent_config("codex", &[], &BTreeMap::new(), home, env),
             Some(PathBuf::from("/cx/config.toml"))
         );
         let unset = ["CLAUDE_CONFIG_DIR".to_string(), "CODEX_HOME".to_string()];
         assert_eq!(
-            agent_config("claude", &unset, home, env),
+            agent_config("claude", &unset, &BTreeMap::new(), home, env),
             Some(PathBuf::from("/h/.claude.json")),
             "a profile that unsets the variable starts from the stock config"
         );
         assert_eq!(
-            agent_config("codex", &unset, home, env),
+            agent_config("codex", &unset, &BTreeMap::new(), home, env),
             Some(PathBuf::from("/h/.codex/config.toml"))
         );
-        assert_eq!(agent_config("agy", &[], home, env), None);
+        assert_eq!(agent_config("agy", &[], &BTreeMap::new(), home, env), None);
+        let profile = [("CLAUDE_CONFIG_DIR".to_string(), "~/work-claude".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            agent_config("claude", &[], &profile, home, env),
+            Some(PathBuf::from("/h/work-claude/.claude.json")),
+            "the profile's exported config dir is the one the pane reads"
+        );
     }
 
     #[test]
@@ -6036,6 +6296,7 @@ profile = ["devin", "codex", "agy"]
             kind: "agy".into(),
             args: Vec::new(),
             unset_env: Vec::new(),
+            env: BTreeMap::new(),
             prefix: String::new(),
             cap: None,
             fallback: None,
@@ -6055,6 +6316,7 @@ profile = ["devin", "codex", "agy"]
             kind: "agy".into(),
             args: Vec::new(),
             unset_env: Vec::new(),
+            env: BTreeMap::new(),
             prefix: String::new(),
             cap: None,
             fallback: None,
@@ -7010,11 +7272,18 @@ profile = "devin"
 
     /// Appends spawn request `r` to the host's replica; returns its id.
     fn asked(host: &Host, r: &SpawnRequested) -> String {
+        asked_at(host, r, Utc::now())
+    }
+
+    /// As `asked`, with the request's `ts` — the record's age — set.
+    fn asked_at(host: &Host, r: &SpawnRequested, ts: DateTime<Utc>) -> String {
         let agent = Actor {
             kind: ActorKind::Agent,
             id: "agent:h/s/me".into(),
         };
-        let e = Envelope::new(agent, "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let mut e =
+            Envelope::new(agent, "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        e.ts = ts;
         let id = e.id.clone();
         host.replica.lock().unwrap().append(&e).unwrap();
         id
@@ -7403,6 +7672,130 @@ profile = "devin"
         assert_eq!(String::from_utf8(unset.stdout).unwrap().trim(), marker);
         let set = run(true);
         assert_ne!(String::from_utf8(set.stdout).unwrap().trim(), marker);
+    }
+
+    #[test]
+    fn a_profile_env_line_quotes_values_expands_home_and_confirms_the_names_set() {
+        let vars = [
+            ("PLAIN".to_string(), "one".to_string()),
+            ("SPACED".to_string(), "two words' worth".to_string()),
+            ("CONFIG".to_string(), "~/cfg-root".to_string()),
+            ("GLOB".to_string(), "a*?[x]".to_string()),
+            ("INJECT".to_string(), "a;b$(x)`y`".to_string()),
+            ("EMPTY".to_string(), String::new()),
+        ]
+        .into_iter()
+        .collect();
+        let home = Path::new("/home/x");
+        let line = env_export_line(&vars, home);
+        assert!(line.starts_with("export "), "{line}");
+        assert!(line.contains("CONFIG=/home/x/cfg-root"), "{line}");
+        assert!(line.contains("PLAIN=one"), "{line}");
+        assert!(line.contains("SPACED='two words'\\'' worth'"), "{line}");
+        assert_eq!(
+            crate::rotate::sh_quote("=printf"),
+            "'=printf'",
+            "zsh expands an unquoted leading equals as a command path"
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{line}; printf '%s|%s|%s|%s|%s|%s' \"$CONFIG\" \"$PLAIN\" \"$SPACED\" \"$GLOB\" \"$INJECT\" \"$EMPTY\""
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "/home/x/cfg-root|one|two words' worth|a*?[x]|a;b$(x)`y`|"
+        );
+
+        let guard = env_arithmetic_guard(&vars, home);
+        for var in ["CONFIG", "EMPTY", "GLOB", "INJECT", "PLAIN", "SPACED"] {
+            assert_eq!(
+                guard.matches(&format!("/usr/bin/printenv {var}")).count(),
+                2,
+                "{guard}"
+            );
+        }
+        assert!(guard.contains("x:two words"), "{guard}");
+        let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
+        let run = |setup: &str| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{setup}; {print}"))
+                .output()
+                .unwrap()
+        };
+        assert_eq!(String::from_utf8(run(&line).stdout).unwrap().trim(), marker);
+        let quoted = crate::rotate::sh_quote("two words' worth");
+        let wrong = line.replacen(&format!("SPACED={quoted}"), "SPACED=wrong", 1);
+        assert_ne!(wrong, line, "the export assignment alone was corrupted");
+        assert_ne!(
+            String::from_utf8(run(&wrong).stdout).unwrap().trim(),
+            marker,
+            "an inherited or corrupted value cannot satisfy the exact-value confirmation"
+        );
+        let missing_empty = line.replacen(" EMPTY=''", "", 1);
+        assert_ne!(missing_empty, line);
+        assert_ne!(
+            String::from_utf8(run(&missing_empty).stdout)
+                .unwrap()
+                .trim(),
+            marker,
+            "an unset variable is not an exported empty value"
+        );
+        let unexported = line.replacen("export ", "", 1);
+        assert_ne!(
+            unexported, line,
+            "the export command itself was not corrupted"
+        );
+        assert_ne!(
+            String::from_utf8(run(&unexported).stdout).unwrap().trim(),
+            marker,
+            "a shell variable without the export attribute cannot satisfy the confirmation"
+        );
+        let no_rhs = print.replace(" = ", " ");
+        assert_ne!(no_rhs, print, "the comparison itself was not corrupted");
+        let corrupted_print = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{line}; {no_rhs}"))
+            .output()
+            .unwrap();
+        assert_ne!(
+            String::from_utf8(corrupted_print.stdout).unwrap().trim(),
+            marker,
+            "a corrupted comparison cannot confirm the export"
+        );
+    }
+
+    #[test]
+    fn a_profile_env_value_expands_only_a_leading_tilde() {
+        assert_eq!(expand_tilde("~", Path::new("/h")), "/h");
+        assert_eq!(expand_tilde("~/x y", Path::new("/h")), "/h/x y");
+        assert_eq!(
+            expand_tilde("~//tmp/x", Path::new("/h")),
+            "/h/tmp/x",
+            "slashes after ~/ cannot make the join escape home"
+        );
+        assert_eq!(expand_tilde("/~/x", Path::new("/h")), "/~/x");
+        assert_eq!(expand_tilde("x~", Path::new("/h")), "x~");
+    }
+
+    #[test]
+    fn a_claude_profile_env_names_its_own_quota_account() {
+        let src = CFG.replacen(
+            "unset_env = [\"X\"]",
+            "env = { CLAUDE_CONFIG_DIR = \"~/.claude-work\" }",
+            1,
+        );
+        let c = cfg(&src).unwrap();
+        assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude@~/.claude-work");
+        assert_eq!(quota_kind(&c.profiles["devin"]), "devin");
+
+        for stock in ["~/.claude", "~/.claude/"] {
+            let c = cfg(&src.replacen("~/.claude-work", stock, 1)).unwrap();
+            assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude", "{stock}");
+        }
     }
 
     #[tokio::test]
@@ -8844,6 +9237,31 @@ profile = "devin"
             let e = cfg(&src).unwrap_err().to_string();
             assert!(e.contains("unset_env"), "{bad}: {e}");
         }
+        for bad in ["1BAD", "A-B", "A B"] {
+            let src = CFG.replacen(
+                "unset_env = [\"X\"]",
+                &format!("unset_env = [\"X\"]\nenv = {{ \"{bad}\" = \"x\" }}"),
+                1,
+            );
+            let e = cfg(&src).unwrap_err().to_string();
+            assert!(e.contains("env"), "{bad}: {e}");
+        }
+        for bad in ["\\u0000", "\\u0003", "\\u001b", "\\r", "\\n", "\\u007f"] {
+            let src = CFG.replacen(
+                "unset_env = [\"X\"]",
+                &format!("unset_env = [\"X\"]\nenv = {{ X = \"a{bad}\" }}"),
+                1,
+            );
+            let e = cfg(&src).unwrap_err().to_string();
+            assert!(e.contains("control character"), "{bad}: {e}");
+        }
+        let overlap = CFG.replacen(
+            "unset_env = [\"X\"]",
+            "unset_env = [\"X\"]\nenv = { X = \"x\" }",
+            1,
+        );
+        let e = cfg(&overlap).unwrap_err().to_string();
+        assert!(e.contains("both env and unset_env"), "{e}");
         for bad in ["../x.sh", "/tmp/x.sh", "a/../../b"] {
             let src = CFG.replacen(
                 "brief = \"b.md\"",
@@ -8859,13 +9277,22 @@ profile = "devin"
 
     #[test]
     fn a_request_carries_no_executable_fields() {
-        let v = serde_json::to_value(req(None)).unwrap();
-        for k in ["kind", "args", "unset_env", "ready"] {
-            assert!(v.get(k).is_none(), "{k} leaked into spawn.requested");
+        let clean = serde_json::to_value(req(None)).unwrap();
+        for (k, v) in [
+            ("kind", json!("claude")),
+            ("args", json!([])),
+            ("unset_env", json!(["A"])),
+            ("env", json!({"A": "1"})),
+            ("ready", json!("ready.sh")),
+        ] {
+            assert!(clean.get(k).is_none(), "{k} leaked into spawn.requested");
+            let mut forged = clean.clone();
+            forged[k] = v;
+            assert!(
+                serde_json::from_value::<SpawnRequested>(forged).is_err(),
+                "{k} was accepted on the wire"
+            );
         }
-        let mut v = serde_json::to_value(req(None)).unwrap();
-        v["unset_env"] = json!(["A=1"]);
-        assert!(serde_json::from_value::<SpawnRequested>(v).is_err());
     }
 
     #[test]
@@ -8956,11 +9383,12 @@ profile = "devin"
     async fn a_draining_host_writes_no_start_and_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let id = asked(&host, &req(None));
         host.drain();
-        let mut seen = HashSet::from(["req1".to_string()]);
+        let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,
-            "req1",
+            &id,
             &spawn_of(req(None)),
             &State::default(),
             RUN,
@@ -8987,10 +9415,11 @@ profile = "devin"
             ),
             Store::open(&dir.path().join("replica.db")).unwrap(),
         ));
-        let mut seen = HashSet::from(["req1".to_string()]);
+        let id = asked(&host, &req(None));
+        let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,
-            "req1",
+            &id,
             &spawn_of(req(None)),
             &State::default(),
             RUN,
@@ -8998,7 +9427,7 @@ profile = "devin"
         )
         .await;
         assert!(
-            !seen.contains("req1"),
+            !seen.contains(&id),
             "a refused start is forgotten, so the next scan retries it"
         );
         assert!(started_recorded(&host).is_empty());
@@ -9009,10 +9438,11 @@ profile = "devin"
     async fn a_recorded_start_comes_before_the_spawn_it_runs() {
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
-        let mut seen = HashSet::from(["req1".to_string()]);
+        let id = asked(&host, &req(None));
+        let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,
-            "req1",
+            &id,
             &spawn_of(req(None)),
             &State::default(),
             RUN,
@@ -9039,6 +9469,129 @@ profile = "devin"
             })
             .collect();
         assert_eq!(order, ["started", "result"]);
+    }
+
+    /// #536: the batch is picked from one snapshot and run serially. A request that aged past
+    /// its 15 minutes while earlier spawns of the batch ran is answered `expired`, never
+    /// started — the sweep would count it dead mid-execution otherwise.
+    #[tokio::test]
+    async fn a_request_aged_out_since_the_batch_was_picked_is_expired_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let id = asked_at(
+            &host,
+            &req(None),
+            Utc::now() - REQUEST_MAX_AGE - chrono::Duration::minutes(1),
+        );
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(
+            started_recorded(&host).is_empty(),
+            "an aged-out request is never started"
+        );
+        let r = result(&host).expect("the request is still answered");
+        assert!(!r.ok && r.error.as_deref() == Some(SPAWN_EXPIRED), "{r:?}");
+    }
+
+    /// #536: an answer that landed since the batch was picked — a retire's stale-claim
+    /// resolution among them — stands; the request is not run under it.
+    #[tokio::test]
+    async fn a_request_answered_since_the_batch_was_picked_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let r = req(None);
+        let id = asked(&host, &r);
+        let failed = host.presence(Known::SpawnResult(SpawnResult {
+            agent: r.agent.clone(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("the agent is gone; its stale claim is resolved".into()),
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&failed.re(&id).into_event())
+            .unwrap();
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(
+            started_recorded(&host).is_empty(),
+            "nothing starts over an answer"
+        );
+        assert_eq!(results(&host).len(), 1, "the first answer stands");
+    }
+
+    /// #536: a recheck that cannot read the log forgets the request, so the next scan retries
+    /// or expires it instead of skipping it for the life of the process.
+    #[tokio::test]
+    async fn a_request_whose_recheck_cannot_read_the_log_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let id = asked(&host, &req(None));
+        rusqlite::Connection::open(dir.path().join("replica.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE events")
+            .unwrap();
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert!(!seen.contains(&id), "the next scan takes it again");
+    }
+
+    /// #536: a request another run of this host claimed by `spawn.started` is not run under
+    /// it. Out of `seen`, the next scan takes it as `lost`.
+    #[tokio::test]
+    async fn a_request_another_run_started_is_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let r = req(None);
+        let id = asked(&host, &r);
+        let started = host.presence(Known::SpawnStarted(SpawnStarted {
+            agent: r.agent.clone(),
+            run: "another".into(),
+        }));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&started.re(&id).into_event())
+            .unwrap();
+        let mut seen = HashSet::from([id.clone()]);
+        start_and_run(
+            &host,
+            &id,
+            &spawn_of(req(None)),
+            &State::default(),
+            RUN,
+            &mut seen,
+        )
+        .await;
+        assert_eq!(started_recorded(&host), ["another"], "no second start");
+        assert!(result(&host).is_none(), "a live claim is not answered");
+        assert!(!seen.contains(&id), "the next scan takes it as `lost`");
     }
 
     #[test]
@@ -9766,6 +10319,129 @@ profile = "devin"
             "{text}"
         );
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_spawn_exports_the_profiles_env_before_the_agent_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let fleet = HOST_CFG.replace(
+            "unset_env = [\"SCRUB_ME\"]",
+            "unset_env = [\"SCRUB_ME\"]\nenv = { CLAUDE_CONFIG_DIR = \"~/claude-work\", GREETING = \"two words\" }",
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "sonnet".into();
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let lines: Vec<String> = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "pane.send_input")
+            .map(|(_, p)| p["text"].as_str().unwrap().to_string())
+            .collect();
+        let export = lines
+            .iter()
+            .find(|l| l.starts_with("export CLAUDE_CONFIG_DIR="))
+            .unwrap();
+        let home = crate::tmpdir::base().unwrap();
+        assert!(
+            export.contains(&format!(
+                "CLAUDE_CONFIG_DIR={}",
+                crate::rotate::sh_quote(&home.join("claude-work").to_string_lossy())
+            )),
+            "{export}"
+        );
+        assert!(export.contains("GREETING='two words'"), "{export}");
+        let env = [
+            ("CLAUDE_CONFIG_DIR".to_string(), "~/claude-work".to_string()),
+            ("GREETING".to_string(), "two words".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let guard = env_arithmetic_guard(&env, &home);
+        assert!(export.contains(&guard), "{export}");
+        for var in ["CLAUDE_CONFIG_DIR", "GREETING"] {
+            assert_eq!(
+                export.matches(&format!("/usr/bin/printenv {var}")).count(),
+                2,
+                "{export}"
+            );
+        }
+        let pos = |prefix: &str| {
+            lines
+                .iter()
+                .position(|l| l.starts_with(prefix))
+                .unwrap_or(usize::MAX)
+        };
+        assert!(
+            pos("unset SCRUB_ME") < pos("export CLAUDE_CONFIG_DIR=")
+                && pos("export CLAUDE_CONFIG_DIR=") < pos("mkdir -p "),
+            "{lines:?}"
+        );
+        assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_profile_env_export_never_starts_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let fleet = HOST_CFG.replace(
+            "unset_env = [\"SCRUB_ME\"]",
+            "unset_env = [\"SCRUB_ME\"]\nenv = { CLAUDE_CONFIG_DIR = \"~/claude-work\" }",
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                (
+                    "pane.wait_for_output",
+                    vec![json!({"result": {}}), json!({"result": {}}), err("timeout")],
+                ),
+            ],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "sonnet".into();
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let got = stub.calls.lock().unwrap().clone();
+        let exports = got
+            .iter()
+            .filter(|(m, p)| {
+                m == "pane.send_input"
+                    && p["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with("export CLAUDE_CONFIG_DIR=")
+            })
+            .count();
+        assert_eq!(exports, 5, "{got:?}");
+        assert!(!stub.calls().contains(&"agent.start".to_string()));
+        let result = result(&host).unwrap();
+        assert!(!result.ok);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("env export"),
+            "{result:?}"
+        );
     }
 
     // ---------- the stall report ----------
@@ -11561,6 +12237,158 @@ profile = "devin"
         }
         panic!("retire never ran");
     }
+
+    /// #536: the close retire owns the tree while it runs — a `worktree.retiring` claim,
+    /// ended `done` when the tree is gone — so a spawn landing meanwhile is refused by the
+    /// claim, and its success never folds under the retire.
+    #[tokio::test]
+    async fn a_close_retire_claims_the_tree_then_runs_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        retire_cfg(&co, "#!/bin/sh\nrm -rf \"$1\"\n");
+        std::fs::write(co.join("r.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let rq =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        host.replica.lock().unwrap().append(&rq).unwrap();
+        execute(
+            &host,
+            &rq.id,
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        host.agent_up(
+            "w:1",
+            &json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" }),
+        )
+        .await;
+        host.agent_down("w:1", "pane closed").await;
+        let t = crate::scan::real(wt.to_str().unwrap());
+        let ends = |h: &Host| -> Vec<bool> {
+            h.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::WorktreeRetireEnded(d)) if d.path == t => Some(d.done),
+                    _ => None,
+                })
+                .collect()
+        };
+        for _ in 0..50 {
+            if !ends(&host).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            ends(&host),
+            [true],
+            "the claim ends done once the tree is gone"
+        );
+        assert!(!wt.exists(), "the hook ran and removed the tree");
+        let order: Vec<String> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::WorktreeRetiring(d)) if d.path == t => Some("claim".into()),
+                Body::Known(Known::WorktreeRetireEnded(d)) if d.path == t => {
+                    Some(format!("ended-done:{}", d.done))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["claim", "ended-done:true"], "{order:?}");
+    }
+
+    /// #536: the close's `retire_target` decided on a snapshot; a spawn request standing on
+    /// the tree when the retire claims it refuses the retire — the hook never runs under it
+    /// and the claim ends not done. (Too old for `held_by_another` to have stopped the
+    /// decision: it counts only a newer spawn's handover.)
+    #[tokio::test]
+    async fn a_close_retire_leaves_a_tree_another_spawn_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        retire_cfg(&co, "#!/bin/sh\nrm -rf \"$1\"\n");
+        std::fs::write(co.join("r.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let rq =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        host.replica.lock().unwrap().append(&rq).unwrap();
+        execute(
+            &host,
+            &rq.id,
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        host.agent_up(
+            "w:1",
+            &json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" }),
+        )
+        .await;
+        // A request claiming the same tree stands, unanswered: registered before dv-7's own,
+        // so the close's `retire_target` does not count it a newer handover.
+        let repl: SpawnRequested = serde_json::from_value(json!({
+            "name": "r-2", "agent": "agent:h/s/r-2", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "r-2", "profile": "devin", "brief": "x", "why": "t",
+            "worktree": wt.to_str().unwrap()
+        }))
+        .unwrap();
+        let mut rq2 =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(repl))).into_event();
+        rq2.ts = rq.ts - chrono::Duration::minutes(1);
+        host.replica.lock().unwrap().append(&rq2).unwrap();
+        host.agent_down("w:1", "pane closed").await;
+        let t = crate::scan::real(wt.to_str().unwrap());
+        let mut ends = Vec::new();
+        for _ in 0..50 {
+            ends = host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::WorktreeRetireEnded(d)) if d.path == t => Some(d.done),
+                    _ => None,
+                })
+                .collect();
+            if !ends.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(ends, [false], "the claim ends not done: {ends:?}");
+        assert!(
+            wt.exists(),
+            "the hook never ran; the tree stays for the claim"
+        );
+    }
     fn blockers(h: &Host) -> Vec<String> {
         h.replica
             .lock()
@@ -12794,6 +13622,52 @@ profile = "devin"
             .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
             .count();
         assert_eq!(retires, 0);
+    }
+
+    /// The retry writes its claim before the child runs, and a child that fails closes the
+    /// entry; the tell is the next pass's, from the folded state.
+    #[tokio::test]
+    async fn a_queue_retry_claims_before_its_child_and_closes_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        std::fs::write(&exe, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut s = State::default();
+        s.queued.insert(
+            "Q1".into(),
+            crate::queued::Queued {
+                request: crate::event::SpawnQueued {
+                    target: "o/r#1".into(),
+                    args: vec!["spawn".into(), "o/r#1".into()],
+                    host: host.cfg.host.clone(),
+                    dir: dir.path().display().to_string(),
+                    reason: "load".into(),
+                },
+                by: "agent:h/s/me".into(),
+                project: "p".into(),
+                since: Utc::now(),
+                phase: crate::queued::Phase::default(),
+                tell_sent: false,
+            },
+        );
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        let written: Vec<&str> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(k) => Some(k.type_name()),
+                _ => None,
+            })
+            .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
+            .collect();
+        assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
     }
 
     #[tokio::test]

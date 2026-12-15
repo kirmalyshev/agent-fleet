@@ -2035,9 +2035,39 @@ impl Host {
     ) {
         let host = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::spawn::retire_in(&host, &repo, &wt, &agent).await {
-                host.retire_refused(&agent, &repo, issue, &wt, &e).await;
-            }
+            // The tree is claimed before the retire runs it (#536): the `worktree.retiring`
+            // claim refuses a spawn's success on the path while the locks and checks take
+            // their minutes, and `claim_tree` itself refuses when the log holds a live claim —
+            // a replacement or respawn that registered since the pane closed. `after` is zero:
+            // a close is fresh proof only that its agent went down, so any live claim stands.
+            let t = crate::scan::real(&wt);
+            let marked = crate::scan::marked_agent(&t);
+            let attempt = Utc::now();
+            let live = match host
+                .claim_tree(
+                    &t,
+                    attempt,
+                    marked.as_deref(),
+                    std::slice::from_ref(&agent),
+                    Duration::ZERO,
+                )
+                .await
+            {
+                Ok(live) => live,
+                Err(why) => {
+                    eprintln!("agent-fleet host: retire of {wt} skipped: {why}");
+                    return;
+                }
+            };
+            let done = match crate::spawn::retire_in(&host, &repo, &wt, &agent).await {
+                Ok(()) => !Path::new(&wt).exists(),
+                Err(e) => {
+                    host.retire_refused(&agent, &repo, issue, &wt, &e).await;
+                    false
+                }
+            };
+            host.end_retire(&t, attempt, done).await;
+            drop(live);
         });
     }
 
@@ -4341,6 +4371,43 @@ impl Host {
         }
     }
 
+    /// The claude accounts this host's profiles can start beyond the stock one: quota key and
+    /// locally expanded config dir. The key uses the profile's raw configured value, matching
+    /// what the routing CLI can compute without knowing this host's home directory.
+    /// The flag is false when a checkout's profiles could not be read, so which files are claimed is
+    /// unknown.
+    fn claude_account_sources(&self) -> (Vec<(String, PathBuf)>, bool) {
+        let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) else {
+            return (Vec::new(), false);
+        };
+        let mut out = BTreeMap::new();
+        let mut complete = true;
+        let Ok(checkouts) = self.cfg.checkouts_now() else {
+            return (Vec::new(), false);
+        };
+        for checkout in checkouts.values() {
+            let cfg = match crate::spawn::load_in(checkout, self.cfg.config_dir.as_deref()) {
+                Ok((cfg, _)) => cfg,
+                Err(e) => {
+                    eprintln!("quota: claude accounts unknown, reading the stock file only: {e:#}");
+                    complete = false;
+                    continue;
+                }
+            };
+            for profile in cfg.profiles.values() {
+                if profile.kind != "claude" || crate::spawn::quota_kind(profile) == "claude" {
+                    continue;
+                }
+                let raw = &profile.env["CLAUDE_CONFIG_DIR"];
+                out.insert(
+                    crate::spawn::quota_kind(profile),
+                    PathBuf::from(crate::spawn::expand_tilde(raw, &home)),
+                );
+            }
+        }
+        (out.into_iter().collect(), complete)
+    }
+
     /// Every `QUOTA_EVERY`: each agent program's usage quota on this machine, sent when
     /// anything but `read_at` changed — and once at start. A source that is not there is
     /// skipped; each is logged as missing at most once per host start.
@@ -4364,15 +4431,34 @@ impl Host {
                 crate::quota::codex_sessions().map(|d| crate::quota::codex(host, &d)),
             ),
             (
-                "claude",
-                crate::quota::claude_file().map(|f| crate::quota::claude(host, &f)),
-            ),
-            (
                 "devin",
                 crate::quota::devin_cache().map(|d| crate::quota::devin(host, &d)),
             ),
         ] {
             self.publish_quota(q, kind, read.flatten(), false).await;
+        }
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let (sources, complete) = self.claude_account_sources();
+        let accounts: Vec<(String, PathBuf)> = sources
+            .into_iter()
+            .filter_map(|(kind, dir)| {
+                Some((kind, crate::quota::claude_file_for(&dir, home.as_deref()?)?))
+            })
+            .collect();
+        let claimed: Vec<PathBuf> = accounts.iter().map(|(_, f)| f.clone()).collect();
+        let stock = crate::client::Paths::base().ok().and_then(|d| {
+            crate::quota::newest_unclaimed_claude(&d, complete.then_some(&claimed[..]))
+        });
+        let mut claude = vec![(
+            "claude".to_string(),
+            stock.map(|f| crate::quota::claude(host, &f)),
+        )];
+        for (kind, file) in accounts {
+            let read = crate::quota::claude_account(host, &kind, &file);
+            claude.push((kind, Some(read)));
+        }
+        for (kind, read) in claude {
+            self.publish_quota(q, &kind, read.flatten(), false).await;
         }
         if q.agy_probe.is_none()
             && q.agy_probe_started
@@ -11574,6 +11660,70 @@ pub(crate) mod tests {
                 .into_iter()
                 .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
             "no digest written"
+        );
+    }
+
+    #[test]
+    fn the_host_reads_each_profiles_claude_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            r#"session = "s"
+brief = "b.md"
+[profiles.work]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+[profiles.elsewhere]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-elsewhere" }
+host = "other"
+[[rules]]
+profile = "work"
+"#,
+        )
+        .unwrap();
+        let checkout = dir.path().join("co");
+        std::fs::create_dir(&checkout).unwrap();
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            herdr_socket: dir.path().join("none.sock"),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: [("o/r".to_string(), checkout)].into_iter().collect(),
+            config_dir: Some(machine),
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let host = Host::new(
+            cfg,
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        );
+        let (accounts, complete) = host.claude_account_sources();
+        assert!(complete);
+        assert_eq!(
+            accounts
+                .iter()
+                .map(|(kind, _)| kind.as_str())
+                .collect::<Vec<_>>(),
+            ["claude@~/.claude-elsewhere", "claude@~/.claude-work"],
+            "an explicit --host can start even a pinned profile here"
+        );
+        assert!(
+            accounts
+                .iter()
+                .all(|(_, dir)| dir.starts_with(directories::BaseDirs::new().unwrap().home_dir())),
+            "{accounts:?}"
         );
     }
 
