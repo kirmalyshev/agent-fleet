@@ -581,7 +581,7 @@ pub struct AgentUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).
-    /// Read only: hosts write it once every hub they may roll back to reads it.
+    /// Absent from older writers: then whichever session is up takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
@@ -1003,6 +1003,20 @@ pub struct ProcessHung {
     /// When the host last confirmed it hung; it re-reports every tick it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<DateTime<Utc>>,
+    /// Who has been told about this hang. Absent on a report from a binary that does not write
+    /// it: the fold then keeps the notice it already holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<HangNotice>,
+}
+
+/// How far the notice of one hung process has gone. It only moves forward: `Untold`, then
+/// `OwnerTold`, then `Escalated` (`hang_next` in `state.rs` is the table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HangNotice {
+    Untold,
+    OwnerTold { at: DateTime<Utc> },
+    Escalated { at: DateTime<Utc> },
 }
 
 /// A process on the writer's host doctor proved an orphan: reparented to init with its
@@ -1545,8 +1559,8 @@ pub struct UpdateRequested {
     /// Only this host runs it. Absent: every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The `origin/main` commit the requester saw. Read only: no release writes it yet, as an
-    /// older hub refuses the unknown field.
+    /// The `origin/main` commit the requester saw. A host's timer writes it for its own ask;
+    /// `agent-fleet self-update` and older releases write none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
 }
@@ -1572,40 +1586,67 @@ pub struct SweepResult {
 
 /// One host's answer to the `update.requested` named by `re`.
 ///
-/// Written in the shape every running binary reads (`deny_unknown_fields`, required `ok`). Also
-/// read in the `{host, outcome}` shape a later release will write (two-phase wire change).
-/// A legacy answer with no commit or no error still folds.
+/// Written as `{host, outcome}` since every hub and host reads it; a legacy
+/// `{host, ok, commit?, error?}` answer is still read (two-phase wire change). A legacy answer
+/// with no commit or no error still folds.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateResult {
     pub host: String,
-    pub ok: bool,
-    /// The commit the host runs once restarted (the one it runs now when nothing changed); on
-    /// failure, the one it still runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    /// What its update did.
+    pub outcome: UpdateOutcome,
 }
 
-/// The shape the next release writes; read only.
-#[derive(Deserialize)]
+impl UpdateResult {
+    /// `false` only for `Failed`: the other outcomes name what the host runs.
+    #[allow(dead_code)]
+    pub fn ok(&self) -> bool {
+        !matches!(self.outcome, UpdateOutcome::Failed { .. })
+    }
+
+    /// The commit the host runs — `running` when a skipped pull or a failure leaves it on the
+    /// build it had; `None` only when the binary cannot say it.
+    pub fn commit(&self) -> Option<&str> {
+        match &self.outcome {
+            UpdateOutcome::Current { commit } => Some(commit),
+            UpdateOutcome::Skipped { running, .. } => Some(running),
+            UpdateOutcome::Replaced { commit } => commit.as_deref(),
+            UpdateOutcome::Failed { running, .. } => running.as_deref(),
+        }
+    }
+
+    /// What stopped it, for `Failed`.
+    #[allow(dead_code)]
+    pub fn error(&self) -> Option<&str> {
+        match &self.outcome {
+            UpdateOutcome::Failed { error, .. } => error.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// What a host's update did, as the `update.result` `outcome`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum UpdateOutcome {
-    Current {
-        commit: String,
-    },
-    Skipped {
-        running: String,
-        #[allow(dead_code)]
-        target: String,
-    },
+pub enum UpdateOutcome {
+    /// The binary already runs `commit`: the pull found it at head, or the request's `target`
+    /// is the commit it runs (answered however old the request is).
+    Current { commit: String },
+    /// `target` changed nothing the binary is built from; it still runs `running`.
+    Skipped { running: String, target: String },
+    /// Built and installed; the host restarts onto `commit`. Absent only when a legacy `ok`
+    /// answer named none.
     Replaced {
-        commit: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
     },
+    /// It did not get there: `running` is the commit it still runs (absent when the binary
+    /// cannot say it) and `error` what stopped it (absent only in a legacy answer).
     Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         running: Option<String>,
-        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
@@ -1637,27 +1678,23 @@ enum UpdateResultWire {
 impl<'de> Deserialize<'de> for UpdateResult {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Ok(match UpdateResultWire::deserialize(d)? {
+            // A legacy `ok` answer cannot say current or replaced: read it as `replaced`, the
+            // `Updated` its readers have always made of it.
             UpdateResultWire::Now(r) => Self {
                 host: r.host,
-                ok: r.ok,
-                commit: r.commit,
-                error: r.error,
-            },
-            UpdateResultWire::Next(r) => {
-                let (ok, commit, error) = match r.outcome {
-                    UpdateOutcome::Current { commit } | UpdateOutcome::Replaced { commit } => {
-                        (true, Some(commit), None)
+                outcome: if r.ok {
+                    UpdateOutcome::Replaced { commit: r.commit }
+                } else {
+                    UpdateOutcome::Failed {
+                        running: r.commit,
+                        error: r.error,
                     }
-                    UpdateOutcome::Skipped { running, .. } => (true, Some(running), None),
-                    UpdateOutcome::Failed { running, error } => (false, running, Some(error)),
-                };
-                Self {
-                    host: r.host,
-                    ok,
-                    commit,
-                    error,
-                }
-            }
+                },
+            },
+            UpdateResultWire::Next(r) => Self {
+                host: r.host,
+                outcome: r.outcome,
+            },
         })
     }
 }
@@ -2062,7 +2099,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_shapes_of_an_update_answer_and_ask_parse_strictly_and_the_old_one_is_written() {
+    fn both_shapes_of_an_update_answer_and_ask_parse_and_the_new_one_is_written() {
         let answer = |data: serde_json::Value| {
             let mut v = serde_json::to_value(Envelope::new(
                 Actor {
@@ -2081,15 +2118,16 @@ mod tests {
                 other => panic!("{v}: {other:?}"),
             }
         };
+        // The old shape is read as `replaced`: it cannot say current or replaced.
         let old = serde_json::json!({"host": "h", "ok": true, "commit": "abc"});
         let next =
             serde_json::json!({"host": "h", "outcome": {"status": "replaced", "commit": "abc"}});
-        for data in [old.clone(), next] {
-            assert_eq!(serde_json::to_value(answer(data)).unwrap(), old);
+        for data in [old, next.clone()] {
+            assert_eq!(serde_json::to_value(answer(data)).unwrap(), next);
         }
         // Combinations no writer made, which the old reader took: still read.
-        assert!(answer(serde_json::json!({"host": "h", "ok": true})).ok);
-        assert!(!answer(serde_json::json!({"host": "h", "ok": false})).ok);
+        assert!(answer(serde_json::json!({"host": "h", "ok": true})).ok());
+        assert!(!answer(serde_json::json!({"host": "h", "ok": false})).ok());
         for data in [
             serde_json::json!({"host": "h"}),
             serde_json::json!({"host": "h", "target": "abc"}),
@@ -2097,6 +2135,54 @@ mod tests {
             let ask: UpdateRequested = serde_json::from_value(data).unwrap();
             assert_eq!(ask.host.as_deref(), Some("h"));
         }
+    }
+
+    #[test]
+    fn each_update_outcome_writes_and_reads_its_own_shape() {
+        for (outcome, data) in [
+            (
+                UpdateOutcome::Current {
+                    commit: "abc".into(),
+                },
+                serde_json::json!({"status": "current", "commit": "abc"}),
+            ),
+            (
+                UpdateOutcome::Skipped {
+                    running: "abc".into(),
+                    target: "def".into(),
+                },
+                serde_json::json!({"status": "skipped", "running": "abc", "target": "def"}),
+            ),
+            (
+                UpdateOutcome::Replaced {
+                    commit: Some("def".into()),
+                },
+                serde_json::json!({"status": "replaced", "commit": "def"}),
+            ),
+            (
+                UpdateOutcome::Failed {
+                    running: Some("abc".into()),
+                    error: Some("boom".into()),
+                },
+                serde_json::json!({"status": "failed", "running": "abc", "error": "boom"}),
+            ),
+        ] {
+            let want = serde_json::json!({"host": "h", "outcome": data});
+            let r: UpdateResult = serde_json::from_value(want.clone()).unwrap();
+            assert_eq!(r.outcome, outcome);
+            assert_eq!(serde_json::to_value(&r).unwrap(), want);
+        }
+        assert!(
+            UpdateResult {
+                host: "h".into(),
+                outcome: UpdateOutcome::Failed {
+                    running: None,
+                    error: None
+                }
+            }
+            .error()
+            .is_none()
+        );
     }
 
     #[test]

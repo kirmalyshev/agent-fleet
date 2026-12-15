@@ -473,93 +473,285 @@ fn others_using(shared: &Path, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Where a user's slots live: `slots.json` (worktree path → slot) in their data dir, and the
+/// Where a user's slots live: `slots.json` (worktree path → claim) in their data dir, and the
 /// shared directory every user's claims are published to.
 struct Registry<'a> {
     dir: &'a Path,
     shared: &'a Path,
 }
 
+/// What a worktree holds in `slots.json` (#648): a slot — with the database it
+/// uses once a worktree-opening `dev` command ran in a repo with `[db]` — or a
+/// database name alone (a main checkout is slot 0 by convention and holds no
+/// slot).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Claim {
+    Slot {
+        slot: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        db: Option<String>,
+    },
+    Db {
+        db: String,
+    },
+}
+
+impl Claim {
+    fn slot(&self) -> Option<u32> {
+        match self {
+            Claim::Slot { slot, .. } => Some(*slot),
+            Claim::Db { .. } => None,
+        }
+    }
+
+    fn db(&self) -> Option<&str> {
+        match self {
+            Claim::Slot { db, .. } => db.as_deref(),
+            Claim::Db { db } => Some(db),
+        }
+    }
+}
+
+/// A worktree's slot as the registry sees it (#648): `Claim` is the record,
+/// `Slot` the state read off it and the disk.
+#[derive(Debug, Clone, PartialEq)]
+enum Slot {
+    /// No claim.
+    Free,
+    /// A database name only — the main checkout's, which holds no slot.
+    Db { db: String },
+    /// A held slot, maybe with a database.
+    Claimed { slot: u32, db: Option<String> },
+    /// Its root is gone from disk; the slot is kept while its services run
+    /// (`running` is populated only by `prune`; the other writers never see a
+    /// `Gone`, and a release decides on liveness itself).
+    Orphaned {
+        slot: u32,
+        db: Option<String>,
+        running: Vec<String>,
+    },
+}
+
+/// What moves a `Slot`; `slot_state` derives `Claimed`/`Orphaned` from the claim and the disk.
+#[derive(Clone)]
+enum SlotEvent {
+    /// A dev command in a linked worktree asks for a slot.
+    Claim { slot: u32 },
+    /// A worktree-opening `dev` command ran in a repo with `[db]`: it records
+    /// the rendered database name.
+    UseDb(String),
+    /// `down --release`, `clean`, `db drop` or `prune` frees the claim.
+    Release,
+    /// `prune` found the root gone, with `running` the services still up.
+    Gone { running: Vec<String> },
+}
+
+impl Slot {
+    /// The transition table; `None`: not a legal move, nothing changes. A
+    /// second slot for a root that holds one (`claim` answers its own) is
+    /// refused; a `Gone` of a busy orphan is kept `Orphaned`.
+    fn next(&self, e: SlotEvent) -> Option<Slot> {
+        use Slot as S;
+        use SlotEvent as E;
+        match (self, e) {
+            (S::Free, E::Claim { slot }) => Some(S::Claimed { slot, db: None }),
+            (S::Db { db }, E::Claim { slot }) => Some(S::Claimed {
+                slot,
+                db: Some(db.clone()),
+            }),
+            (S::Free | S::Db { .. }, E::UseDb(db)) => Some(S::Db { db }),
+            (S::Claimed { slot, .. }, E::UseDb(db)) => Some(S::Claimed {
+                slot: *slot,
+                db: Some(db),
+            }),
+            (S::Claimed { .. } | S::Db { .. } | S::Orphaned { .. }, E::Release) => Some(S::Free),
+            (S::Db { .. }, E::Gone { .. }) => Some(S::Free),
+            (S::Claimed { .. } | S::Orphaned { .. }, E::Gone { running }) if running.is_empty() => {
+                Some(S::Free)
+            }
+            (S::Claimed { slot, db } | S::Orphaned { slot, db, .. }, E::Gone { running }) => {
+                Some(S::Orphaned {
+                    slot: *slot,
+                    db: db.clone(),
+                    running,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `root`'s slot state, read off its claim, whether the root exists, and the
+/// services of its state dir still up (`running` is only asked of an orphan).
+fn slot_state(claim: Option<&Claim>, root_exists: bool, running: Vec<String>) -> Slot {
+    match claim {
+        None => Slot::Free,
+        Some(Claim::Db { db }) => Slot::Db { db: db.clone() },
+        Some(Claim::Slot { slot, db }) if root_exists => Slot::Claimed {
+            slot: *slot,
+            db: db.clone(),
+        },
+        Some(Claim::Slot { slot, db }) => Slot::Orphaned {
+            slot: *slot,
+            db: db.clone(),
+            running,
+        },
+    }
+}
+
+/// The claims on file: `slots.json` — today's `root -> claim`, a pre-#648 bare
+/// `root -> slot` number — with a leftover `dbs.json` (root → database) folded in.
+fn claims_in(dir: &Path) -> Result<BTreeMap<String, Claim>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Claim(Claim),
+        Bare(u32),
+    }
+    let map: BTreeMap<String, Wire> = read_json(&dir.join("slots.json"))?;
+    let mut claims: BTreeMap<String, Claim> = map
+        .into_iter()
+        .map(|(r, w)| {
+            let c = match w {
+                Wire::Claim(c) => c,
+                Wire::Bare(slot) => Claim::Slot { slot, db: None },
+            };
+            (r, c)
+        })
+        .collect();
+    for (root, db) in read_json::<BTreeMap<String, String>>(&dir.join("dbs.json"))? {
+        match claims.get_mut(&root) {
+            Some(Claim::Slot { db: d, .. }) => *d = Some(db),
+            Some(Claim::Db { db: d }) => *d = db,
+            None => {
+                claims.insert(root, Claim::Db { db });
+            }
+        }
+    }
+    Ok(claims)
+}
+
 impl Registry<'_> {
+    /// `claims_in` under `slots.lock`: a leftover `dbs.json` is folded into
+    /// `slots.json` once, then removed.
+    fn claims(&self) -> Result<BTreeMap<String, Claim>> {
+        let claims = claims_in(self.dir)?;
+        if self.dir.join("dbs.json").exists() {
+            write_json(&self.dir.join("slots.json"), &claims)?;
+            fs::remove_file(self.dir.join("dbs.json"))?;
+        }
+        Ok(claims)
+    }
+
+    /// The shared files are this user's published view of the claims — other
+    /// users read them for their facts; this one derives them again on every
+    /// claim and registry write, so a publish a crash interrupted is repaired
+    /// by the next one. The caller holds the shared `.lock`.
+    fn publish_locked(&self, claims: &BTreeMap<String, Claim>) -> Result<()> {
+        let path = self.shared.join(format!("{}.json", uid()));
+        let slots: BTreeSet<u32> = claims.values().filter_map(|c| c.slot()).collect();
+        if read_json::<BTreeSet<u32>>(&path).unwrap_or_default() != slots {
+            write_json(&path, &slots)?;
+        }
+        // Worktrees that are gone publish no database names.
+        let dbs: BTreeSet<String> = claims
+            .iter()
+            .filter(|(r, _)| Path::new(r).exists())
+            .filter_map(|(_, c)| c.db().map(str::to_string))
+            .collect();
+        let path = self.shared.join(format!("{}{DBS}", uid()));
+        if read_json::<BTreeSet<String>>(&path).unwrap_or_default() != dbs {
+            write_json(&path, &dbs)?;
+        }
+        Ok(())
+    }
+
+    /// The caller holds both locks: the claims file, then its shared view.
+    fn save(&self, claims: &BTreeMap<String, Claim>) -> Result<()> {
+        write_json(&self.dir.join("slots.json"), claims)?;
+        self.publish_locked(claims)
+    }
+
     /// This worktree's slot: the one it holds, else the lowest free one in every user's claims.
     fn claim(&self, root: &str, max: u32) -> Result<u32> {
         let _l = lock(&self.dir.join("slots.lock"))?;
-        let mut reg: BTreeMap<String, u32> = read_json(&self.dir.join("slots.json"))?;
-        if let Some(s) = reg.get(root) {
-            return Ok(*s);
-        }
+        let mut claims = self.claims()?;
         shared_dir(self.shared)?;
         let _m = lock(&self.shared.join(".lock"))?;
-        let mut taken: BTreeSet<u32> = reg.values().copied().collect();
+        self.publish_locked(&claims)?;
+        if let Some(slot) = claims.get(root).and_then(Claim::slot) {
+            return Ok(slot);
+        }
+        let mut taken: BTreeSet<u32> = claims.values().filter_map(|c| c.slot()).collect();
         taken.extend(others(self.shared));
         let slot = choose(&taken, max)
             .ok_or_else(|| anyhow!("no free slot: all of 1..={max} are taken ([slots] max)"))?;
-        reg.insert(root.to_string(), slot);
-        self.save(&reg)?;
+        let cur = slot_state(claims.get(root), Path::new(root).exists(), Vec::new());
+        let Some(Slot::Claimed { db, .. }) = cur.next(SlotEvent::Claim { slot }) else {
+            bail!("{root}: a second slot is refused");
+        };
+        claims.insert(root.to_string(), Claim::Slot { slot, db });
+        self.save(&claims)?;
         Ok(slot)
     }
 
     /// Frees `root`'s slot and forgets its database.
     fn release(&self, root: &str) -> Result<()> {
         let _l = lock(&self.dir.join("slots.lock"))?;
-        let mut reg: BTreeMap<String, u32> = read_json(&self.dir.join("slots.json"))?;
-        let mut dbs: BTreeMap<String, String> = read_json(&self.dir.join("dbs.json"))?;
-        let slot = reg.remove(root).is_some();
-        let db = dbs.remove(root).is_some();
-        if slot || db {
-            shared_dir(self.shared)?;
-            let _m = lock(&self.shared.join(".lock"))?;
-            if slot {
-                self.save(&reg)?;
-            }
-            if db {
-                self.save_dbs(&dbs)?;
-            }
+        let mut claims = self.claims()?;
+        let cur = slot_state(claims.get(root), Path::new(root).exists(), Vec::new());
+        if cur.next(SlotEvent::Release).is_none() {
+            return Ok(());
         }
-        Ok(())
+        claims.remove(root);
+        shared_dir(self.shared)?;
+        let _m = lock(&self.shared.join(".lock"))?;
+        self.save(&claims)
     }
 
     /// Records that `root` uses the database `name`, and publishes it for the other users.
     fn use_db(&self, root: &str, name: &str) -> Result<()> {
         let _l = lock(&self.dir.join("slots.lock"))?;
-        let mut dbs: BTreeMap<String, String> = read_json(&self.dir.join("dbs.json"))?;
-        if dbs.get(root).is_some_and(|n| n == name) {
+        let mut claims = self.claims()?;
+        if claims.get(root).and_then(Claim::db) == Some(name) {
             return Ok(());
         }
-        dbs.insert(root.to_string(), name.to_string());
+        let cur = slot_state(claims.get(root), Path::new(root).exists(), Vec::new());
+        if cur.next(SlotEvent::UseDb(name.to_string())).is_none() {
+            bail!("{root}: a worktree gone holds no database");
+        }
+        match claims.entry(root.to_string()).or_insert_with(|| Claim::Db {
+            db: name.to_string(),
+        }) {
+            Claim::Slot { db, .. } => *db = Some(name.to_string()),
+            Claim::Db { db } => *db = name.to_string(),
+        }
         shared_dir(self.shared)?;
         let _m = lock(&self.shared.join(".lock"))?;
-        self.save_dbs(&dbs)
+        self.save(&claims)
     }
 
     /// Who else uses the database `name`: your other worktrees that still exist, and other
     /// users.
     fn db_users(&self, root: &str, name: &str) -> Result<Vec<String>> {
-        let dbs: BTreeMap<String, String> = read_json(&self.dir.join("dbs.json"))?;
-        let mut out: Vec<String> = dbs
-            .into_iter()
-            .filter(|(r, n)| r != root && n == name && Path::new(r).exists())
-            .map(|(r, _)| r)
+        // The same order as `claim`/`release`/`use_db` — the claims file, then
+        // its shared view: a snapshot taken before the lock would overwrite a
+        // fresher publish.
+        let _l = lock(&self.dir.join("slots.lock"))?;
+        let claims = self.claims()?;
+        let mut out: Vec<String> = claims
+            .iter()
+            .filter(|(r, c)| r.as_str() != root && c.db() == Some(name) && Path::new(r).exists())
+            .map(|(r, _)| r.clone())
             .collect();
+        if !claims.is_empty() || self.shared.exists() {
+            shared_dir(self.shared)?;
+            let _m = lock(&self.shared.join(".lock"))?;
+            self.publish_locked(&claims)?;
+        }
         out.extend(others_using(self.shared, name));
         Ok(out)
-    }
-
-    /// The caller holds both locks. Worktrees that are gone are not published.
-    fn save_dbs(&self, dbs: &BTreeMap<String, String>) -> Result<()> {
-        write_json(&self.dir.join("dbs.json"), dbs)?;
-        let mine: BTreeSet<&String> = dbs
-            .iter()
-            .filter(|(r, _)| Path::new(r).exists())
-            .map(|(_, n)| n)
-            .collect();
-        write_json(&self.shared.join(format!("{}{DBS}", uid())), &mine)
-    }
-
-    fn save(&self, reg: &BTreeMap<String, u32>) -> Result<()> {
-        write_json(&self.dir.join("slots.json"), reg)?;
-        let mine: BTreeSet<u32> = reg.values().copied().collect();
-        write_json(&self.shared.join(format!("{}.json", uid())), &mine)
     }
 }
 
@@ -568,18 +760,114 @@ struct Recorded {
     /// Every service `up` started here: what a bare `restart` restarts.
     #[serde(default)]
     set: BTreeSet<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "runs")]
     running: BTreeMap<String, Run>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Run {
-    /// The process group, led by the service's shell.
+/// `running` on disk: the `phase`-tagged `Run`, or a pre-#648 flat `pid`,
+/// `started`, `env` — read as a running service. One without `started` is
+/// dropped: without it the group can never be told from a reuser, and no
+/// `Starting`/`Running` record may exist without it.
+fn runs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Run>, D::Error> {
+    #[derive(Deserialize)]
+    struct Flat {
+        pid: i32,
+        started: Option<DateTime<Utc>>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Run(Run),
+        Flat(Flat),
+    }
+    Ok(BTreeMap::<String, Entry>::deserialize(d)?
+        .into_iter()
+        .filter_map(|(name, e)| {
+            let run = match e {
+                Entry::Run(r) => r,
+                Entry::Flat(f) => Run::Running(Group {
+                    pid: f.pid,
+                    started: f.started?,
+                    env: f.env,
+                }),
+            };
+            (!matches!(run, Run::Stopped)).then_some((name, run))
+        })
+        .collect())
+}
+
+/// What `state.json` records under `running`: one service's run and where it
+/// is (#648). `Stopped` exists for the table; it is never stored — the entry's
+/// absence is that state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum Run {
+    Stopped,
+    /// Spawned; its health check has not passed. A `dev up` killed in the wait
+    /// leaves this behind, and the group is as live as a `Running` one.
+    Starting(Group),
+    /// The health check passed, or the service has none.
+    Running(Group),
+    /// The health wait ended on an exit or a timeout and the group was stopped.
+    /// `down` forgets it; a next `up` over it is a fresh attempt, not a refused
+    /// one on a running service.
+    Failed {
+        why: String,
+    },
+}
+
+/// The process group a `Starting`/`Running` service is: the leader's pid is
+/// the group id, and its start time tells this group from a later one reusing
+/// it. Never recorded without `started`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Group {
     pid: i32,
-    /// When the leader started: tells this group from a later one that reuses its id.
-    #[serde(default)]
-    started: Option<DateTime<Utc>>,
+    started: DateTime<Utc>,
     env: BTreeMap<String, String>,
+}
+
+/// The moves a service's run can take; every writer feeds one to `Run::next`.
+#[derive(Clone)]
+enum RunEvent {
+    /// `up`/`restart` spawned a fresh group.
+    Up(Group),
+    /// The health check passed, or the service has none.
+    Healthy,
+    /// The health wait ended: the group exited or the timeout ran out.
+    Unhealthy { why: String },
+    /// `down`/`restart`/`release`/`db drop` stops it.
+    Down,
+    /// Its group is dead or no longer provably this one (the read-time check).
+    Gone,
+}
+
+impl Run {
+    /// The transition table; `None`: not a legal move, nothing changes. An
+    /// `Up` on a live service is refused — `start_each` prints its
+    /// "already running" — as is a `Down` on `Stopped` or a `Gone` on
+    /// `Stopped`/`Failed`; a `Down` on `Failed` clears the record.
+    fn next(&self, e: RunEvent) -> Option<Run> {
+        use Run as R;
+        use RunEvent as E;
+        match (self, e) {
+            (R::Stopped | R::Failed { .. }, E::Up(group)) => Some(R::Starting(group)),
+            (R::Starting(group), E::Healthy) => Some(R::Running(group.clone())),
+            (R::Starting(_), E::Unhealthy { why }) => Some(R::Failed { why }),
+            (R::Starting(_) | R::Running(_) | R::Failed { .. }, E::Down) => Some(R::Stopped),
+            (R::Starting(_) | R::Running(_), E::Gone) => Some(R::Stopped),
+            _ => None,
+        }
+    }
+
+    /// The group the run has — `Starting` and `Running` only.
+    fn group(&self) -> Option<&Group> {
+        match self {
+            Run::Starting(g) | Run::Running(g) => Some(g),
+            _ => None,
+        }
+    }
 }
 
 fn alive(pgid: i32) -> bool {
@@ -587,34 +875,40 @@ fn alive(pgid: i32) -> bool {
     pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0
 }
 
-/// The group is still the one the service started: its leader runs with the recorded start
-/// time, or, the leader gone, every member started after it. Anything else is a reused id.
-fn ours(r: &Run, procs: &Procs) -> bool {
-    let Some(started) = r.started else {
-        return alive(r.pid);
-    };
-    let pgid = r.pid as u32;
-    if let Some(leader) = procs.0.get(&pgid) {
-        return leader.pgid == Some(pgid) && leader.started == Some(started);
-    }
-    let mut members = procs.0.values().filter(|p| p.pgid == Some(pgid)).peekable();
-    members.peek().is_some() && members.all(|p| p.started.is_some_and(|s| s >= started))
+/// The table can prove a group: it was read, and it reports start times. Where
+/// either fails, `ours` fails open — "cannot tell" must keep a claim, not free
+/// it or call a live group stopped.
+fn inspectable(procs: &Procs) -> bool {
+    !procs.0.is_empty() && procs.0.values().any(|p| p.started.is_some())
 }
 
-/// TERM to the whole group, then KILL after the grace.
-fn stop(pgid: i32) {
-    if !alive(pgid) {
+/// The group is still the one the service started: its leader runs with the recorded start
+/// time, or, the leader gone, every member started after it. Anything else is a reused id.
+fn ours(g: &Group, procs: &Procs) -> bool {
+    let pgid = g.pid as u32;
+    if let Some(leader) = procs.0.get(&pgid) {
+        return leader.pgid == Some(pgid) && leader.started == Some(g.started);
+    }
+    let mut members = procs.0.values().filter(|p| p.pgid == Some(pgid)).peekable();
+    members.peek().is_some() && members.all(|p| p.started.is_some_and(|s| s >= g.started))
+}
+
+/// TERM to the whole group, then KILL after the grace — signalled only while
+/// it is still `g`: a group that exits and whose id is reused during the grace
+/// gets nothing. `ours` runs at signal time, not at the caller's read.
+fn stop(g: &Group) {
+    if !ours(g, &Procs::read()) {
         return;
     }
     // SAFETY: kill only sends a signal; the negative pid is the group `ours` just verified.
-    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    unsafe { libc::kill(-g.pid, libc::SIGTERM) };
     let t = Instant::now();
-    while alive(pgid) && t.elapsed() < STOP_GRACE {
+    while alive(g.pid) && t.elapsed() < STOP_GRACE {
         std::thread::sleep(Duration::from_millis(100));
     }
-    if alive(pgid) {
-        // SAFETY: same group, rechecked alive a poll ago.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    if ours(g, &Procs::read()) {
+        // SAFETY: same group, `ours` verified a read ago — alive alone would hit a reused id.
+        unsafe { libc::kill(-g.pid, libc::SIGKILL) };
     }
 }
 
@@ -734,7 +1028,15 @@ impl Worktree {
     fn recorded(&self) -> Result<Recorded> {
         let mut rec: Recorded = read_json(&self.state.join("state.json"))?;
         let procs = Procs::read();
-        rec.running.retain(|_, r| ours(r, &procs));
+        let inspectable = inspectable(&procs);
+        // The read-time `Gone`: where the table lists the move (a live run),
+        // it applies when the group is dead or no longer provably this run's;
+        // `Failed` has no group to check and stands. A table that cannot prove
+        // anything drops nothing.
+        rec.running.retain(|_, r| match r.next(RunEvent::Gone) {
+            Some(_) => !inspectable || r.group().is_none_or(|g| ours(g, &procs)),
+            None => true,
+        });
         Ok(rec)
     }
 
@@ -832,13 +1134,24 @@ impl Worktree {
 
     /// Starts one service and waits for its health; on failure stops it again.
     async fn start(&self, name: &str, rec: &mut Recorded) -> Result<()> {
+        // The table refuses `Up` on a live run; check before any side effect —
+        // `start_each` prints the refusal, so reaching this is a bug, but a
+        // bail here must not leave a spawned group behind.
+        if matches!(
+            rec.running.get(name),
+            Some(Run::Starting(_) | Run::Running(_))
+        ) {
+            bail!("{name}: already running");
+        }
         let s = &self.cfg.services[name];
         let env = self.env(Some(name))?;
         // Ports a running service of this worktree names are its own, not a clash.
         let held: BTreeSet<u16> = rec
             .running
             .iter()
-            .filter(|(n, _)| *n != name && self.cfg.services.contains_key(*n))
+            .filter(|(n, r)| {
+                *n != name && r.group().is_some() && self.cfg.services.contains_key(*n)
+            })
             .flat_map(|(n, _)| self.ports_of(n))
             .collect();
         for port in self.ports_of(name).difference(&held) {
@@ -869,16 +1182,34 @@ impl Worktree {
             .spawn()
             .with_context(|| format!("{name}: start"))?;
         let pid = child.id() as i32;
-        rec.running.insert(
-            name.to_string(),
-            Run {
-                pid,
-                started: Procs::read().0.get(&(pid as u32)).and_then(|p| p.started),
-                env: env.clone(),
-            },
-        );
+        // A run is recorded only with its leader's start — it is what tells this
+        // group from a later one reusing its id, and `stop` signals nothing
+        // without it. Unreadable: the fresh child is stopped, nothing recorded.
+        let Some(started) = Procs::read().0.get(&(pid as u32)).and_then(|p| p.started) else {
+            if child.try_wait()?.is_none() {
+                // SAFETY: kill only sends a signal; the unreaped child still owns this pid.
+                unsafe { libc::kill(-pid, libc::SIGTERM) };
+                std::thread::spawn(move || child.wait());
+            }
+            bail!("{name}: its process's start time cannot be read; stopped");
+        };
+        let group = Group {
+            pid,
+            started,
+            env: env.clone(),
+        };
+        let cur = rec.running.get(name).cloned().unwrap_or(Run::Stopped);
+        let Some(next) = cur.next(RunEvent::Up(group.clone())) else {
+            bail!("{name}: already running");
+        };
+        rec.running.insert(name.to_string(), next);
         self.save(rec)?;
         let Some(check) = &s.health else {
+            let cur = rec.running.get(name).cloned().unwrap_or(Run::Stopped);
+            if let Some(next) = cur.next(RunEvent::Healthy) {
+                rec.running.insert(name.to_string(), next);
+                self.save(rec)?;
+            }
             println!("{name}: started (pid {pid})");
             return Ok(());
         };
@@ -889,6 +1220,11 @@ impl Worktree {
                 break format!("exited ({st})");
             }
             if healthy(&check, &dir, &env).await {
+                let cur = rec.running.get(name).cloned().unwrap_or(Run::Stopped);
+                if let Some(next) = cur.next(RunEvent::Healthy) {
+                    rec.running.insert(name.to_string(), next);
+                    self.save(rec)?;
+                }
                 println!("{name}: healthy (pid {pid})");
                 return Ok(());
             }
@@ -899,9 +1235,14 @@ impl Worktree {
         };
         // Reap the leader as it dies, so the group does not linger as a zombie.
         std::thread::spawn(move || child.wait());
-        stop(pid);
-        rec.running.remove(name);
-        self.save(rec)?;
+        stop(&group);
+        let cur = rec.running.get(name).cloned().unwrap_or(Run::Stopped);
+        if let Some(next) = cur.next(RunEvent::Unhealthy {
+            why: failed.clone(),
+        }) {
+            rec.running.insert(name.to_string(), next);
+            self.save(rec)?;
+        }
         bail!("{name}: {failed}\n{}", tail(&path))
     }
 
@@ -913,16 +1254,37 @@ impl Worktree {
             .cloned()
             .collect();
         for n in names {
-            let r = rec.running.remove(&n).expect("listed");
-            stop(r.pid);
-            println!("{n}: stopped");
+            let run = rec.running.remove(&n).expect("listed");
+            // `down` on the record; a `Failed` one has no group left to signal.
+            if run.next(RunEvent::Down).is_none() {
+                continue;
+            }
+            match run.group() {
+                Some(g) => {
+                    stop(g);
+                    if alive(g.pid) {
+                        println!(
+                            "{n}: could not stop the group (id {}); check it by hand",
+                            g.pid
+                        );
+                    } else {
+                        println!("{n}: stopped");
+                    }
+                }
+                None => println!("{n}: stopped"),
+            }
         }
     }
 
     async fn start_each(&self, names: &[String], rec: &mut Recorded) -> Result<()> {
         for name in names {
             rec.set.insert(name.clone());
-            if rec.running.contains_key(name) {
+            // `up` on a live service is refused (the table's `Up` move): a
+            // `Failed` one is not live and starts again.
+            if matches!(
+                rec.running.get(name),
+                Some(Run::Starting(_) | Run::Running(_))
+            ) {
                 println!("{name}: already running");
                 continue;
             }
@@ -1021,7 +1383,10 @@ fn dirs() -> Result<(PathBuf, PathBuf)> {
 
 /// Worktree path → slot, for every linked worktree that holds one.
 pub fn slots() -> Result<BTreeMap<String, u32>> {
-    read_json(&dirs()?.0.join("slots.json"))
+    Ok(claims_in(&dirs()?.0)?
+        .into_iter()
+        .filter_map(|(r, c)| c.slot().map(|s| (r, s)))
+        .collect())
 }
 
 /// The keys `root` may be registered under: as given, and with its symlinks resolved (what
@@ -1034,14 +1399,20 @@ fn keys(root: &Path) -> Vec<String> {
     out
 }
 
-/// The services of the state dir `state` still running as started.
-fn running_in(state: &Path, procs: &Procs) -> Vec<String> {
-    let rec: Recorded = read_json(&state.join("state.json")).unwrap_or_default();
-    rec.running
-        .iter()
-        .filter(|(_, r)| ours(r, procs))
-        .map(|(n, _)| n.clone())
-        .collect()
+/// The services of the state dir `state` still running as started; `None` when
+/// nothing can be proved either way — never "nothing running".
+fn running_in(state: &Path, procs: &Procs) -> Option<Vec<String>> {
+    if !inspectable(procs) {
+        return None;
+    }
+    let rec: Recorded = read_json(&state.join("state.json")).ok()?;
+    Some(
+        rec.running
+            .iter()
+            .filter(|(_, r)| r.group().is_some_and(|g| ours(g, procs)))
+            .map(|(n, _)| n.clone())
+            .collect(),
+    )
 }
 
 /// `dev ls`'s line for the worktree at `root` (`main`: the main checkout, slot 0): its slot,
@@ -1055,10 +1426,10 @@ fn line_in(dir: &Path, root: &Path, main: bool, procs: &Procs) -> Option<String>
     let (key, slot) = if main {
         (root.display().to_string(), config.as_ref().map(|_| 0)?)
     } else {
-        let slots: BTreeMap<String, u32> = read_json(&dir.join("slots.json")).ok()?;
+        let claims = claims_in(dir).ok()?;
         keys(root)
             .into_iter()
-            .find_map(|k| slots.get(&k).map(|s| (k, *s)))?
+            .find_map(|k| claims.get(&k).and_then(|c| c.slot().map(|s| (k, s))))?
     };
     let id = id_of(Path::new(&key));
     let state = dir.join(format!("{slot}-{id}"));
@@ -1072,10 +1443,10 @@ fn line_in(dir: &Path, root: &Path, main: bool, procs: &Procs) -> Option<String>
         Some(Err(e)) => out += &format!(", {CONFIG}: {e:#}"),
         _ => {}
     }
-    let running = running_in(&state, procs);
-    out += &match running.is_empty() {
-        true => ", nothing running".to_string(),
-        false => format!(", running {}", running.join(", ")),
+    out += &match running_in(&state, procs) {
+        None => ", processes unknown".to_string(),
+        Some(running) if running.is_empty() => ", nothing running".to_string(),
+        Some(running) => format!(", running {}", running.join(", ")),
     };
     Some(out)
 }
@@ -1094,10 +1465,10 @@ pub fn release(root: &Path) -> Result<Option<String>> {
 }
 
 fn release_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
-    let slots: BTreeMap<String, u32> = read_json(&reg.dir.join("slots.json"))?;
+    let claims = claims_in(reg.dir)?;
     let Some((key, slot)) = keys(root)
         .into_iter()
-        .find_map(|k| slots.get(&k).map(|s| (k, *s)))
+        .find_map(|k| claims.get(&k).and_then(|c| c.slot().map(|s| (k, s))))
     else {
         return Ok(None);
     };
@@ -1107,11 +1478,26 @@ fn release_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
         let _l = lock(&state.join("lock"))?;
         let rec: Recorded = read_json(&state.join("state.json"))?;
         let procs = Procs::read();
+        let mut kept = Vec::new();
         for (name, r) in &rec.running {
-            if ours(r, &procs) {
-                stop(r.pid);
+            let Some(g) = r.group() else { continue };
+            let ours = ours(g, &procs);
+            if ours {
+                stop(g);
+            }
+            if alive(g.pid) {
+                kept.push(name.clone());
+            } else if ours {
                 stopped.push(name.clone());
             }
+        }
+        // The claim, state and logs stay while a group — or an id the table
+        // could not disprove — still runs: freeing it would orphan them for good.
+        if !kept.is_empty() {
+            return Ok(Some(format!(
+                "kept slot {slot}: {} still running; stop them by hand",
+                kept.join(", ")
+            )));
         }
     }
     match fs::remove_dir_all(&state) {
@@ -1128,28 +1514,53 @@ fn release_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
     Ok(Some(format!("released slot {slot}{stopped}")))
 }
 
-/// `dev prune`: frees the slot, state and logs of each registered worktree that is gone from
-/// disk and runs no service any more; one line per slot it looked at.
+/// `dev prune`: frees the claim, state and logs of each registered worktree that is gone from
+/// disk and runs no service any more; one line per claim it drops or keeps as an orphan.
 fn prune(reg: &Registry) -> Result<Vec<String>> {
-    let slots: BTreeMap<String, u32> = read_json(&reg.dir.join("slots.json"))?;
+    let claims = claims_in(reg.dir)?;
     let procs = Procs::read();
     let mut out = Vec::new();
-    for (root, slot) in slots {
-        if Path::new(&root).exists() {
+    for (root, claim) in &claims {
+        if Path::new(root).exists() {
             continue;
         }
-        let state = reg.dir.join(format!("{slot}-{}", id_of(Path::new(&root))));
-        let running = running_in(&state, &procs);
-        if !running.is_empty() {
+        let running = match claim {
+            Claim::Slot { slot, .. } => {
+                let state = reg.dir.join(format!("{slot}-{}", id_of(Path::new(root))));
+                running_in(&state, &procs)
+            }
+            Claim::Db { .. } => Some(Vec::new()),
+        };
+        // The table cannot run on evidence the host could not provide.
+        let Some(running) = running else {
             out.push(format!(
-                "kept slot {slot} of {root} (deleted): {} still running; agent-fleet dev down \
-                 cannot reach it, stop them by hand",
-                running.join(", ")
+                "kept slot {} of {root} (deleted): processes unknown",
+                claim.slot().unwrap_or_default()
             ));
             continue;
+        };
+        let cur = slot_state(Some(claim), false, running.clone());
+        match cur.next(SlotEvent::Gone { running }) {
+            Some(Slot::Free) => {
+                if let Claim::Slot { slot, .. } = claim {
+                    match release_in(reg, Path::new(root))? {
+                        Some(line) if line.starts_with("kept") => out.push(line),
+                        _ => out.push(format!("dropped slot {slot} of {root} (deleted)")),
+                    }
+                } else {
+                    reg.release(root)?;
+                    out.push(format!("dropped db claim of {root} (deleted)"));
+                }
+            }
+            Some(Slot::Orphaned { slot, running, .. }) => {
+                out.push(format!(
+                    "kept slot {slot} of {root} (deleted): {} still running; agent-fleet dev \
+                     down cannot reach it, stop them by hand",
+                    running.join(", ")
+                ));
+            }
+            _ => {}
         }
-        release_in(reg, Path::new(&root))?;
-        out.push(format!("dropped slot {slot} of {root} (deleted)"));
     }
     Ok(out)
 }
@@ -1209,15 +1620,22 @@ pub async fn run(cmd: &Cmd) -> Result<()> {
             println!("slot {} ({}) {}", w.slot, w.id, w.root.display());
             for (name, s) in &w.cfg.services {
                 let run = rec.running.get(name);
+                let group = run.and_then(Run::group);
                 let mut line = match run {
-                    Some(r) => format!("{name:<12} running (pid {})", r.pid),
-                    None => format!("{name:<12} stopped"),
+                    Some(Run::Starting(_)) => {
+                        format!("{name:<12} starting (pid {})", group.unwrap().pid)
+                    }
+                    Some(Run::Running(_)) => {
+                        format!("{name:<12} running (pid {})", group.unwrap().pid)
+                    }
+                    Some(Run::Failed { why }) => format!("{name:<12} failed: {why}"),
+                    _ => format!("{name:<12} stopped"),
                 };
-                if let (Some(r), Some(check)) = (run, &s.health) {
-                    let ok = healthy(&render(check, &w.vars)?, &w.dir_of(name)?, &r.env).await;
+                if let (Some(g), Some(check)) = (group, &s.health) {
+                    let ok = healthy(&render(check, &w.vars)?, &w.dir_of(name)?, &g.env).await;
                     line += if ok { ", healthy" } else { ", unhealthy" };
                 }
-                if run.is_some_and(|r| r.env != w.env(Some(name)).unwrap_or_default()) {
+                if group.is_some_and(|g| g.env != w.env(Some(name)).unwrap_or_default()) {
                     line += ", env changed since start";
                 }
                 println!("{line}");
@@ -1261,11 +1679,18 @@ pub async fn run(cmd: &Cmd) -> Result<()> {
                 .services
                 .keys()
                 .map(|n| {
-                    let pid = rec.running.get(n).map(|r| r.pid);
+                    let run = rec.running.get(n);
+                    let pid = run.and_then(Run::group).map(|g| g.pid);
+                    let phase = match run {
+                        Some(Run::Starting(_)) => "starting",
+                        Some(Run::Running(_)) => "running",
+                        Some(Run::Failed { .. }) => "failed",
+                        _ => "stopped",
+                    };
                     (
                         n,
-                        json!({ "running": pid.is_some(), "pid": pid, "url": w.url(n),
-                                "log": w.log(n) }),
+                        json!({ "running": pid.is_some(), "pid": pid, "phase": phase,
+                                "url": w.url(n), "log": w.log(n) }),
                     )
                 })
                 .collect();
@@ -1442,6 +1867,95 @@ env = { PORT = "{port.web}", API = "{port.api}" }
     }
 
     #[test]
+    fn the_run_table() {
+        let t: DateTime<Utc> = "2026-12-15T10:00:00Z".parse().unwrap();
+        let g = || Group {
+            pid: 7,
+            started: t,
+            env: BTreeMap::new(),
+        };
+        let (stopped, starting, running, failed) = (
+            Run::Stopped,
+            Run::Starting(g()),
+            Run::Running(g()),
+            Run::Failed { why: "x".into() },
+        );
+        let states = [
+            stopped.clone(),
+            starting.clone(),
+            running.clone(),
+            failed.clone(),
+        ];
+        let events = [
+            RunEvent::Up(g()),
+            RunEvent::Healthy,
+            RunEvent::Unhealthy { why: "x".into() },
+            RunEvent::Down,
+            RunEvent::Gone,
+        ];
+        let got: Vec<Vec<Option<Run>>> = states
+            .iter()
+            .map(|s| events.iter().map(|e| s.next(e.clone())).collect())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                // Stopped: up starts; nothing else moves it.
+                [Some(starting.clone()), None, None, None, None],
+                // Starting: healthy -> running, unhealthy -> failed, down/gone -> stopped.
+                [
+                    None,
+                    Some(running.clone()),
+                    Some(failed.clone()),
+                    Some(stopped.clone()),
+                    Some(stopped.clone())
+                ],
+                // Running: up is refused ("already running"); down/gone -> stopped.
+                [
+                    None,
+                    None,
+                    None,
+                    Some(stopped.clone()),
+                    Some(stopped.clone())
+                ],
+                // Failed: a new up is a fresh attempt; down forgets it.
+                [
+                    Some(starting.clone()),
+                    None,
+                    None,
+                    Some(stopped.clone()),
+                    None
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_without_phase_or_start_is_shaped_or_dropped() {
+        let text = r#"{"set": ["app"], "running": {
+            "old": {"pid": 5, "started": "2026-12-15T10:00:00Z", "env": {"A": "b"}},
+            "starting": {"phase": "starting", "pid": 6,
+                         "started": "2026-12-15T10:00:00Z", "env": {}},
+            "nostart": {"pid": 7, "started": null, "env": {}},
+            "gone": {"phase": "stopped"}
+        }}"#;
+        let rec: Recorded = serde_json::from_str(text).unwrap();
+        assert!(
+            matches!(&rec.running["old"], Run::Running(g) if g.pid == 5 && g.env["A"] == "b"),
+            "a pre-phase record is a running service"
+        );
+        assert!(matches!(&rec.running["starting"], Run::Starting(g) if g.pid == 6));
+        assert!(
+            !rec.running.contains_key("nostart"),
+            "no run without a start"
+        );
+        assert!(!rec.running.contains_key("gone"), "stopped is never stored");
+        let v = serde_json::to_value(&rec).unwrap();
+        assert_eq!(v["running"]["old"]["phase"], "running");
+        assert_eq!(v["running"]["old"]["pid"], 5);
+    }
+
+    #[test]
     fn only_the_group_the_service_started_is_ours() {
         let t = |s: i64| DateTime::from_timestamp(1_000_000 + s, 0);
         let p = |pgid: u32, started: i64| Proc {
@@ -1458,9 +1972,9 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             zombie: false,
             service: None,
         };
-        let run = Run {
+        let run = Group {
             pid: 500,
-            started: t(10),
+            started: t(10).unwrap(),
             env: BTreeMap::new(),
         };
         let procs = |v: Vec<(u32, Proc)>| Procs(v.into_iter().collect());
@@ -1498,17 +2012,168 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         fs::create_dir_all(&state).unwrap();
         let mut rec = Recorded::default();
         if let Some(pid) = service {
-            let started = Procs::read().0.get(&pid).and_then(|p| p.started);
+            let started = Procs::read()
+                .0
+                .get(&pid)
+                .and_then(|p| p.started)
+                .expect("this host reports starts");
             rec.running.insert(
                 "app".into(),
-                Run {
+                Run::Running(Group {
                     pid: pid as i32,
                     started,
                     env: BTreeMap::new(),
-                },
+                }),
             );
         }
         write_json(&state.join("state.json"), &rec).unwrap();
+    }
+
+    #[test]
+    fn the_slot_table() {
+        let free = Slot::Free;
+        let db_only = Slot::Db { db: "x".into() };
+        let claimed = |slot: u32, db: Option<&str>| Slot::Claimed {
+            slot,
+            db: db.map(str::to_string),
+        };
+        let orphan = |running: &[&str]| Slot::Orphaned {
+            slot: 3,
+            db: None,
+            running: running.iter().map(|s| s.to_string()).collect(),
+        };
+        let states = [
+            free.clone(),
+            db_only.clone(),
+            claimed(3, None),
+            orphan(&[]),
+            orphan(&["app"]),
+        ];
+        let events = [
+            SlotEvent::Claim { slot: 4 },
+            SlotEvent::UseDb("y".into()),
+            SlotEvent::Release,
+            SlotEvent::Gone { running: vec![] },
+            SlotEvent::Gone {
+                running: vec!["app".into()],
+            },
+        ];
+        let got: Vec<Vec<Option<Slot>>> = states
+            .iter()
+            .map(|s| events.iter().map(|e| s.next(e.clone())).collect())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                // Free: claim gives a slot, use_db a name; release/gone are refused.
+                [
+                    Some(claimed(4, None)),
+                    Some(Slot::Db { db: "y".into() }),
+                    None,
+                    None,
+                    None
+                ],
+                // A db-only claim keeps its name into a claim; release/gone free it.
+                [
+                    Some(claimed(4, Some("x"))),
+                    Some(Slot::Db { db: "y".into() }),
+                    Some(free.clone()),
+                    Some(free.clone()),
+                    Some(free.clone())
+                ],
+                // Claimed: a second claim is refused; gone orphans it while services run.
+                [
+                    None,
+                    Some(claimed(3, Some("y"))),
+                    Some(free.clone()),
+                    Some(free.clone()),
+                    Some(Slot::Orphaned {
+                        slot: 3,
+                        db: None,
+                        running: vec!["app".into()]
+                    })
+                ],
+                // An idle orphan frees on release/gone; a busy one is refused.
+                [
+                    None,
+                    None,
+                    Some(free.clone()),
+                    Some(free.clone()),
+                    Some(orphan(&["app"]))
+                ],
+                [
+                    None,
+                    None,
+                    Some(free.clone()),
+                    Some(free.clone()),
+                    Some(orphan(&["app"]))
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn claims_hold_slot_and_db_in_one_file_and_heal_the_shared_view() {
+        let data = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let reg = Registry {
+            dir: data.path(),
+            shared: shared.path(),
+        };
+        let dir = data.path().join("w");
+        fs::create_dir(&dir).unwrap();
+        let root = dir.display().to_string();
+        let slot = reg.claim(&root, 5).unwrap();
+        reg.use_db(&root, "appdb").unwrap();
+        // One file holds slot and db; no dbs.json remains.
+        let file: BTreeMap<String, serde_json::Value> =
+            read_json(&data.path().join("slots.json")).unwrap();
+        assert_eq!(file[&root]["slot"], slot);
+        assert_eq!(file[&root]["db"], "appdb");
+        assert!(!data.path().join("dbs.json").exists());
+        // A publish a crash interrupted is repaired by the next read.
+        let mine = shared.path().join(format!("{}.json", uid()));
+        fs::write(&mine, "[]").unwrap();
+        reg.claim(&root, 5).unwrap();
+        assert_eq!(read_json::<BTreeSet<u32>>(&mine).unwrap(), [slot].into());
+        // And the database names' shared view heals the same way.
+        let dbs = shared.path().join(format!("{}{DBS}", uid()));
+        fs::write(&dbs, "[]").unwrap();
+        reg.claim(&root, 5).unwrap();
+        assert_eq!(
+            read_json::<BTreeSet<String>>(&dbs).unwrap(),
+            ["appdb".to_string()].into()
+        );
+    }
+
+    #[test]
+    fn the_old_two_file_state_is_folded_into_the_claims() {
+        let data = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let reg = Registry {
+            dir: data.path(),
+            shared: shared.path(),
+        };
+        let dir = data.path().join("w");
+        fs::create_dir(&dir).unwrap();
+        let root = dir.display().to_string();
+        write_json(
+            &data.path().join("slots.json"),
+            &BTreeMap::from([(root.clone(), 2)]),
+        )
+        .unwrap();
+        write_json(
+            &data.path().join("dbs.json"),
+            &BTreeMap::from([(root.clone(), "appdb".to_string())]),
+        )
+        .unwrap();
+        assert_eq!(reg.claim(&root, 5).unwrap(), 2, "the held slot stands");
+        assert!(!data.path().join("dbs.json").exists());
+        let claims = claims_in(data.path()).unwrap();
+        assert_eq!(claims[&root].slot(), Some(2));
+        assert_eq!(claims[&root].db(), Some("appdb"));
     }
 
     /// A service's process group, reaped as it dies (as `dev up` does), so `stop` sees it go.
@@ -1521,6 +2186,67 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         let pid = child.id();
         std::thread::spawn(move || child.wait());
         pid
+    }
+
+    #[test]
+    fn a_group_that_ignores_term_is_killed_after_the_grace() {
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 60"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::spawn(move || child.wait());
+        let started = Procs::read()
+            .0
+            .get(&pid)
+            .and_then(|p| p.started)
+            .expect("this host reports starts");
+        stop(&Group {
+            pid: pid as i32,
+            started,
+            env: BTreeMap::new(),
+        });
+        // The reaper thread takes a beat to wait() the dead leader.
+        let t = Instant::now();
+        while alive(pid as i32) && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(pid as i32));
+    }
+
+    #[test]
+    fn stop_signals_only_while_the_group_is_the_recorded_one() {
+        let pid = group();
+        // A group whose recorded start is not its leader's is never signalled,
+        // however alive the id is.
+        stop(&Group {
+            pid: pid as i32,
+            started: DateTime::from_timestamp(1, 0).unwrap(),
+            env: BTreeMap::new(),
+        });
+        assert!(alive(pid as i32), "not ours: nothing signalled");
+        let started = Procs::read()
+            .0
+            .get(&pid)
+            .and_then(|p| p.started)
+            .expect("this host reports starts");
+        stop(&Group {
+            pid: pid as i32,
+            started,
+            env: BTreeMap::new(),
+        });
+        let t = Instant::now();
+        while alive(pid as i32) && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(pid as i32));
+        // And once it is gone, stopping it again is a no-op, not a signal.
+        stop(&Group {
+            pid: pid as i32,
+            started,
+            env: BTreeMap::new(),
+        });
     }
 
     #[test]
@@ -1555,7 +2281,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
                 .iter()
                 .any(|l| l.starts_with("kept slot 3") && l.contains("app still"))
         );
-        let slots: BTreeMap<String, u32> = read_json(&data.path().join("slots.json")).unwrap();
+        let slots = claims_in(data.path()).unwrap();
         let mut kept = vec![&busy, &live];
         kept.sort();
         assert_eq!(slots.keys().collect::<Vec<_>>(), kept);
@@ -1569,6 +2295,31 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             "released slot 3, stopped app"
         );
         assert!(prune(&reg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_drops_a_deleted_worktrees_db_claim_too() {
+        let data = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let reg = Registry {
+            dir: data.path(),
+            shared: shared.path(),
+        };
+        let gone = data.path().join("main").display().to_string();
+        reg.use_db(&gone, "appdb").unwrap();
+        let lines = prune(&reg).unwrap();
+        assert_eq!(lines, [format!("dropped db claim of {gone} (deleted)")]);
+        assert!(claims_in(data.path()).unwrap().is_empty());
+        // And the published name is unpublished on the next write.
+        let dbs = shared.path().join(format!("{}{DBS}", uid()));
+        let live = data.path().join("live");
+        fs::create_dir(&live).unwrap();
+        reg.claim(&live.display().to_string(), 5).unwrap();
+        assert_eq!(
+            read_json::<BTreeSet<String>>(&dbs).unwrap(),
+            BTreeSet::new()
+        );
     }
 
     #[test]

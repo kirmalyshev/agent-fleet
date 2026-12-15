@@ -1476,6 +1476,69 @@ pub struct Here<'a> {
 
 pub type Recheck<'a> = &'a (dyn Fn() -> Option<String> + Send + Sync);
 
+/// The up agents on `host` in `wt` whose latest spawn a successful handoff replaced (#652):
+/// writers the replacement's close could not reach. The tree is their replacement's, so its
+/// retire closes the panes the handoffs could not — before the tree goes, never a removal
+/// under a live agent. `but` keeps the retiring agent out of its own list. Each entry is
+/// (agent id, pane): the live pane, else the one its last ok spawn result named (#640).
+fn superseded_up_in<'a>(
+    state: &'a crate::state::State,
+    host: &str,
+    wt: &str,
+    but: &str,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let wt = crate::scan::real(wt);
+    let in_tree = |p: &str| {
+        let p = crate::scan::real(p);
+        p == wt || crate::scan::inside(&p, &wt)
+    };
+    let home = |id: &str| {
+        state
+            .spawns
+            .values()
+            .filter(|s| s.request.host == host && s.request.agent == id)
+            .filter(|s| s.result().is_some_and(|r| r.ok))
+            .max_by_key(|s| s.since)
+    };
+    state
+        .agents
+        .iter()
+        .filter(|(id, a)| {
+            a.host == host
+                && id.as_str() != but
+                && state.superseded(id).is_some()
+                && (a
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.cwd.as_deref())
+                    .is_some_and(in_tree)
+                    || state.first_cwd.get(id.as_str()).is_some_and(|c| in_tree(c))
+                    || home(id)
+                        .and_then(|s| s.result().and_then(|r| r.worktree.as_deref()))
+                        .is_some_and(in_tree))
+        })
+        .map(|(id, a)| {
+            let pane = a
+                .pane
+                .as_deref()
+                .or_else(|| home(id).and_then(|s| s.result().and_then(|r| r.pane.as_deref())));
+            (id.as_str(), pane)
+        })
+        .collect()
+}
+
+/// The pane close of one still-up `agent`: the error a caller reports as its refusal,
+/// phrased for its own context.
+async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Result<()> {
+    let step = pane_step(true, pane, sock).map_err(|e| anyhow::anyhow!("{agent}: {e}"))?;
+    if let Some((p, s)) = step {
+        crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+            .await
+            .with_context(|| format!("{agent}: pane {p} did not close"))?;
+    }
+    Ok(())
+}
+
 fn refused_by(recheck: Option<Recheck<'_>>) -> Option<Done> {
     recheck
         .and_then(|f| f())
@@ -1534,9 +1597,23 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             format!("{agent}: its spawn is not answered yet; nothing closed, retire it once it is"),
         ));
     }
-    if (sp.request.in_place || borrowed) && sp.request.host == h.host {
+    // A replaced incarnation owns no tree: the handoff moved it to the replacement, whose
+    // own retire is the tree's. Its retire is the pane close the handoff could not land
+    // (#652) — the same shape as an in-place agent's.
+    let replaced = h.state.superseded(&sp.request.agent);
+    if (sp.request.in_place || borrowed || replaced.is_some()) && sp.request.host == h.host {
         let up = h.state.agents.contains_key(&sp.request.agent);
-        let pane = sp.result().and_then(|r| r.pane.clone());
+        // For a replaced incarnation the live presence pane answers first: the spawn
+        // result's pane is what the handoff could not close (#640).
+        let pane = match replaced {
+            Some(_) => h
+                .state
+                .agents
+                .get(&sp.request.agent)
+                .and_then(|a| a.pane.clone())
+                .or_else(|| sp.result().and_then(|r| r.pane.clone())),
+            None => sp.result().and_then(|r| r.pane.clone()),
+        };
         let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
@@ -1560,6 +1637,19 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             t if t.is_empty() => String::new(),
             t => format!("; {t}"),
         };
+        // The tree's owner is the end of the handoff chain: a middle link's replacement
+        // may itself be replaced.
+        let chain_end = replaced.map(|first| {
+            let mut last = first;
+            let mut seen = std::collections::HashSet::from([sp.request.agent.as_str()]);
+            while seen.insert(last) {
+                match h.state.superseded(last) {
+                    Some(next) => last = next,
+                    None => break,
+                }
+            }
+            last
+        });
         return Ok(if h.decide == Some(Decide::Keep) {
             done(
                 RetireOutcome::Kept,
@@ -1570,6 +1660,13 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 RetireOutcome::Retired,
                 format!(
                     "{agent} reviewed in its author's tree: {closed}, the tree left alone{tail}"
+                ),
+            )
+        } else if let Some(last) = chain_end {
+            done(
+                RetireOutcome::Retired,
+                format!(
+                    "{agent} was replaced by {last}: {closed}, its worktree left to {last}{tail}"
                 ),
             )
         } else {
@@ -1665,9 +1762,17 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             let up = h.state.agents.contains_key(&sp.request.agent);
             let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e}; nothing removed"))?;
-            // Last thing before the pane: the locks and the assessment take minutes.
+            // Last thing before the panes: the locks and the assessment take minutes.
             if let Some(d) = refused_by(h.recheck) {
                 return Ok(d);
+            }
+            // A handoff that could not close the replaced pane left a writer in this tree
+            // (#652): it goes first — a refusal must leave every pane up.
+            let superseded = superseded_up_in(h.state, h.host, &wt, &sp.request.agent);
+            for (id, pane) in &superseded {
+                close_pane(id, *pane, h.sock.as_ref()).await.map_err(|e| {
+                    anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed")
+                })?;
             }
             if let Some((p, s)) = step
                 && let Err(e) =
@@ -1679,7 +1784,10 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 );
             }
             // The retiring agent's detached jobs go before the tree (#449).
-            let notes = stop_detached(h.state, h.host, &sp.request.agent).await;
+            let mut notes = stop_detached(h.state, h.host, &sp.request.agent).await;
+            for (id, _) in &superseded {
+                notes.extend(stop_detached(h.state, h.host, id).await);
+            }
             let (o, mut clean) = finish(&plan, &wt, h.decide, &b).await?;
             if !notes.is_empty() {
                 clean.stopped = match (notes.join("; "), clean.stopped) {
@@ -1718,9 +1826,10 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
 }
 
 /// The recorded tree is already gone: a pane still up is closed before the agent counts as
-/// retired.
+/// retired — a replaced incarnation left up in it (#652) is closed the same way.
 async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
     let agent = &h.sp.request.agent;
+    let superseded = superseded_up_in(h.state, h.host, wt, agent);
     let pane = h.sp.result().and_then(|r| r.pane.clone());
     let step = pane_step(
         h.state.agents.contains_key(agent),
@@ -1731,12 +1840,20 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
     if let Some(d) = refused_by(h.recheck) {
         return Ok(d);
     }
+    for (id, pane) in &superseded {
+        close_pane(id, *pane, h.sock.as_ref())
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}; nothing closed"))?;
+    }
     if let Some((p, s)) = step {
         crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
             .await
             .with_context(|| format!("{agent}: pane {p} did not close"))?;
     }
-    let notes = stop_detached(h.state, h.host, agent).await;
+    let mut notes = stop_detached(h.state, h.host, agent).await;
+    for (id, _) in &superseded {
+        notes.extend(stop_detached(h.state, h.host, id).await);
+    }
     Ok(gone_done(wt, &notes.join("; ")))
 }
 
@@ -2089,16 +2206,19 @@ async fn try_path(
     }
     // A spawn in flight keeps its claim too: a handoff's request names the tree; a fresh
     // spawn's marker names the agent while its path is still unrecorded; and an answered
-    // spawn whose agent is not up yet has a tree still being landed in. An agent that went
-    // down after that record lands no more: its stale claim blocks nothing (#438). One that
-    // was down BEFORE the spawn — the record is newer than the death — is still claimed: a
-    // respawn was asked for and may come up.
+    // spawn whose agent is not up yet has a tree still being landed in. An agent `State::life`
+    // reads dead since that record lands no more: its stale claim blocks nothing (#438,
+    // #534). One that was down BEFORE the spawn is still claimed: a respawn was asked for.
     let marked = crate::scan::marked_agent(&wt);
+    let now = chrono::Utc::now();
     let dead = |s: &crate::state::Spawn| {
-        h.state
-            .agents
-            .away_since(&s.request.agent)
-            .is_some_and(|t| t >= s.answered().unwrap_or(s.since))
+        use crate::presence::Life;
+        match h.state.life(&s.request.agent, now) {
+            // Dead since this record, not an earlier life.
+            Life::Down { since } | Life::Gone { since } => since >= s.answered().unwrap_or(s.since),
+            Life::Retired => true,
+            Life::Unknown | Life::Requested { .. } | Life::Up => false,
+        }
     };
     if let Some(s) = h.state.spawns.values().find(|s| match s.result() {
         None => {
@@ -3342,6 +3462,100 @@ mod tests {
         let done = retire_unrecorded(&f, &s, id, &sock).await;
         assert_eq!(done.outcome, RetireOutcome::Retired, "{}", done.text);
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert!(!f.wt.exists());
+    }
+
+    /// A handoff spawn: `agent` answered ok in `f`'s tree, `replaces` naming the old one.
+    fn handed_in(f: &Fx, agent: &str, replaces: &str, pane: &str) -> crate::state::Spawn {
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": agent.rsplit('/').next().unwrap(), "agent": agent, "host": "h",
+            "session": "s", "repo": "o/r", "branch": "feat", "profile": "p", "brief": "x",
+            "why": "t", "worktree": f.wt(), "replaces": replaces
+        }))
+        .unwrap();
+        crate::state::Spawn::requested(
+            request,
+            "agent:h/s/me".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
+                agent: agent.into(),
+                ok: true,
+                pane: Some(pane.into()),
+                worktree: Some(f.wt().into()),
+                error: None,
+            }),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn retire_of_a_replaced_agent_closes_its_pane_and_leaves_the_tree() {
+        // #652: the handoff left the old incarnation up in the tree it handed on. Its
+        // retire is the pane close the handoff could not land; the tree is the
+        // replacement's to retire, so nothing here touches it.
+        let f = fx();
+        let id = "agent:h/s/dv";
+        f.mark(id);
+        let (mut s, dv) = spawned_in(&f, id);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/s-1", id, "p2"));
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/s-1".into(),
+            old_closed: false,
+        };
+        add_up(&mut s, "agent:h/s/s-1", f.wt());
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &dv, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(d.text.contains("replaced"), "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert!(f.wt.exists(), "the tree is the replacement's");
+        // A down predecessor's retire answers the same without touching anything.
+        let mut down = s.clone();
+        down.agents.remove(id);
+        down.agents.insert_away(id.into(), chrono::Utc::now());
+        let d = run_here(&here_with(&f, &down, &dv, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(d.text.contains("no pane to close"), "{}", d.text);
+    }
+
+    #[tokio::test]
+    async fn the_last_chain_agent_s_retire_closes_the_replaced_panes_then_the_tree() {
+        // #652: two handoffs left both predecessors up in the one tree. The last
+        // agent's retire closes what the handoffs could not, then removes it.
+        let f = fx();
+        configure(&f);
+        f.mark("agent:h/s/dv");
+        let (mut s, _) = spawned_in(&f, "agent:h/s/dv");
+        s.spawns.insert(
+            "e2".into(),
+            handed_in(&f, "agent:h/s/dv-2", "agent:h/s/dv", "p2"),
+        );
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/dv-2".into(),
+            old_closed: false,
+        };
+        s.spawns.get_mut("e2").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/s-1".into(),
+            old_closed: false,
+        };
+        add_up(&mut s, "agent:h/s/dv-2", f.wt());
+        s.agents.get_mut("agent:h/s/dv-2").unwrap().pane = Some("p2".into());
+        let s1 = handed_in(&f, "agent:h/s/s-1", "agent:h/s/dv-2", "p3");
+        s.spawns.insert("e3".into(), s1.clone());
+        add_up(&mut s, "agent:h/s/s-1", f.wt());
+        s.agents.get_mut("agent:h/s/s-1").unwrap().pane = Some("p3".into());
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &s1, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            3,
+            "the replaced panes close with the owner's"
+        );
         assert!(!f.wt.exists());
     }
 
@@ -5676,6 +5890,20 @@ profile = "p"
         assert!(!done.ok, "{}", done.text);
         assert!(done.text.contains("a spawn in flight"), "{}", done.text);
         assert!(f.wt.exists());
+        // Nobody answered for `DEAD_AFTER` and no down on record: the claim is dead, as
+        // `tree::tree_of` reads it (#534), so the stale-claim sweep's retire can reach it.
+        s.spawns.get_mut("e1").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(3);
+        s.agents = Default::default();
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(!done.text.contains("a spawn in flight"), "{}", done.text);
     }
 
     #[tokio::test]

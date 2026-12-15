@@ -6,6 +6,15 @@
   `State::apply` (`src/state.rs`) + a row in `docs/PROTOCOL.md` + `agent-fleet api schema >
   schema/agent-fleet.schema.json`. The schema test fails until the last step is done.
 - The reducer is pure: no I/O, no clock. Test it by folding events.
+- The wire rule. Event types refuse unknown fields (`#[serde(deny_unknown_fields)]`); `State`
+  does not. The hub and the hosts update at different times, in either order, and every host
+  must be able to roll back. So a new field, variant or shape ships in two PRs wherever an older
+  binary must read what a newer one wrote (events always; state files when a rollback reads
+  them). (1) Readers accept both shapes; every writer still writes the old one (a new `Option`
+  field is `#[serde(default, skip_serializing_if = "Option::is_none")]` and stays `None`), with
+  a test that reads the old shape. (2) Only after (1) runs on the hub and every host, a later PR
+  switches the writer. A new `State` or on-disk field needs `#[serde(default)]`, so an old
+  snapshot or file still loads. Falsified the day the event types stop refusing unknown fields.
 - Explicit state machines. Applies when you add or reshape something with three or more states:
   one value with named states, one transition table, data of one state on that state. Every
   writer checks the table and refuses a move it does not list, and a late event of an older

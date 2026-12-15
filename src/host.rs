@@ -24,7 +24,7 @@ pub use crate::mux::Mux;
 use crate::pane::{Local, Pane, PaneMove, PaneStore, PaneWrite};
 use crate::scan;
 use crate::state::State;
-use crate::store::{Store, UnknownCursor};
+use crate::store::{Standing, Store, UnknownCursor};
 
 /// herdr socket protocol this build understands.
 pub const HERDR_PROTOCOL: u64 = 22;
@@ -1475,9 +1475,18 @@ impl Host {
     /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {
         let mut cur = self.view.lock().unwrap();
-        let last = cur.state.last.clone();
         let new = {
             let replica = self.replica.lock().unwrap();
+            // A refused row may already be folded: start over without it.
+            // ponytail: reads every verdict each call; the file only grows on a refusal.
+            for v in self.client.apply_verdicts(&replica)? {
+                eprintln!(
+                    "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
+                    v.id, v.status, v.why
+                );
+                *cur = Arc::new(View::default());
+            }
+            let last = cur.state.last.clone();
             match replica.after(last.as_deref(), usize::MAX >> 1) {
                 Ok(new) => new,
                 // The replica was replaced under this connection: fold its new log from scratch.
@@ -1552,19 +1561,29 @@ impl Host {
                 .map(|duplicate| Sent::Accepted { duplicate }),
             _ => self.client.write(&e).await,
         };
-        match sent {
+        let spooled = match sent {
             Ok(Sent::Spooled(why)) => {
                 bump(&self.n.spooled);
                 eprintln!("agent-fleet host: {ty} spooled ({why})");
+                true
             }
-            Ok(Sent::Accepted { .. }) => {}
+            Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
                 bump(&self.n.write_failures);
                 eprintln!("agent-fleet host: {ty} NOT written: {err:#}");
                 return false;
             }
-        }
-        if let Err(err) = self.replica.lock().unwrap().append(&e.into_event()) {
+        };
+        let e = e.into_event();
+        let appended = {
+            let replica = self.replica.lock().unwrap();
+            if spooled {
+                replica.append_local(&e)
+            } else {
+                replica.append(&e)
+            }
+        };
+        if let Err(err) = appended {
             eprintln!("agent-fleet host: replica append: {err}");
         }
         true
@@ -4032,10 +4051,22 @@ impl Host {
     /// Publishes a state change, then records it: a waiter that sees the record can rely on the
     /// event being in the log.
     async fn observe(&self, pane: &str, epoch: u64, state: AgentState) {
+        self.observe_from(pane, epoch, None, state).await;
+    }
+
+    /// `observe`; a screen verdict names the `was` it was reached from and is dropped when the
+    /// pane has moved on while the screen was read.
+    async fn observe_from(
+        &self,
+        pane: &str,
+        epoch: u64,
+        was: Option<AgentState>,
+        state: AgentState,
+    ) {
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
         let Some(l) = write.running(pane) else { return };
-        if l.epoch != epoch || l.state == state {
+        if l.epoch != epoch || l.state == state || was.is_some_and(|w| w != l.state) {
             return;
         }
         let logged = self
@@ -4792,7 +4823,7 @@ impl Host {
                         cpu_pct: None,
                         procs: None,
                         cwd,
-                        session: None,
+                        session: Some(local.session.clone()),
                     })))
                     .await;
                 }
@@ -4816,7 +4847,7 @@ impl Host {
                 cpu_pct: Some(cpu_pct),
                 procs: Some(tree.len() as u32),
                 cwd,
-                session: None,
+                session: Some(local.session.clone()),
             })))
             .await;
         }
@@ -5673,7 +5704,10 @@ impl Host {
     fn ingest(&self, events: &[Event], cursor: Option<&str>) -> Result<()> {
         let replica = self.replica.lock().unwrap();
         for e in events {
-            replica.append(e)?;
+            // Already here: an own write the hub echoes back, so it has it.
+            if !replica.append(e)? {
+                replica.advance(&e.id, Standing::Accepted)?;
+            }
         }
         if let Some(c) = cursor {
             replica.set_meta("cursor", c)?;
@@ -6621,12 +6655,17 @@ impl Host {
                 .await
                 .filter(|t| !crate::stuck::dialog_open(t));
             let screen = read.as_deref().and_then(|t| reader(t, now, tz));
-            // This episode's signal and reset, fixed when first seen: a countdown re-read each
-            // pass would move with the clock and never lift.
+            // This episode's signalled stop and reset, fixed when first seen: a countdown
+            // re-read each pass would move with the clock and never lift.
             let episode = |signal: &str| {
-                s.signals
+                let kind = match signal {
+                    "rate_limit" => StuckCause::RateLimit,
+                    _ => StuckCause::Quota,
+                };
+                s.episodes
                     .get(&agent)
-                    .filter(|g| g.signal == signal && worked.is_none_or(|w| g.since >= w))
+                    .and_then(|e| e.program.as_ref())
+                    .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
             };
             let Some(crate::stuck::Screen {
                 mut state,
@@ -6642,7 +6681,8 @@ impl Host {
                     .map(crate::stuck::recorded_reset);
                 if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
                     eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
-                    self.observe(&pane, epoch, AgentState::Idle).await;
+                    self.observe_from(&pane, epoch, Some(was), AgentState::Idle)
+                        .await;
                 }
                 continue;
             };
@@ -6694,7 +6734,7 @@ impl Host {
             }
             if state != was {
                 eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
-                self.observe(&pane, epoch, state).await;
+                self.observe_from(&pane, epoch, Some(was), state).await;
             }
         }
     }
@@ -9340,6 +9380,25 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_screen_verdict_from_a_state_herdr_has_left_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("", false)).await;
+        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
+        let (pane, epoch) = {
+            let panes = host.panes.read();
+            let (p, l) = panes.agents().next().unwrap();
+            (p.clone(), l.epoch)
+        };
+        host.observe_from(&pane, epoch, Some(AgentState::Idle), AgentState::Blocked)
+            .await;
+        assert_eq!(state(&host), AgentState::Working);
+        host.observe_from(&pane, epoch, Some(AgentState::Working), AgentState::Blocked)
+            .await;
+        assert_eq!(state(&host), AgentState::Blocked);
+    }
+
     /// A Devin screen with `above` over its input box holding `input`.
     fn devin_screen(above: &str, input: &str) -> String {
         let r = "─".repeat(60);
@@ -9365,15 +9424,12 @@ pub(crate) mod tests {
         host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
         let v = host.view().unwrap();
-        let sig = &v.state.signals["agent:h/s/a"];
-        assert_eq!(sig.signal, "rate_limit");
-        assert!(
-            sig.detail
-                .as_deref()
-                .unwrap()
-                .contains(&format!("at {reset} UTC")),
-            "{sig:?}"
-        );
+        let sig = &v.state.episodes["agent:h/s/a"];
+        assert!(matches!(
+            sig.cause,
+            crate::state::EpisodeCause::RateLimit { .. }
+        ));
+        assert!(sig.detail.contains(&format!("at {reset} UTC")), "{sig:?}");
         // Once per episode: the next pass adds no second signal.
         host.program_screens(&host.view().unwrap().state).await;
         let n = |h: &Arc<Host>| types(h).iter().filter(|t| *t == "agent.signal").count();
@@ -9410,12 +9466,15 @@ pub(crate) mod tests {
         host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
         let v = host.view().unwrap();
-        let sig = &v.state.signals["agent:h/s/a"];
+        let sig = &v.state.episodes["agent:h/s/a"];
         assert_eq!(
-            (sig.signal.as_str(), sig.program.as_str()),
-            ("quota", "codex")
+            (
+                sig.cause.kind(),
+                sig.program.as_ref().map(|p| p.name.as_str())
+            ),
+            (crate::event::StuckCause::Quota, Some("codex"))
         );
-        let detail = sig.detail.as_deref().unwrap();
+        let detail = sig.detail.as_str();
         assert!(detail.starts_with("usage limit resets in 12"), "{detail}");
         assert_eq!(
             crate::stuck::retry_in(detail).map(|d| d.num_minutes() / 10),
@@ -9454,14 +9513,15 @@ pub(crate) mod tests {
         let mut s = host.view().unwrap().state.clone();
         let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Signal {
-                signal: "rate_limit".into(),
-                detail: Some("rate limit resets in 10 minutes".into()),
-                program: "devin".into(),
-                since: ago(11),
-            },
+            crate::state::signalled(
+                "rate_limit",
+                Some("rate limit resets in 10 minutes"),
+                "devin",
+                ago(11),
+            )
+            .unwrap(),
         );
         host.program_screens(&s).await;
         let v = host.view().unwrap();
@@ -10079,9 +10139,10 @@ pub(crate) mod tests {
         assert_eq!(host.panes.read().running("w:1").unwrap().session, before);
     }
 
-    /// A hub rolled back to before `session` refuses the field, so no host writes it yet.
+    /// The sample names the pane's session: the hub folds it, and a late sample of an older
+    /// session is refused (#502).
     #[tokio::test]
-    async fn a_usage_sample_is_written_in_the_old_shape() {
+    async fn a_usage_sample_names_the_panes_session() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
         *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
@@ -10090,6 +10151,7 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .insert("w:1".into(), u64::from(u32::MAX));
+        let session = host.panes.read().running("w:1").unwrap().session.clone();
         host.scan_once(
             &mut HashMap::new(),
             &mut Default::default(),
@@ -10107,12 +10169,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .expect("a usage sample");
-        assert!(
-            serde_json::to_value(usage)
-                .unwrap()
-                .get("session")
-                .is_none()
-        );
+        assert_eq!(usage.session.as_deref(), Some(session.as_str()));
     }
 
     #[tokio::test]
@@ -12185,6 +12242,93 @@ pub(crate) mod tests {
                 .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
             "no digest written"
         );
+    }
+
+    /// A hub that is down (503) until `verdict` is set, then refuses every event with a 409.
+    async fn refusing_hub(verdict: Arc<std::sync::atomic::AtomicBool>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post(move || async move {
+                let status = if verdict.load(Ordering::Relaxed) {
+                    axum::http::StatusCode::CONFLICT
+                } else {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                };
+                (status, axum::Json(json!({ "error": "a tightened rule" })))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    /// A spooled write the hub later refuses leaves the host's State, whoever drained the spool,
+    /// and stays out after a restart.
+    #[tokio::test]
+    async fn a_refused_replay_is_folded_out_of_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let verdict = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let base = refusing_hub(verdict.clone()).await;
+        let spool = dir.path().join("spool.jsonl");
+        let replica = dir.path().join("replica.db");
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+            replica: replica.clone(),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let client = Client::new(&base, "t".into(), spool.clone());
+        let host = Host::new(cfg, client, Store::open(&replica).unwrap());
+        let tell = host.presence(Known::MsgSent(MsgSent {
+            to: "agent:h/s/b".into(),
+            kind: "FYI".into(),
+            reference: "task:p/1".into(),
+            text: "hi".into(),
+            closes: Vec::new(),
+            group: None,
+        }));
+        let id = tell.id.clone();
+        assert!(host.publish(tell).await);
+        let seen = host.view().unwrap();
+        assert!(seen.state.msgs().contains_key(&id), "local: folded");
+        // A second write the hub got after all (its answer was lost): the stream echoes it.
+        let echoed = host.presence(Known::MsgSent(MsgSent {
+            to: "agent:h/s/b".into(),
+            kind: "FYI".into(),
+            reference: "task:p/2".into(),
+            text: "landed".into(),
+            closes: Vec::new(),
+            group: None,
+        }));
+        let landed = echoed.id.clone();
+        assert!(host.publish(echoed.clone()).await);
+        host.ingest(&[echoed.into_event()], None).unwrap();
+
+        verdict.store(true, Ordering::Relaxed);
+        // Another process on the machine drains the shared spool.
+        let other = Client::new(&base, "t".into(), spool);
+        assert_eq!(other.flush_spool().await.unwrap().rejected, 2);
+        let after = host.view().unwrap();
+        assert!(!after.state.msgs().contains_key(&id), "refused: unfolded");
+        assert!(after.events.iter().all(|e| e.id != id));
+        assert!(after.state.msgs().contains_key(&landed), "the hub has it");
+        let kept: Vec<String> = Store::open(&replica)
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(kept, vec![landed], "a restart folds the same");
     }
 
     #[test]
