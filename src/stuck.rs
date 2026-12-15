@@ -1706,7 +1706,13 @@ pub const COMPACTIONS: u32 = 3;
 /// handing it off twice), its tasks not all finished, no PR of its `READY` merged and no retire
 /// under way. One that its lead was already
 /// asked about (`HANDOFF?` since its latest compaction) is left out.
-pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) -> Vec<&'a String> {
+pub fn worn_out<'a>(
+    s: &'a State,
+    events: &[Event],
+    host: &str,
+    prefix: &str,
+    now: DateTime<Utc>,
+) -> Vec<&'a String> {
     s.compactions
         .iter()
         .filter(|(id, c)| {
@@ -1722,7 +1728,7 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
                 && !crate::spawn::replacement_open(s, id)
                 // #651: a rate limit stops every agent of the account at once; a handoff
                 // then only starts more sessions against the same limit.
-                && !rate_limited(s, id)
+                && !rate_limited(s, id, now)
                 // Finished work, a merged PR, or a retire under way is nobody's to continue.
                 && !task_closed(s, id)
                 && !merged(s, events, id)
@@ -1740,12 +1746,20 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
         .collect()
 }
 
-/// Whether `id`'s program reported a rate limit, or its screen showed one, and it still stands.
-fn rate_limited(s: &State, id: &str) -> bool {
-    s.signals.get(id).is_some_and(|g| g.signal == "rate_limit")
+/// Whether a rate limit that has not reset yet holds `id`: its own signal or stuck record, or
+/// (`quota_block_reason`) its account's, which for devin any agent of the host may have shown.
+fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    s.signals
+        .get(id)
+        .is_some_and(|g| g.signal == "rate_limit" && recorded_reset(g) > now)
         || s.stuck
             .get(id)
-            .is_some_and(|k| k.cause == StuckCause::RateLimit)
+            .is_some_and(|k| k.cause == StuckCause::RateLimit && k.until.is_none_or(|u| u > now))
+        || s.agents.get(id).is_some_and(|a| {
+            a.kind
+                .as_deref()
+                .is_some_and(|k| crate::spawn::quota_block_reason(s, &a.host, k, now).is_some())
+        })
 }
 
 /// Whether a PR `id` sent a `READY` for has ended its merge lifecycle (`merge.done`): its work
@@ -1988,7 +2002,7 @@ mod tests {
             log.push(compact(m, c)); // a lead is never worn out
         }
         let worn = |log: &[Event]| -> Vec<String> {
-            worn_out(&State::fold(log), log, "h", "agent:h/s/")
+            worn_out(&State::fold(log), log, "h", "agent:h/s/", Utc::now())
                 .into_iter()
                 .cloned()
                 .collect()
@@ -2017,13 +2031,22 @@ mod tests {
         };
         let mut dv = log[..6].to_vec();
         dv.push(state(1, a, AgentState::Done));
-        dv.push(devin(2, "rate_limit"));
+        let limited = |mins, wait: &str| {
+            let mut e = devin(mins, "rate_limit");
+            if let Body::Known(Known::AgentSignal(d)) = &mut e.body {
+                d.detail = Some(format!("rate limit resets in {wait}"));
+            }
+            e
+        };
+        dv.push(limited(2, "90 minutes"));
         dv.extend((0..16).map(|_| devin(3, "compacting")));
         let st = State::fold(&dv);
         assert!(!st.compactions.contains_key(a), "attempts are not counted");
         assert_eq!(st.signals[a].signal, "rate_limit", "nor hide the limit");
         dv.extend((4..7).map(|m| devin(m, "compacted")));
         assert!(worn(&dv).is_empty(), "never while rate limited");
+        dv.push(devin(6, "idle"));
+        assert!(worn(&dv).is_empty(), "an idle notice does not lift it");
         dv.push(devin(7, "turn_end"));
         assert_eq!(worn(&dv), [a]);
         dv.push(ev(
@@ -2041,6 +2064,37 @@ mod tests {
             worn(&dv).is_empty(),
             "a rate-limit stuck record holds it too"
         );
+        dv.pop();
+        // A limit past its reset holds nothing.
+        dv.push(limited(8, "1 minutes"));
+        assert_eq!(worn(&dv), [a]);
+        // Devin's limit is the account's: a sibling's screen holds this agent too.
+        let b = "agent:h/s/b";
+        let mut sibling = up(b);
+        let mut own = up(a);
+        for e in [&mut sibling, &mut own] {
+            if let Body::Known(Known::AgentUp(u)) = &mut e.body {
+                u.kind = Some("devin".into());
+            }
+        }
+        dv[0] = own;
+        let mut theirs = limited(9, "90 minutes");
+        if let Body::Known(Known::AgentSignal(d)) = &mut theirs.body {
+            d.agent = b.into();
+        }
+        dv.extend([sibling, theirs]);
+        assert!(worn(&dv).is_empty(), "a sibling's limit is this login's");
+        // `compacted` ends a `compacting` episode and no other one; Claude counts it once.
+        let mut cl = log[..6].to_vec();
+        cl.extend([compact(1, a), devin(2, "compacted")]);
+        if let Body::Known(Known::AgentSignal(d)) = &mut cl[7].body {
+            d.program = "claude".into();
+        }
+        let st = State::fold(&cl);
+        assert_eq!(st.compactions[a].count, 1);
+        assert!(!st.signals.contains_key(a));
+        cl.extend([limited(3, "90 minutes"), devin(4, "compacted")]);
+        assert_eq!(State::fold(&cl).signals[a].signal, "rate_limit");
         // Finished work, or a retire under way, is not handed on.
         let mut st = State::fold(&log);
         st.tasks.insert(
@@ -2054,7 +2108,7 @@ mod tests {
             ),
         );
         assert!(
-            worn_out(&st, &log, "h", "agent:h/s/").is_empty(),
+            worn_out(&st, &log, "h", "agent:h/s/", Utc::now()).is_empty(),
             "its task is done"
         );
         let mut retiring = log.clone();
@@ -2101,7 +2155,7 @@ mod tests {
         let mut st = State::fold(&log);
         st.spawns.retain(|_, sp| sp.request.agent != a);
         assert!(
-            worn_out(&st, &log, "h", "agent:h/s/").is_empty(),
+            worn_out(&st, &log, "h", "agent:h/s/", Utc::now()).is_empty(),
             "no spawn record"
         );
         // A replacement already requested (and not failed): the restart dedupe.
@@ -2113,7 +2167,7 @@ mod tests {
         replaced.push(r);
         assert!(worn(&replaced).is_empty(), "a replacement is open");
         assert!(
-            worn_out(&State::fold(&log), &log, "h", "agent:h/t/").is_empty(),
+            worn_out(&State::fold(&log), &log, "h", "agent:h/t/", Utc::now()).is_empty(),
             "another session's"
         );
         // Without --stuck-act its lead is asked, once per compaction.

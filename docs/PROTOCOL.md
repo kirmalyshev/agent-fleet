@@ -842,7 +842,7 @@ state, `doctor` puts it in the `hung`/`stalled` detail, and the push names it to
 | `quota` | `agent.signal` `quota` (for agy, host-read from its log), or for Devin an exhausted `agent.quota` for `<host>:devin`. Also codex's "Approaching rate limits" model-switch picker on a codex agent, idle, blocked or `done`, worked or not, in place of `waiting`, `unknown`, `permission` or a signalled `quota`: `detail` is `codex asks to switch models before its rate limit`. `until` is the spent window's `resets_at` (from `agent.quota`) or the reset the signal names when known. |
 | `rate_limit` | `agent.signal` `rate_limit`. `until` is the wait named in `detail` (5 min when unparseable). |
 | `question` | `agent.signal` `question` — the program is asking the principal; `detail` is its text. |
-| `context_full` | `agent.signal` `context_full` (the statusline wrapper at ≥ 90% context) or `compacting`. |
+| `context_full` | `agent.signal` `context_full` (the statusline wrapper at ≥ 90% context) or `compacting` (not Devin's). |
 | `error` | `agent.signal` `error`. |
 | `account` | `agent.signal` `account` — billing, hold or auth; no retry cures it. |
 | `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. Also a known blocking startup screen (codex's hook review, Claude's folder trust) on an agent of that program that never worked, in place of `waiting`, `unknown` or a plain `permission`: the one screen read that decides a cause; `detail` names who must act. A never-worked codex agent herdr reports `done` (its fresh screen) is read for it too. |
@@ -875,7 +875,7 @@ pass:
   every background attempt, rate-limited retries included, so the reducer ignores Devin's
   `compacting`) goes to a fresh session of its own profile once its turn is over
   (`idle` or `done`, no work in flight cut), never while a `rate_limit` signal or stuck cause
-  stands, unless its tasks are all finished, a PR it sent a
+  stands and has not reset (the agent's own, or its account's), unless its tasks are all finished, a PR it sent a
   `READY` for has its `merge.done`, or a retire is under way. It is the same worktree and branch, the new agent takes the next free `<name>-N`
   (`cl-7-2`, then `cl-7-3`; an issue-less `cl-a-2` gives `cl-a-2-2`, cut to herdr's 32), and
   `replaces` closes the old pane: one implementer, one PR, one context. Without `--stuck-act`, or

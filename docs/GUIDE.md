@@ -392,7 +392,7 @@ show each tell twice.
 - Devin CLI's compactions are counted only when they complete: add
   `"PostCompaction": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ]`
   to the `hooks` of `~/.config/devin/config.json`. Without it a Devin agent is never handed off
-  for a worn-out context.
+  for a worn-out context; `doctor`, run on that host, says so.
 - `hook statusline` records Claude's rate limits for the host to publish as the agent's quota.
   To keep your own status line, wrap it: `agent-fleet hook statusline -- <your command>`.
 

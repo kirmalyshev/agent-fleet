@@ -4191,12 +4191,12 @@ impl State {
                 // a stale event that arrives out of order never rewinds a newer one.
                 let stale = self.signals.get(&d.agent).is_some_and(|s| s.since > ts)
                     // Claude's `idle_prompt` follows a failed turn by a minute: the agent idles
-                    // because of its account stop, which still stands (#460).
+                    // because of its account stop, which still stands (#460). So does its rate
+                    // limit (#651).
                     || (d.signal == "idle"
-                        && self
-                            .signals
-                            .get(&d.agent)
-                            .is_some_and(|s| s.signal == "account"));
+                        && self.signals.get(&d.agent).is_some_and(|s| {
+                            matches!(s.signal.as_str(), "account" | "rate_limit")
+                        }));
                 if d.signal == "compacted" {
                     // Ends a `compacting` episode, and no other one.
                     if !stale
