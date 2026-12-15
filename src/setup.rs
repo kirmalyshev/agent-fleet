@@ -646,23 +646,26 @@ pub enum MuxKind {
     Orca,
 }
 
-/// `mux` in the machine's `fleet.toml` in `dir`; no file or no key, herdr.
+/// `mux` in the machine's `fleet.toml` in `dir`: herdr when there is no file, no key, or a file
+/// that does not parse (the host started on such a file before `mux` existed; the file's other
+/// readers report it). Only a `mux` that names no multiplexer is refused.
 pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
     let p = dir.join("fleet.toml");
-    match std::fs::read_to_string(&p) {
-        // Only `mux` is read: a mistake elsewhere in the file is its own reader's to report.
-        Ok(src) => {
-            #[derive(Deserialize)]
-            struct Only {
-                #[serde(default)]
-                mux: MuxKind,
-            }
-            Ok(toml::from_str::<Only>(&src)
-                .with_context(|| format!("{}", p.display()))?
-                .mux)
+    let table = match std::fs::read_to_string(&p).map(|s| s.parse::<toml::Table>()) {
+        Ok(Ok(t)) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MuxKind::Herdr),
+        Err(e) => {
+            eprintln!("agent-fleet: read {}: {e}; mux is herdr", p.display());
+            return Ok(MuxKind::Herdr);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MuxKind::Herdr),
-        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+        Ok(Err(e)) => {
+            eprintln!("agent-fleet: {}: {e}; mux is herdr", p.display());
+            return Ok(MuxKind::Herdr);
+        }
+    };
+    match table.get("mux") {
+        None => Ok(MuxKind::Herdr),
+        Some(v) => MuxKind::deserialize(v.clone()).with_context(|| format!("{}: mux", p.display())),
     }
 }
 
@@ -1052,6 +1055,10 @@ mod tests {
             MuxKind::Orca,
             "only mux is read: another table's mistake is its own reader's"
         );
+        // A file that does not parse at all says nothing of `mux`: herdr, as before `mux`
+        // existed, and the file's other readers report it.
+        std::fs::write(&f, "mux = \"orca\"\n[repos\n").unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "broken file");
         std::fs::write(&f, "mux = \"tmux\"\n").unwrap();
         assert!(
             mux_kind(d.path()).is_err(),

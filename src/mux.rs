@@ -368,7 +368,16 @@ impl Orca {
         )
         .await
         .with_context(|| format!("orca {what}: no answer in {CALL_TIMEOUT:?}"))?
-        .map_err(|e| NotTaken(format!("run {}: {e}", self.bin.display())))?;
+        .map_err(|e| {
+            let why = format!("run {}: {e}", self.bin.display());
+            // Not started at all is certain; a failure once it ran is not.
+            match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+                    anyhow::Error::from(NotTaken(why))
+                }
+                _ => anyhow::anyhow!(why),
+            }
+        })?;
         let v: Value = serde_json::from_slice(&out.stdout).with_context(|| {
             format!(
                 "orca {what}: unreadable answer (exit {}): {}",
@@ -428,10 +437,6 @@ impl Orca {
 
     async fn rename(&self, handle: &str, name: &str) -> Result<()> {
         let title = format!("{NAME_PREFIX}{name}");
-        self.names
-            .lock()
-            .unwrap()
-            .insert(handle.to_string(), name.to_string());
         self.run(&[
             "terminal",
             "rename",
@@ -440,8 +445,12 @@ impl Orca {
             "--title",
             &title,
         ])
-        .await
-        .map(|_| ())
+        .await?;
+        self.names
+            .lock()
+            .unwrap()
+            .insert(handle.to_string(), name.to_string());
+        Ok(())
     }
 
     /// A new terminal in `tree`; for a tree Orca did not make, its repo is added and set to
