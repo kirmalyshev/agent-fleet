@@ -3278,7 +3278,7 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>)
 /// The replaced agent's pane and workspace close once the new agent has its brief; its
 /// worktree is the new agent's now — never removed. The pane is the one its own spawn result
 /// named: never a short name, which a later agent may already have taken (#640). Returns false
-/// when any close could not be written; `Replaced{old_closed:false}` keeps it retryable.
+/// when a close failed; `old_closed` turns true on the `agent.down` of that pane.
 async fn close_replaced(host: &Host, old: &Spawn) -> bool {
     let sock = &host.cfg.herdr_socket;
     let agent = &old.request.agent;
@@ -3301,8 +3301,7 @@ async fn close_replaced(host: &Host, old: &Spawn) -> bool {
         ok = false;
     }
     if let Some(ws) = workspace {
-        if let Err(e) = herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await
-        {
+        if let Err(e) = herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await {
             eprintln!("agent-fleet host: close replaced workspace {ws} of {agent}: {e:#}");
             ok = false;
         }
@@ -3481,7 +3480,14 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 let target = state.replacement_target(replaces);
                 if landed && tasks_known && untransferred.is_empty() {
                     if let Some((_, old)) = target {
-                        close_replaced(host, old).await;
+                        // Retried here, behind the same gate: a later pass cannot know
+                        // whether the start and the task moves were verified.
+                        for _ in 0..3 {
+                            if close_replaced(host, old).await {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
                     } else {
                         eprintln!(
                             "agent-fleet host: handoff of {}: replaced spawn {replaces} is unknown; the old agent stays up",
@@ -3657,6 +3663,16 @@ pub async fn hand_off(
     extra: &str,
     cause: crate::handoff::Why,
 ) -> Result<()> {
+    // `state` is the pass's snapshot; an earlier initiator of the same pass may have written
+    // since. The replica has that write.
+    if host.view().is_ok_and(|v| {
+        v.state
+            .spawns
+            .get(old_spawn)
+            .is_some_and(|s| !crate::handoff::may_request(&s.handoff, cause))
+    }) {
+        return Ok(());
+    }
     let checkout = host
         .cfg
         .checkouts_now()?
@@ -3694,35 +3710,10 @@ pub async fn hand_off(
     Ok(())
 }
 
-/// A replacement whose spawn succeeded but whose old pane close did not land is retried from
-/// the explicit state, not remembered in this process. `agent.down` of the pane the old
-/// spawn itself named turns `old_closed` true (#640).
-async fn close_replacements(host: &Arc<Host>, state: &State) {
-    for sp in state.spawns.values() {
-        if sp.request.host != host.cfg.host
-            || !matches!(
-                sp.handoff,
-                crate::handoff::Handoff::Replaced {
-                    old_closed: false,
-                    ..
-                }
-            )
-        {
-            continue;
-        }
-        close_replaced(host, sp).await;
-    }
-}
-
 /// The never-started scan: a spawned agent that never reached `working` is reported to the
 /// lead — except the one case the fleet acts on: its program is out of quota with the reset
 /// far out, so the work moves to the profile's `on_quota` (deduped through `replaces`).
-async fn handoffs(
-    host: &Arc<Host>,
-    state: &State,
-    events: &[Event],
-    warned: &mut HashSet<String>,
-) {
+async fn handoffs(host: &Arc<Host>, state: &State, events: &[Event], warned: &mut HashSet<String>) {
     let Some(_busy) = host.busy_guard("handoffs") else {
         return;
     };
@@ -4132,12 +4123,7 @@ fn select(
 /// its unread tell, `doctor::deaf`); the log itself is
 /// the dedupe, so a restart does not re-report. `reported` keys episodes (`agent:ts`) already
 /// told this run.
-async fn stuck(
-    host: &Arc<Host>,
-    state: &State,
-    events: &[Event],
-    seen: &mut crate::stuck::Seen,
-) {
+async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut crate::stuck::Seen) {
     let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
     let min = chrono::Duration::minutes(host.cfg.stall_min as i64);
     let now = Utc::now();
@@ -4157,7 +4143,7 @@ async fn stuck(
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.
-    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix) {
+    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix, chrono::Utc::now()) {
         if !host.cfg.stuck_act {
             let m = crate::stuck::handoff_suggestion(
                 state,
@@ -4195,8 +4181,7 @@ async fn stuck(
             continue;
         }
         // Why the agent is stopped: read its screen, record `agent.stuck`, act once per episode.
-        let cause =
-            crate::stuck::check(host, state, events, &mut seen.episodes, id, a, now).await;
+        let cause = crate::stuck::check(host, state, events, &mut seen.episodes, id, a, now).await;
         // An intentional hold and a resource wait are no stall, and an agent stopped on its
         // account waits on a login (#460): no push, no escalation. Its ACCOUNT notice says so.
         let suppressed = state.stopped_on_account(id)
@@ -4394,7 +4379,6 @@ pub async fn spawn_loop(host: Arc<Host>) {
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
         host.program_screens(state).await;
         handoffs(&host, state, events, &mut warned).await;
-        close_replacements(&host, state).await;
         stuck(&host, state, events, &mut stuck_seen).await;
         still_waiting(&host, state).await;
         idle(&host, state).await;
@@ -6219,10 +6203,29 @@ profile = "agy"
         host_of(dir, host_cfg(dir, sock, stuck_act))
     }
 
+    /// A host that acts hands work off, and a handoff request is never spooled (#640): it gets
+    /// a hub that takes every write. Any other host keeps the unreachable one.
+    fn hub_of(stuck_act: bool) -> String {
+        if !stuck_act {
+            return "http://127.0.0.1:1".into();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post(|| async { axum::Json(json!({"duplicate": false})) }),
+        );
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
     fn host_of(dir: &Path, cfg: Config) -> Arc<Host> {
+        let cfg_act = cfg.stuck_act;
         Arc::new(Host::new(
             cfg,
-            Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl")),
+            Client::new(&hub_of(cfg_act), "t".into(), dir.join("spool.jsonl")),
             Store::open(&dir.join("replica.db")).unwrap(),
         ))
     }
@@ -6308,6 +6311,8 @@ profile = "devin"
     fn busy(host: &Host) -> Busy<'_> {
         host.busy_guard("test").unwrap()
     }
+
+    const OLD_SPAWN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
     fn req(wt: Option<String>) -> SpawnRequested {
         SpawnRequested {
@@ -6422,9 +6427,20 @@ profile = "devin"
             "{}",
             m.text
         );
-        assert!(handoff_tell_result(&req(None), "agent:h/s/me", &[], true, true, "agent:h/s/dv-7").is_none());
+        assert!(
+            handoff_tell_result(
+                &req(None),
+                "agent:h/s/me",
+                &[],
+                true,
+                true,
+                "agent:h/s/dv-7"
+            )
+            .is_none()
+        );
         // An unverified start: the tasks moved, the old agent stays, and the tell says both.
-        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true, false, "agent:h/s/dv-7").unwrap();
+        let m =
+            handoff_tell_result(&r, "agent:h/s/me", &[], true, false, "agent:h/s/dv-7").unwrap();
         assert!(
             m.text.contains("could not be verified")
                 && m.text.contains("tasks moved to dv-7-2")
@@ -6680,6 +6696,73 @@ profile = "devin"
             "a reviewer that is down holds nothing: still the author's"
         );
     }
+    /// #617: a reviewer borrowing the submodule checkout inside the author's tree still holds
+    /// that tree: retiring the author would remove the checkout from under the reviewer.
+    #[test]
+    fn a_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/w/src/platform".into());
+        rv.result.as_mut().unwrap().worktree = Some("/w/src/platform".into());
+        let mut s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+        let rv = "agent:h/s/s-rv12-01234567";
+        s.agents
+            .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(20));
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7))),
+            "once the reviewer is down the author's tree is its own again"
+        );
+    }
+
+    /// Canonical and recorded path spellings can differ across a symlinked component. The
+    /// reviewer spawn's own author metadata still proves which tree it borrowed.
+    #[test]
+    fn a_borrowing_reviewer_holds_the_tree_named_in_its_spawn_even_across_path_spelling() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/private/w/src/platform".into());
+        rv.result.as_mut().unwrap().worktree = Some("/private/w/src/platform".into());
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+
+    /// #617: containment is by path components, never a string prefix: a nested worktree holds
+    /// its outer tree, while a sibling whose name only starts with the tree's does not.
+    #[test]
+    fn path_containment_holds_a_nested_tree_but_not_a_sibling_prefix() {
+        let nested = answered(
+            req(Some("/w/nested".into())),
+            "agent:h/s/x",
+            "/w/nested",
+            10,
+        );
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), nested]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+
+        let sibling = answered(
+            req(Some("/w2/src/platform".into())),
+            "agent:h/s/x",
+            "/w2/src/platform",
+            10,
+        );
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), sibling]);
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7)))
+        );
+    }
+
+    /// #617: the written-not-answered window holds the author's tree for a nested checkout too:
+    /// the reviewer's pane may still be about to open there.
+    #[test]
+    fn an_unanswered_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/w/src/platform".into());
+        rv.result = None;
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+
     /// #569: written, not answered yet: the reviewer is about to open in the tree.
     #[test]
     fn an_unanswered_borrowing_reviewer_holds_the_author_s_tree() {
@@ -6751,7 +6834,7 @@ profile = "devin"
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let spelling = link.to_str().unwrap().to_string();
-        let (host, _stub) = run(dir.path(), &[]).await;
+        let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut old = req(Some(spelling));
         old.issue = None;
         let mut sp = spawn_of(old.clone());
@@ -6766,14 +6849,14 @@ profile = "devin"
         hand_off(
             &host,
             &State::default(),
-            "old-spawn",
+            OLD_SPAWN,
             &sp,
             "sonnet",
             "",
             crate::handoff::Why::Manual,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
 
         let got = host
             .replica
@@ -6948,6 +7031,29 @@ profile = "devin"
             answered: None,
             handoff: crate::handoff::Handoff::None,
         }
+    }
+
+    /// The fleet's spawn of the agent a handoff replaces, answered with its pane: what
+    /// `replaces` points at.
+    fn spawned_old(agent: &str) -> [Event; 2] {
+        let mut r = req(None);
+        r.agent = agent.into();
+        r.name = agent.rsplit('/').next().unwrap().into();
+        let asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let answered = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: agent.into(),
+                ok: true,
+                pane: Some("w9:p1".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&asked.id)
+        .into_event();
+        [asked, answered]
     }
 
     fn result(h: &Host) -> Option<SpawnResult> {
@@ -8006,16 +8112,7 @@ profile = "devin"
         let mut eps = Default::default();
         let mut last = None;
         for _ in 0..2 {
-            last = crate::stuck::check(
-                host,
-                s,
-                &[],
-                &mut eps,
-                "agent:h/s/a",
-                &a,
-                Utc::now(),
-            )
-            .await;
+            last = crate::stuck::check(host, s, &[], &mut eps, "agent:h/s/a", &a, Utc::now()).await;
         }
         last.unwrap().0
     }
@@ -8462,7 +8559,11 @@ profile = "devin"
         r.replaces = Some("agent:h/s/dv-7".into());
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let mut state = State::default();
+        for e in spawned_old("agent:h/s/dv-7") {
+            state.apply(&e);
+        }
+        execute(&host, "req1", &spawn_of(r), &state, busy(&host)).await;
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
         assert!(!calls.contains(&"worktree.create".into()));
@@ -8517,6 +8618,10 @@ profile = "devin"
             )
             .task(task)
         };
+        for e in spawned_old(old) {
+            let e = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+            host.client.write(&e).await.unwrap();
+        }
         let first = assign(old);
         host.client.write_exclusive(&first).await.unwrap();
         let release = Envelope::new(
@@ -8675,6 +8780,10 @@ profile = "devin"
         .into_event();
         // The hub has the finish; the host's view still shows the task owned.
         let hub_store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let old_spawn = spawned_old(old);
+        for e in &old_spawn {
+            hub_store.append(e).unwrap();
+        }
         hub_store.append(&owned).unwrap();
         hub_store.append(&done).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8691,7 +8800,11 @@ profile = "devin"
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let mut state = State::default();
+        for e in &old_spawn {
+            state.apply(e);
+        }
+        execute(&host, "req1", &spawn_of(r), &state, busy(&host)).await;
 
         let events = host.client.all_events().await.unwrap();
         let tell = events
@@ -9241,7 +9354,12 @@ profile = "devin"
     #[test]
     fn a_failed_handoff_frees_the_agent_for_retry() {
         let mut s = State::default();
+        let old = spawned_old("agent:h/s/dv-7");
+        for e in &old {
+            s.apply(e);
+        }
         let mut r = req(None);
+        r.agent = "agent:h/s/dv-7-2".into();
         r.replaces = Some("agent:h/s/dv-7".into());
         let ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
         s.apply(&ev);
@@ -9250,7 +9368,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
-                agent: "agent:h/s/dv-7".into(),
+                agent: "agent:h/s/dv-7-2".into(),
                 ok: false,
                 pane: None,
                 worktree: None,
@@ -9265,7 +9383,7 @@ profile = "devin"
             host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
-                agent: "agent:h/s/dv-7".into(),
+                agent: "agent:h/s/dv-7-2".into(),
                 ok: true,
                 pane: None,
                 worktree: None,
@@ -9275,8 +9393,9 @@ profile = "devin"
         .re(&ev.id)
         .into_event();
         let mut s = State::default();
-        s.apply(&ev);
-        s.apply(&ok);
+        for e in old.iter().chain([&ev, &ok]) {
+            s.apply(e);
+        }
         assert!(replacement_open(&s, "agent:h/s/dv-7"));
     }
 
@@ -9295,7 +9414,7 @@ profile = "devin"
                 &State::default(),
                 &c,
                 dir.path(),
-                "old-spawn",
+                OLD_SPAWN,
                 &sp,
                 "sonnet",
                 "",
@@ -9303,8 +9422,8 @@ profile = "devin"
                 m,
                 crate::handoff::Why::Manual,
             )
-                .unwrap()
-                .brief
+            .unwrap()
+            .brief
         };
         let b = go(Some(machine.path()));
         assert!(
@@ -9323,7 +9442,7 @@ profile = "devin"
             &State::default(),
             &c,
             dir.path(),
-            "old-spawn",
+            OLD_SPAWN,
             &sp,
             "sonnet",
             "",
@@ -9355,7 +9474,7 @@ profile = "devin"
             &State::default(),
             &c,
             dir.path(),
-            "old-spawn",
+            OLD_SPAWN,
             &sp,
             "sonnet",
             "",
@@ -9369,7 +9488,7 @@ profile = "devin"
             "the replacement inherits the checkout as home"
         );
         assert_eq!(out.worktree.as_deref(), Some("/main"));
-        assert_eq!(out.replaces.as_deref(), Some("agent:h/s/dv-7"));
+        assert_eq!(out.replaces.as_deref(), Some(OLD_SPAWN));
     }
 
     #[test]
@@ -9381,19 +9500,19 @@ profile = "devin"
         let mut s = State::default();
         let brief = |s: &State| {
             handoff_request(
-                    s,
-                    &c,
-                    dir.path(),
-                    "old-spawn",
-                    &sp,
-                    "sonnet",
-                    "",
-                    "",
-                    None,
-                    crate::handoff::Why::Manual,
-                )
-                .unwrap()
-                .brief
+                s,
+                &c,
+                dir.path(),
+                OLD_SPAWN,
+                &sp,
+                "sonnet",
+                "",
+                "",
+                None,
+                crate::handoff::Why::Manual,
+            )
+            .unwrap()
+            .brief
         };
         assert_eq!(lead_name(&s, "agent:h/s/me"), "agent:h/s/me", "no role");
         assert_eq!(brief(&s), "lead: agent:h/s/me");
@@ -9435,7 +9554,7 @@ profile = "devin"
                 &State::default(),
                 &c,
                 dir.path(),
-                "old-spawn",
+                OLD_SPAWN,
                 sp,
                 "sonnet",
                 "",
@@ -9479,7 +9598,7 @@ profile = "devin"
                 state,
                 &c,
                 dir.path(),
-                "old-spawn",
+                OLD_SPAWN,
                 sp,
                 "devin",
                 "",
@@ -9494,7 +9613,7 @@ profile = "devin"
             (r.name.as_str(), r.agent.as_str()),
             ("dv-7-2", "agent:h/s/dv-7-2")
         );
-        assert_eq!(r.replaces.as_deref(), Some("agent:h/s/dv-7"));
+        assert_eq!(r.replaces.as_deref(), Some(OLD_SPAWN));
         assert!(r.brief.contains("dv-7-2"), "the brief names the new agent");
         // A generation already used (down, or spawned) is skipped.
         let mut st = State::default();
@@ -9524,7 +9643,7 @@ profile = "devin"
             &State::default(),
             &pinned,
             dir.path(),
-            "old-spawn",
+            OLD_SPAWN,
             &sp,
             "sonnet",
             "",
@@ -9542,7 +9661,7 @@ profile = "devin"
                 &State::default(),
                 &pinned_here,
                 dir.path(),
-                "old-spawn",
+                OLD_SPAWN,
                 &sp,
                 "sonnet",
                 "",
@@ -10068,13 +10187,7 @@ profile = "devin"
                 );
                 assert!(crate::doctor::resource_wait(&s, &s.agents["agent:h/s/a"]).is_some());
             }
-            stuck(
-                &host,
-                &s,
-                &[],
-                &mut crate::stuck::Seen::default(),
-            )
-            .await;
+            stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
             let kinds: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
             assert_eq!(kinds, ["ACCOUNT"], "{case}");
         }
@@ -10104,6 +10217,7 @@ profile = "devin"
             r.issue = None;
             r.worktree = Some("/w/a".into());
             s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            let old_spawn = s.spawn_entry_of("agent:h/s/a").unwrap().0.clone();
             s.compactions.insert(
                 "agent:h/s/a".into(),
                 crate::state::Compactions {
@@ -10130,7 +10244,7 @@ profile = "devin"
             if act {
                 assert_eq!(handed.len(), 1, "{handed:?}");
                 assert_eq!(handed[0].name, "cl-a-2");
-                assert_eq!(handed[0].replaces.as_deref(), Some("agent:h/s/a"));
+                assert_eq!(handed[0].replaces.as_deref(), Some(old_spawn.as_str()));
                 assert_eq!(handed[0].worktree.as_deref(), Some("/w/a"));
                 assert!(
                     handed[0].why.contains("compacted 3 times"),
@@ -10492,16 +10606,8 @@ profile = "devin"
         let mut eps = Default::default();
         let mut got = None;
         for _ in 0..2 {
-            got = crate::stuck::check(
-                &host,
-                &s,
-                &[],
-                &mut eps,
-                "agent:h/s/a",
-                &a,
-                Utc::now(),
-            )
-            .await;
+            got =
+                crate::stuck::check(&host, &s, &[], &mut eps, "agent:h/s/a", &a, Utc::now()).await;
         }
         (host, got, stub.calls())
     }
@@ -10860,13 +10966,7 @@ profile = "devin"
         r.issue = None;
         r.worktree = Some("/w/a".into());
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let handoffs = host
             .replica
             .lock()
@@ -10936,13 +11036,7 @@ profile = "devin"
         // And the replica's own msg.sent dedupes a second pass in the same episode.
         let mut events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
         events.push(old);
-        stuck(
-            &host,
-            &s,
-            &events,
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1);
     }
 
@@ -10987,13 +11081,7 @@ profile = "devin"
         assert!(crate::doctor::deaf(&s, "agent:h/s/a", &claude, now, min).is_some());
         // Pass 1: `done` was never stall-eligible; deaf, it is classified (no push yet).
         s.stuck.clear();
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert!(msgs(&host).is_empty(), "first seen this pass: no push");
         let recorded = host
             .replica
@@ -11019,13 +11107,7 @@ profile = "devin"
             },
         );
         // Pass 2: the lead is told.
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].kind, "STALLED");
@@ -11035,13 +11117,7 @@ profile = "devin"
         let a = s.agents.get_mut("agent:h/s/a").unwrap();
         a.since = now;
         let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
-        stuck(
-            &host,
-            &s,
-            &events,
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1, "one push per unread episode");
         // Read: not stalled any more (a `done` agent with nothing unread is parked).
         s.mail
@@ -11068,13 +11144,7 @@ profile = "devin"
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.stuck.clear();
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert!(msgs(&host).is_empty(), "first seen this pass: no push");
         // The record stands from then on: the next pass tells the lead once.
         s.stuck.insert(
@@ -11086,13 +11156,7 @@ profile = "devin"
                 since: Utc::now() - chrono::Duration::minutes(15),
             },
         );
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, "STALLED");
@@ -11107,13 +11171,7 @@ profile = "devin"
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = hung_state(Some("agent:h/s/lead"));
         s.stuck.clear();
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert!(msgs(&host).is_empty());
         // The queue record lands: the agent waits on `sim` from its worktree.
         let now = Utc::now();
@@ -11173,13 +11231,7 @@ profile = "devin"
                 }],
             },
         );
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert!(
             msgs(&host).is_empty(),
             "a resource wait is no hang: {:?}",
@@ -11224,13 +11276,7 @@ profile = "devin"
         // The replica's own msg.sent dedupes a second pass in the same stretch.
         let mut events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
         events.push(old);
-        stuck(
-            &host,
-            &s,
-            &events,
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1);
     }
 
@@ -11242,36 +11288,18 @@ profile = "devin"
         // A declared lead is told first, even with a root coordinator up.
         let mut s = stalled_state(Some("agent:h/s/lead"));
         up_root(&mut s);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert_eq!((got.len(), got[0].to.as_str()), (1, "agent:h/s/lead"));
         // No lead: the up root-coordinator is told.
         let mut s = stalled_state(None);
         up_root(&mut s);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert_eq!((got.len(), got[1].to.as_str()), (2, "agent:h/s/root"));
         // No lead and no up root: nobody.
         let s = stalled_state(None);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 2);
         // The stalled root coordinator itself is never told — never by itself.
         let mut s = stalled_state(None);
@@ -11288,13 +11316,7 @@ profile = "devin"
                 since: Utc::now(),
             },
         );
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 2);
     }
 
@@ -11305,34 +11327,16 @@ profile = "devin"
         let (host, _stub) = run(dir.path(), &[]).await;
         // no role at all and no root up
         let s = stalled_state(None);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         // role but never worked
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.agents.get_mut("agent:h/s/a").unwrap().worked = None;
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         // role, worked, but idle only 5m — under --stall-min
         let mut s = stalled_state(Some("agent:h/s/lead"));
         let a = s.agents.get_mut("agent:h/s/a").unwrap();
         a.since = Utc::now() - chrono::Duration::minutes(5);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         // an agent of another session is not this host's
         let mut s = stalled_state(Some("agent:h/s/lead"));
         let a = s.agents.remove("agent:h/s/a").unwrap();
@@ -11348,13 +11352,7 @@ profile = "devin"
                 since: Utc::now(),
             },
         );
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert!(msgs(&host).is_empty());
     }
 
@@ -11967,13 +11965,7 @@ profile = "devin"
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() - chrono::Duration::minutes(5);
         s.stuck.clear();
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
         assert!(
             evs.iter().any(|e| matches!(&e.body,
@@ -12044,13 +12036,7 @@ profile = "devin"
         let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut s = quota_state();
         signal(&mut s, "agent:h/s/a", "quota", None);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(reqs(&host), 0, "no handoff onto the same account");
         let got = msgs(&host);
         assert!(
@@ -12064,13 +12050,7 @@ profile = "devin"
         let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut s = quota_state();
         signal(&mut s, "agent:h/s/a", "quota", None);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(reqs(&host), 1, "the handoff went to the other account");
         // A target pinned elsewhere cannot take the worktree: the lead is told instead.
         let pinned = cfg("dv", "devin").replace("[profiles.dv]", "[profiles.dv]\nhost = \"other\"");
@@ -12079,13 +12059,7 @@ profile = "devin"
         let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut s = quota_state();
         signal(&mut s, "agent:h/s/a", "quota", None);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(
             reqs(&host),
             0,
@@ -12097,13 +12071,7 @@ profile = "devin"
         let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut s = quota_state();
         signal(&mut s, "agent:h/s/a", "quota", None);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(
             reqs(&host),
             0,
@@ -12116,13 +12084,7 @@ profile = "devin"
         let mut s = quota_state();
         s.quotas.insert("h:agy".into(), agy_valid("h"));
         signal(&mut s, "agent:h/s/a", "quota", None);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(reqs(&host), 1, "agy with fresh quota is a target");
     }
 
@@ -12287,6 +12249,7 @@ profile = "devin"
         let events = [req_ev, res_ev];
         for e in &events {
             s.apply(e);
+            host.replica.lock().unwrap().append(e).unwrap();
         }
         signal(&mut s, "agent:h/s/a", "quota", None);
         let count = |host: &Host| {
@@ -12296,18 +12259,14 @@ profile = "devin"
                 .all()
                 .unwrap()
                 .iter()
-                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnRequested(_))))
+                .filter(|e| {
+                    matches!(&e.body, Body::Known(Known::SpawnRequested(r)) if r.replaces.is_some())
+                })
                 .count()
         };
         handoffs(&host, &s, &events, &mut HashSet::new()).await;
         assert_eq!(count(&host), 1);
-        stuck(
-            &host,
-            &s,
-            &events,
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(count(&host), 1, "no second handoff in the same pass");
     }
 
@@ -12331,13 +12290,7 @@ profile = "devin"
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         signal_past(&mut s);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert!(
             got.iter().any(|m| m.kind == "RATE_LIMIT"
@@ -12352,13 +12305,7 @@ profile = "devin"
         let (host, _stub) = run_act(dir.path(), &[]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         signal_past(&mut s);
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert!(
             got.iter()
@@ -12369,13 +12316,7 @@ profile = "devin"
         let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
         let mut s = stalled_state(Some("agent:h/s/lead"));
         signal_past(&mut s);
-        stuck(
-            &host,
-            &s,
-            &events,
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert_eq!(
             got.iter()
@@ -12404,13 +12345,7 @@ profile = "devin"
                 since: Utc::now() - chrono::Duration::minutes(10),
             },
         );
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert!(
             !got.iter().any(|m| m.to == "agent:h/s/a"),
@@ -13255,13 +13190,7 @@ profile = "devin"
         .await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         signal(&mut s, "agent:h/s/a", "error", Some("HTTP 500"));
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
         assert!(
             evs.iter().any(|e| matches!(&e.body,
@@ -13301,13 +13230,7 @@ profile = "devin"
                 exhausted_since: Some(Utc::now() - chrono::Duration::minutes(30)),
             },
         );
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
         assert!(
             evs.iter().any(|e| matches!(&e.body,
@@ -13341,13 +13264,7 @@ profile = "devin"
             "context_full",
             Some("context 95% used"),
         );
-        stuck(
-            &host,
-            &s,
-            &[],
-            &mut crate::stuck::Seen::default(),
-        )
-        .await;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
         assert!(
             !evs.iter()

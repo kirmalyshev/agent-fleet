@@ -1882,12 +1882,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::Handoff(h) => vec![&h.to],
         Known::TaskAssigned(a) => vec![&a.agent],
         Known::AgentRole(r) => r.lead.iter().chain([&r.agent]).collect(),
-        Known::SpawnRequested(s) => s
-            .lead
-            .iter()
-            .chain(s.replaces.iter())
-            .chain([&s.agent])
-            .collect(),
+        Known::SpawnRequested(s) => s.lead.iter().chain([&s.agent]).collect(),
         Known::SpawnStarted(s) => vec![&s.agent],
         Known::SpawnResult(r) => vec![&r.agent],
         Known::AgentStuck(s) => vec![&s.agent],
@@ -1900,6 +1895,16 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
     if let Some(to) = recipients.into_iter().find(|to| !is_agent_id(to)) {
         return Err(Reject::BadRequest(format!(
             "{to:?} is not an agent id (agent:<host>/<session>/<name>)"
+        )));
+    }
+    // A spawn request id since #640; an agent id on events written before it.
+    if let Known::SpawnRequested(s) = &e.body
+        && let Some(r) = &s.replaces
+        && !is_agent_id(r)
+        && ulid::Ulid::from_string(r).is_err()
+    {
+        return Err(Reject::BadRequest(format!(
+            "replaces {r:?} is neither a spawn id nor an agent id"
         )));
     }
     // A host's escalation is about a cause, not one task (#567), and only a host writes one.

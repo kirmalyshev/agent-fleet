@@ -1332,7 +1332,7 @@ mod tests {
                 task: "task:r/s-rv".into(),
                 agent: "agent:h/s/rv2".into(),
                 replaces: Some("agent:h/s/rv".into()),
-                        at: at(5),
+                at: at(5),
             },
         );
         let PrLifecycle::Open(open) = &s else {
@@ -1375,7 +1375,7 @@ mod tests {
                 task: "task:r/s-rv".into(),
                 agent: "agent:h/s/dv".into(),
                 replaces: Some("agent:h/s/rv".into()),
-                        at: at(3),
+                at: at(3),
             },
         );
         let PrLifecycle::Open(open) = &s else {
@@ -1476,7 +1476,7 @@ mod tests {
                 task: "task:r/s-rv".into(),
                 agent: old.into(),
                 replaces: Some(reviewer.into()),
-                        at: at(3),
+                at: at(3),
             },
         );
         let PrLifecycle::Open(open) = &s else {

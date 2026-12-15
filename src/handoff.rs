@@ -73,12 +73,7 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
     use Handoff as H;
     use Input as I;
     match (state, input) {
-        (
-            H::None | H::Failed { .. },
-            I::Request {
-                spawn, to, why, at,
-            },
-        ) => Some(H::Requested {
+        (H::None | H::Failed { .. }, I::Request { spawn, to, why, at }) => Some(H::Requested {
             spawn: spawn.clone(),
             to: to.clone(),
             why: *why,
@@ -125,7 +120,13 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
             why: error.clone().unwrap_or_else(|| "spawn failed".into()),
             at: *at,
         }),
-        (H::Replaced { by, old_closed: false }, I::OldClosed) => Some(H::Replaced {
+        (
+            H::Replaced {
+                by,
+                old_closed: false,
+            },
+            I::OldClosed,
+        ) => Some(H::Replaced {
             by: by.clone(),
             old_closed: true,
         }),
@@ -181,7 +182,7 @@ mod tests {
     #[test]
     fn the_table_lists_every_legal_move_and_refuses_the_rest() {
         let t = at();
-        let states = vec![
+        let states = [
             Handoff::None,
             Handoff::Requested {
                 spawn: "sp1".into(),
@@ -203,7 +204,7 @@ mod tests {
             },
             Handoff::Suggested { at: t },
         ];
-        let inputs = vec![
+        let inputs = [
             request("sp1", Why::Quota),
             request("sp1", Why::Manual),
             Input::Result {
@@ -312,15 +313,21 @@ mod tests {
         let now = at();
         let newer = next(&Handoff::None, &Input::Suggest { at: now }).unwrap();
         assert!(
-            next(&newer, &Input::Suggest {
-                at: now - Duration::minutes(1)
-            })
+            next(
+                &newer,
+                &Input::Suggest {
+                    at: now - Duration::minutes(1)
+                }
+            )
             .is_none()
         );
         assert!(
-            next(&newer, &Input::Suggest {
-                at: now + Duration::minutes(1)
-            })
+            next(
+                &newer,
+                &Input::Suggest {
+                    at: now + Duration::minutes(1)
+                }
+            )
             .is_some()
         );
     }

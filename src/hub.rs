@@ -1812,6 +1812,12 @@ mod tests {
             );
             serde_json::to_value(e).unwrap()
         };
+        // The replaced agents were spawned by the fleet: a handoff names their spawn.
+        for old in ["agent:h/s/a", "agent:h/s/c"] {
+            let mut e = spawn(old, old);
+            e["data"].as_object_mut().unwrap().remove("replaces");
+            h.submit(&e).unwrap();
+        }
         h.submit(&spawn("agent:h/s/a-2", "agent:h/s/a")).unwrap();
         h.submit(&spawn("agent:h/s/c-2", "agent:h/s/c")).unwrap();
         let by = |actor: &str, kind, to: &str| {
