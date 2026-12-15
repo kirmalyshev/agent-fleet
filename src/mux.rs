@@ -87,7 +87,15 @@ pub fn for_host(
 pub const NAME_PREFIX: &str = "fleet:";
 
 /// The `orca` error codes of a request refused before anything was done.
-const REFUSED: [&str; 2] = ["selector_not_found", "invalid_argument"];
+const REFUSED: [&str; 7] = [
+    "selector_not_found",
+    "terminal_not_found",
+    "repo_not_found",
+    "invalid_argument",
+    "invalid_target",
+    "method_not_found",
+    "agent_prompt_blocked",
+];
 
 /// The names of Orca's terminal host process, argv[0]'s basename and Linux's 15-byte comm:
 /// a process under it runs in an Orca terminal, as one under `herdr` runs in a herdr pane.

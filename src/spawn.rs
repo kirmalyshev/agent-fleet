@@ -2180,6 +2180,8 @@ fn permanent_pane_error(e: &anyhow::Error) -> bool {
         "invalid_params",
         "invalid_key",
         "invalid_request",
+        // Orca's (`mux.rs`): its terminal is gone.
+        "terminal_not_found",
     ]
     .iter()
     .any(|code| s.contains(code))
@@ -4796,6 +4798,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_gone_orca_terminal_is_a_permanent_pane_error() {
+        let e = anyhow::anyhow!("orca terminal send: terminal_not_found: no such terminal");
+        assert!(permanent_pane_error(&e));
+        assert!(!permanent_pane_error(&anyhow::anyhow!(
+            "orca terminal send: runtime_unavailable: x"
+        )));
+    }
 
     #[test]
     fn an_orca_pane_is_told_its_agent_and_instance_and_a_herdr_pane_nothing() {
