@@ -9,7 +9,7 @@ use crate::state::State;
 use chrono::{DateTime, Duration, Utc};
 use std::collections::BTreeSet;
 
-/// How long a tree must be dead before a retire may start on it. Matches `sweep::DOWN_FOR`.
+/// How long a tree must be dead before a retire may start on it. Matches `presence::DOWN_FOR`.
 pub const DEAD_AFTER: Duration = Duration::hours(1);
 
 #[derive(Debug, Clone, PartialEq)]

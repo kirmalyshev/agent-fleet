@@ -1474,8 +1474,8 @@ async fn uv_prune(rep: &mut Report) {
 
 /// How long `agent` has been dead at `now` (#438): its `agent.down` (`gone`), or — never
 /// up — its latest spawn record's activity, whichever is later. `None` while it is up, a
-/// spawn request under its id can still be answered or is being run, or nothing remembers
-/// a down: an owner a marker names with no record and no `gone` is unproven, not
+/// spawn request under its id is unanswered for under `tree::DEAD_AFTER`, or nothing
+/// remembers a down: an owner a marker names with no record and no `gone` is unproven, not
 /// dead-forever.
 pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
     owners_down(s, &[agent.to_string()], now)
@@ -4025,10 +4025,11 @@ mod tests {
         s.agents
             .insert_away(a.into(), now - chrono::Duration::hours(2));
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 2 * 3600);
-        // A respawn already requested and still answerable: it may come back, it is not
-        // dead-yet. Past `REQUEST_MAX_AGE` it can only ever be answered "expired" (#534).
-        s.spawns
-            .insert("e1".into(), spawn_of(a, now - chrono::Duration::minutes(5)));
+        // A respawn asked for under `DEAD_AFTER` ago may come back: not dead yet.
+        s.spawns.insert(
+            "e1".into(),
+            spawn_of(a, now - chrono::Duration::minutes(30)),
+        );
         assert_eq!(dead_for(&s, a, now), None);
         // Up is never dead.
         s.agents.insert(
