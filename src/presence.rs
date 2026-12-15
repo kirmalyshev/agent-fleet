@@ -558,7 +558,7 @@ mod tests {
         let ok = serde_json::json!({ "agent": a, "ok": true });
         let mut s = State::default();
         let mut sp = spawn(t(20), Some(ok));
-        sp.answered = Some(t(30));
+        sp.set_answered_for_test(Some(t(30)));
         s.spawns.insert("sp".into(), sp);
         for _ in 0..2 {
             let just_before = t(30) + DOWN_FOR - chrono::Duration::seconds(1);
@@ -576,7 +576,7 @@ mod tests {
         let mut s = State::default();
         s.agents.insert_away(a.into(), t(10));
         let mut sp = spawn(t(20), Some(serde_json::json!({ "agent": a, "ok": false })));
-        sp.answered = Some(t(30));
+        sp.set_answered_for_test(Some(t(30)));
         s.spawns.insert("sp".into(), sp);
         let since = t(30);
         assert_eq!(s.life(a, t(10) + DOWN_FOR), Life::Down { since });

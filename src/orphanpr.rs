@@ -1147,9 +1147,9 @@ esac
         // Answered ok, into the worktree `/w/<agent>` `state_with` records with `s-1`;
         // requested before the agent went down, as a landing's request always is.
         let mut sp = crate::cache::tests::spawn(agent, "h", true);
-        sp.result.as_mut().unwrap().worktree = Some(format!("/w/{agent}"));
+        sp.result_mut_for_test().unwrap().worktree = Some(format!("/w/{agent}"));
         sp.since = chrono::Utc::now() - chrono::Duration::hours(4);
-        sp.answered = Some(sp.since);
+        sp.set_answered_for_test(Some(sp.since));
         sp
     }
 
@@ -1164,8 +1164,7 @@ esac
             .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::minutes(2));
         s.spawns.insert("p".into(), down_spawn(a));
         let mut req = crate::cache::tests::spawn(a, "h", true);
-        req.result = None;
-        req.answered = None;
+        req.set_answer_for_test(None, None);
         req.since = chrono::Utc::now() - chrono::Duration::minutes(1);
         s.spawns.insert("q".into(), req);
         let (set, unknown) = live_branches(&s);
@@ -1180,8 +1179,7 @@ esac
         s.agents.remove(a);
         s.spawns.insert("p".into(), down_spawn(a));
         let mut req = crate::cache::tests::spawn(a, "h", true);
-        req.result = None;
-        req.answered = None;
+        req.set_answer_for_test(None, None);
         req.since = chrono::Utc::now() - chrono::Duration::minutes(1);
         s.spawns.insert("q".into(), req);
         assert!(live_branches(&s).0.contains("s-1"));
@@ -1222,7 +1220,7 @@ esac
             .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::minutes(2));
         s.spawns.insert("p".into(), down_spawn(a));
         let mut failed = crate::cache::tests::spawn(a, "h", false);
-        failed.result.as_mut().unwrap().worktree = None;
+        failed.result_mut_for_test().unwrap().worktree = None;
         failed.since = chrono::Utc::now() - chrono::Duration::minutes(1);
         s.spawns.insert("q".into(), failed);
         let (set, _) = live_branches(&s);
