@@ -2355,6 +2355,7 @@ mod tests {
                 host: "h".into(),
                 resource: "sim".into(),
                 pid,
+                started: None,
                 cwd: Some(cwd.into()),
                 scope: None,
                 since: now - chrono::Duration::minutes(mins),

@@ -1534,29 +1534,32 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
     let mut tick = tokio::time::interval(EVERY);
     // A stalled tick must not fire the next ones back to back: streaks count real intervals.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first look waits a full interval: at start the replica may not have caught up, and a
-    // live agent missing from it would look like an orphan's owner gone.
-    let mut last_prs = Some(std::time::Instant::now());
     // The `gh` step runs on its own task: a slow `gh` never delays the next tick, and a step
-    // still running is not started twice.
-    let mut prs: Option<tokio::task::JoinHandle<()>> = None;
+    // still running is not started twice. The first look waits a full interval: at start the
+    // replica may not have caught up, and a live agent missing from it would look like an
+    // orphan's owner gone.
+    let mut prs: crate::host::Job<()> = crate::host::Job::Idle {
+        last: Some(std::time::Instant::now()),
+    };
     loop {
         tick.tick().await;
         if let Err(err) = once(&host, &mut w).await {
             eprintln!("agent-fleet host: watch: {err:#}");
         }
-        if last_prs.is_none_or(|t| t.elapsed() >= ORPHAN_PR_EVERY)
-            && prs.as_ref().is_none_or(|h| h.is_finished())
-        {
-            last_prs = Some(std::time::Instant::now());
+        if !prs.running() && prs.last().is_none_or(|t| t.elapsed() >= ORPHAN_PR_EVERY) {
             let host = host.clone();
-            prs = Some(tokio::spawn(async move {
+            prs.start(async move {
                 match tokio::time::timeout(ORPHAN_PR_TIMEOUT, orphan_prs(&host)).await {
                     Ok(Err(err)) => eprintln!("agent-fleet host: orphan PRs: {err:#}"),
                     Err(_) => eprintln!("agent-fleet host: orphan PRs: timed out"),
                     Ok(Ok(())) => {}
                 }
-            }));
+            });
+        }
+        // Collected: a failed or timed-out step is the task's own report; a panicked one
+        // must not wedge the next interval.
+        if let Some(Err(e)) = prs.take_finished().await {
+            eprintln!("agent-fleet host: orphan PRs task: {e}");
         }
     }
 }
@@ -1590,7 +1593,7 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
         for act in crate::orphanpr::acts(orphans, &view.state, &view.events, now) {
             match act {
                 crate::orphanpr::Act::Close(o) => {
-                    let note = crate::orphanpr::close_note(&gh, &o).await;
+                    let note = crate::orphanpr::close_note(&gh, &view.state, &o).await;
                     eprintln!("agent-fleet host: orphan PR {}#{}{note}", o.repo, o.number);
                 }
                 crate::orphanpr::Act::Tell { to, key, text } => {
@@ -1689,10 +1692,10 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     for (name, dir) in &host.cfg.locks {
         let l = crate::scan::read_lock(dir);
         if let Some(h) = &l.holder {
-            holders.insert(h.pid, name.clone());
+            holders.insert(h.pid(), name.clone());
         }
         for q in l.waiting {
-            seen.waiting.insert(q.pid, (name.clone(), q.since));
+            seen.waiting.insert(q.pid(), (name.clone(), q.since()));
         }
     }
     let kept_at = Utc::now();
@@ -4860,6 +4863,7 @@ mod tests {
                 holder: None,
                 waiting: vec![crate::state::Hold {
                     pid: 40,
+                    started: None,
                     cwd: None,
                     scope: None,
                     since: at(-40),

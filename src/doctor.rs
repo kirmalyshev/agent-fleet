@@ -1198,11 +1198,9 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         ));
     }
     for (key, h) in &s.hogs {
-        let d = &h.hog;
-        let active = d.cpu_pct.is_some() && d.stopped.is_none() && now - h.ts <= HOG_FRESH;
-        let stopped = d
-            .stopped_at
-            .is_some_and(|at| d.stopped.is_some() && now - at <= HOG_STOPPED);
+        let d = &h.group;
+        let active = d.cpu_pct.is_some() && h.stopped().is_none() && now - h.ts <= HOG_FRESH;
+        let stopped = h.stopped().is_some_and(|(_, at)| now - at <= HOG_STOPPED);
         if !active && !stopped {
             continue;
         }
@@ -1218,8 +1216,8 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             procs(d.procs),
             d.pgid,
         );
-        if let Some(stopped) = &d.stopped {
-            detail += &format!("; stopped: {stopped}");
+        if let Some((how, _)) = h.stopped() {
+            detail += &format!("; stopped: {how}");
         } else if d.procs as usize == d.pids.len()
             && d.pids.iter().all(|pid| {
                 s.proof(&d.host, *pid)
@@ -3223,7 +3221,7 @@ mod tests {
         s.hogs.insert(
             "h:100".into(),
             crate::state::Hog {
-                hog: crate::event::ProcessHog {
+                group: crate::state::HogGroup {
                     host: "h".into(),
                     pgid: 100,
                     procs: 2,
@@ -3236,9 +3234,8 @@ mod tests {
                     ],
                     started: Some(now - Duration::minutes(30)),
                     since: Some(now - Duration::minutes(16)),
-                    stopped: None,
-                    stopped_at: None,
                 },
+                phase: crate::state::HogPhase::Hot,
                 ts: now,
             },
         );
@@ -3263,7 +3260,7 @@ mod tests {
             hog.detail
         );
 
-        s.hogs.get_mut("h:100").unwrap().hog.procs = 3;
+        s.hogs.get_mut("h:100").unwrap().group.procs = 3;
         let f = findings(&s, now);
         let hog = f.iter().find(|f| f.kind == "hog").expect("hog finding");
         assert!(
@@ -3271,7 +3268,7 @@ mod tests {
             "a truncated member list cannot be a kill command: {}",
             hog.detail
         );
-        s.hogs.get_mut("h:100").unwrap().hog.procs = 2;
+        s.hogs.get_mut("h:100").unwrap().group.procs = 2;
 
         s.make_test_orphan_report_only("h", 101);
         s.test_orphan_mut("h", 101).unwrap().why = crate::scan::LIVE_WHY.into();
@@ -3285,9 +3282,12 @@ mod tests {
         );
         s.test_orphan_mut("h", 101).unwrap().why = "worktree gone".into();
 
-        s.hogs.get_mut("h:100").unwrap().hog.cpu_pct = None;
-        s.hogs.get_mut("h:100").unwrap().hog.stopped = Some("TERM 100, 101".into());
-        s.hogs.get_mut("h:100").unwrap().hog.stopped_at = Some(now - Duration::minutes(5));
+        let h = s.hogs.get_mut("h:100").unwrap();
+        h.group.cpu_pct = None;
+        h.phase = crate::state::HogPhase::Stopped {
+            how: "TERM 100, 101".into(),
+            at: now - Duration::minutes(5),
+        };
         let f = findings(&s, now);
         let hog = f
             .iter()
@@ -3299,7 +3299,10 @@ mod tests {
             hog.detail
         );
 
-        s.hogs.get_mut("h:100").unwrap().hog.stopped_at = Some(now - Duration::hours(2));
+        s.hogs.get_mut("h:100").unwrap().phase = crate::state::HogPhase::Stopped {
+            how: "TERM 100, 101".into(),
+            at: now - Duration::hours(2),
+        };
         assert!(
             findings(&s, now).iter().all(|f| f.kind != "hog"),
             "a stopped hog is history, not a current finding"
@@ -3868,6 +3871,7 @@ mod tests {
             .insert(worktree_key("h", "/w/a"), tree("/w/a", &[], 0, 0, now));
         let at = |pid, cwd: &str, mins| Hold {
             pid,
+            started: None,
             cwd: Some(cwd.into()),
             scope: None,
             since: now - Duration::minutes(mins),
@@ -4042,6 +4046,7 @@ mod tests {
                 program: "devin".into(),
                 cwd: Some("/w/x".into()),
                 since: now - Duration::minutes(10),
+                started: Some(now - Duration::minutes(20)),
             },
         );
         let f = findings(&s, now);
@@ -4172,12 +4177,14 @@ mod tests {
                 resource: "sim".into(),
                 holder: Some(Hold {
                     pid: 1,
+                    started: None,
                     cwd: Some("/w/other".into()),
                     scope: Some("e2e, ~21m".into()),
                     since: h(1),
                 }),
                 waiting: vec![Hold {
                     pid: 2,
+                    started: None,
                     cwd: Some("/w/a/x".into()),
                     scope: None,
                     since: now - Duration::minutes(10),

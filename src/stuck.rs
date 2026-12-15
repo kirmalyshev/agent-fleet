@@ -3703,12 +3703,14 @@ profile = "work"
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
                     pid: 1,
+                    started: None,
                     cwd: Some("/w/other".into()),
                     scope: Some("e2e, ~21m".into()),
                     since: now - Duration::minutes(30),
                 }),
                 waiting: vec![crate::state::Hold {
                     pid: 2,
+                    started: None,
                     cwd: Some("/w/a".into()),
                     scope: None,
                     since: now - Duration::minutes(10),

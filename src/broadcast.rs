@@ -489,6 +489,7 @@ mod tests {
                 holder: None,
                 waiting: vec![Hold {
                     pid: 1,
+                    started: None,
                     cwd: Some("/co/r/x".into()),
                     scope: None,
                     since: now(),
@@ -580,6 +581,7 @@ mod tests {
         );
         let hold = Hold {
             pid: 1,
+            started: None,
             cwd: Some("/co/r/sub/x".into()),
             scope: None,
             since: now(),
@@ -631,6 +633,7 @@ mod tests {
         let mut s = fleet();
         let hold = |cwd: &str| Hold {
             pid: 7,
+            started: None,
             cwd: Some(cwd.into()),
             scope: None,
             since: now(),
@@ -809,6 +812,7 @@ mod tests {
             .insert("agent:h2/s/obs".into(), "/home/me".into());
         let hold = |cwd: &str| Hold {
             pid: 1,
+            started: None,
             cwd: Some(cwd.into()),
             scope: None,
             since: now(),
@@ -843,6 +847,7 @@ mod tests {
         let mut s = fleet();
         let hold = |pid, cwd: &str| Hold {
             pid,
+            started: None,
             cwd: Some(cwd.into()),
             scope: Some("gate".into()),
             since: now(),

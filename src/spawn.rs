@@ -2419,6 +2419,45 @@ async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Res
     Err(err.context("agent.start"))
 }
 
+/// #649's `Brief`: the delivery state of the spawn brief, the one value that says where
+/// in the send it sits. Terminal states are `Taken`, `Blocked`, `NeverTook` — `Waiting`,
+/// `Prompted`, `Nudged` only pass through. The table:
+///   Waiting  → the agent rests at its prompt → Prompted{1}
+///   Prompted → prompt answered working|blocked|done → Taken ; stalled → Nudged ;
+///              a second stall → NeverTook
+///   Nudged   → Enter shipped a paste sitting in the box; working|blocked in 15 s → Taken ;
+///              else → Prompted{n+1}, but only while the composer still shows
+///   any      → a blocking startup screen → Blocked
+/// Refused: a third prompt; a prompt or a key while a blocking screen shows.
+#[derive(Debug, PartialEq)]
+enum Brief {
+    /// Sitting for the agent's prompt before the first send.
+    Waiting,
+    /// The brief was sent; `n` is the send attempt (1 or 2 — a third is refused).
+    Prompted { n: u8 },
+    /// One Enter is shipping a paste the prompt left in the box.
+    Nudged { n: u8 },
+    /// The agent went working|blocked|done after send `n`: the brief landed.
+    Taken { n: u8 },
+    /// A blocking startup screen holds the agent; the brief was never sent.
+    Blocked { cause: &'static str },
+    /// Two sends and a nudge, or the composer vanished: the brief never took.
+    NeverTook,
+}
+
+/// The composer line of `kind`'s input box on `screen`: the only place a brief can land.
+/// codex opens it with `›`, claude with `❯` — either may hold our text, or none of it.
+/// A screen without one — a dialog, a spinner, the agent mid-work — is no place to
+/// re-send.
+fn input_box_shows(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(5)
+        .any(|l| l.trim_start().starts_with('›') || l.trim_start().starts_with('❯'))
+}
+
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
 /// `done`: herdr 0.9.5 reports codex 0.172's fresh home screen as `done`, never `idle`, #305),
 /// prompt with a wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting
@@ -2430,7 +2469,7 @@ async fn brief_send(
     brief: &str,
     kind: &str,
     pane: &str,
-) -> Result<()> {
+) -> Result<Brief> {
     let sock = &host.cfg.herdr_socket;
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
@@ -2450,47 +2489,79 @@ async fn brief_send(
             }),
         )
     };
-    wait(&["idle", "done"], 120_000)
-        .await
-        .context("the agent never went idle or done")?;
-    // A blocking startup screen takes keys as answers: the brief must never land on it, so a
-    // screen that cannot be read is no go either.
-    if kind == "codex" {
-        let screen = screen_text(sock, pane)
-            .await
-            .context("cannot read the screen before the brief")?;
-        if blocking_screen(Some(kind), &screen).is_some() {
-            bail!("a blocking startup screen holds the agent");
-        }
-    }
     // claude gets no key until its own input box shows (#487): not a known dialog's absence,
     // which a new wording defeats, but the ready prompt's presence. Checked before every key.
     let claude = kind == "claude";
-    if claude {
-        claude_ready_wait(sock, pane).await?;
+    let mut state = Brief::Waiting;
+    loop {
+        match state {
+            Brief::Waiting => {
+                wait(&["idle", "done"], 120_000)
+                    .await
+                    .context("the agent never went idle or done")?;
+                // A blocking startup screen takes keys as answers: the brief must never land
+                // on it, so a screen that cannot be read is no go either.
+                if kind == "codex" {
+                    let screen = screen_text(sock, pane)
+                        .await
+                        .context("cannot read the screen before the brief")?;
+                    if let Some(cause) = blocking_screen(Some(kind), &screen) {
+                        state = Brief::Blocked { cause };
+                        continue;
+                    }
+                }
+                state = Brief::Prompted { n: 1 };
+            }
+            Brief::Prompted { n } => {
+                if claude {
+                    claude_ready_wait(sock, pane).await?;
+                }
+                if prompt(30_000).await.is_ok() {
+                    state = Brief::Taken { n };
+                } else if n == 1 {
+                    state = Brief::Nudged { n };
+                } else {
+                    state = Brief::NeverTook;
+                }
+            }
+            Brief::Nudged { n } => {
+                if claude {
+                    claude_ready_wait(sock, pane).await?;
+                }
+                let _ = herdr_call(
+                    sock,
+                    "agent.send_keys",
+                    json!({ "target": r.name, "keys": ["enter"] }),
+                )
+                .await;
+                if wait(&["working", "blocked"], 15_000).await.is_ok() {
+                    state = Brief::Taken { n };
+                    continue;
+                }
+                // The re-send is refused unless the composer still shows — our text sitting
+                // in it or the box empty. A brief whose status only lags (the first send did
+                // land, working came late) must never be delivered a second time.
+                let screen = screen_text(sock, pane)
+                    .await
+                    .context("cannot read the screen before the re-send")?;
+                let takes_more = if claude {
+                    claude_ready(&screen)
+                } else {
+                    input_box_shows(&screen)
+                };
+                if let Some(cause) = blocking_screen(Some(kind), &screen) {
+                    state = Brief::Blocked { cause };
+                } else if !takes_more {
+                    state = Brief::NeverTook;
+                } else {
+                    state = Brief::Prompted { n: n + 1 };
+                }
+            }
+            Brief::Taken { .. } | Brief::Blocked { .. } | Brief::NeverTook => {
+                return Ok(state);
+            }
+        }
     }
-    if prompt(30_000).await.is_ok() {
-        return Ok(());
-    }
-    if claude {
-        claude_ready_wait(sock, pane).await?;
-    }
-    let _ = herdr_call(
-        sock,
-        "agent.send_keys",
-        json!({ "target": r.name, "keys": ["enter"] }),
-    )
-    .await;
-    if wait(&["working", "blocked"], 15_000).await.is_ok() {
-        return Ok(());
-    }
-    if claude {
-        claude_ready_wait(sock, pane).await?;
-    }
-    prompt(30_000)
-        .await
-        .map(|_| ())
-        .context("the agent never took the brief")
 }
 
 /// The last non-blank lines of the pane's visible screen: a brief that never lands names its own
@@ -3281,8 +3352,12 @@ async fn run_spawn(
     if let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
         bail!("{cause}; the screen:\n{screen}");
     }
-    if let Err(e) = sent {
-        bail!("{e:#}; the screen:\n{screen}");
+    match sent {
+        Ok(Brief::Taken { .. }) => {}
+        Ok(Brief::Blocked { cause }) => bail!("{cause}; the screen:\n{screen}"),
+        Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
+        Ok(_) => bail!("the brief is undelivered; the screen:\n{screen}"),
+        Err(e) => bail!("{e:#}; the screen:\n{screen}"),
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
@@ -8834,7 +8909,10 @@ profile = "devin"
         let r = result(&host).unwrap();
         let e = r.error.unwrap();
         assert!(!r.ok);
-        assert!(e.contains("agent_prompt_stalled"), "{e}");
+        assert!(
+            e.contains("never took the brief"),
+            "a dialog on screen refuses the re-send: {e}"
+        );
         assert!(
             e.ends_with("  Folder access\n  Trust this folder?\n> 1. Trust and continue"),
             "{e}"
@@ -8917,7 +8995,7 @@ profile = "devin"
         let wide = format!("{}last\n", format!("{rule}\n").repeat(15));
         let e = stalled_with_screen(json!({"result": {"read": {"text": wide}}})).await;
         assert!(
-            e.contains("agent_prompt_stalled") && e.ends_with("last"),
+            e.contains("never took the brief") && e.ends_with("last"),
             "{e}"
         );
         let e = stalled_with_screen(json!({"result": {"read": {"text": "\n \n"}}})).await;
@@ -8929,7 +9007,8 @@ profile = "devin"
         );
         let e = stalled_with_screen(err("pane_not_found")).await;
         assert!(
-            e.contains("agent_prompt_stalled") && e.contains("(unreadable: herdr pane.read"),
+            e.contains("cannot read the screen before the re-send")
+                && e.contains("(unreadable: herdr pane.read"),
             "{e}"
         );
     }
@@ -9001,6 +9080,42 @@ profile = "devin"
             [json!(["idle", "done"]), json!(["working", "blocked"])]
         );
         assert_eq!(calls.iter().filter(|(n, _)| n == "agent.prompt").count(), 2);
+    }
+
+    /// #649's `Brief` re-send gate: a second prompt only when the composer still shows —
+    /// an agent already chewing on a landed brief never sees it twice.
+    #[tokio::test]
+    async fn a_brief_re_sends_only_while_the_box_still_shows() {
+        // The composer is up: the stall gets one Enter, then one re-send that lands.
+        let (calls, res) = codex_spawn(&[
+            (
+                "agent.prompt",
+                vec![err("agent_prompt_stalled"), json!({"result": {}})],
+            ),
+            ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+            ("pane.read", vec![pane_read("› Explain this codebase\n")]),
+        ])
+        .await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(calls.iter().filter(|(n, _)| n == "agent.prompt").count(), 2);
+        // No composer on screen — the agent is already working on a landed brief — the
+        // re-send is refused: a brief never lands twice.
+        let (calls, res) = codex_spawn(&[
+            ("agent.prompt", vec![err("agent_prompt_stalled")]),
+            ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+            ("pane.read", vec![pane_read("⠋ working on it…\n")]),
+        ])
+        .await;
+        assert!(!res.ok);
+        assert_eq!(
+            calls.iter().filter(|(n, _)| n == "agent.prompt").count(),
+            1,
+            "{calls:?}"
+        );
+        assert!(
+            res.error.unwrap().contains("never took"),
+            "the NeverTook state names itself"
+        );
     }
 
     #[tokio::test]
@@ -11298,6 +11413,7 @@ profile = "devin"
                         resource: "sim".into(),
                         holder: Some(crate::state::Hold {
                             pid: 9,
+                            started: None,
                             cwd: Some("/w/a".into()),
                             scope: None,
                             since: now,
@@ -12342,12 +12458,14 @@ profile = "devin"
                 resource: "sim".into(),
                 holder: Some(crate::state::Hold {
                     pid: 9,
+                    started: None,
                     cwd: Some("/w/b".into()),
                     scope: Some("~5m".into()),
                     since: now,
                 }),
                 waiting: vec![crate::state::Hold {
                     pid: 11,
+                    started: None,
                     cwd: Some("/w/a".into()),
                     scope: None,
                     since: now,

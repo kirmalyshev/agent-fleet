@@ -1246,20 +1246,21 @@ impl Ctx {
     /// several get listed with their questions so the caller can pick one.
     async fn ask_id(&self, ask: &str) -> Result<String> {
         let s = self.state().await?;
-        if s.asks.contains_key(ask) {
-            return Ok(ask.to_string());
-        }
-        if s.answers.contains_key(ask) {
-            bail!("{ask} is already answered");
-        }
-        if s.withdrawn.contains_key(ask) {
-            bail!("{ask} is already withdrawn");
+        match s.asks.get(ask) {
+            Some(crate::state::AskState::Open(_)) => return Ok(ask.to_string()),
+            Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),
+            Some(crate::state::AskState::Withdrawn(_)) => bail!("{ask} is already withdrawn"),
+            None => {}
         }
         let task = self.task_id(ask);
         let open: Vec<(&String, &crate::state::Ask)> = s
             .asks
             .iter()
-            .filter(|(_, a)| a.task.as_deref() == Some(task.as_str()))
+            .filter_map(|(id, a)| {
+                a.open()
+                    .filter(|a| a.task.as_deref() == Some(task.as_str()))
+                    .map(|a| (id, a))
+            })
             .collect();
         match open.as_slice() {
             [(id, _)] => Ok((*id).clone()),
@@ -2903,15 +2904,17 @@ async fn main() -> Result<()> {
                 let mut detail = o.detail.clone();
                 if *apply {
                     detail += &match &o.action {
-                        orphanpr::Action::Close { .. } => orphanpr::close_note(&gh, o).await,
-                        orphanpr::Action::Report(why) => {
+                        orphanpr::OrphanPr::Closing { .. } => {
+                            orphanpr::close_note(&gh, &state, o).await
+                        }
+                        orphanpr::OrphanPr::Reported(why) => {
                             format!("; {why}{}", tell_root(&ctx, &state, &key, &o.detail).await)
                         }
                     };
                 } else {
                     detail += &match &o.action {
-                        orphanpr::Action::Close { .. } => "; --apply closes it".to_string(),
-                        orphanpr::Action::Report(why) => format!("; {why}"),
+                        orphanpr::OrphanPr::Closing { .. } => "; --apply closes it".to_string(),
+                        orphanpr::OrphanPr::Reported(why) => format!("; {why}"),
                     };
                 }
                 f.push(doctor::Finding {

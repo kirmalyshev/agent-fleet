@@ -706,6 +706,9 @@ pub struct ResourceHold {
     /// The host's name for it, e.g. `sim` or `build.1`.
     pub resource: String,
     pub pid: u32,
+    /// When the process started: tells the seat from a later process's under a reused pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// What the process says it is doing.
@@ -723,6 +726,10 @@ pub struct ResourceReleased {
     pub resource: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// The released seat's process start: a release naming an earlier attempt does not
+    /// clear a later process's seat under the same pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
 }
 
 /// A capacity rule: at most `max` worktrees hold any of `resources` on `host` at once, until
@@ -974,6 +981,12 @@ pub struct AgentUnmanaged {
     /// When it was first seen unmanaged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
+    /// The process's start: pins the record against pid reuse — a set records it, a clear
+    /// names the start it clears and is refused for a record started at another time.
+    /// Absent in events from a binary that does not write it; an unnamed clear still
+    /// clears, as it always has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
 }
 
 /// A process an agent started that the watch tick found hung: at most 1% CPU, no change to a

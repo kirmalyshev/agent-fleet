@@ -433,7 +433,11 @@ pub fn asks(s: &State, now: DateTime<Utc>) -> String {
         "{:<28} {:>7}  {:<24} {:<24} QUESTION\n",
         "ASK", "AGE", "TASK", "ASKER"
     );
-    for (id, a) in &s.asks {
+    for (id, a) in s
+        .asks
+        .iter()
+        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+    {
         let _ = writeln!(
             out,
             "{id:<28} {:>7}  {:<24} {:<24} {}",
@@ -488,7 +492,12 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
             b.by
         );
     }
-    for (aid, a) in s.asks.iter().filter(|(_, a)| a.task.as_deref() == Some(id)) {
+    for (aid, a) in s
+        .asks
+        .iter()
+        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter(|(_, a)| a.task.as_deref() == Some(id))
+    {
         let _ = writeln!(
             out,
             "  ASK {aid}: {} [{}]",
@@ -528,15 +537,20 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
         );
     }
     let waits = crate::signal::questions(s);
+    let open = s.asks.values().filter(|a| a.open().is_some()).count();
     let _ = writeln!(
         out,
         "\n== waiting for the principal ({})",
-        waits.len() + s.asks.len()
+        waits.len() + open
     );
     for (id, since, text) in waits {
         let _ = writeln!(out, "{id}  {:>7}  {text}", ago(now, since));
     }
-    for (id, a) in &s.asks {
+    for (id, a) in s
+        .asks
+        .iter()
+        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+    {
         let rec = a
             .recommendation
             .as_deref()
@@ -1140,7 +1154,7 @@ mod tests {
         );
         s.asks.insert(
             "ask1".into(),
-            Ask {
+            crate::state::AskState::Open(Ask {
                 project: "p".into(),
                 task: None,
                 by: "agent:h/s/a".into(),
@@ -1150,7 +1164,7 @@ mod tests {
                 context: None,
                 cause: None,
                 since: now - chrono::Duration::minutes(2),
-            },
+            }),
         );
         let out = board(&s, now);
         assert!(out.contains("waiting for the principal (2)"), "{out}");
@@ -1175,7 +1189,7 @@ mod tests {
         let mut ask = |id: &str, q: &str, task: Option<&str>| {
             s.asks.insert(
                 id.into(),
-                crate::state::Ask {
+                crate::state::AskState::Open(crate::state::Ask {
                     project: "p".into(),
                     task: task.map(str::to_string),
                     by: "agent:h/s/a".into(),
@@ -1185,14 +1199,14 @@ mod tests {
                     context: None,
                     cause: None,
                     since: now - chrono::Duration::minutes(5),
-                },
+                }),
             );
         };
         ask("a1", "ship it?", Some("task:p/1"));
         ask("a2", "which branch?\nmore context", None);
-        s.withdrawn.insert(
+        s.asks.insert(
             "a0".into(),
-            crate::state::Withdrawn {
+            crate::state::AskState::Withdrawn(crate::state::Withdrawn {
                 ask: crate::state::Ask {
                     project: "p".into(),
                     task: None,
@@ -1207,7 +1221,7 @@ mod tests {
                 reason: "moot".into(),
                 by: "agent:h/s/a".into(),
                 at: now,
-            },
+            }),
         );
         let out = asks(&s, now);
         assert!(out.contains("a1") && out.contains("a2"), "{out}");

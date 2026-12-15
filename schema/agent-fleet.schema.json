@@ -338,6 +338,14 @@
                 "string",
                 "null"
               ]
+            },
+            "started": {
+              "description": "The process's start: pins the record against pid reuse — a set records it, a clear\nnames the start it clears and is refused for a record started at another time.\nAbsent in events from a binary that does not write it; an unnamed clear still\nclears, as it always has.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1666,6 +1674,14 @@
               "description": "When it took the resource or joined the queue.",
               "format": "date-time",
               "type": "string"
+            },
+            "started": {
+              "description": "When the process started: tells the seat from a later process's under a reused pid.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1730,6 +1746,14 @@
             },
             "resource": {
               "type": "string"
+            },
+            "started": {
+              "description": "The released seat's process start: a release naming an earlier attempt does not\nclear a later process's seat under the same pid.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -4700,7 +4724,7 @@
           ]
         },
         "Hog": {
-          "description": "A hot process-group report and when it was last refreshed.",
+          "description": "A hot process group's record, one value with named states: `Hot` while the group's last\nreport qualifies, `Stopped` once the host's stop path has stopped every proved-orphan\nmember — terminal for that start, kept for display. A cleared group leaves no record.\n`hog_next` is the transition table; the wire shape is `HogWire`'s.",
           "properties": {
             "hog": {
               "$ref": "#/$defs/ProcessHog"
@@ -4738,6 +4762,14 @@
             "since": {
               "format": "date-time",
               "type": "string"
+            },
+            "started": {
+              "description": "The process's start: the seat's key with `pid` — a later process under the same\npid is a different seat.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -8043,7 +8075,7 @@
           ]
         },
         "Sweep": {
-          "description": "A `trees.requested` and the `trees.result` that answered it.",
+          "description": "A `trees.requested` and what it stands at. `Expired` is a `Requested` older than the\nwindow a host still picks it up in — derived, since nothing writes it; `Running`, a host\nhaving taken it up, lives only in that host's `serve_sweeps`.",
           "properties": {
             "by": {
               "description": "Who asked (the request's actor id).",
@@ -8060,6 +8092,13 @@
                 {
                   "type": "null"
                 }
+              ]
+            },
+            "retire": {
+              "description": "The `retire.requested` that asked (`re` on the request event), when one did.",
+              "type": [
+                "string",
+                "null"
               ]
             },
             "since": {
@@ -8377,6 +8416,14 @@
               "description": "First seen unmanaged.",
               "format": "date-time",
               "type": "string"
+            },
+            "started": {
+              "description": "The process's start: the record's identity against pid reuse — a clear must name it.\nAbsent in records written before the field existed.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -8867,7 +8914,7 @@
             "$ref": "#/$defs/Answered"
           },
           "default": {},
-          "description": "Asks answered on the board, by the id of their `ask.raised`; kept for 24 h after the ack.",
+          "description": "Asks answered on the board; kept for 24 h after the ack.",
           "type": "object"
         },
         "asks": {
@@ -9326,7 +9373,7 @@
             "$ref": "#/$defs/Withdrawn"
           },
           "default": {},
-          "description": "Asks withdrawn (`ask.withdrawn`), by the id of their `ask.raised`; kept for 24 h.",
+          "description": "Asks withdrawn; kept for 24 h.",
           "type": "object"
         },
         "worktree_procs": {
