@@ -562,6 +562,11 @@ pub struct RefusedPane {
     pub ts: DateTime<Utc>,
 }
 
+/// State keys compare the exact path spelling an event carries. Current writers canonicalize a
+/// spawn's worktree before logging it when they run on that filesystem, but pre-canonical logs —
+/// and a handoff written away from its host — may carry a symlink spelling in the request and the
+/// canonical one in its answer. Tree identity across such a chain is therefore judged against the
+/// chain's known spellings rather than by rewriting history.
 pub fn worktree_key(host: &str, path: &str) -> String {
     format!("{host}:{path}")
 }

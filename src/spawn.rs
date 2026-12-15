@@ -1430,6 +1430,17 @@ pub fn lead_name(state: &State, id: &str) -> String {
     }
 }
 
+/// Canonicalize the worktree of a request whose writer is on the host the path belongs to.
+/// A writer on another host cannot resolve that filesystem, so it must leave the spelling it
+/// inherited; the fold's mixed-spelling handling covers those legacy and cross-host records.
+pub fn canonicalize_worktree_at_writer(r: &mut SpawnRequested, writer_host: &str) {
+    if r.host == writer_host
+        && let Some(w) = &r.worktree
+    {
+        r.worktree = Some(crate::scan::real(w));
+    }
+}
+
 /// The `spawn.requested` a handoff writes: the agent's repo, issue, branch and EXISTING
 /// worktree to a new agent of `to`, with `replaces` naming the agent to close.
 #[allow(clippy::too_many_arguments)] // ponytail: bundle into a struct if it grows again
@@ -3605,7 +3616,7 @@ pub async fn hand_off(
         .remove(&sp.request.repo)
         .ok_or_else(|| no_checkout(&sp.request.repo))?;
     let (cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    let req = handoff_request(
+    let mut req = handoff_request(
         state,
         &cfg,
         &cfg_dir,
@@ -3615,6 +3626,7 @@ pub async fn hand_off(
         &task_title(state, sp).await,
         host.cfg.config_dir.as_deref(),
     )?;
+    canonicalize_worktree_at_writer(&mut req, &host.cfg.host);
     if state.agents.contains_key(&req.agent) {
         bail!("{} is already up", req.agent);
     }
@@ -6610,6 +6622,80 @@ profile = "devin"
             Some(("o/r".into(), "/w".into(), Some(7)))
         );
     }
+    #[test]
+    fn a_spawn_request_written_on_its_host_canonicalizes_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let spelling = link.to_str().unwrap().to_string();
+        let canonical = crate::scan::real(&spelling);
+        assert_ne!(spelling, canonical, "control: the link is another spelling");
+
+        let mut r = req(Some(spelling.clone()));
+        canonicalize_worktree_at_writer(&mut r, "h");
+
+        assert_eq!(r.worktree.as_deref(), Some(canonical.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_hand_off_written_by_its_host_canonicalizes_the_tree_it_hands_on() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path());
+        std::fs::write(dir.path().join("co/.agent-fleet/b.md"), "do @@NAME@@").unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let spelling = link.to_str().unwrap().to_string();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut old = req(Some(spelling));
+        old.issue = None;
+        let mut sp = spawn_of(old.clone());
+        sp.result = Some(SpawnResult {
+            agent: old.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: old.worktree.clone(),
+            error: None,
+        });
+
+        hand_off(&host, &State::default(), &sp, "sonnet", "")
+            .await
+            .unwrap();
+
+        let got = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::SpawnRequested(r)) => Some(r.worktree.clone()),
+                _ => None,
+            })
+            .flatten()
+            .unwrap();
+        assert_eq!(got, crate::scan::real(&link.to_string_lossy()));
+    }
+
+    #[test]
+    fn a_spawn_request_written_elsewhere_keeps_its_tree_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let spelling = link.to_str().unwrap().to_string();
+
+        let mut r = req(Some(spelling.clone()));
+        canonicalize_worktree_at_writer(&mut r, "elsewhere");
+
+        assert_eq!(r.worktree.as_deref(), Some(spelling.as_str()));
+    }
+
     #[test]
     fn a_handoff_holds_its_tree_across_a_change_in_answer_spelling() {
         let mut second = req(Some("/linked/wt".into()));
