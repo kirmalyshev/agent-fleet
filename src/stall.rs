@@ -190,7 +190,7 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
                 floor,
             },
             I::Classify { session, cause, at },
-        ) if !floor.is_some_and(|f| (cur.is_empty() || cur == session) && *at <= f) => {
+        ) if (cur.is_empty() || cur == session) && floor.is_none_or(|f| *at > f) => {
             Some(S::Classified {
                 session: session.clone(),
                 cause: *cause,
@@ -911,20 +911,12 @@ mod tests {
                     since: t(15),
                 },
             ),
-            // From None (floored at t(10) in s1): stale t(5) in s1 is refused; newer t(15) accepted
+            // From None (floored at t(10) in s1): stale t(5) and wrong session s0 are both
+            // refused; only same-session s1 strictly after t(10) is accepted.
             (
                 floored.clone(),
                 ev_classify_same.clone(),
                 classified_perm.clone(),
-            ),
-            (
-                floored.clone(),
-                ev_classify_old_session.clone(),
-                Ladder::Classified {
-                    session: s0.clone(),
-                    cause: StuckCause::Permission,
-                    since: t(15),
-                },
             ),
             (
                 floored.clone(),
@@ -1130,6 +1122,18 @@ mod tests {
                     session: s2.clone(),
                     cause: StuckCause::Waiting,
                     at: t(25),
+                }
+            ),
+            None
+        );
+        // An older session's Classify (even with a newer timestamp) is refused on floored None.
+        assert_eq!(
+            next_ladder(
+                &cleared,
+                &LadderInput::Classify {
+                    session: s1,
+                    cause: StuckCause::Waiting,
+                    at: t(26),
                 }
             ),
             None
