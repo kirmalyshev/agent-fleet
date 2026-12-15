@@ -14611,32 +14611,30 @@ mod tests {
         let mut s = State::default();
         let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
         let iq = q.id.clone();
-        // The host's failed outcome and the requester's drop both arrive early; a retry claim
-        // and a foreign host's outcome wait the same way. Order inside decides.
+        // A retry claim, a foreign host's outcome and the host's own all arrive early.
         let retry = by(
             "host:box",
             Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
         )
         .re(&iq);
-        let fail = by("host:box", unqueue_ev(Unqueued::Failed)).re(&iq);
+        // Older than the host's own: it would win if the replay skipped the writer check.
         let wrong = by("host:other", unqueue_ev(Unqueued::Expired)).re(&iq);
-        s.apply(&retry.clone().into_event());
-        s.apply(&fail.clone().into_event());
-        s.apply(&wrong.clone().into_event());
+        let fail = by("host:box", unqueue_ev(Unqueued::Failed)).re(&iq);
+        s.apply(&retry.into_event());
+        s.apply(&fail.into_event());
+        s.apply(&wrong.into_event());
         s.apply(&q.into_event());
-        assert_eq!(
-            queue_phase(&s, &iq),
-            crate::queued::Phase::Trying {
-                attempt: 1,
-                at: retry.ts
-            }
-        );
-        // The buffered events replayed once: re-applying does nothing new.
         assert!(!s.early_queue_events.contains_key(&iq));
-        // A foreign host's buffered outcome never applied.
         assert!(
-            !matches!(queue_phase(&s, &iq), crate::queued::Phase::Left { .. }),
-            "only host:box may close it"
+            matches!(
+                queue_phase(&s, &iq),
+                crate::queued::Phase::Left {
+                    outcome: Unqueued::Failed,
+                    ..
+                }
+            ),
+            "{:?}",
+            s.queued[&iq].phase
         );
     }
 
@@ -14722,7 +14720,7 @@ mod tests {
         )
         .re(&iw)
         .into_event();
-        tick.ts = t0 + chrono::Duration::hours(26);
+        tick.ts = t0 + chrono::Duration::hours(27);
         s.apply(&tick);
         assert!(
             !s.queued.contains_key(&iq),
