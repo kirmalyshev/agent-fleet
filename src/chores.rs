@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration as Wait;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::event::{AgentState, Known, MsgSent};
@@ -278,6 +278,153 @@ pub fn cooling(s: &State, now: DateTime<Utc>) -> HashSet<String> {
 
 const COOLDOWN: Duration = Duration::minutes(10);
 
+// ---------- a queue line's state ----------
+
+/// Where a queue line stands. No slot is queued; a finished line leaves the file. Kept beside
+/// the queue file (`<file>.state`, by target), so a host restart forgets nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Slot {
+    /// `spawn` wrote this `spawn.requested`; only its result moves the line.
+    Requested { spawn: String, at: DateTime<Utc> },
+    /// The attempt failed: not tried again before `until`.
+    Cooling { until: DateTime<Utc> },
+}
+
+pub type Slots = BTreeMap<String, Slot>;
+
+/// What can happen to a line.
+#[derive(Debug, Clone, Copy)]
+pub enum Move<'a> {
+    /// `spawn` wrote this request.
+    Requested(&'a str),
+    /// Nothing was requested: the issue's state is unknown or `spawn` failed.
+    Failed,
+    /// The `spawn.result` of request `re`.
+    Answered {
+        re: &'a str,
+        ok: bool,
+        at: DateTime<Utc>,
+    },
+    /// Time passed.
+    Tick,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    Slot(Option<Slot>),
+    /// The line is done and leaves the file.
+    Done,
+}
+
+/// The whole transition table; `None` refuses the move.
+pub fn next(cur: Option<&Slot>, mv: &Move, now: DateTime<Utc>) -> Option<Next> {
+    let cool = |from: DateTime<Utc>| {
+        Next::Slot(Some(Slot::Cooling {
+            until: from + COOLDOWN,
+        }))
+    };
+    match (cur, *mv) {
+        (None, Move::Requested(id)) => Some(Next::Slot(Some(Slot::Requested {
+            spawn: id.to_string(),
+            at: now,
+        }))),
+        (None, Move::Failed) => Some(cool(now)),
+        (Some(Slot::Requested { spawn, .. }), Move::Answered { re, ok, at }) if spawn == re => {
+            Some(if ok { Next::Done } else { cool(at) })
+        }
+        (Some(Slot::Requested { at, .. }), Move::Tick) => {
+            let expired = *at + crate::spawn::REQUEST_MAX_AGE;
+            (now >= expired).then(|| cool(expired))
+        }
+        (Some(Slot::Cooling { until }), Move::Tick) => (now >= *until).then_some(Next::Slot(None)),
+        _ => None,
+    }
+}
+
+/// Apply `mv` to `target`'s slot; true when the line is done.
+fn step(slots: &mut Slots, target: &str, mv: Move, now: DateTime<Utc>) -> bool {
+    match next(slots.get(target), &mv, now) {
+        Some(Next::Slot(Some(s))) => {
+            slots.insert(target.to_string(), s);
+        }
+        Some(Next::Slot(None)) => {
+            slots.remove(target);
+        }
+        Some(Next::Done) => {
+            slots.remove(target);
+            return true;
+        }
+        None => {}
+    }
+    false
+}
+
+/// Move every slot by what the log and the clock say; the targets whose line is done.
+fn settle(slots: &mut Slots, s: &State, now: DateTime<Utc>) -> Vec<String> {
+    let mut done = Vec::new();
+    for (target, slot) in slots.clone() {
+        let answered = match &slot {
+            Slot::Requested { spawn, .. } => s.spawns.get(spawn).and_then(|sp| {
+                Some(Move::Answered {
+                    re: spawn,
+                    ok: sp.result.as_ref()?.ok,
+                    at: sp.answered?,
+                })
+            }),
+            Slot::Cooling { .. } => None,
+        };
+        if step(slots, &target, answered.unwrap_or(Move::Tick), now) {
+            done.push(target);
+        }
+    }
+    done
+}
+
+/// The request id in what `spawn` printed (`spawn.requested <id> ...`).
+fn request_id(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("spawn.requested "))?
+        .split_whitespace()
+        .next()
+}
+
+fn slots_file(queue: &Path) -> PathBuf {
+    let mut name = queue.as_os_str().to_owned();
+    name.push(".state");
+    name.into()
+}
+
+/// An unreadable file is no slots: the log's pending and cooling requests still hold lines.
+fn load_slots(queue: &Path) -> Slots {
+    let file = slots_file(queue);
+    match std::fs::read(&file) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            eprintln!("agent-fleet host: queue: read {}: {e}", file.display());
+            Slots::new()
+        }),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("agent-fleet host: queue: read {}: {e}", file.display());
+            }
+            Slots::new()
+        }
+    }
+}
+
+fn save_slots(queue: &Path, slots: &Slots) {
+    let file = slots_file(queue);
+    let tmp = slots_file(&queue.with_extension("tmp"));
+    let written = serde_json::to_vec(slots)
+        .map_err(std::io::Error::from)
+        .and_then(|b| std::fs::write(&tmp, b))
+        .and_then(|_| std::fs::rename(&tmp, &file));
+    if let Err(e) = written {
+        eprintln!("agent-fleet host: queue: write {}: {e}", file.display());
+    }
+}
+
 // ---------- nudges ----------
 
 /// What a screen asks of the host.
@@ -506,7 +653,6 @@ pub struct Seen {
     swept: HashMap<String, DateTime<Utc>>,
     warned: HashSet<String>,
     sweeping: Arc<std::sync::Mutex<HashSet<String>>>,
-    failed: HashMap<String, DateTime<Utc>>,
 }
 
 fn expand(p: &str) -> PathBuf {
@@ -660,14 +806,7 @@ fn spawn_args(e: &Entry, cfg: &QueueCfg) -> Vec<String> {
     a
 }
 
-async fn queue(
-    s: &State,
-    cfg: &QueueCfg,
-    seats: usize,
-    checkout: &Path,
-    seen: &mut Seen,
-    now: DateTime<Utc>,
-) {
+async fn queue(s: &State, cfg: &QueueCfg, seats: usize, checkout: &Path, now: DateTime<Utc>) {
     let file = expand(&cfg.file);
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => t,
@@ -680,18 +819,31 @@ async fn queue(
     let (live, pending) = issue_sets(s, now);
     let cold = cooling(s, now);
     // An entry in flight or cooling holds its line but not a seat: the next one goes first.
+    let entries = parse_queue(&text, &cfg.aliases);
+    let mut slots = load_slots(&file);
+    let before = slots.clone();
+    // A slot whose line a person removed is forgotten: the line added again is queued.
+    slots.retain(|t, _| entries.iter().any(|e| &e.target == t));
+    let mut handled: Vec<String> = Vec::new();
+    for target in settle(&mut slots, s, now) {
+        eprintln!("agent-fleet host: queue: dropped {target} (spawned)");
+        handled.extend(
+            entries
+                .iter()
+                .find(|e| e.target == target)
+                .map(|e| e.line.clone()),
+        );
+    }
     let mut hold = pending;
     hold.extend(cold);
-    hold.extend(
-        seen.failed
-            .iter()
-            .filter(|(_, t)| now - **t < COOLDOWN)
-            .map(|(k, _)| k.clone()),
-    );
-    let entries = parse_queue(&text, &cfg.aliases);
-    let plan = pick(&entries, &live, &hold, seats);
-    let mut handled: Vec<String> = Vec::new();
+    hold.extend(slots.keys().cloned());
+    let open: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| !handled.contains(&e.line))
+        .collect();
+    let plan = pick(&open, &live, &hold, seats);
     for e in &plan.drop {
+        slots.remove(&e.target);
         handled.push(e.line.clone());
         eprintln!(
             "agent-fleet host: queue: dropped {} (already live)",
@@ -713,7 +865,7 @@ async fn queue(
             Some(false) => {}
             None => {
                 // cool it like a failed spawn: the next line gets the seat
-                seen.failed.insert(e.target.clone(), now);
+                step(&mut slots, &e.target, Move::Failed, now);
                 eprintln!(
                     "agent-fleet host: queue: {} state unknown, retry in 10m",
                     e.target
@@ -733,11 +885,15 @@ async fn queue(
         c.current_dir(checkout);
         match crate::kill::limited(c, Wait::from_secs(60)).await {
             Ok(o) if o.status.success() => {
-                // The line stays: it leaves when the agent is live (`plan.drop`).
+                // The line stays: it leaves on its request's ok result, or a live agent.
+                // With no id to follow, the log's pending request still holds it.
+                if let Some(id) = request_id(&String::from_utf8_lossy(&o.stdout)) {
+                    step(&mut slots, &e.target, Move::Requested(id), now);
+                }
                 eprintln!("agent-fleet host: queue: spawn requested {}", e.target);
             }
             other => {
-                seen.failed.insert(e.target.clone(), now);
+                step(&mut slots, &e.target, Move::Failed, now);
                 let why = match other {
                     Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
                     Err(e) => format!("{e:#}"),
@@ -748,6 +904,9 @@ async fn queue(
                 );
             }
         }
+    }
+    if slots != before {
+        save_slots(&file, &slots);
     }
     rewrite(&file, &handled);
 }
@@ -853,7 +1012,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 .count();
             // One spawn per pass: a hung `spawn` must not hold the host's loop for long.
             let seats = cap.saturating_sub(used).min(1);
-            queue(s, q, seats, &dir, seen, now).await;
+            queue(s, q, seats, &dir, now).await;
         }
         if let Some(sw) = c
             .sweep
@@ -1087,6 +1246,74 @@ mod tests {
         let (live, pending) = issue_sets(&st, t(0));
         assert!(live.is_empty());
         assert_eq!(pending, ["o/r#4".to_string()].into());
+    }
+
+    fn requested(id: &str) -> Slot {
+        Slot::Requested {
+            spawn: id.into(),
+            at: t(0),
+        }
+    }
+
+    #[test]
+    fn a_queue_slot_moves_only_by_its_table_and_its_own_spawn() {
+        let answer = |re, ok| Move::Answered { re, ok, at: t(1) };
+        let req = requested("S1");
+        let cool = Slot::Cooling { until: t(10) };
+        let go = |cur, mv: Move, now| next(cur, &mv, t(now));
+        assert_eq!(
+            go(None, Move::Requested("S1"), 0),
+            Some(Next::Slot(Some(req.clone())))
+        );
+        assert_eq!(
+            go(None, Move::Failed, 0),
+            Some(Next::Slot(Some(cool.clone())))
+        );
+        assert_eq!(go(Some(&req), answer("S1", true), 1), Some(Next::Done));
+        assert_eq!(
+            go(Some(&req), answer("S1", false), 1),
+            Some(Next::Slot(Some(Slot::Cooling { until: t(11) })))
+        );
+        // another request's answer, a second request, and a requeue before time are refused
+        assert_eq!(go(Some(&req), answer("S0", true), 1), None);
+        assert_eq!(go(Some(&req), Move::Requested("S2"), 1), None);
+        assert_eq!(go(Some(&cool), Move::Requested("S2"), 1), None);
+        assert_eq!(go(Some(&cool), Move::Tick, 9), None);
+        assert_eq!(go(Some(&cool), Move::Tick, 10), Some(Next::Slot(None)));
+        // silent past REQUEST_MAX_AGE cools from the moment it expired
+        assert_eq!(go(Some(&req), Move::Tick, 14), None);
+        assert_eq!(
+            go(Some(&req), Move::Tick, 15),
+            Some(Next::Slot(Some(Slot::Cooling { until: t(25) })))
+        );
+    }
+
+    #[test]
+    fn an_answered_ok_request_drops_its_line_even_with_the_agent_gone() {
+        let mut slots = Slots::from([("o/r#1".to_string(), requested("S1"))]);
+        let mut st = State::default();
+        st.spawns.insert(
+            "S1".into(),
+            serde_json::from_value(serde_json::json!({
+                "request": {"name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+                    "repo": "o/r", "issue": 1, "branch": "a", "profile": "p", "brief": "",
+                    "why": ""},
+                "by": "", "project": "", "since": t(0), "answered": t(1),
+                "result": {"agent": "a", "ok": true}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(settle(&mut slots, &st, t(2)), ["o/r#1".to_string()]);
+        assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn a_spawns_printed_id_is_read_back() {
+        assert_eq!(
+            request_id("task.created X\nspawn.requested 01A spooled (x)\n"),
+            Some("01A")
+        );
+        assert_eq!(request_id("nothing"), None);
     }
 
     #[test]
