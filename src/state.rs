@@ -4159,8 +4159,18 @@ impl State {
             }
             // Hooks of an agent that is not up (a pane-id name after a rename) are dropped (#455).
             Known::AgentSignal(d) if !self.agents.contains_key(&d.agent) => {}
+            // Devin CLI fires `PreCompact` for every background compaction attempt, each
+            // retry of a rate-limited one included: it says nothing about the context (#651).
+            Known::AgentSignal(d) if d.program == "devin" && d.signal == "compacting" => {}
             Known::AgentSignal(d) => {
-                if d.signal == "compacting" && self.agents.contains_key(&d.agent) {
+                // What proves a compaction: devin's `PostCompaction` hook, which fires only
+                // on success; the others' automatic `PreCompact`.
+                let proof = if d.program == "devin" {
+                    "compacted"
+                } else {
+                    "compacting"
+                };
+                if d.signal == proof {
                     let c = self
                         .compactions
                         .entry(d.agent.clone())
@@ -4187,7 +4197,17 @@ impl State {
                             .signals
                             .get(&d.agent)
                             .is_some_and(|s| s.signal == "account"));
-                if matches!(d.signal.as_str(), "prompt" | "turn_end") {
+                if d.signal == "compacted" {
+                    // Ends a `compacting` episode, and no other one.
+                    if !stale
+                        && self
+                            .signals
+                            .get(&d.agent)
+                            .is_some_and(|s| s.signal == "compacting")
+                    {
+                        self.signals.remove(&d.agent);
+                    }
+                } else if matches!(d.signal.as_str(), "prompt" | "turn_end") {
                     if !stale {
                         self.signals.remove(&d.agent);
                     }

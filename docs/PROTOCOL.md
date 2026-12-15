@@ -870,9 +870,12 @@ pass:
   acted on at once, without the grace, and handed off whatever reset is known, since it holds
   the agent past any reset; without a fallback the lead is told once. The host never answers the picker.
 - Worn out by its context (#457): an `implementer` whose context was compacted automatically 3
-  times this incarnation (`agent.signal` `compacting`, counted in `State.compactions` and
-  cleared on its `agent.down`) goes to a fresh session of its own profile once its turn is over
-  (`idle` or `done`, no work in flight cut), unless its tasks are all finished, a PR it sent a
+  times this incarnation (`State.compactions`, cleared on its `agent.down`; counted from
+  `agent.signal` `compacting`, and for Devin CLI only from `compacted`: its `PreCompact` fires for
+  every background attempt, rate-limited retries included, so the reducer ignores Devin's
+  `compacting`) goes to a fresh session of its own profile once its turn is over
+  (`idle` or `done`, no work in flight cut), never while a `rate_limit` signal or stuck cause
+  stands, unless its tasks are all finished, a PR it sent a
   `READY` for has its `merge.done`, or a retire is under way. It is the same worktree and branch, the new agent takes the next free `<name>-N`
   (`cl-7-2`, then `cl-7-3`; an issue-less `cl-a-2` gives `cl-a-2-2`, cut to herdr's 32), and
   `replaces` closes the old pane: one implementer, one PR, one context. Without `--stuck-act`, or
@@ -1194,13 +1197,14 @@ Devin CLI and Codex match where their hook payloads share the shape.
 | `Notification` `quota_auto_resume_stale`, `quota_auto_resume_disabled` | `quota` |
 | `Notification` `quota_auto_resume_fired` | `resumed` |
 | `PreCompact` `trigger: auto` | `compacting` |
+| `PostCompaction` (Devin CLI), `PostCompact` (Claude Code), not `trigger: manual` | `compacted` |
 | `Stop` | `turn_end` |
 | `UserPromptSubmit` | `prompt` |
 | statusline `context_window.used_percentage` ≥ 90 | `context_full`, once per session (deduped in `claude-context-full.json` next to `claude-rate-limits.json`, keyed by `session_id`) |
 
 `StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`.
 `prompt` and `turn_end` mark a new episode: they clear the stored signal instead of storing
-one. An unknown hook event writes nothing.
+one. `compacted` stores nothing and clears only a stored `compacting`. An unknown hook event writes nothing.
 
 Install all of them in the project's `.claude/settings.json` (Devin CLI reads the same file).
 Every command ends in `|| true`: a Stop or UserPromptSubmit hook exiting 2 blocks Claude

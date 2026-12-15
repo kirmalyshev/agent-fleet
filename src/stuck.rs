@@ -1720,6 +1720,9 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
                     .is_some_and(|r| r.level == crate::event::Level::Implementer)
                 && s.spawn_of(id).is_some()
                 && !crate::spawn::replacement_open(s, id)
+                // #651: a rate limit stops every agent of the account at once; a handoff
+                // then only starts more sessions against the same limit.
+                && !rate_limited(s, id)
                 // Finished work, a merged PR, or a retire under way is nobody's to continue.
                 && !task_closed(s, id)
                 && !merged(s, events, id)
@@ -1735,6 +1738,14 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
         })
         .map(|(id, _)| id)
         .collect()
+}
+
+/// Whether `id`'s program reported a rate limit, or its screen showed one, and it still stands.
+fn rate_limited(s: &State, id: &str) -> bool {
+    s.signals.get(id).is_some_and(|g| g.signal == "rate_limit")
+        || s.stuck
+            .get(id)
+            .is_some_and(|k| k.cause == StuckCause::RateLimit)
 }
 
 /// Whether a PR `id` sent a `READY` for has ended its merge lifecycle (`merge.done`): its work
@@ -1990,6 +2001,46 @@ mod tests {
         assert!(worn(&log).is_empty(), "mid-turn: no work in flight is cut");
         log.push(state(4, a, AgentState::Done));
         assert_eq!(worn(&log), [a]);
+        // #651: devin's `PreCompact` fires for every background attempt, retries under a
+        // rate limit included; only its `PostCompaction` is a compaction.
+        let devin = |mins, signal: &str| {
+            ev(
+                mins,
+                a,
+                Known::AgentSignal(AgentSignal {
+                    agent: a.into(),
+                    program: "devin".into(),
+                    signal: signal.into(),
+                    detail: None,
+                }),
+            )
+        };
+        let mut dv = log[..6].to_vec();
+        dv.push(state(1, a, AgentState::Done));
+        dv.push(devin(2, "rate_limit"));
+        dv.extend((0..16).map(|_| devin(3, "compacting")));
+        let st = State::fold(&dv);
+        assert!(!st.compactions.contains_key(a), "attempts are not counted");
+        assert_eq!(st.signals[a].signal, "rate_limit", "nor hide the limit");
+        dv.extend((4..7).map(|m| devin(m, "compacted")));
+        assert!(worn(&dv).is_empty(), "never while rate limited");
+        dv.push(devin(7, "turn_end"));
+        assert_eq!(worn(&dv), [a]);
+        dv.push(ev(
+            8,
+            "host:h",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::RateLimit),
+                detail: "rate limited".into(),
+                until: None,
+                session: None,
+            }),
+        ));
+        assert!(
+            worn(&dv).is_empty(),
+            "a rate-limit stuck record holds it too"
+        );
         // Finished work, or a retire under way, is not handed on.
         let mut st = State::fold(&log);
         st.tasks.insert(
