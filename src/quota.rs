@@ -73,8 +73,13 @@ fn claude_file_for_env(config: Option<std::ffi::OsString>, home: &Path) -> Optio
 
 /// The file the stock `claude` key reads: the newest one in the data dir `dir` that no profile's
 /// account owns. A `CLAUDE_CONFIG_DIR` a pane merely inherits gets its own file from the hook,
-/// and still counts for `claude`.
-pub fn newest_unclaimed_claude(dir: &Path, claimed: &[PathBuf]) -> Option<PathBuf> {
+/// and still counts for `claude`. The stock file is never claimed. `claimed` is `None` when the
+/// profiles could not all be read: then only the stock file is safe to read.
+pub fn newest_unclaimed_claude(dir: &Path, claimed: Option<&[PathBuf]>) -> Option<PathBuf> {
+    let stock = dir.join("claude-rate-limits.json");
+    let Some(claimed) = claimed else {
+        return Some(stock);
+    };
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -84,7 +89,7 @@ pub fn newest_unclaimed_claude(dir: &Path, claimed: &[PathBuf]) -> Option<PathBu
             name.starts_with("claude-rate-limits") && name.ends_with(".json")
         })
         .map(|e| e.path())
-        .filter(|p| !claimed.contains(p))
+        .filter(|p| *p == stock || !claimed.contains(p))
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
@@ -908,14 +913,20 @@ mod tests {
         let claimed = file("claude-rate-limits-00000000000000aa.json", 0);
         file("claude-rate-limits.json.tmp", 0);
         assert_eq!(
-            newest_unclaimed_claude(dir.path(), std::slice::from_ref(&claimed)),
-            Some(stock)
+            newest_unclaimed_claude(dir.path(), Some(&[claimed.clone(), stock.clone()])),
+            Some(stock.clone()),
+            "a profile naming the stock dir does not take the stock file away"
         );
         let inherited = file("claude-rate-limits-00000000000000bb.json", 10);
         assert_eq!(
-            newest_unclaimed_claude(dir.path(), &[claimed]),
+            newest_unclaimed_claude(dir.path(), Some(&[claimed])),
             Some(inherited),
             "a dir no profile names still counts for the stock key"
+        );
+        assert_eq!(
+            newest_unclaimed_claude(dir.path(), None),
+            Some(stock),
+            "unreadable profiles: no account file may pass for stock"
         );
     }
 

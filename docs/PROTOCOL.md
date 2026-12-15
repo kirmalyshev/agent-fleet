@@ -234,8 +234,8 @@ scoped per host. A claude profile that exports `CLAUDE_CONFIG_DIR` is a separate
 quota kind is `claude@<the configured value, with non-path characters percent-encoded>` rather than plain `claude`, so routing and `ps`
 never confuse it with the stock account. The raw configured value is the account key, so different
 spellings of one directory are different keys, except an empty value or the stock directory
-(`~/.claude`, or the same as an absolute path on the machine that reads the profile), which stays
-plain `claude`. Only a value declared in the profile's `env` splits
+spelled `~/.claude`), which stays plain `claude`. The same directory as an absolute path keeps its
+own key and reads the stock file. Only a value declared in the profile's `env` splits
 an account: a `CLAUDE_CONFIG_DIR` the pane merely inherits counts toward plain `claude`, so a claude
 profile should set the variable or unset it. A pane herdr restores after a restart is a fresh shell
 without the profile's exports, so an agent resumed there runs on the account that shell names. The host samples three file/cache sources every minute:
@@ -245,7 +245,7 @@ the newest session log under `~/.codex/sessions` for codex, the
 and passes the input on to the command it wraps; the hook picks the file by the
 `CLAUDE_CONFIG_DIR` it inherits, `claude-rate-limits.json` for the stock directory and a digested
 name for any other; a configured account reads its own file, and plain `claude` reads the newest
-file no profile's account claims), and the newest cached `devin auth status` under `~/.cache/devin/cli` for devin. For agy (Google
+file no profile's account claims, or only the stock file while some profiles cannot be loaded), and the newest cached `devin auth status` under `~/.cache/devin/cli` for devin. For agy (Google
 Antigravity CLI) it runs a 20-second `agy -p "/usage" --output-format json` probe every five
 minutes, with stdin closed so a logged-out CLI cannot wait for an authentication code and with
 `--log-file` pointed at the null device so the probe itself does not fill agy's log directory.

@@ -402,14 +402,6 @@ fn quota_account_label(raw: &str) -> String {
     out
 }
 
-/// `~/.claude`, spelled with the tilde or as this machine's absolute path (`Path` equality
-/// ignores a trailing slash).
-fn is_stock_claude_dir(dir: &str) -> bool {
-    directories::BaseDirs::new().is_some_and(|b| {
-        Path::new(&expand_tilde(dir, b.home_dir())) == b.home_dir().join(".claude")
-    })
-}
-
 /// The quota key a profile uses. Most profiles share their program's one account; a claude
 /// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
 /// configured value, so the key needs no knowledge of the target host's home directory.
@@ -417,7 +409,9 @@ pub(crate) fn quota_kind(profile: &Profile) -> String {
     if profile.kind == "claude"
         && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
         && !dir.is_empty()
-        && !is_stock_claude_dir(dir)
+        // `Path` equality ignores a trailing slash. Only the tilde spelling: every machine
+        // must compute the same key, and an absolute home path means something on one of them.
+        && Path::new(dir) != Path::new("~/.claude")
     {
         return format!("claude@{}", quota_account_label(dir));
     }
@@ -7794,14 +7788,8 @@ profile = "devin"
         assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude@~/.claude-work");
         assert_eq!(quota_kind(&c.profiles["devin"]), "devin");
 
-        let home = directories::BaseDirs::new().unwrap();
-        let abs = home.home_dir().join(".claude");
-        for stock in [
-            "~/.claude".to_string(),
-            "~/.claude/".to_string(),
-            abs.to_string_lossy().into_owned(),
-        ] {
-            let c = cfg(&src.replacen("~/.claude-work", &stock, 1)).unwrap();
+        for stock in ["~/.claude", "~/.claude/"] {
+            let c = cfg(&src.replacen("~/.claude-work", stock, 1)).unwrap();
             assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude", "{stock}");
         }
     }

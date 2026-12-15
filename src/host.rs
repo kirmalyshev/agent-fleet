@@ -4374,18 +4374,25 @@ impl Host {
     /// The claude accounts this host's profiles can start beyond the stock one: quota key and
     /// locally expanded config dir. The key uses the profile's raw configured value, matching
     /// what the routing CLI can compute without knowing this host's home directory.
-    fn claude_account_sources(&self) -> Vec<(String, PathBuf)> {
+    /// The flag is false when a checkout's profiles could not be read, so which files are claimed is
+    /// unknown.
+    fn claude_account_sources(&self) -> (Vec<(String, PathBuf)>, bool) {
         let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let mut out = BTreeMap::new();
+        let mut complete = true;
         let Ok(checkouts) = self.cfg.checkouts_now() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         for checkout in checkouts.values() {
-            let Ok((cfg, _)) = crate::spawn::load_in(checkout, self.cfg.config_dir.as_deref())
-            else {
-                continue;
+            let cfg = match crate::spawn::load_in(checkout, self.cfg.config_dir.as_deref()) {
+                Ok((cfg, _)) => cfg,
+                Err(e) => {
+                    eprintln!("quota: claude accounts unknown, reading the stock file only: {e:#}");
+                    complete = false;
+                    continue;
+                }
             };
             for profile in cfg.profiles.values() {
                 if profile.kind != "claude" || crate::spawn::quota_kind(profile) == "claude" {
@@ -4398,7 +4405,7 @@ impl Host {
                 );
             }
         }
-        out.into_iter().collect()
+        (out.into_iter().collect(), complete)
     }
 
     /// Every `QUOTA_EVERY`: each agent program's usage quota on this machine, sent when
@@ -4431,17 +4438,17 @@ impl Host {
             self.publish_quota(q, kind, read.flatten(), false).await;
         }
         let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-        let accounts: Vec<(String, PathBuf)> = self
-            .claude_account_sources()
+        let (sources, complete) = self.claude_account_sources();
+        let accounts: Vec<(String, PathBuf)> = sources
             .into_iter()
             .filter_map(|(kind, dir)| {
                 Some((kind, crate::quota::claude_file_for(&dir, home.as_deref()?)?))
             })
             .collect();
         let claimed: Vec<PathBuf> = accounts.iter().map(|(_, f)| f.clone()).collect();
-        let stock = crate::client::Paths::base()
-            .ok()
-            .and_then(|d| crate::quota::newest_unclaimed_claude(&d, &claimed));
+        let stock = crate::client::Paths::base().ok().and_then(|d| {
+            crate::quota::newest_unclaimed_claude(&d, complete.then_some(&claimed[..]))
+        });
         let mut claude = vec![(
             "claude".to_string(),
             stock.map(|f| crate::quota::claude(host, &f)),
@@ -11702,7 +11709,8 @@ profile = "work"
             ),
             Store::open(&dir.path().join("replica.db")).unwrap(),
         );
-        let accounts = host.claude_account_sources();
+        let (accounts, complete) = host.claude_account_sources();
+        assert!(complete);
         assert_eq!(
             accounts
                 .iter()
