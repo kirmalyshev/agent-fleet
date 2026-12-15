@@ -1741,6 +1741,37 @@ mod tests {
         assert_eq!(escalate(&s, worker), Some(root));
     }
 
+    #[test]
+    fn a_lead_whose_spawn_can_no_longer_run_is_dead() {
+        // An unanswered request past `REQUEST_MAX_AGE` only ever resolves "expired":
+        // the lead is dead for escalation rather than holding notices forever.
+        let now = Utc::now();
+        let worker = "agent:h/s/w";
+        let lead = "agent:h/s/lead";
+        let root = "agent:h/s/root";
+        let mut s = State::default();
+        let role = |lead: Option<&str>| crate::state::Role {
+            level: Level::Implementer,
+            lead: lead.map(str::to_string),
+            domain: None,
+            by: "agent:h/s/root".into(),
+            since: now,
+        };
+        s.roles.insert(worker.into(), role(Some(lead)));
+        s.roles.insert(lead.into(), role(Some(root)));
+        s.roles.insert(root.into(), role(None));
+        s.agents
+            .insert(root.into(), agent(AgentState::Idle, now, "/w/r", 0, 1));
+        s.agents
+            .insert_away(lead.into(), now - Duration::minutes(20));
+        let mut sp = crate::cache::tests::spawn(lead, "h", true);
+        sp.result = None;
+        sp.answered = None;
+        sp.since = now - Duration::minutes(20);
+        s.spawns.insert("sp".into(), sp);
+        assert_eq!(escalate(&s, worker), Some(root));
+    }
+
     fn agent(state: AgentState, since: DateTime<Utc>, cwd: &str, cpu: u32, rss_kb: u64) -> Agent {
         Agent {
             life: String::new(),

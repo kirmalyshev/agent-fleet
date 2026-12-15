@@ -1469,8 +1469,9 @@ async fn uv_prune(rep: &mut Report) {
 
 /// How long `agent` has been dead at `now` (#438): its `agent.down` (`gone`), or — never
 /// up — its latest spawn record's activity, whichever is later. `None` while it is up, a
-/// respawn is under an hour old, or nothing remembers a down: an owner a marker names with
-/// no record and no `gone` is unproven, not dead-forever.
+/// spawn request under its id can still be answered or is being run, or nothing remembers
+/// a down: an owner a marker names with no record and no `gone` is unproven, not
+/// dead-forever.
 pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
     owners_down(s, &[agent.to_string()], now)
 }
@@ -3213,8 +3214,9 @@ mod tests {
         let mut down = State::default();
         down.agents.insert_away(a.into(), chrono::Utc::now());
         assert!(!retired(&down, a), "down, no spawn record");
-        down.spawns
-            .insert("p".into(), crate::cache::tests::spawn(a, "h", true));
+        let mut landed = crate::cache::tests::spawn(a, "h", true);
+        landed.since = chrono::Utc::now() - chrono::Duration::minutes(1);
+        down.spawns.insert("p".into(), landed);
         assert!(!retired(&down, a), "down a moment: the pane may come back");
         let later = chrono::Utc::now() + chrono::Duration::hours(2);
         assert!(
@@ -4043,6 +4045,30 @@ mod tests {
             crate::cache::in_use(&s, a),
             "an open request still counts as in use"
         );
+    }
+
+    #[test]
+    fn a_spawn_being_run_keeps_its_claim_until_the_boots_bound() {
+        // Once `spawn.started` is written the request is executing, not expirable: its
+        // claim holds for `DEAD_AFTER`, not the request's `REQUEST_MAX_AGE`, so the
+        // stale-claim sweep cannot resolve it mid-run.
+        let now = chrono::Utc::now();
+        let mut s = crate::state::State::default();
+        let a = "agent:h/s/x";
+        let asked = now - crate::spawn::REQUEST_MAX_AGE - chrono::Duration::minutes(1);
+        s.spawns.insert("e0".into(), spawn_of(a, asked));
+        s.spawn_started.insert(
+            "e0".into(),
+            crate::state::SpawnStart {
+                run: "r".into(),
+                at: asked,
+            },
+        );
+        assert_eq!(dead_for(&s, a, now), None);
+        assert!(matches!(
+            crate::tree::tree_of(&s, &[a.to_string()], now),
+            crate::tree::Tree::Claimed { .. }
+        ));
     }
 
     #[test]

@@ -249,11 +249,12 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
         return fold(Tree::Held { owners: me() }, down);
     }
     // No down since the spawn: an unanswered claim or a boot that never came up goes stale.
-    // A claim past `REQUEST_MAX_AGE` can only ever be answered "expired", so it stops holding
-    // the tree once the stale-claim sweep can reach it (#534); a boot gets `DEAD_AFTER`.
+    // An unstarted claim past `REQUEST_MAX_AGE` can only ever be answered "expired", so it
+    // stops holding the tree once the stale-claim sweep can reach it (#534); a claim its
+    // host already started is executing, and executing keeps the boot's `DEAD_AFTER`.
     let last = sp.answered.unwrap_or(sp.since);
     let stale = match t {
-        Tree::Claimed { .. } => crate::spawn::REQUEST_MAX_AGE,
+        Tree::Claimed { .. } if !s.spawn_started.contains_key(id) => crate::spawn::REQUEST_MAX_AGE,
         _ => DEAD_AFTER,
     };
     if now - last >= stale {

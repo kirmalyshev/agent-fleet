@@ -21,39 +21,66 @@ const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
 /// derived here and only here; callers match on it instead of re-deriving (#502, #534).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Life {
-    /// Nothing remembers it: never seen, or its record pruned.
+    /// Nothing remembers it: never seen, or its record pruned — or its spawn answered ok
+    /// and it is still booting.
     Unknown,
-    /// Not up, and the latest spawn under its id is not answered yet.
+    /// Not up, and the latest spawn under its id can still be answered or is being run.
     Requested {
         at: DateTime<Utc>,
     },
     Up,
-    /// Down under `DOWN_FOR`: it may return.
+    /// The log knows it ended — a down this incarnation lived, its spawn's failed answer,
+    /// or a request past the age it can run — under `DOWN_FOR` ago; it may still return.
     Down,
-    /// Down `DOWN_FOR` or longer.
+    /// The same for `DOWN_FOR` or longer.
     Gone,
     /// A retire newer than its latest spawn removed it.
     Retired,
 }
 
 impl State {
+    /// Where `agent`'s latest incarnation stands at `now`, judged against its latest
+    /// spawn: the one place liveness is derived; callers match on it (#502, #534).
     pub fn life(&self, agent: &str, now: DateTime<Utc>) -> Life {
         if self.agents.contains_key(agent) {
             return Life::Up;
         }
-        let spawn = crate::spawn::find_spawn(self, agent);
-        if let Some(sp) = spawn
+        let spawn = crate::spawn::find_claim(self, agent);
+        if let Some((id, sp)) = spawn
             && sp.result.is_none()
+            // A request can still be answered until it is too old to run — but one its
+            // host already started is executing, and executing keeps the boot's bound.
+            && match self.spawn_started.contains_key(id) {
+                true => now - sp.since < DOWN_FOR,
+                false => now - sp.since <= crate::spawn::REQUEST_MAX_AGE,
+            }
         {
             return Life::Requested { at: sp.since };
         }
         let retired = self.retires.values().any(|r| {
-            r.request.agent == agent && r.removed() && spawn.is_none_or(|sp| r.since >= sp.since)
+            r.request.agent == agent
+                && r.removed()
+                && spawn.is_none_or(|(_, sp)| r.since >= sp.since)
         });
         if retired {
             return Life::Retired;
         }
-        match self.agents.away_since(agent) {
+        // The down that counts is the one this incarnation lived: at or after its latest
+        // spawn's request (`tree_of`'s rule), counted from the answer when that came
+        // first. With none, the death the log knows is the spawn's own — a failed
+        // answer, or a request past the age it can still run. An answer of ok is a
+        // boot, not a down.
+        let down = match self.agents.away_since(agent) {
+            Some(at) if spawn.is_none_or(|(_, sp)| at >= sp.since) => {
+                Some(at.max(spawn.and_then(|(_, sp)| sp.answered).unwrap_or(at)))
+            }
+            _ => spawn.and_then(|(_, sp)| match &sp.result {
+                Some(r) if !r.ok => Some(sp.answered.unwrap_or(sp.since)),
+                Some(_) => None,
+                None => Some(sp.since),
+            }),
+        };
+        match down {
             Some(at) if now - at >= DOWN_FOR => Life::Gone,
             Some(_) => Life::Down,
             None => Life::Unknown,
@@ -349,6 +376,14 @@ impl Agents {
             .map(|(id, _)| id)
     }
 
+    /// Every id the log remembers as not up: away, or left before it was ever seen.
+    pub fn not_up_ids(&self) -> impl Iterator<Item = &String> {
+        self.0
+            .iter()
+            .filter(|(_, p)| !matches!(p, Presence::Up(_)))
+            .map(|(id, _)| id)
+    }
+
     pub fn returning(&self, id: &str) -> bool {
         matches!(
             self.0.get(id),
@@ -472,8 +507,14 @@ mod tests {
         s.agents.insert_away(a.into(), now - DOWN_FOR);
         assert_eq!(s.life(a, now), Life::Gone);
         // A spawn requested under the id is a new incarnation being born, not a dead one.
-        s.spawns.insert("sp".into(), spawn(t(50), None));
-        assert_eq!(s.life(a, now), Life::Requested { at: t(50) });
+        s.spawns
+            .insert("sp".into(), spawn(now - chrono::Duration::minutes(5), None));
+        assert_eq!(
+            s.life(a, now),
+            Life::Requested {
+                at: now - chrono::Duration::minutes(5)
+            }
+        );
         s.agents.insert(a.into(), agent());
         assert_eq!(s.life(a, now), Life::Up);
     }
@@ -485,26 +526,107 @@ mod tests {
         let mut s = State::default();
         s.retires.insert("r".into(), retire(a, t(1)));
         assert_eq!(s.life(a, now), Life::Retired);
-        s.spawns.insert("sp".into(), spawn(t(50), None));
-        assert_eq!(s.life(a, now), Life::Requested { at: t(50) });
+        s.spawns
+            .insert("sp".into(), spawn(now - chrono::Duration::minutes(5), None));
+        assert_eq!(
+            s.life(a, now),
+            Life::Requested {
+                at: now - chrono::Duration::minutes(5)
+            }
+        );
         // Answered and gone since: the old retire is older than this life and no longer says.
         s.spawns.insert(
             "sp".into(),
             spawn(t(50), Some(serde_json::json!({"agent": a, "ok": false}))),
         );
-        assert_eq!(s.life(a, now), Life::Unknown);
+        assert_eq!(s.life(a, now), Life::Gone);
     }
 
     #[test]
-    fn an_older_open_request_makes_neither_life_nor_death_but_guards_hold() {
+    fn an_older_open_request_is_no_shield_but_still_a_guard() {
         let a = "agent:h/s/a";
         let mut s = State::default();
         s.spawns.insert("old".into(), spawn(t(1), None));
         let failed = serde_json::json!({ "agent": a, "ok": false });
         s.spawns.insert("new".into(), spawn(t(2), Some(failed)));
-        assert_eq!(s.life(a, t(3)), Life::Unknown);
-        // Deletion guards still count any open request under the id as in use (#534).
+        // The latest spawn answered failed: the death is the answer, the older open
+        // request does not shield it — but does still count as in use (#534).
+        assert_eq!(s.life(a, t(3)), Life::Down);
         assert!(crate::cache::in_use(&s, a));
+    }
+
+    #[test]
+    fn a_down_of_an_older_life_is_not_this_lifes() {
+        // The down before this spawn is the previous incarnation's (#502): a spawn
+        // answered ok and still booting is not down, and a stale down must not retire it.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.agents.insert_away(a.into(), t(10));
+        let ok = serde_json::json!({ "agent": a, "ok": true });
+        s.spawns.insert("sp".into(), spawn(t(20), Some(ok)));
+        assert_eq!(s.life(a, t(10_000)), Life::Unknown);
+    }
+
+    #[test]
+    fn a_failed_answer_is_this_lifes_death() {
+        // With no down of its own, the death the log knows is the failed answer,
+        // counted from the answer — an older life's down does not start the clock.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.agents.insert_away(a.into(), t(10));
+        let mut sp = spawn(t(20), Some(serde_json::json!({ "agent": a, "ok": false })));
+        sp.answered = Some(t(30));
+        s.spawns.insert("sp".into(), sp);
+        assert_eq!(s.life(a, t(10) + DOWN_FOR), Life::Down);
+        assert_eq!(s.life(a, t(30) + DOWN_FOR), Life::Gone);
+    }
+
+    #[test]
+    fn a_request_that_can_no_longer_run_is_dead_since_asked() {
+        // Past `REQUEST_MAX_AGE` an unanswered request can only ever be answered
+        // "expired" (#534): the incarnation is dead since it was asked, like
+        // `tree::owner_tree`'s `Dead { since }`.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        let asked = t(10);
+        s.spawns.insert("sp".into(), spawn(asked, None));
+        assert_eq!(
+            s.life(a, asked + crate::spawn::REQUEST_MAX_AGE),
+            Life::Requested { at: asked }
+        );
+        assert_eq!(
+            s.life(
+                a,
+                asked + crate::spawn::REQUEST_MAX_AGE + chrono::Duration::seconds(1)
+            ),
+            Life::Down
+        );
+        assert_eq!(s.life(a, asked + DOWN_FOR), Life::Gone);
+    }
+
+    #[test]
+    fn a_spawn_being_run_stays_requested_for_the_boots_bound() {
+        // `spawn.started` written means it is executing: running keeps the boot's bound,
+        // not the request's — the stale-claim sweep may not resolve it mid-run.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        let asked = t(10);
+        s.spawns.insert("sp".into(), spawn(asked, None));
+        s.spawn_started.insert(
+            "sp".into(),
+            crate::state::SpawnStart {
+                run: "r".into(),
+                at: asked,
+            },
+        );
+        assert_eq!(
+            s.life(
+                a,
+                asked + crate::spawn::REQUEST_MAX_AGE + chrono::Duration::minutes(1)
+            ),
+            Life::Requested { at: asked }
+        );
+        assert_eq!(s.life(a, asked + DOWN_FOR), Life::Gone);
     }
 
     fn up(session: &str) -> Move<'_> {

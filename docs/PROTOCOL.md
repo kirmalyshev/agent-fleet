@@ -1072,8 +1072,9 @@ the host re-reads it each minute.
   also retires a dead agent's own worktree — one a spawn record or the marker names, never a
   tree the fleet did not make — once every agent the record or marker names has been down that
   long (`agent.down`, or the last spawn activity of an agent never up; a newer spawn still
-  answerable means it may come back — past the request's age limit it can only be answered
-  `expired`, so it holds nothing — and an up agent's or an unnamed tree is never touched), its
+  answerable means it may come back — an unstarted request past its age limit can only be
+  answered `expired`, so it holds nothing, while one the host already started is running
+  and holds until `DEAD_AFTER` — and an up agent's or an unnamed tree is never touched), its
   HEAD has no
   commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
   branch (an open PR keeps it), and every process rooted in it is the login shell of a pane

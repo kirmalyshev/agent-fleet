@@ -1601,11 +1601,38 @@ pub fn lead_of(sp: &Spawn) -> String {
 
 /// The latest fleet spawn of an agent: by full id or by its name in the session.
 pub fn find_spawn<'a>(state: &'a State, agent: &str) -> Option<&'a Spawn> {
+    find_claim(state, agent).map(|(_, sp)| sp)
+}
+
+/// `find_spawn`, keyed: the request's event id along with the record, for callers that
+/// also consult `state.spawn_started`.
+pub fn find_claim<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {
     state
         .spawns
+        .iter()
+        .filter(|(_, sp)| sp.request.agent == agent || short(&sp.request.agent) == agent)
+        .max_by_key(|(_, sp)| sp.since)
+}
+
+/// The worktree `agent`'s latest spawn answered ok put it in (`find_spawn`'s "latest"
+/// rule): where its branch lives while it is down or being spawned again.
+pub fn landed_tree<'a>(s: &'a State, agent: &str) -> Option<(&'a str, &'a str)> {
+    s.spawns
         .values()
-        .filter(|s| s.request.agent == agent || short(&s.request.agent) == agent)
-        .max_by_key(|s| s.since)
+        .filter(|sp| {
+            (sp.request.agent == agent || short(&sp.request.agent) == agent)
+                && sp
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| r.ok && r.worktree.is_some())
+        })
+        .max_by_key(|sp| sp.since)
+        .and_then(|sp| {
+            sp.result
+                .as_ref()
+                .and_then(|r| r.worktree.as_deref())
+                .map(|w| (sp.request.host.as_str(), w))
+        })
 }
 
 /// How long `spawn` follows the hub for its `spawn.result`.
@@ -3342,6 +3369,13 @@ async fn start_and_run(
     run: &str,
     seen: &mut HashSet<String>,
 ) {
+    // It aged past `REQUEST_MAX_AGE` queued behind earlier spawns: it can only ever be
+    // answered "expired" now — an unstarted request that old holds no tree (#534), so
+    // running it would race the stale-claim sweep that can already reach it.
+    if Utc::now() - sp.since > REQUEST_MAX_AGE {
+        reject(host, id, sp, SPAWN_EXPIRED, state).await;
+        return;
+    }
     // A restart that began meanwhile takes no new spawn: the new process runs it.
     let Some(busy) = host.busy_guard(format!("spawn of {}", sp.request.agent)) else {
         return;
@@ -8901,6 +8935,21 @@ profile = "devin"
             "a start the host will not run is never written"
         );
         assert!(result(&host).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_aged_out_in_the_queue_is_answered_expired() {
+        // Selected while young, aged past `REQUEST_MAX_AGE` behind earlier spawns: it can
+        // only ever be answered "expired" — the sweep already treats its claim as dead
+        // (#534), so starting it now would race that. `spawn.started` is never written.
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
+        let mut sp = spawn_of(req(None));
+        sp.since = Utc::now() - REQUEST_MAX_AGE - chrono::Duration::minutes(1);
+        let mut seen = HashSet::from(["req1".to_string()]);
+        start_and_run(&host, "req1", &sp, &State::default(), RUN, &mut seen).await;
+        assert!(started_recorded(&host).is_empty());
+        assert_eq!(result(&host).unwrap().error.as_deref(), Some(SPAWN_EXPIRED));
     }
 
     #[tokio::test]
