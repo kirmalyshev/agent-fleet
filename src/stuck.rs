@@ -1599,8 +1599,9 @@ pub async fn check(
         &cause,
         ep,
     ) && let Some(act) = downgrade(host.cfg.stuck_act, s.in_tree(id), s, id, &cause, act)
+        && !run(host, s, events, id, a, &cause, act).await
     {
-        run(host, s, events, id, a, &cause, act).await;
+        ep.fired = false;
     }
     Some((cause, tail))
 }
@@ -1657,7 +1658,7 @@ async fn run(
     a: &Agent,
     cause: &Cause,
     act: Act,
-) {
+) -> bool {
     let name = crate::host::short(id);
     match act {
         Act::Continue => {
@@ -1668,7 +1669,7 @@ async fn run(
                         Body::Known(Known::MsgSent(m))
                             if m.kind == "CONTINUE" && m.reference == cause.kind.name() && m.to == id)
             }) {
-                return;
+                return true;
             }
             host.publish(host.presence(Known::MsgSent(MsgSent {
                 to: id.to_string(),
@@ -1688,7 +1689,7 @@ async fn run(
                         Body::Known(Known::MsgSent(m))
                             if m.kind == kind && m.reference == name && m.to == to)
             }) {
-                return;
+                return true;
             }
             host.publish(host.presence(Known::MsgSent(MsgSent {
                 to,
@@ -1717,9 +1718,11 @@ async fn run(
                     "agent-fleet host: handoff for {id} on {}: {e:#}",
                     cause.kind.name()
                 );
+                return false;
             }
         }
     }
+    true
 }
 
 /// #457: automatic context compactions after which an implementer's work moves to a fresh
@@ -1755,7 +1758,11 @@ pub fn worn_out<'a>(
                         sp.handoff,
                         crate::handoff::Handoff::Requested { .. }
                             | crate::handoff::Handoff::Replaced { .. }
-                    ) && !matches!(sp.handoff, crate::handoff::Handoff::Suggested { at } if at >= c.last)
+                    ) && !matches!(
+                        sp.handoff,
+                        crate::handoff::Handoff::Suggested { at }
+                            | crate::handoff::Handoff::Failed { at, .. } if at >= c.last
+                    )
                 })
                 // #651: a rate limit stops every agent of the account at once; a handoff
                 // then only starts more sessions against the same limit.
@@ -2279,6 +2286,24 @@ profile = "work"
         }
         replaced.push(r);
         assert!(worn(&replaced).is_empty(), "a replacement is open");
+        // A failed replacement is tried once per compaction, not once per pass.
+        let mut failed = replaced.clone();
+        let mut res = ev(
+            4,
+            "host:h",
+            Known::SpawnResult(crate::event::SpawnResult {
+                agent: "agent:h/s/a-2".into(),
+                ok: false,
+                pane: None,
+                worktree: None,
+                error: Some("x".into()),
+            }),
+        );
+        res.re = Some(failed.last().unwrap().id.clone());
+        failed.push(res);
+        assert!(worn(&failed).is_empty(), "failed since the last compaction");
+        failed.push(compact(6, a));
+        assert_eq!(worn(&failed), [a], "a later compaction retries");
         assert!(
             worn_out(&State::fold(&log), &log, "h", "agent:h/t/", Utc::now()).is_empty(),
             "another session's"

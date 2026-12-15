@@ -3434,17 +3434,25 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>)
 /// worktree is the new agent's now — never removed. The pane is the one its own spawn result
 /// named: never a short name, which a later agent may already have taken (#640). Returns false
 /// when a close failed; `old_closed` turns true on the `agent.down` of that pane.
-async fn close_replaced(host: &Host, old: &Spawn) -> bool {
+async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
     let sock = &host.cfg.herdr_socket;
     let agent = &old.request.agent;
-    let Some(pane) = old.result().and_then(|r| r.pane.as_deref()) else {
+    let Some(pane) = live.or_else(|| old.result().and_then(|r| r.pane.as_deref())) else {
         eprintln!("agent-fleet host: the replaced agent {agent} has no pane in its spawn result");
         return false;
     };
     // The pane id is also the `agent.get` target, so a name reuse cannot point the close at a
     // newcomer. The workspace id is not in the spawn result; herdr still knows it by pane.
     let workspace = match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
-        Ok(info) => info["agent"]["workspace_id"].as_str().map(str::to_string),
+        Ok(info) => {
+            // herdr reuses pane ids: another agent in this one is not ours to close.
+            let name = agent.rsplit('/').next().unwrap_or(agent);
+            if let Some(other) = info["agent"]["name"].as_str().filter(|n| *n != name) {
+                eprintln!("agent-fleet host: pane {pane} holds {other} now, not {agent}");
+                return false;
+            }
+            info["agent"]["workspace_id"].as_str().map(str::to_string)
+        }
         Err(e) => {
             eprintln!("agent-fleet host: the replaced agent {agent} at {pane}: {e:#}");
             None
@@ -3789,6 +3797,7 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     // it stays, and the lead hears why.
     if let Some(replaces) = r.replaces.as_deref() {
         let view = host.view().ok();
+        let mut left_open = false;
         if landed && tasks_known && untransferred.is_empty() {
             match view
                 .as_ref()
@@ -3797,8 +3806,14 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 // Retried here, behind the same gate: a later pass cannot know whether the
                 // start and the task moves were verified.
                 Some((_, old)) => {
+                    left_open = true;
                     for _ in 0..3 {
-                        if close_replaced(host, old).await {
+                        let live = view
+                            .as_ref()
+                            .and_then(|v| v.state.agents.get(&old.request.agent))
+                            .and_then(|a| a.pane.as_deref());
+                        if close_replaced(host, old, live).await {
+                            left_open = false;
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -3813,10 +3828,14 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
         let old_agent = view
             .as_ref()
             .map_or(replaces, |v| v.state.replaced_agent(replaces));
-        if let Some(m) = lead
+        if let Some(mut m) = lead
             .as_deref()
             .and_then(|l| handoff_tell_result(r, l, &untransferred, tasks_known, landed, old_agent))
         {
+            if left_open {
+                m.text
+                    .push_str(" Closing the old agent's pane failed: close it by hand.");
+            }
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
@@ -3977,12 +3996,13 @@ pub async fn hand_off(
 ) -> Result<()> {
     // `state` is the pass's snapshot; an earlier initiator of the same pass may have written
     // since. The replica has that write.
-    if host.view().is_ok_and(|v| {
-        v.state
-            .spawns
-            .get(old_spawn)
-            .is_some_and(|s| !crate::handoff::may_request(&s.handoff, cause))
-    }) {
+    if let Ok(v) = host.view()
+        && let Some(old) = v.state.spawns.get(old_spawn)
+        && !crate::handoff::may_request(&old.handoff, cause)
+    {
+        if matches!(old.handoff, crate::handoff::Handoff::Suggested { .. }) {
+            bail!("its lead was already asked to hand it off");
+        }
         return Ok(());
     }
     let checkout = host
@@ -4416,7 +4436,7 @@ fn select(
             }
             None => {}
         }
-        if !accepted_replacement(state, id, sp) {
+        if !accepted_replacement(state, id, sp) && now - sp.since <= REQUEST_MAX_AGE {
             continue;
         }
         if !seen.insert(id.clone()) {
@@ -9069,6 +9089,20 @@ profile = "devin"
         let res = result(&host).unwrap();
         assert!(!res.ok && res.error.unwrap().contains("mutually exclusive"));
         assert!(stub.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pane_another_agent_took_is_not_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = json!({"result": {"agent":
+            {"name": "other", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run(dir.path(), &[("agent.get", vec![other])]).await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(!close_replaced(&host, &s.spawns[&asked.id], None).await);
+        assert!(!stub.calls().contains(&"pane.close".into()));
     }
 
     #[tokio::test]
