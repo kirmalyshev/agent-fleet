@@ -3,7 +3,7 @@
 //! and `step` picks the single action a cause gets per episode — a `continue`, a key, a
 //! handoff or a word to the lead — logged as events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
@@ -1276,10 +1276,9 @@ fn tell_or_fail(
 
 // ---------- the host side ----------
 
-/// The pushes (`HUNG`/`STALLED`) already reported and each agent's episode state.
+/// Each agent's per-episode stuck-act state.
 #[derive(Default)]
 pub struct Seen {
-    pub reported: HashSet<String>,
     pub episodes: HashMap<String, Episode>,
 }
 
