@@ -12,10 +12,10 @@ use crate::proof::{self, ProofWrite};
 pub use crate::proof::{Kept, Orphan, ProcProof, Service};
 
 use crate::event::{
-    ActorKind, AgentQuota, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested,
-    MergeResult, MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit,
-    SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION, TaskState, TreesRequested,
-    TreesResult, Unqueued, UpdateResult, WorktreeProcs, WorktreeState,
+    ActorKind, AgentQuota, AgentState, Body, COORDINATOR, Event, HangNotice, Known, Level,
+    MergeRequested, MergeResult, MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold,
+    ResourceLimit, SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION, TaskState,
+    TreesRequested, TreesResult, Unqueued, UpdateResult, WorktreeProcs, WorktreeState,
 };
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
@@ -2375,6 +2375,49 @@ pub const STILL_WAITING: &str = "STILL-WAITING";
 
 /// A tell to a working agent still unread this long after its send goes back to its sender.
 pub const UNREAD_ESCALATE: chrono::Duration = chrono::Duration::minutes(10);
+/// What a `proc.hung` record does to the stored report of its pid.
+#[derive(Debug, PartialEq)]
+enum HangMove {
+    Store(ProcessHung),
+    Clear,
+}
+
+fn hang_rank(n: Option<HangNotice>) -> u8 {
+    match n {
+        None | Some(HangNotice::Untold) => 0,
+        Some(HangNotice::OwnerTold { .. }) => 1,
+        Some(HangNotice::Escalated { .. }) => 2,
+    }
+}
+
+/// The transition table of one hung-process report, keyed by pid and process start. A report
+/// of the stored process dates from its first sighting and moves its notice only forward
+/// (`Untold`, `OwnerTold`, `Escalated`); a report without a notice (an older writer) keeps the
+/// stored one. A report or clear naming an older `started` than the stored one is a late event
+/// of a reused pid and changes nothing; a newer `started` starts a new episode. A clear that
+/// names no `started` (an older writer) clears whatever stands. `None`: refused.
+fn hang_next(stored: Option<&ProcessHung>, d: &ProcessHung, ts: DateTime<Utc>) -> Option<HangMove> {
+    let older = stored
+        .and_then(|h| h.started.zip(d.started))
+        .is_some_and(|(have, got)| got < have);
+    if older {
+        return None;
+    }
+    if d.evidence.is_none() {
+        return Some(HangMove::Clear);
+    }
+    let same = stored.filter(|h| h.started == d.started);
+    let notice = match same {
+        Some(h) if hang_rank(d.notice) <= hang_rank(h.notice) => h.notice,
+        _ => d.notice,
+    };
+    Some(HangMove::Store(ProcessHung {
+        since: same.and_then(|h| h.since).or(d.since).or(Some(ts)),
+        notice,
+        ..d.clone()
+    }))
+}
+
 /// A `working` agent with no turn boundary this long is likely hung: unread tells to it go back.
 pub const WORKING_HUNG: chrono::Duration = chrono::Duration::minutes(60);
 
@@ -5986,22 +6029,14 @@ impl State {
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::ProcessHung(d) => {
                 let key = format!("{}:{}", d.host, d.pid);
-                if d.evidence.is_some() {
-                    // A reused pid's report starts its own episode.
-                    let since = self
-                        .hung
-                        .get(&key)
-                        .filter(|h| h.started == d.started)
-                        .and_then(|h| h.since);
-                    self.hung.insert(
-                        key,
-                        ProcessHung {
-                            since: since.or(d.since).or(Some(ts)),
-                            ..d.clone()
-                        },
-                    );
-                } else {
-                    self.hung.remove(&key);
+                match hang_next(self.hung.get(&key), d, ts) {
+                    Some(HangMove::Store(r)) => {
+                        self.hung.insert(key, r);
+                    }
+                    Some(HangMove::Clear) => {
+                        self.hung.remove(&key);
+                    }
+                    None => {}
                 }
             }
             // Only the host it names may start its spawn, for the agent it asked for, before
@@ -9991,6 +10026,7 @@ mod tests {
                     evidence: evidence.map(str::to_string),
                     since: None,
                     checked: None,
+                    notice: None,
                 }),
             )
             .into_event()
@@ -10004,6 +10040,100 @@ mod tests {
         assert_eq!(h.pids, vec![30, 31]);
         s.apply(&hung(None));
         assert!(s.hung.is_empty());
+    }
+
+    fn hang(
+        evidence: Option<&str>,
+        started: Option<DateTime<Utc>>,
+        notice: Option<HangNotice>,
+    ) -> Event {
+        ev(
+            ActorKind::Host,
+            Known::ProcessHung(ProcessHung {
+                host: "h".into(),
+                pid: 30,
+                pids: vec![30],
+                agent: None,
+                command: None,
+                started,
+                evidence: evidence.map(str::to_string),
+                since: None,
+                checked: None,
+                notice,
+            }),
+        )
+        .into_event()
+    }
+
+    #[test]
+    fn a_hung_notice_only_moves_forward_and_an_older_writer_keeps_it() {
+        let t = Utc::now();
+        let told = HangNotice::OwnerTold { at: t };
+        let esc = HangNotice::Escalated { at: t };
+        let mut s = State::default();
+        s.apply(&hang(Some("e"), None, Some(HangNotice::Untold)));
+        s.apply(&hang(Some("e"), None, Some(told)));
+        assert_eq!(s.hung["h:30"].notice, Some(told));
+        s.apply(&hang(Some("e"), None, None));
+        assert_eq!(
+            s.hung["h:30"].notice,
+            Some(told),
+            "an old-shape report keeps it"
+        );
+        s.apply(&hang(Some("e"), None, Some(esc)));
+        s.apply(&hang(Some("e"), None, Some(told)));
+        s.apply(&hang(Some("e"), None, Some(HangNotice::Untold)));
+        assert_eq!(s.hung["h:30"].notice, Some(esc), "no move back");
+    }
+
+    #[test]
+    fn a_hung_event_of_an_older_process_on_a_reused_pid_changes_nothing() {
+        let old = Utc::now() - chrono::Duration::hours(1);
+        let new = Utc::now();
+        let mut s = State::default();
+        s.apply(&hang(
+            Some("e"),
+            Some(new),
+            Some(HangNotice::OwnerTold { at: new }),
+        ));
+        s.apply(&hang(Some("late"), Some(old), None));
+        assert_eq!(s.hung["h:30"].evidence.as_deref(), Some("e"));
+        s.apply(&hang(None, Some(old), None));
+        assert!(
+            s.hung.contains_key("h:30"),
+            "a late clear of the old process"
+        );
+        s.apply(&hang(None, Some(new), None));
+        assert!(s.hung.is_empty(), "the clear naming the stored process");
+    }
+
+    #[test]
+    fn a_newer_process_on_the_pid_starts_an_untold_episode_and_an_unnamed_clear_still_clears() {
+        let old = Utc::now() - chrono::Duration::hours(1);
+        let new = Utc::now();
+        let mut s = State::default();
+        s.apply(&hang(
+            Some("e"),
+            Some(old),
+            Some(HangNotice::Escalated { at: old }),
+        ));
+        s.apply(&hang(Some("e"), Some(new), None));
+        assert_eq!(s.hung["h:30"].notice, None);
+        s.apply(&hang(None, None, None));
+        assert!(s.hung.is_empty(), "an old-shape clear names no start");
+    }
+
+    #[test]
+    fn a_hung_record_from_an_older_binary_reads_and_writes_without_a_notice() {
+        let line = r#"{"host":"h","pid":30,"evidence":"0% CPU"}"#;
+        let h: ProcessHung = serde_json::from_str(line).unwrap();
+        assert_eq!(h.notice, None);
+        assert!(!serde_json::to_string(&h).unwrap().contains("notice"));
+        let n = r#"{"host":"h","pid":30,"evidence":"e","notice":{"state":"untold"}}"#;
+        assert_eq!(
+            serde_json::from_str::<ProcessHung>(n).unwrap().notice,
+            Some(HangNotice::Untold)
+        );
     }
 
     #[test]
@@ -10079,6 +10209,7 @@ mod tests {
                 evidence: Some("0% CPU".into()),
                 since: None,
                 checked: None,
+                notice: None,
             })
         };
         let mut s = State::default();
