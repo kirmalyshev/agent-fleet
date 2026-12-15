@@ -5,6 +5,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 struct Repo {
     _tmp: tempfile::TempDir,
@@ -91,17 +92,20 @@ fn repo_with(health: &str, timeout: u32, extra: &str) -> Repo {
 }
 
 impl Repo {
-    fn dev(&self, dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
-            .arg("dev")
+    fn dev_cmd(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.arg("dev")
             .args(args)
             .current_dir(dir)
             .env("HOME", &self.home)
             .env("AGENT_FLEET_HOME", self.home.join("data"))
             .env("AGENT_FLEET_DEV_SHARED", self.home.join("shared"))
-            .env_remove("AGENT_FLEET_INSTANCE")
-            .output()
-            .unwrap()
+            .env_remove("AGENT_FLEET_INSTANCE");
+        c
+    }
+
+    fn dev(&self, dir: &Path, args: &[&str]) -> Output {
+        self.dev_cmd(dir, args).output().unwrap()
     }
 
     fn ok(&self, dir: &Path, args: &[&str]) -> String {
@@ -231,6 +235,47 @@ fn a_failed_up_is_remembered_until_the_next_attempt_or_down() {
         "{status}"
     );
     r.ok(&r.main, &["down"]);
+}
+
+#[test]
+fn a_killed_group_is_forgotten_and_up_starts_a_new_one() {
+    let r = repo("test -f {root}/.started", 20);
+    r.ok(&r.main, &["up", "--app"]);
+    let pid = r.info(&r.main)["services"]["app"]["pid"].as_i64().unwrap();
+    // The group dies by a stranger's hand: the next read drops the record.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let t = Instant::now();
+    while alive(pid) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(r.ok(&r.main, &["status"]).contains("stopped"));
+    r.ok(&r.main, &["up", "--app"]);
+    let pid2 = r.info(&r.main)["services"]["app"]["pid"].as_i64().unwrap();
+    assert_ne!(pid, pid2);
+    r.ok(&r.main, &["down"]);
+}
+
+#[test]
+fn an_up_killed_mid_wait_leaves_a_starting_run_down_stops() {
+    let r = repo("false", 60);
+    let mut up = r.dev_cmd(&r.main, &["up", "--app"]).spawn().unwrap();
+    // The CLI dies in the health wait — after it recorded the run; the
+    // service's own group survives it.
+    let t = Instant::now();
+    while r.info(&r.main)["services"]["app"]["phase"] != "starting"
+        && t.elapsed() < Duration::from_secs(10)
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    up.kill().unwrap();
+    up.wait().unwrap();
+    let info = r.info(&r.main);
+    assert_eq!(info["services"]["app"]["phase"], "starting");
+    let pid = info["services"]["app"]["pid"].as_i64().unwrap();
+    assert!(alive(pid));
+    assert!(r.ok(&r.main, &["status"]).contains("starting"));
+    r.ok(&r.main, &["down"]);
+    assert!(!alive(pid));
 }
 
 #[test]

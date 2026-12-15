@@ -238,7 +238,7 @@ has a slot with its own ports and values, its own services, and the shared infra
 
 ```sh
 agent-fleet dev up --api --web   # infra, then the services; waits for health, prints URLs
-agent-fleet dev status           # running, healthy, env changed since start
+agent-fleet dev status           # starting/running/failed/stopped, healthy, env changed
 agent-fleet dev logs api
 agent-fleet dev down             # this worktree's services only; --release frees the slot
 agent-fleet dev db reset         # the repo's [db] command; refuses a database another worktree uses

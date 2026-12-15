@@ -2550,8 +2550,8 @@ of one of your merged or closed PRs (`pr`), is in the default branch (`in main`)
 `origin/<branch>` (`pushed`); an open PR keeps it. Only `pr` retires a worktree, through the
 repository hook as above, and the outcome line reports an open PR on its branch as `x` does. A
 worktree is kept when it is the main checkout, is locked (the reason first), is the caller's,
-holds uncommitted files, or a live agent works in it: its cwd (`agent.usage`) is in it or it was
-spawned into it (`spawn.result`). `doctor` uses the same agents for `forgotten`. A lock whose
+holds uncommitted files, or a live agent works in it: its cwd (`agent.usage`) is in it, it was
+spawned into it (`spawn.request` or `spawn.result`), or a `retire` names it. `doctor` uses the same agents for `forgotten`. A lock whose
 reason names a pid that is gone (Claude Code's `claude agent <id> (pid N start S)`) is called
 stale, with its `git worktree unlock` command; clean never unlocks or forces. Processes whose cwd
 is in a worktree clean retires, read live (cwds from `/proc` on Linux, from one `lsof -a -d cwd

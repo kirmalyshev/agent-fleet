@@ -163,7 +163,8 @@ fn lock_note(reason: &str, repo: &Path, path: &str, alive: impl Fn(u32) -> bool)
 
 /// The processes whose cwd is in `path`: the leftovers clean stops, and the names of those it
 /// must not: the fleet (`scan::fleet_pids` — the multiplexer, `agent-fleet` and agent
-/// programs — and everything under them), and the caller and its ancestors (`mine`).
+/// programs — and everything under them), the caller and its ancestors (`mine`), and any the
+/// service manager owns.
 fn leftovers(
     procs: &Procs,
     path: &str,

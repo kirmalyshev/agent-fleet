@@ -15,12 +15,12 @@ Run them anywhere inside the worktree.
 | `dev up [--<service>…] [--all]` | Start the infra, then the named services (`api` works as well as `--api`). Bare `up` starts the infra only. Refuses a port that something else listens on. Waits for each service's health; on failure prints the last 20 log lines, stops the service and exits non-zero. Prints the URLs. |
 | `dev down [--release]` | Stop this worktree's services: TERM to the process group, KILL after 10 s. A group counts as the service's only while its leader runs with the recorded start time, or, the leader gone, every member started after it; a reused group id is never signalled. Never stops the infra. `--release` also frees the slot and deletes the worktree's state and logs. |
 | `dev restart [--<service>…]` | Bare: stop and start the recorded set, every service `up` started in this worktree (it survives a crash and `down`). With names: only those. |
-| `dev status` | Each service: running or stopped, healthy or not, and `env changed since start` when its rendered env differs from the one it started with. |
+| `dev status` | Each service: `starting`, `running`, `failed: <why>` or `stopped`; `healthy`/`unhealthy` while a group is up, and `env changed since start` when its rendered env differs from the one it started with. |
 | `dev logs [service]` | `tail -F` one service's log, or all of them. |
 | `dev env` | The rendered `[env]`, one `KEY=value` per line. |
 | `dev url` | Each service's URL. |
-| `dev info` | JSON: slot, id, root, main, ports, env, services (running, pid, url, log), the recorded set. |
-| `dev prune` | Run anywhere. Frees the slot, state and logs of each worktree in your `slots.json` that is gone from disk and runs no service any more. A deleted worktree whose services still run keeps its slot, and the line names them. |
+| `dev info` | JSON: slot, id, root, main, ports, env, services (running, pid, phase, url, log), the recorded set. |
+| `dev prune` | Run anywhere. Frees the claim, state and logs of each worktree in your `slots.json` that is gone from disk and runs no service any more — a database-only claim of a deleted checkout is dropped too. A deleted worktree whose services still run, or whose processes cannot be inspected, keeps its slot, and the line names them. |
 | `dev ls`, `dev clean` | Across every connected repository: each worktree's branch, PR, slot, ports and running services, and which finished worktrees and branches `clean` retires. Before it retires a worktree, `clean --execute` runs its `dev down --release`. See [Clean up worktrees](GUIDE.md#clean-up-worktrees) in the guide. |
 | `dev db setup\|reset\|drop` | Run the `[db]` command with the `[env]`, in the root. `reset` and `drop` refuse when another of your worktrees that still exists, or another user, uses the same database name (see [Slots](#slots)). After `drop` succeeds it stops the services and frees the slot, as `down --release`. |
 | `dev test <name> [args…]` | Run `[test.<name>]` with the `[env]` and the test's own `env`; the args go after its `run`, and its exit code is `dev test`'s. |
@@ -160,12 +160,13 @@ A shell's `${VAR}` is left as is, so `run = "serve --port ${PORT}"` with
 - Users on one machine share ports, so each user also publishes the slots they hold to
   `/var/tmp/agent-fleet-dev/<uid>.json` (temp file + rename, under the directory's `.lock`). A new
   slot must be free in every user's file. Nobody writes another user's file, and a write a crash
-  interrupted is repaired on the next read: the shared files are a view of `slots.json`, derived
-  again on every read. The directory must be owned by root or by you, and sticky when others may
+  interrupted is repaired by the next claim or registry write: the shared files are a view of
+  `slots.json`, derived again each time. The directory must be owned by root or by you, and sticky when others may
   write it; `dev` creates it `1777` when it is missing. For several users, create it once as root:
   `sudo install -d -m 1777 /var/tmp/agent-fleet-dev`. `AGENT_FLEET_DEV_SHARED` names another
   directory.
-- A worktree that runs any `dev` command with a `[db]` records its rendered `name` in its claim
+- A worktree that runs a worktree-opening `dev` command (`up`, `status`, `db`, …) in a repo with
+  a `[db]` records its rendered `name` in its claim
   and publishes the names of your worktrees that still exist to `<shared dir>/<uid>.dbs.json`.
   `dev db reset|drop` refuses a name another entry holds. `down --release` and `db drop` forget
   the worktree's name, `dev prune` a deleted worktree's.
