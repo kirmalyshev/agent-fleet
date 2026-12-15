@@ -411,6 +411,7 @@ pub(crate) mod tests {
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: "test".into(),
             },
