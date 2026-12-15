@@ -3490,7 +3490,8 @@ impl State {
                     at: ts,
                 });
             }
-            Known::AgentUp(d) => {
+            // Not a refused up: the agent table holds, or last held, another session.
+            Known::AgentUp(d) if self.agents.last_session(&d.agent) == Some(e.id.as_str()) => {
                 all.push(PrEvent::ReviewerUp {
                     agent: d.agent.clone(),
                 });
@@ -16446,6 +16447,92 @@ mod tests {
             panic!("not running")
         };
         assert_eq!(*down_since, None, "the up did not clear the clock");
+    }
+
+    /// #533: a refused older `agent.up` is refused for the PR lifecycle too.
+    #[test]
+    fn a_stale_reviewer_up_does_not_clear_the_down_clock() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _) = running_review();
+        let up = || {
+            from(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                }),
+            )
+            .into_event()
+        };
+        let mut late = up();
+        late.id = ulid::Ulid::from_parts(1, 1).to_string();
+        s.apply(&up());
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentDown(AgentDown {
+                    agent: reviewer.clone(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&late);
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert!(
+            down_since.is_some(),
+            "a refused up stopped the review clock"
+        );
+    }
+
+    /// An older host's sample names no session, a newer one does, and a later one may carry more:
+    /// each parses and folds.
+    #[test]
+    fn old_and_new_shape_usage_samples_both_fold() {
+        let a = "agent:h/s/a";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        let mut s = State::fold([&up]);
+        for (cwd, extra) in [
+            ("/w/old", serde_json::json!({})),
+            ("/w/new", serde_json::json!({ "session": up.id })),
+            (
+                "/w/next",
+                serde_json::json!({ "session": up.id, "later": 1 }),
+            ),
+        ] {
+            let mut data = extra;
+            data["agent"] = a.into();
+            data["cwd"] = cwd.into();
+            let e = crate::event::parse_strict(&serde_json::json!({
+                "id": ulid::Ulid::new().to_string(),
+                "v": 1,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": { "kind": "host", "id": "host:h" },
+                "project": "p",
+                "type": "agent.usage",
+                "data": data,
+            }))
+            .unwrap_or_else(|_| panic!("{cwd} is refused"));
+            s.apply(&e.into_event());
+            let got = s.agents[a].usage.as_ref().and_then(|u| u.cwd.as_deref());
+            assert_eq!(got, Some(cwd));
+        }
     }
 
     #[test]

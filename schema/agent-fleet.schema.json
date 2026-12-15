@@ -381,7 +381,6 @@
           "type": "object"
         },
         "AgentUsage": {
-          "additionalProperties": false,
           "description": "What an agent's processes cost: the pane's whole process tree, sampled by its host.",
           "properties": {
             "agent": {
@@ -421,7 +420,7 @@
               ]
             },
             "session": {
-              "description": "The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).",
+              "description": "The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).\nRead only: hosts write it once every hub they may roll back to reads it.",
               "type": [
                 "string",
                 "null"

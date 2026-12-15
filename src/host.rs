@@ -4606,7 +4606,7 @@ impl Host {
                         cpu_pct: None,
                         procs: None,
                         cwd,
-                        session: Some(local.session.clone()),
+                        session: None,
                     })))
                     .await;
                 }
@@ -4630,7 +4630,7 @@ impl Host {
                 cpu_pct: Some(cpu_pct),
                 procs: Some(tree.len() as u32),
                 cwd,
-                session: Some(local.session.clone()),
+                session: None,
             })))
             .await;
         }
@@ -9910,11 +9910,11 @@ pub(crate) mod tests {
         assert_eq!(host.panes.lock().unwrap()["w:1"].session, before);
     }
 
+    /// A hub rolled back to before `session` refuses the field, so no host writes it yet.
     #[tokio::test]
-    async fn a_usage_sample_names_the_session_it_was_taken_from() {
+    async fn a_usage_sample_is_written_in_the_old_shape() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
-        let session = up_session(&host).unwrap();
         *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
             "agent_status": "idle", "cwd": "/w/old" })];
         fake.shell_pids
@@ -9938,7 +9938,12 @@ pub(crate) mod tests {
                 _ => None,
             })
             .expect("a usage sample");
-        assert_eq!(serde_json::to_value(usage).unwrap()["session"], session);
+        assert!(
+            serde_json::to_value(usage)
+                .unwrap()
+                .get("session")
+                .is_none()
+        );
     }
 
     #[tokio::test]
