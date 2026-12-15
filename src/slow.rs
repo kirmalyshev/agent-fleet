@@ -136,8 +136,9 @@ fn text(
 }
 
 /// The slow-task notices due now. Pure: no I/O, no clock past the `now` it is given. `cfg`
-/// gives a task's project config. Every recipient rung fires at most once per task: `unsent`
-/// over the log is the memory.
+/// gives a task's project config. Every recipient rung fires at most once per assignment:
+/// `unsent` over the log since `assigned_at` is the memory, so a reassigned task starts its
+/// ladder again.
 pub fn due(
     s: &State,
     events: &[crate::event::Event],
@@ -200,14 +201,8 @@ pub fn due(
             if !seen.insert(to.clone()) {
                 continue;
             }
-            if crate::watch::unsent(
-                events,
-                vec![to.clone()],
-                "SLOW",
-                task_id,
-                DateTime::<Utc>::MIN_UTC,
-            )
-            .is_empty()
+            if crate::watch::unsent(events, vec![to.clone()], "SLOW", task_id, assigned_at)
+                .is_empty()
             {
                 continue;
             }
@@ -1073,6 +1068,48 @@ mod tests {
         events.push(slow_msg("slow-root", 121, ROOT));
         let s = fold(&events);
         assert!(due_at(&s, &events, 240).is_empty(), "once per task");
+    }
+
+    #[test]
+    fn a_ring_for_an_earlier_assignment_does_not_satisfy_the_next_one() {
+        let mut events = fixture();
+        for (i, to) in [WORKER, LEAD, ROOT].into_iter().enumerate() {
+            events.push(slow_msg(&format!("old-{i}"), 121, to));
+        }
+        let mut unassign = event(
+            "unassign",
+            130,
+            "r",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        );
+        unassign.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        unassign.task = Some(TASK.into());
+        unassign.re = Some("assign".into());
+        events.push(unassign);
+        let mut again = assigned_with_expect(140, None);
+        again.id = "assign-again".into();
+        events.push(again);
+        let s = fold(&events);
+        let got = due_at(&s, &events, 140 + 121);
+        assert_eq!(
+            got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
+            vec![WORKER, LEAD, ROOT],
+            "the second assignment rings the whole ladder again"
+        );
+        let mut sent = events.clone();
+        sent.push(slow_msg("new-lead", 140 + 121, LEAD));
+        let s = fold(&sent);
+        assert_eq!(
+            due_at(&s, &sent, 140 + 122)
+                .iter()
+                .map(|n| n.to.as_str())
+                .collect::<Vec<_>>(),
+            vec![WORKER, ROOT],
+            "a ring of this assignment still dedupes"
+        );
     }
 
     #[test]
