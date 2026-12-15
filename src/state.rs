@@ -4477,6 +4477,17 @@ impl State {
                 {
                     q.phase = p;
                 }
+                // A tell from before tells named their entry: it covers the close that follows.
+                if d.kind == "SPAWN-FAILED" && e.actor.kind == ActorKind::Host && e.re.is_none() {
+                    for q in self.queued.values_mut() {
+                        if q.phase.open()
+                            && q.request.target == d.reference
+                            && e.actor.id == format!("host:{}", q.request.host)
+                        {
+                            q.tell_sent = true;
+                        }
+                    }
+                }
                 match e.actor.kind {
                     ActorKind::Agent => {
                         let window = crate::broadcast::LOOP_WINDOW;
@@ -4726,7 +4737,7 @@ impl State {
                         );
                     }
                     Some(re) => {
-                        if self.queue_request(re, &e.id, ts) {
+                        if self.queue_request(re, &e.id, &e.actor.id, d, ts) {
                             self.insert_spawn(
                                 &e.id,
                                 (**d).clone(),
@@ -4756,6 +4767,7 @@ impl State {
                         project: e.project.clone(),
                         since: ts,
                         phase: crate::queued::Phase::default(),
+                        tell_sent: false,
                     },
                 );
                 // What named it in `re` before it folded replays now, in time order.
@@ -5524,10 +5536,21 @@ impl State {
     /// A `spawn.requested` naming the queue entry `re` closes it `started`, and so may exist;
     /// an entry already `Left` refuses it — a drop or a start that folded first wins, and no
     /// host ever runs a request that folded refused.
-    fn queue_request(&mut self, re: &str, id: &str, at: DateTime<Utc>) -> bool {
+    fn queue_request(
+        &mut self,
+        re: &str,
+        id: &str,
+        actor: &str,
+        request: &SpawnRequested,
+        at: DateTime<Utc>,
+    ) -> bool {
         let Some(q) = self.queued.get_mut(re) else {
             return false;
         };
+        // The retry is written as the requester, for the entry's host: no one else's counts.
+        if actor != q.by || request.host != q.request.host {
+            return false;
+        }
         match crate::queued::next(
             &q.phase,
             &crate::queued::Move::Started {
@@ -5633,6 +5656,12 @@ impl State {
                 };
                 if let Some(p) = crate::queued::next(&q.phase, &mv) {
                     q.phase = p;
+                    if q.tell_sent
+                        && let Some(told) =
+                            crate::queued::next(&q.phase, &crate::queued::Move::Told)
+                    {
+                        q.phase = told;
+                    }
                 }
             }
             EarlyQueueKind::Requested {
@@ -5640,7 +5669,7 @@ impl State {
                 request,
                 project,
             } => {
-                if self.queue_request(re, &id, ev.at) {
+                if self.queue_request(re, &id, &ev.actor, &request, ev.at) {
                     self.insert_spawn(&id, *request, ev.actor, project, ev.at);
                 }
             }
@@ -14602,6 +14631,96 @@ mod tests {
         let ir = req.id.clone();
         s.apply(&req.into_event());
         assert!(!s.spawns.contains_key(&ir), "a dropped spawn never starts");
+    }
+
+    /// Only the entry's requester, asking for its host, starts it; only its host claims it.
+    #[test]
+    fn a_strangers_request_or_claim_moves_no_queue_entry() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        for who in ["host:other", "agent:box/s/lead"] {
+            s.apply(
+                &by(
+                    who,
+                    Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
+                )
+                .re(&iq)
+                .into_event(),
+            );
+        }
+        let req = by("agent:box/s/other", spawn_req()).re(&iq);
+        let ir = req.id.clone();
+        s.apply(&req.into_event());
+        let mut elsewhere = spawn_req();
+        if let Known::SpawnRequested(r) = &mut elsewhere {
+            r.host = "other".into();
+        }
+        let req = by("agent:box/s/lead", elsewhere).re(&iq);
+        let ie = req.id.clone();
+        s.apply(&req.into_event());
+        assert_eq!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Waiting { tries: 0 }
+        );
+        assert!(!s.spawns.contains_key(&ir) && !s.spawns.contains_key(&ie));
+    }
+
+    /// The retry's request may fold before its entry: it starts the entry on replay, unless
+    /// an older drop replays first.
+    #[test]
+    fn a_request_before_its_entry_replays_in_time_order() {
+        for dropped in [false, true] {
+            let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+            let iq = q.id.clone();
+            let drop_ = by("agent:box/s/lead", unqueue_ev(Unqueued::Dropped))
+                .re(&iq)
+                .into_event();
+            let mut req = by("agent:box/s/lead", spawn_req()).re(&iq).into_event();
+            req.ts = drop_.ts + chrono::Duration::seconds(1);
+            let mut s = State::default();
+            // Folded newest first: only the replay's sort puts the drop ahead.
+            s.apply(&req);
+            if dropped {
+                s.apply(&drop_);
+            }
+            assert!(s.spawns.is_empty(), "it waits for its entry");
+            s.apply(&q.into_event());
+            assert_eq!(s.spawns.contains_key(&req.id), !dropped);
+        }
+    }
+
+    /// A log from before tells named their entry: the close after one is already told.
+    #[test]
+    fn a_tell_without_re_covers_the_close_that_follows_it() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        s.apply(
+            &by(
+                "host:box",
+                Known::MsgSent(MsgSent {
+                    to: "agent:box/s/lead".into(),
+                    kind: "SPAWN-FAILED".into(),
+                    reference: "o/r#7".into(),
+                    text: "nope".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(
+            &by("host:box", unqueue_ev(Unqueued::Expired))
+                .re(&iq)
+                .into_event(),
+        );
+        assert!(matches!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Left { told: true, .. }
+        ));
     }
 
     /// A retry claim or an outcome that folds before its `spawn.queued` (a merge is not

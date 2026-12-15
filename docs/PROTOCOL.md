@@ -1996,12 +1996,12 @@ unwritten retry; the fold accepts only a newer attempt, and a `Trying` claim old
 stale and retried as a newer one. The retry itself is the same `spawn` run as the requester
 (`--as`) with `--no-queue --no-wait --queued <id>`: its `spawn.requested` carries `re` = the
 entry, so the fold that takes the request is the one that moves the entry to `Left` `started` —
-there is no second write to lose — and a request naming a `Left` entry is refused, so whichever
+a lost write after it cannot start it twice (the host also writes `spawn.unqueued` `started`, for hubs and CLIs that drop an entry only on that) — only a request by the entry's requester for its host counts, and one naming a `Left` entry is refused, so whichever
 of a drop and a start folds first wins and a dropped spawn cannot start. Exit 75 leaves the
 attempt `Trying` (stale, retried); any other failure, a wrong-shaped entry or a missing
-directory writes `spawn.unqueued` `failed` and then the requester's `SPAWN-FAILED` tell, `re` =
-the entry — the tell's own fold marks `told`, so a lost tell is re-sent by a later pass, and the
-close goes first so a lost close keeps the entry queued instead of telling about a live one.
+directory writes `spawn.unqueued` `failed`; the next pass sends the requester's `SPAWN-FAILED`
+tell, `re` = the entry, from the folded `Left`, so a close the fold refused tells nobody, and the
+tell's own fold marks `told`, so a lost tell is re-sent.
 `agent-fleet ps` lists the open entries (place, age, requester, reason) and `agent-fleet
 unqueue <id>` lets the requester drop one; a drop while a retry runs does not stop that retry —
 if the request folded first the drop is refused. A refusal is queued only when `agent-fleet host`

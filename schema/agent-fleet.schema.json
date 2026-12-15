@@ -5623,6 +5623,11 @@
               "description": "The `spawn.queued`'s `ts`.",
               "format": "date-time",
               "type": "string"
+            },
+            "tell_sent": {
+              "default": false,
+              "description": "The host's `SPAWN-FAILED` naming this target but no entry (tells had no `re` before):\na close that owes a tell has then had it.",
+              "type": "boolean"
             }
           },
           "required": [

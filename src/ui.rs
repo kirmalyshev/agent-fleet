@@ -872,6 +872,7 @@ mod tests {
                 project: "r".into(),
                 since: now - chrono::Duration::minutes(12),
                 phase: crate::queued::Phase::Waiting { tries: 0 },
+                tell_sent: false,
             },
         );
         let out = ps(&s, now, &Default::default());

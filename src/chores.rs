@@ -653,6 +653,9 @@ pub struct Seen {
     swept: HashMap<String, DateTime<Utc>>,
     warned: HashSet<String>,
     sweeping: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Each queue file's slots, the working copy: the file beside it only restores them after
+    /// a restart, so a failed write loses no cooldown.
+    slots: HashMap<PathBuf, Slots>,
 }
 
 fn expand(p: &str) -> PathBuf {
@@ -769,9 +772,8 @@ fn closed_in(json: &[u8]) -> Option<bool> {
 }
 
 /// Whether the entry's issue is closed, asked of `gh` (`AGENT_FLEET_GH` names it), 20 s at most.
-async fn issue_closed(e: &Entry) -> Option<bool> {
+async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
     let (repo, n) = e.target.split_once('#')?;
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     let mut c = tokio::process::Command::new(gh);
     c.args(["issue", "view", n, "-R", repo, "--json", "state"]);
     let out = crate::kill::limited(c, Wait::from_secs(20)).await.ok()?;
@@ -806,7 +808,21 @@ fn spawn_args(e: &Entry, cfg: &QueueCfg) -> Vec<String> {
     a
 }
 
-async fn queue(s: &State, cfg: &QueueCfg, seats: usize, checkout: &Path, now: DateTime<Utc>) {
+/// The programs a queue pass runs: this binary's `spawn`, and `gh`.
+struct Bins {
+    exe: PathBuf,
+    gh: String,
+}
+
+async fn queue(
+    s: &State,
+    cfg: &QueueCfg,
+    seats: usize,
+    checkout: &Path,
+    seen: &mut Seen,
+    bins: &Bins,
+    now: DateTime<Utc>,
+) {
     let file = expand(&cfg.file);
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => t,
@@ -820,12 +836,15 @@ async fn queue(s: &State, cfg: &QueueCfg, seats: usize, checkout: &Path, now: Da
     let cold = cooling(s, now);
     // An entry in flight or cooling holds its line but not a seat: the next one goes first.
     let entries = parse_queue(&text, &cfg.aliases);
-    let mut slots = load_slots(&file);
+    let slots = seen
+        .slots
+        .entry(file.clone())
+        .or_insert_with(|| load_slots(&file));
     let before = slots.clone();
     // A slot whose line a person removed is forgotten: the line added again is queued.
     slots.retain(|t, _| entries.iter().any(|e| &e.target == t));
     let mut handled: Vec<String> = Vec::new();
-    for target in settle(&mut slots, s, now) {
+    for target in settle(slots, s, now) {
         eprintln!("agent-fleet host: queue: dropped {target} (spawned)");
         handled.extend(
             entries
@@ -853,7 +872,7 @@ async fn queue(s: &State, cfg: &QueueCfg, seats: usize, checkout: &Path, now: Da
     for e in &plan.spawn {
         // A line for a closed issue is stale work: it leaves the queue unspawned. An answer
         // that cannot be had holds the line for the next pass.
-        match issue_closed(e).await {
+        match issue_closed(e, &bins.gh).await {
             Some(true) => {
                 handled.push(e.line.clone());
                 eprintln!(
@@ -865,7 +884,7 @@ async fn queue(s: &State, cfg: &QueueCfg, seats: usize, checkout: &Path, now: Da
             Some(false) => {}
             None => {
                 // cool it like a failed spawn: the next line gets the seat
-                step(&mut slots, &e.target, Move::Failed, now);
+                step(slots, &e.target, Move::Failed, now);
                 eprintln!(
                     "agent-fleet host: queue: {} state unknown, retry in 10m",
                     e.target
@@ -873,14 +892,7 @@ async fn queue(s: &State, cfg: &QueueCfg, seats: usize, checkout: &Path, now: Da
                 continue;
             }
         }
-        let exe = match std::env::current_exe() {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}");
-                break;
-            }
-        };
-        let mut c = tokio::process::Command::new(exe);
+        let mut c = tokio::process::Command::new(&bins.exe);
         c.args(spawn_args(e, cfg));
         c.current_dir(checkout);
         match crate::kill::limited(c, Wait::from_secs(60)).await {
@@ -888,12 +900,12 @@ async fn queue(s: &State, cfg: &QueueCfg, seats: usize, checkout: &Path, now: Da
                 // The line stays: it leaves on its request's ok result, or a live agent.
                 // With no id to follow, the log's pending request still holds it.
                 if let Some(id) = request_id(&String::from_utf8_lossy(&o.stdout)) {
-                    step(&mut slots, &e.target, Move::Requested(id), now);
+                    step(slots, &e.target, Move::Requested(id), now);
                 }
                 eprintln!("agent-fleet host: queue: spawn requested {}", e.target);
             }
             other => {
-                step(&mut slots, &e.target, Move::Failed, now);
+                step(slots, &e.target, Move::Failed, now);
                 let why = match other {
                     Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
                     Err(e) => format!("{e:#}"),
@@ -905,20 +917,31 @@ async fn queue(s: &State, cfg: &QueueCfg, seats: usize, checkout: &Path, now: Da
             }
         }
     }
-    if slots != before {
-        save_slots(&file, &slots);
+    // The line goes before its slot: a stop or a failed write in between keeps the slot, so
+    // the line is never taken for a fresh one.
+    if !rewrite(&file, &handled) {
+        for (target, slot) in &before {
+            slots.entry(target.clone()).or_insert_with(|| slot.clone());
+        }
     }
-    rewrite(&file, &handled);
+    if *slots != before {
+        save_slots(&file, slots);
+    }
 }
 
 /// Take `handled` lines out of the file as it is NOW (a person may have appended during a
-/// spawn), through a temp file and a rename so a crash never leaves it half written.
-fn rewrite(file: &Path, handled: &[String]) {
+/// spawn), through a temp file and a rename so a crash never leaves it half written; false
+/// when they are still there.
+fn rewrite(file: &Path, handled: &[String]) -> bool {
     if handled.is_empty() {
-        return;
+        return true;
     }
-    let Ok(mut now) = std::fs::read_to_string(file) else {
-        return;
+    let mut now = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("agent-fleet host: queue: read {}: {e}", file.display());
+            return false;
+        }
     };
     for l in handled {
         now = drop_line(&now, l);
@@ -926,7 +949,9 @@ fn rewrite(file: &Path, handled: &[String]) {
     let tmp = file.with_extension("tmp");
     if let Err(e) = std::fs::write(&tmp, now).and_then(|_| std::fs::rename(&tmp, file)) {
         eprintln!("agent-fleet host: queue: write {}: {e}", file.display());
+        return false;
     }
+    true
 }
 
 async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
@@ -1012,7 +1037,13 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 .count();
             // One spawn per pass: a hung `spawn` must not hold the host's loop for long.
             let seats = cap.saturating_sub(used).min(1);
-            queue(s, q, seats, &dir, now).await;
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+                    queue(s, q, seats, &dir, seen, &Bins { exe, gh }, now).await;
+                }
+                Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),
+            }
         }
         if let Some(sw) = c
             .sweep
@@ -1305,6 +1336,84 @@ mod tests {
         );
         assert_eq!(settle(&mut slots, &st, t(2)), ["o/r#1".to_string()]);
         assert!(slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_queue_pass_keeps_its_request_across_a_restart_and_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("q");
+        std::fs::write(&file, "o/r#1\n").unwrap();
+        let ran = dir.path().join("ran");
+        let script = |name: &str, body: String| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let bins = Bins {
+            exe: script(
+                "fleet",
+                format!("echo x >> {}; echo spawn.requested S1", ran.display()),
+            ),
+            gh: script("gh", r#"echo '{"state":"OPEN"}'"#.into())
+                .display()
+                .to_string(),
+        };
+        let cfg: QueueCfg = toml::from_str(&format!(
+            "file = {:?}\nprofile = \"d\"",
+            file.display().to_string()
+        ))
+        .unwrap();
+        for now in [t(0), t(1)] {
+            // a fresh `Seen` is a restarted host
+            let mut seen = Seen::default();
+            queue(
+                &State::default(),
+                &cfg,
+                1,
+                dir.path(),
+                &mut seen,
+                &bins,
+                now,
+            )
+            .await;
+        }
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1);
+        assert_eq!(
+            load_slots(&file),
+            Slots::from([("o/r#1".into(), requested("S1"))])
+        );
+    }
+
+    #[test]
+    fn a_failed_answer_cools_and_keeps_the_line_and_an_unanswered_one_waits() {
+        let spawn = |answered: serde_json::Value, result: serde_json::Value| {
+            serde_json::from_value::<crate::state::Spawn>(serde_json::json!({
+                "request": {"name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+                    "repo": "o/r", "issue": 1, "branch": "a", "profile": "p", "brief": "",
+                    "why": ""},
+                "by": "", "project": "", "since": t(0), "answered": answered, "result": result
+            }))
+            .unwrap()
+        };
+        let mut slots = Slots::from([("o/r#1".to_string(), requested("S1"))]);
+        let mut st = State::default();
+        st.spawns.insert(
+            "S1".into(),
+            spawn(serde_json::Value::Null, serde_json::Value::Null),
+        );
+        assert!(settle(&mut slots, &st, t(2)).is_empty());
+        assert_eq!(slots["o/r#1"], requested("S1"));
+        st.spawns.insert(
+            "S1".into(),
+            spawn(
+                serde_json::json!(t(2)),
+                serde_json::json!({"agent": "a", "ok": false}),
+            ),
+        );
+        assert!(settle(&mut slots, &st, t(3)).is_empty());
+        assert_eq!(slots["o/r#1"], Slot::Cooling { until: t(12) });
     }
 
     #[test]

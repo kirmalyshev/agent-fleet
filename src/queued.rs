@@ -11,6 +11,7 @@
 //! request wins and no start is ever written twice. `Left` also tracks `told`: the requester's
 //! `SPAWN-FAILED` (`msg.sent` `re` = the entry) is owed until it folds.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as Wait;
 
@@ -34,6 +35,10 @@ pub struct Queued {
     /// Where it is; absent from an older hub's state, it waited with no tries yet.
     #[serde(default)]
     pub phase: Phase,
+    /// The host's `SPAWN-FAILED` naming this target but no entry (tells had no `re` before):
+    /// a close that owes a tell has then had it.
+    #[serde(default)]
+    pub tell_sent: bool,
 }
 
 /// The one state a queued spawn moves through; every writer goes through `next`.
@@ -346,17 +351,13 @@ pub struct Seen {
     last: Option<DateTime<Utc>>,
 }
 
-/// A `spawn.unqueued` closing the entry: `true` when it reached the log. The tell follows it —
-/// written second, it can only ever be lost with `told` still false, which the next pass owes.
-async fn unqueue(host: &Host, id: &str, outcome: Unqueued, detail: String) -> bool {
+/// A `spawn.unqueued` closing the entry. Whether it did is the fold's call.
+async fn unqueue(host: &Host, id: &str, outcome: Unqueued, detail: String) {
     let e = host
         .presence(Known::SpawnUnqueued(SpawnUnqueued { outcome, detail }))
         .re(id);
-    if host.publish(e).await {
-        true
-    } else {
+    if !host.publish(e).await {
         eprintln!("agent-fleet host: queued spawn {id}: {outcome:?} was not written");
-        false
     }
 }
 
@@ -381,6 +382,13 @@ async fn tell(host: &Host, s: &State, id: &str, q: &Queued, text: String) -> boo
 /// first. It stops trying at the first start, so the next sees the load that one adds, and at
 /// the first refusal for the limits, so nothing younger jumps the queue.
 pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
+    match std::env::current_exe() {
+        Ok(exe) => serve_with(host, s, seen, &exe).await,
+        Err(e) => eprintln!("agent-fleet host: queued spawn: no own binary: {e}"),
+    }
+}
+
+pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe: &Path) {
     let now = Utc::now();
     if seen.last.is_some_and(|t| now - t < EVERY) {
         return;
@@ -406,11 +414,9 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     (now - q.since).num_minutes(),
                     q.request.reason
                 );
-                // The close goes first: a lost tell shows `told` false and the next pass owes
-                // it; a lost close keeps the entry queued.
-                if unqueue(host, &id, Unqueued::Expired, text.clone()).await {
-                    tell(host, s, &id, q, text).await;
-                }
+                // Only the close: the tell is owed by the folded `Left`, so a close the fold
+                // refused (a drop or a start got there first) tells nobody anything.
+                unqueue(host, &id, Unqueued::Expired, text).await;
             }
             Step::Try { .. } if done => {}
             Step::Try { id, attempt } => {
@@ -427,7 +433,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     continue;
                 }
                 let checked = shape(q).and_then(|()| {
-                    if std::path::Path::new(&q.request.dir).is_dir() {
+                    if Path::new(&q.request.dir).is_dir() {
                         Ok(())
                     } else {
                         Err(format!("no directory {:?} to run it in", q.request.dir))
@@ -435,29 +441,22 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 });
                 if let Err(why) = checked {
                     let text = format!("queued spawn of {} not run: {why}", q.request.target);
-                    if unqueue(host, &id, Unqueued::Failed, text.clone()).await {
-                        tell(host, s, &id, q, text).await;
-                    }
+                    unqueue(host, &id, Unqueued::Failed, text).await;
                     continue;
                 }
-                let exe = match std::env::current_exe() {
-                    Ok(x) => x,
-                    Err(e) => {
-                        eprintln!("agent-fleet host: queued spawn: no own binary: {e}");
-                        return;
-                    }
-                };
                 let mut c = tokio::process::Command::new(exe);
                 c.args(retry_args(&id, q)).current_dir(&q.request.dir);
                 match crate::kill::limited(c, Wait::from_secs(60)).await {
                     Ok(o) if o.status.success() => {
                         done = true;
                         eprintln!(
-                            "agent-fleet host: queued spawn {} started",
+                            "agent-fleet host: queued spawn {} requested",
                             q.request.target
                         );
-                        // No `spawn.unqueued` to lose: the child's `spawn.requested` (`re` =
-                        // the entry) closes it `started` itself.
+                        // The child's `spawn.requested` (`re` = the entry) already closed it;
+                        // this is for a hub or CLI older than that, which drops the entry only
+                        // on `spawn.unqueued`.
+                        unqueue(host, &id, Unqueued::Started, String::new()).await;
                     }
                     Ok(o) if o.status.code() == Some(EXIT_OVER_LIMITS) => done = true,
                     // Not run, or cut off at the timeout (it may have written its request):
@@ -473,9 +472,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     Ok(o) => {
                         let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         let text = format!("queued spawn of {} failed: {why}", q.request.target);
-                        if unqueue(host, &id, Unqueued::Failed, text.clone()).await {
-                            tell(host, s, &id, q, text).await;
-                        }
+                        unqueue(host, &id, Unqueued::Failed, text).await;
                     }
                 }
             }
@@ -503,6 +500,7 @@ mod tests {
             project: "r".into(),
             since: now - Duration::minutes(mins_ago),
             phase: Phase::Waiting { tries: 0 },
+            tell_sent: false,
         }
     }
 
