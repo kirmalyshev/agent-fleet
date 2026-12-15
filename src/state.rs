@@ -3002,15 +3002,16 @@ impl State {
     }
 
     /// Move one agent's stall push/escalation ladder through `stall::next_ladder`; a refused
-    /// move changes nothing. `Ladder::None` drops the row.
+    /// move changes nothing. `Ladder::None` with no floor (`Gone`) drops the row; one with a
+    /// floor stays in `stalls` for the incarnation so a late `agent.stuck` is refused.
     fn stall_move(&mut self, agent: &str, input: crate::stall::LadderInput) {
         let from = self
             .stalls
             .get(agent)
             .cloned()
-            .unwrap_or(crate::stall::Ladder::None);
+            .unwrap_or_else(crate::stall::Ladder::empty);
         match crate::stall::next_ladder(&from, &input) {
-            Some(crate::stall::Ladder::None) => {
+            Some(crate::stall::Ladder::None { floor: None, .. }) => {
                 self.stalls.remove(agent);
             }
             Some(to) => {
@@ -3022,9 +3023,16 @@ impl State {
 
     /// Move one agent's never-started lifecycle through `stall::next_never_started`; a refused
     /// move changes nothing. When an up agent has no row yet (a pre-upgrade `/state` or
-    /// synthetic test), seed from `Agent` before checking the table.
-    fn never_started_move(&mut self, agent: &str, input: crate::stall::NeverStartedInput) {
+    /// synthetic test), seed from `Agent` (or `was_started`, captured before `Agent` mutated on
+    /// `Working`) before checking the table.
+    fn never_started_move(
+        &mut self,
+        agent: &str,
+        was_started: Option<bool>,
+        input: crate::stall::NeverStartedInput,
+    ) {
         use crate::stall::{NeverStarted, NeverStartedInput};
+        let seeded = !self.never_started.contains_key(agent);
         let from = self.never_started.get(agent).cloned().or_else(|| {
             if matches!(
                 input,
@@ -3033,7 +3041,9 @@ impl State {
                 return None;
             }
             let a = self.agents.get(agent)?;
-            Some(if a.worked.is_some() || a.state == AgentState::Working {
+            let started =
+                was_started.unwrap_or_else(|| a.worked.is_some() || a.state == AgentState::Working);
+            Some(if started {
                 NeverStarted::Started {
                     session: a.session.clone(),
                 }
@@ -3050,7 +3060,16 @@ impl State {
             Some(None) => {
                 self.never_started.remove(agent);
             }
-            None => {}
+            None => {
+                // Persist a seeded terminal `Started` row when a pre-upgrade `/state` receives
+                // another `Working` event for an agent that already worked.
+                if seeded
+                    && matches!(input, NeverStartedInput::Worked { .. })
+                    && let Some(s @ NeverStarted::Started { .. }) = from
+                {
+                    self.never_started.insert(agent.to_string(), s);
+                }
+            }
         }
     }
 
@@ -3144,6 +3163,7 @@ impl State {
             ),
             "QUOTA" => self.never_started_move(
                 &agent,
+                None,
                 crate::stall::NeverStartedInput::QuotaTold {
                     session,
                     notice: crate::stall::Notice {
@@ -3155,6 +3175,7 @@ impl State {
             ),
             "SPAWN-FAILED" => self.never_started_move(
                 &agent,
+                None,
                 crate::stall::NeverStartedInput::RequesterTold {
                     session,
                     notice: crate::stall::Notice {
@@ -3166,6 +3187,7 @@ impl State {
             ),
             "NEVER_STARTED" => self.never_started_move(
                 &agent,
+                None,
                 crate::stall::NeverStartedInput::LeadTold {
                     session,
                     notice: crate::stall::Notice {
@@ -5048,6 +5070,10 @@ impl State {
         ts: DateTime<Utc>,
     ) {
         let was = self.agents.get(agent).map(|a| a.state);
+        let was_started = self
+            .agents
+            .get(agent)
+            .is_some_and(|a| a.worked.is_some() || a.state == AgentState::Working);
         let run = Move::Run {
             session,
             state,
@@ -5062,6 +5088,7 @@ impl State {
             let cur_session = self.agents.get(agent).map(|a| a.session.clone());
             self.never_started_move(
                 agent,
+                Some(was_started),
                 crate::stall::NeverStartedInput::Worked {
                     session: cur_session,
                 },
@@ -5070,7 +5097,7 @@ impl State {
         if was != Some(state) {
             reset_ring(&mut self.idle, agent);
             if !self.deaf_flip(agent) {
-                self.stall_move(agent, crate::stall::LadderInput::Reset);
+                self.stall_move(agent, crate::stall::LadderInput::Reset { at: ts });
             }
         }
     }
@@ -5161,9 +5188,10 @@ impl State {
                 let new_incarnation = old.as_ref().is_none_or(|a| Some(&a.life) != life);
                 if new_incarnation {
                     self.idle.remove(&d.agent);
-                    self.stall_move(&d.agent, crate::stall::LadderInput::Reset);
+                    self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                     self.never_started_move(
                         &d.agent,
+                        None,
                         crate::stall::NeverStartedInput::Up {
                             session: e.id.clone(),
                             working: d.state == AgentState::Working,
@@ -5181,10 +5209,11 @@ impl State {
                     );
                     if old.as_ref().is_some_and(|a| a.state != d.state) && !self.deaf_flip(&d.agent)
                     {
-                        self.stall_move(&d.agent, crate::stall::LadderInput::Reset);
+                        self.stall_move(&d.agent, crate::stall::LadderInput::Reset { at: ts });
                     }
                     self.never_started_move(
                         &d.agent,
+                        None,
                         crate::stall::NeverStartedInput::ReUp {
                             session: e.id.clone(),
                             working: d.state == AgentState::Working,
@@ -5430,8 +5459,8 @@ impl State {
                 self.first_cwd.remove(&d.agent);
                 self.job_sessions.retain(|_, j| j.agent != d.agent);
                 self.episode_move(&d.agent, EpisodeInput::Gone);
-                self.stall_move(&d.agent, crate::stall::LadderInput::Reset);
-                self.never_started_move(&d.agent, crate::stall::NeverStartedInput::Gone);
+                self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
+                self.never_started_move(&d.agent, None, crate::stall::NeverStartedInput::Gone);
                 self.release_tasks_of_gone(&d.agent);
                 let left = crate::doctor::workers(self);
                 for (key, ids) in worked {
@@ -5966,6 +5995,9 @@ impl State {
                         }
                         if d.attempts != Some(0) {
                             self.stall_delivered(re, &d.to, ts);
+                            for batched in self.batched(re) {
+                                self.stall_delivered(&batched, &d.to, ts);
+                            }
                         }
                     }
                 }
@@ -5993,7 +6025,10 @@ impl State {
                             .is_some_and(|a| a.state == AgentState::Working)
                             && !self.deaf_flip(&e.actor.id)
                         {
-                            self.stall_move(&e.actor.id, crate::stall::LadderInput::Reset);
+                            self.stall_move(
+                                &e.actor.id,
+                                crate::stall::LadderInput::Reset { at: ts },
+                            );
                         }
                     }
                 }
@@ -19781,7 +19816,7 @@ mod tests {
             Some(Ladder::Escalated { session, to, .. }) if session == &s2 && to == root
         ));
 
-        // Agent works -> resets ladder to None.
+        // Agent works -> resets ladder to floored None (not active).
         s.apply(&host_ev(
             "h",
             60,
@@ -19792,9 +19827,13 @@ mod tests {
                 session: Some(s2.clone()),
             }),
         ));
-        assert!(!s.stalls.contains_key(a));
+        assert!(matches!(
+            s.stalls.get(a),
+            Some(Ladder::None { floor: Some(_), .. })
+        ));
+        assert!(!s.stalls[a].is_active());
 
-        // New episode in s2: a late push from s1 is refused.
+        // New episode in s2: a late push from s1 is refused, and a stale-ts push in s2 is refused.
         s.apply(&host_ev(
             "h",
             65,
@@ -19831,8 +19870,22 @@ mod tests {
             }),
         ));
         assert!(matches!(s.stalls.get(a), Some(Ladder::Classified { .. })));
+        s.apply(&host_ev(
+            "h",
+            68,
+            Some(&s2),
+            Known::MsgSent(MsgSent {
+                to: l1.into(),
+                kind: "STALLED".into(),
+                reference: a.into(),
+                text: "stale same-session push".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(s.stalls.get(a), Some(Ladder::Classified { .. })));
 
-        // agent.stuck clear -> None.
+        // agent.stuck clear -> None (floored at 80); a late AgentStuck at 78 cannot resurrect it.
         s.apply(&host_ev(
             "h",
             80,
@@ -19842,6 +19895,89 @@ mod tests {
                 cause: None,
                 detail: "back".into(),
                 until: None,
+                session: Some(s2.clone()),
+            }),
+        ));
+        assert!(!s.stalls.get(a).is_some_and(Ladder::is_active));
+        s.apply(&host_ev(
+            "h",
+            78,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "late".into(),
+                until: None,
+                session: Some(s2.clone()),
+            }),
+        ));
+        assert!(
+            !s.stalls.get(a).is_some_and(Ladder::is_active),
+            "late AgentStuck cannot resurrect a cleared episode"
+        );
+        // TELL-DIGEST delivery marks a batched STALLED push delivered too.
+        s.apply(&host_ev(
+            "h",
+            85,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle again".into(),
+                until: None,
+                session: Some(s2.clone()),
+            }),
+        ));
+        let push_dig = host_ev(
+            "h",
+            90,
+            Some(&s2),
+            Known::MsgSent(MsgSent {
+                to: root.into(),
+                kind: "STALLED".into(),
+                reference: a.into(),
+                text: "idle".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&push_dig);
+        let digest = host_ev(
+            "h",
+            91,
+            None,
+            Known::MsgSent(MsgSent {
+                to: root.into(),
+                kind: TELL_DIGEST.into(),
+                reference: "digest".into(),
+                text: "batched".into(),
+                closes: vec![push_dig.id.clone()],
+                group: None,
+            }),
+        );
+        s.apply(&digest);
+        s.apply(&host_ev(
+            "h",
+            92,
+            Some(&digest.id),
+            Known::MsgDelivered(MsgDelivered {
+                to: root.into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+            }),
+        ));
+        assert_eq!(s.stalls[a].current_delivery(), Some((root, at(92))));
+        // Down drops the ladder row completely.
+        s.apply(&host_ev(
+            "h",
+            95,
+            None,
+            Known::AgentDown(AgentDown {
+                agent: a.into(),
+                reason: Some("closed".into()),
                 session: Some(s2),
             }),
         ));
@@ -20028,7 +20164,7 @@ mod tests {
             "Working heartbeat keeps HUNG ladder intact"
         );
 
-        // Leaving Working (turning Done) resets the HUNG ladder.
+        // Leaving Working (turning Done) resets the HUNG ladder to inactive None.
         s.apply(&host_ev(
             35,
             None,
@@ -20038,7 +20174,7 @@ mod tests {
                 session: Some(ses.clone()),
             }),
         ));
-        assert!(!s.stalls.contains_key(a));
+        assert!(!s.stalls.get(a).is_some_and(Ladder::is_active));
 
         // Deaf codex flip (#348): unread tell rung >= 2 times survives Done -> Working -> Done.
         let mut ask = Envelope::new(
@@ -20146,7 +20282,7 @@ mod tests {
                 session: Some(ses),
             }),
         ));
-        assert!(!s.stalls.contains_key(a));
+        assert!(!s.stalls.get(a).is_some_and(Ladder::is_active));
     }
 
     #[test]
@@ -20212,8 +20348,8 @@ mod tests {
             Some(NeverStarted::Waiting { .. })
         ));
 
-        // QUOTA -> QuotaTold; duplicate refused.
-        s.apply(&host_ev(
+        // QUOTA -> QuotaTold; duplicate refused (first msg_id stands).
+        let q1 = host_ev(
             5,
             Some(&s1),
             Known::MsgSent(MsgSent {
@@ -20224,10 +20360,24 @@ mod tests {
                 closes: Vec::new(),
                 group: None,
             }),
-        ));
+        );
+        s.apply(&q1);
+        let q2 = host_ev(
+            6,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "QUOTA".into(),
+                reference: a.into(),
+                text: "dup".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&q2);
         assert!(matches!(
             s.never_started.get(a),
-            Some(NeverStarted::QuotaTold { .. })
+            Some(NeverStarted::QuotaTold { notice, .. }) if notice.msg_id == q1.id
         ));
 
         // SPAWN-FAILED (full id) -> RequesterTold; NEVER_STARTED -> Reported.
@@ -20371,6 +20521,22 @@ mod tests {
         assert!(matches!(
             s.never_started.get(a),
             Some(NeverStarted::Waiting { session }) if session == &s4
+        ));
+        // Pre-upgrade `/state` snapshot (agent up, `never_started` empty) receiving `Working`
+        // persists `NeverStarted::Started`.
+        s.never_started.clear();
+        s.apply(&host_ev(
+            35,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Working,
+                session: Some(s4.clone()),
+            }),
+        ));
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Started { session }) if session == &s4
         ));
     }
 }

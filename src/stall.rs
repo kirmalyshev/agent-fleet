@@ -1,8 +1,10 @@
 //! Explicit state machines for the stall push/escalation ladder and the never-started
 //! lifecycle, folded per up agent and guarded by its `agent.up` session (#659).
 //!
-//! - `Ladder`: `None -> Classified -> Pushed -> Escalated`, back to `None` on work, state
-//!   change, clear, new incarnation, or `agent.down`. `next_ladder` is the only transition table.
+//! - `Ladder`: `None -> Classified -> Pushed -> Escalated`, back to `None` (retaining a floor
+//!   timestamp so a late `agent.stuck` cannot resurrect an ended episode) on clear, work, or
+//!   state change, and dropped on `agent.down` or a new incarnation. `next_ladder` is the only
+//!   transition table.
 //! - `NeverStarted`: `Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or terminal
 //!   `Started` once the agent reaches `Working`. `next_never_started` is the only transition
 //!   table.
@@ -25,15 +27,23 @@ fn same_session(cur: &str, got: Option<&str>) -> bool {
 
 /// One up agent's stall push/escalation ladder for its current episode.
 ///
-/// Absent from `State.stalls` is `Ladder::None`. Every writer goes through `next_ladder`,
-/// which refuses unlisted moves, events of an older session, a second push in one episode,
-/// a second escalation to a lead already told in this episode, and a late delivery of an
-/// older episode's message.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Absent from `State.stalls` is `Ladder::None { session: "", floor: None }`. When an episode
+/// ends by clear or state change, `Ladder::None` retains `floor` so a late `agent.stuck` from
+/// before that reset is refused. Every writer goes through `next_ladder`, which refuses
+/// unlisted moves, events of an older session, stale-timestamp events from an older episode
+/// in the same session, a second push in one episode, a second escalation to a lead already
+/// told in this episode, and a late delivery of an older episode's message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum Ladder {
-    #[default]
-    None,
+    None {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        session: String,
+        /// When the last episode in this incarnation ended; a `Classify` at or before this
+        /// instant in the same session is refused as late.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        floor: Option<DateTime<Utc>>,
+    },
     /// `agent.stuck` classified `cause`; eligible to push `HUNG`/`STALLED` on a later pass.
     Classified {
         /// The `agent.up` session id this episode belongs to.
@@ -72,11 +82,29 @@ pub enum Ladder {
     },
 }
 
+impl Default for Ladder {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl Ladder {
+    pub fn empty() -> Self {
+        Self::None {
+            session: String::new(),
+            floor: None,
+        }
+    }
+
+    /// Whether an active episode (`Classified`, `Pushed`, or `Escalated`) stands.
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::None { .. })
+    }
+
     /// Whether `lead` has already been paged (`HUNG`/`STALLED`/`ESCALATED`) in this episode.
     pub fn already_told(&self, lead: &str) -> bool {
         match self {
-            Self::None | Self::Classified { .. } => false,
+            Self::None { .. } | Self::Classified { .. } => false,
             Self::Pushed { to, .. } => to == lead,
             Self::Escalated { to, told, .. } => to == lead || told.contains(lead),
         }
@@ -103,7 +131,7 @@ impl Ladder {
     pub fn current_msg_id(&self) -> Option<&str> {
         match self {
             Self::Pushed { msg_id, .. } | Self::Escalated { msg_id, .. } => Some(msg_id.as_str()),
-            Self::None | Self::Classified { .. } => None,
+            Self::None { .. } | Self::Classified { .. } => None,
         }
     }
 }
@@ -144,8 +172,11 @@ pub enum LadderInput {
     },
     /// Re-`agent.up` of the same incarnation (host restart): keeps the ladder, updates `session`.
     ReUp { session: String },
-    /// Agent worked, changed state, went down, or started a new incarnation.
-    Reset,
+    /// Agent worked or changed state inside the same incarnation: ends the episode and records
+    /// a floor at `at` so a late `agent.stuck` cannot resurrect it.
+    Reset { at: DateTime<Utc> },
+    /// Agent went down or started a new incarnation: drops the ladder and its floor.
+    Gone,
 }
 
 /// The stall-ladder transition table. `None` refuses the move and changes nothing.
@@ -153,11 +184,19 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
     use Ladder as S;
     use LadderInput as I;
     match (from, input) {
-        (S::None, I::Classify { session, cause, at }) => Some(S::Classified {
-            session: session.clone(),
-            cause: *cause,
-            since: *at,
-        }),
+        (
+            S::None {
+                session: cur,
+                floor,
+            },
+            I::Classify { session, cause, at },
+        ) if !floor.is_some_and(|f| (cur.is_empty() || cur == session) && *at <= f) => {
+            Some(S::Classified {
+                session: session.clone(),
+                cause: *cause,
+                since: *at,
+            })
+        }
         (
             S::Classified {
                 session: cur,
@@ -182,7 +221,7 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
                 at,
                 msg_id,
             },
-        ) if same_session(cur, session.as_deref()) => Some(S::Pushed {
+        ) if same_session(cur, session.as_deref()) && at >= since => Some(S::Pushed {
             session: cur.clone(),
             cause: *cause,
             since: *since,
@@ -197,6 +236,7 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
                 cause,
                 since,
                 to: pushed_to,
+                at: pushed_at,
                 ..
             },
             I::Escalate {
@@ -205,22 +245,25 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
                 at,
                 msg_id,
             },
-        ) if same_session(cur, session.as_deref()) && to != pushed_to => Some(S::Escalated {
-            session: cur.clone(),
-            cause: *cause,
-            since: *since,
-            to: to.clone(),
-            at: *at,
-            msg_id: msg_id.clone(),
-            delivered: None,
-            told: BTreeSet::from([pushed_to.clone(), to.clone()]),
-        }),
+        ) if same_session(cur, session.as_deref()) && to != pushed_to && at >= pushed_at => {
+            Some(S::Escalated {
+                session: cur.clone(),
+                cause: *cause,
+                since: *since,
+                to: to.clone(),
+                at: *at,
+                msg_id: msg_id.clone(),
+                delivered: None,
+                told: BTreeSet::from([pushed_to.clone(), to.clone()]),
+            })
+        }
         (
             S::Escalated {
                 session: cur,
                 cause,
                 since,
                 to: cur_to,
+                at: cur_at,
                 told,
                 ..
             },
@@ -230,7 +273,11 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
                 at,
                 msg_id,
             },
-        ) if same_session(cur, session.as_deref()) && to != cur_to && !told.contains(to) => {
+        ) if same_session(cur, session.as_deref())
+            && to != cur_to
+            && !told.contains(to)
+            && at >= cur_at =>
+        {
             let mut next_told = told.clone();
             next_told.insert(cur_to.clone());
             next_told.insert(to.clone());
@@ -304,7 +351,14 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
                 ..
             },
             I::Clear { session, at },
-        ) if same_session(cur, session.as_deref()) && at >= latest => Some(S::None),
+        ) if same_session(cur, session.as_deref()) && at >= latest => Some(S::None {
+            session: cur.clone(),
+            floor: Some(*at),
+        }),
+        (S::None { floor: Some(f), .. }, I::ReUp { session }) => Some(S::None {
+            session: session.clone(),
+            floor: Some(*f),
+        }),
         (S::Classified { cause, since, .. }, I::ReUp { session }) => Some(S::Classified {
             session: session.clone(),
             cause: *cause,
@@ -352,7 +406,39 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
             delivered: *delivered,
             told: told.clone(),
         }),
-        (S::Classified { .. } | S::Pushed { .. } | S::Escalated { .. }, I::Reset) => Some(S::None),
+        (
+            S::Classified {
+                session: cur,
+                since: latest,
+                ..
+            }
+            | S::Pushed {
+                session: cur,
+                at: latest,
+                ..
+            }
+            | S::Escalated {
+                session: cur,
+                at: latest,
+                ..
+            },
+            I::Reset { at },
+        ) => Some(S::None {
+            session: cur.clone(),
+            floor: Some((*at).max(*latest)),
+        }),
+        (
+            S::None {
+                session: cur,
+                floor: Some(f),
+            },
+            I::Reset { at },
+        ) if at > f => Some(S::None {
+            session: cur.clone(),
+            floor: Some(*at),
+        }),
+        (S::None { floor: None, .. }, I::Gone) => None,
+        (_, I::Gone) => Some(S::empty()),
         _ => None,
     }
 }
@@ -607,6 +693,11 @@ mod tests {
         let l2 = "agent:h/s/l2".to_string();
         let root = "agent:h/s/root".to_string();
 
+        let empty = Ladder::empty();
+        let floored = Ladder::None {
+            session: s1.clone(),
+            floor: Some(t(10)),
+        };
         let classified = Ladder::Classified {
             session: s1.clone(),
             cause: StuckCause::Waiting,
@@ -637,7 +728,8 @@ mod tests {
         let esc_del = escalated(&s1, Some(t(37)));
 
         let states = [
-            Ladder::None,
+            empty.clone(),
+            floored.clone(),
             classified.clone(),
             pushed_undel.clone(),
             pushed_del.clone(),
@@ -666,6 +758,12 @@ mod tests {
             at: t(20),
             msg_id: "m1".into(),
         };
+        let ev_push_stale_ts = LadderInput::Push {
+            session: Some(s1.clone()),
+            to: l1.clone(),
+            at: t(5),
+            msg_id: "m_stale".into(),
+        };
         let ev_push_old_session = LadderInput::Push {
             session: Some(s0.clone()),
             to: l1.clone(),
@@ -683,6 +781,12 @@ mod tests {
             to: l2.clone(),
             at: t(36),
             msg_id: "m2".into(),
+        };
+        let ev_esc_stale_ts = LadderInput::Escalate {
+            session: Some(s1.clone()),
+            to: root.clone(),
+            at: t(15),
+            msg_id: "m_stale_esc".into(),
         };
         let ev_esc_root = LadderInput::Escalate {
             session: Some(s1.clone()),
@@ -726,16 +830,19 @@ mod tests {
         let ev_reup = LadderInput::ReUp {
             session: s2.clone(),
         };
-        let ev_reset = LadderInput::Reset;
+        let ev_reset = LadderInput::Reset { at: t(40) };
+        let ev_gone = LadderInput::Gone;
 
         let events = [
             ev_classify_same.clone(),
             ev_classify_stale_ts.clone(),
             ev_classify_old_session.clone(),
             ev_push_same.clone(),
+            ev_push_stale_ts.clone(),
             ev_push_old_session.clone(),
             ev_esc_l1.clone(),
             ev_esc_l2.clone(),
+            ev_esc_stale_ts.clone(),
             ev_esc_root.clone(),
             ev_esc_old_session.clone(),
             ev_del_m1.clone(),
@@ -746,12 +853,17 @@ mod tests {
             ev_clear_old_session.clone(),
             ev_reup.clone(),
             ev_reset.clone(),
+            ev_gone.clone(),
         ];
 
         let classified_perm = Ladder::Classified {
             session: s1.clone(),
             cause: StuckCause::Permission,
             since: t(15),
+        };
+        let cleared_40 = Ladder::None {
+            session: s1.clone(),
+            floor: Some(t(40)),
         };
         let esc_root_from_pushed = Ladder::Escalated {
             session: s1.clone(),
@@ -775,14 +887,14 @@ mod tests {
         };
 
         let legal: Vec<(Ladder, LadderInput, Ladder)> = vec![
-            // From None
+            // From None (empty)
             (
-                Ladder::None,
+                empty.clone(),
                 ev_classify_same.clone(),
                 classified_perm.clone(),
             ),
             (
-                Ladder::None,
+                empty.clone(),
                 ev_classify_stale_ts.clone(),
                 Ladder::Classified {
                     session: s1.clone(),
@@ -791,7 +903,7 @@ mod tests {
                 },
             ),
             (
-                Ladder::None,
+                empty.clone(),
                 ev_classify_old_session.clone(),
                 Ladder::Classified {
                     session: s0.clone(),
@@ -799,6 +911,31 @@ mod tests {
                     since: t(15),
                 },
             ),
+            // From None (floored at t(10) in s1): stale t(5) in s1 is refused; newer t(15) accepted
+            (
+                floored.clone(),
+                ev_classify_same.clone(),
+                classified_perm.clone(),
+            ),
+            (
+                floored.clone(),
+                ev_classify_old_session.clone(),
+                Ladder::Classified {
+                    session: s0.clone(),
+                    cause: StuckCause::Permission,
+                    since: t(15),
+                },
+            ),
+            (
+                floored.clone(),
+                ev_reup.clone(),
+                Ladder::None {
+                    session: s2.clone(),
+                    floor: Some(t(10)),
+                },
+            ),
+            (floored.clone(), ev_reset.clone(), cleared_40.clone()),
+            (floored.clone(), ev_gone.clone(), empty.clone()),
             // From Classified
             (
                 classified.clone(),
@@ -810,7 +947,7 @@ mod tests {
                 ev_push_same.clone(),
                 pushed_undel.clone(),
             ),
-            (classified.clone(), ev_clear_now.clone(), Ladder::None),
+            (classified.clone(), ev_clear_now.clone(), cleared_40.clone()),
             (
                 classified.clone(),
                 ev_reup.clone(),
@@ -820,7 +957,8 @@ mod tests {
                     since: t(10),
                 },
             ),
-            (classified.clone(), ev_reset.clone(), Ladder::None),
+            (classified.clone(), ev_reset.clone(), cleared_40.clone()),
+            (classified.clone(), ev_gone.clone(), empty.clone()),
             // From Pushed (undelivered)
             (pushed_undel.clone(), ev_esc_l2.clone(), esc_undel.clone()),
             (
@@ -829,9 +967,14 @@ mod tests {
                 esc_root_from_pushed.clone(),
             ),
             (pushed_undel.clone(), ev_del_m1.clone(), pushed_del.clone()),
-            (pushed_undel.clone(), ev_clear_now.clone(), Ladder::None),
+            (
+                pushed_undel.clone(),
+                ev_clear_now.clone(),
+                cleared_40.clone(),
+            ),
             (pushed_undel.clone(), ev_reup.clone(), pushed(&s2, None)),
-            (pushed_undel.clone(), ev_reset.clone(), Ladder::None),
+            (pushed_undel.clone(), ev_reset.clone(), cleared_40.clone()),
+            (pushed_undel.clone(), ev_gone.clone(), empty.clone()),
             // From Pushed (delivered)
             (pushed_del.clone(), ev_esc_l2.clone(), esc_undel.clone()),
             (
@@ -839,13 +982,14 @@ mod tests {
                 ev_esc_root.clone(),
                 esc_root_from_pushed.clone(),
             ),
-            (pushed_del.clone(), ev_clear_now.clone(), Ladder::None),
+            (pushed_del.clone(), ev_clear_now.clone(), cleared_40.clone()),
             (
                 pushed_del.clone(),
                 ev_reup.clone(),
                 pushed(&s2, Some(t(21))),
             ),
-            (pushed_del.clone(), ev_reset.clone(), Ladder::None),
+            (pushed_del.clone(), ev_reset.clone(), cleared_40.clone()),
+            (pushed_del.clone(), ev_gone.clone(), empty.clone()),
             // From Escalated (undelivered)
             (
                 esc_undel.clone(),
@@ -853,22 +997,24 @@ mod tests {
                 esc_root_from_esc.clone(),
             ),
             (esc_undel.clone(), ev_del_m2.clone(), esc_del.clone()),
-            (esc_undel.clone(), ev_clear_now.clone(), Ladder::None),
+            (esc_undel.clone(), ev_clear_now.clone(), cleared_40.clone()),
             (esc_undel.clone(), ev_reup.clone(), escalated(&s2, None)),
-            (esc_undel.clone(), ev_reset.clone(), Ladder::None),
+            (esc_undel.clone(), ev_reset.clone(), cleared_40.clone()),
+            (esc_undel.clone(), ev_gone.clone(), empty.clone()),
             // From Escalated (delivered)
             (
                 esc_del.clone(),
                 ev_esc_root.clone(),
                 esc_root_from_esc.clone(),
             ),
-            (esc_del.clone(), ev_clear_now.clone(), Ladder::None),
+            (esc_del.clone(), ev_clear_now.clone(), cleared_40.clone()),
             (
                 esc_del.clone(),
                 ev_reup.clone(),
                 escalated(&s2, Some(t(37))),
             ),
-            (esc_del.clone(), ev_reset.clone(), Ladder::None),
+            (esc_del.clone(), ev_reset.clone(), cleared_40.clone()),
+            (esc_del.clone(), ev_gone.clone(), empty.clone()),
         ];
 
         for state in &states {
@@ -887,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn ladder_refuses_late_session_and_older_delivery() {
+    fn ladder_refuses_late_session_older_episode_and_older_delivery() {
         let s1 = "01S1".to_string();
         let s2 = "01S2".to_string();
         let classified = Ladder::Classified {
@@ -904,6 +1050,19 @@ mod tests {
                     to: "agent:h/s/l1".into(),
                     at: t(20),
                     msg_id: "m1".into(),
+                }
+            ),
+            None
+        );
+        // Late push from an earlier episode in the SAME session (at < since) is refused.
+        assert_eq!(
+            next_ladder(
+                &classified,
+                &LadderInput::Push {
+                    session: Some(s2.clone()),
+                    to: "agent:h/s/l1".into(),
+                    at: t(9),
+                    msg_id: "m_old_ep".into(),
                 }
             ),
             None
@@ -930,6 +1089,19 @@ mod tests {
             ),
             None
         );
+        // Late escalation from an earlier episode in the SAME session (at < pushed_at) is refused.
+        assert_eq!(
+            next_ladder(
+                &pushed,
+                &LadderInput::Escalate {
+                    session: Some(s2.clone()),
+                    to: "agent:h/s/l2".into(),
+                    at: t(19),
+                    msg_id: "m_old_esc".into(),
+                }
+            ),
+            None
+        );
         // Late clear from before the push timestamp is refused too.
         assert_eq!(
             next_ladder(
@@ -941,6 +1113,38 @@ mod tests {
             ),
             None
         );
+        // After Clear at t(25), a late Classify at t(20) or t(25) cannot resurrect the episode;
+        // only a strictly newer Classify at t(26) opens a new episode.
+        let cleared = next_ladder(
+            &pushed,
+            &LadderInput::Clear {
+                session: Some(s2.clone()),
+                at: t(25),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            next_ladder(
+                &cleared,
+                &LadderInput::Classify {
+                    session: s2.clone(),
+                    cause: StuckCause::Waiting,
+                    at: t(25),
+                }
+            ),
+            None
+        );
+        assert!(matches!(
+            next_ladder(
+                &cleared,
+                &LadderInput::Classify {
+                    session: s2,
+                    cause: StuckCause::Waiting,
+                    at: t(26),
+                }
+            ),
+            Some(Ladder::Classified { .. })
+        ));
     }
 
     #[test]

@@ -4580,7 +4580,7 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
         }
         let session = state.session_of(id);
         match ladder {
-            crate::stall::Ladder::None => {}
+            crate::stall::Ladder::None { .. } => {}
             crate::stall::Ladder::Classified { .. } => {
                 let Some(to) = crate::doctor::escalate(state, id) else {
                     continue;
@@ -12118,8 +12118,8 @@ profile = "devin"
             }),
         )
         .into_event();
-        old.ts = Utc::now() - chrono::Duration::minutes(25);
-        // Episode 1 (idle since 30m ago): folding the earlier STALLED moves the ladder to Pushed.
+        old.ts = Utc::now() - chrono::Duration::minutes(10);
+        // Episode 1 (idle since 30m ago, classified 15m ago): folding the earlier STALLED moves the ladder to Pushed.
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() - chrono::Duration::minutes(30);
         s.apply(&old);
@@ -12367,22 +12367,69 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
-        // A report from an earlier stretch (older than the current `since`) does not dedupe.
+        let now = Utc::now();
+        // Earlier stretch: classified and pushed HUNG, then the agent turned Idle and Working
+        // again — that earlier report must not dedupe the new stretch.
+        let mut s = hung_state(Some("agent:h/s/lead"));
         let mut old = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::MsgSent(MsgSent {
                 to: "agent:h/s/lead".into(),
                 kind: "HUNG".into(),
-                reference: "a".into(),
+                reference: "agent:h/s/a".into(),
                 text: "hung".into(),
                 closes: Vec::new(),
                 group: None,
             }),
         )
         .into_event();
-        old.ts = Utc::now() - chrono::Duration::minutes(50);
-        let mut s = hung_state(Some("agent:h/s/lead"));
+        old.ts = now - chrono::Duration::minutes(10);
+        s.apply(&old);
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Pushed { .. })
+        ));
+        let mut idle = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Idle,
+                session: None,
+            }),
+        )
+        .into_event();
+        idle.ts = now - chrono::Duration::minutes(8);
+        s.apply(&idle);
+        let mut working = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Working,
+                session: None,
+            }),
+        )
+        .into_event();
+        working.ts = now - chrono::Duration::minutes(7);
+        s.apply(&working);
+        // Simulate the new working stretch having lasted 40m and already classified on a prior pass.
+        s.agents.get_mut("agent:h/s/a").unwrap().since = now - chrono::Duration::minutes(40);
+        let mut reclassified = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: "agent:h/s/a".into(),
+                cause: Some(StuckCause::Unknown),
+                detail: "no known cause".into(),
+                until: None,
+                session: None,
+            }),
+        )
+        .into_event();
+        reclassified.ts = now - chrono::Duration::minutes(5);
+        s.apply(&reclassified);
         stuck(
             &host,
             &s,
@@ -13191,13 +13238,15 @@ profile = "devin"
         s.agents.get_mut("agent:h/s/l1").unwrap().worked = Some(now);
         assert_eq!(next_escalation(&s, "agent:h/s/a", min, now), None);
         // the next hop must be up: l2 down ends it
-        s.agents.remove("agent:h/s/l2");
+        let l2 = s.agents.remove("agent:h/s/l2").unwrap();
         s.agents.get_mut("agent:h/s/l1").unwrap().worked = None;
         assert_eq!(
             next_escalation(&s, "agent:h/s/a", min, now),
             None,
             "l2 is down"
         );
+        // Re-insert l2 so the next check cannot pass vacuously on a missing hop.
+        s.agents.insert("agent:h/s/l2".into(), l2);
         // a new episode (agent worked -> idle -> classified -> pushed) refuses a late delivery of the old push
         let mut working = Envelope::new(
             host_actor(),
@@ -13223,7 +13272,20 @@ profile = "devin"
         .into_event();
         idle.ts = now - chrono::Duration::minutes(9);
         s.apply(&idle);
-        s.apply(&classified);
+        let mut classified2 = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: "agent:h/s/a".into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle again".into(),
+                until: None,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        classified2.ts = now - chrono::Duration::minutes(8);
+        s.apply(&classified2);
         let mut send2 = Envelope::new(
             host_actor(),
             "p",
@@ -13240,10 +13302,19 @@ profile = "devin"
         .into_event();
         send2.ts = now - chrono::Duration::minutes(1);
         s.apply(&send2);
-        // Re-delivering the OLD push's msg_id does not re-open escalation for the new episode.
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Pushed {
+                msg_id,
+                delivered: None,
+                ..
+            }) if msg_id == &send2.id
+        ));
+        // Re-delivering the OLD push's msg_id does not mark send2 delivered or re-open escalation.
         let mut late_del = del;
         late_del.ts = now - chrono::Duration::seconds(10);
         s.apply(&late_del);
+        assert_eq!(s.stalls["agent:h/s/a"].current_delivery(), None);
         assert_eq!(
             next_escalation(&s, "agent:h/s/a", min, now + min),
             None,
@@ -14846,5 +14917,114 @@ profile = "devin"
         ));
         handoffs(&host2, &s2, &evs, &mut HashSet::new()).await;
         assert_eq!(msgs(&host2).len(), 1, "Reported sends nothing more");
+    }
+
+    #[tokio::test]
+    async fn a_reset_stall_ladder_reclassifies_even_when_episode_is_already_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        // `episodes` is already recorded:true (e.g. after a Blocked -> Idle transition or a
+        // pre-#659 snapshot), while `stalls` is reset/floored None.
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.stalls.insert(
+            "agent:h/s/a".into(),
+            crate::stall::Ladder::None {
+                session: String::new(),
+                floor: Some(Utc::now() - chrono::Duration::minutes(1)),
+            },
+        );
+        // Pass 1: stuck::check must republish agent.stuck so the ladder re-enters Classified.
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(
+            msgs(&host).is_empty(),
+            "reclassification pass does not push"
+        );
+        let pass1 = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            pass1.iter().any(|e| matches!(
+                &e.body,
+                Body::Known(Known::AgentStuck(st))
+                    if st.agent == "agent:h/s/a" && st.cause == Some(StuckCause::Waiting)
+            )),
+            "agent.stuck must be republished when stalls is inactive: {pass1:?}"
+        );
+        for e in &pass1 {
+            s.apply(e);
+        }
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Classified { .. })
+        ));
+        // Pass 2: now classified, the lead is told STALLED.
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, "STALLED");
+        assert_eq!(got[0].reference, "agent:h/s/a");
+    }
+
+    #[tokio::test]
+    async fn stuck_tell_dedupes_full_id_quota_and_does_not_suppress_across_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let now = Utc::now();
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: vec![QuotaWindow {
+                    name: "cycle".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(now + chrono::Duration::minutes(10)),
+                }],
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now - chrono::Duration::minutes(30)),
+            },
+        );
+        // Another host's QUOTA tell for its own `a` to the same lead must NOT suppress `h`'s `a`.
+        let other_quota = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "QUOTA".into(),
+                reference: "agent:other/s/a".into(),
+                text: "a is out of quota".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        stuck(
+            &host,
+            &s,
+            &[other_quota],
+            &mut crate::stuck::Seen::default(),
+        )
+        .await;
+        let got = msgs(&host);
+        assert_eq!(
+            got.iter()
+                .filter(|m| m.kind == "QUOTA" && m.reference == "agent:h/s/a")
+                .count(),
+            1,
+            "other host's QUOTA must not suppress this host's agent: {got:?}"
+        );
+        // A full-id QUOTA tell already in the log (e.g. from handoffs()) IS recognized by stuck::run.
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+        assert_eq!(
+            msgs(&host).iter().filter(|m| m.kind == "QUOTA").count(),
+            1,
+            "existing full-id QUOTA tell prevents duplicate"
+        );
     }
 }

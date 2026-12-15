@@ -4915,10 +4915,21 @@
           "type": "object"
         },
         "Ladder": {
-          "description": "One up agent's stall push/escalation ladder for its current episode.\n\nAbsent from `State.stalls` is `Ladder::None`. Every writer goes through `next_ladder`,\nwhich refuses unlisted moves, events of an older session, a second push in one episode,\na second escalation to a lead already told in this episode, and a late delivery of an\nolder episode's message.",
+          "description": "One up agent's stall push/escalation ladder for its current episode.\n\nAbsent from `State.stalls` is `Ladder::None { session: \"\", floor: None }`. When an episode\nends by clear or state change, `Ladder::None` retains `floor` so a late `agent.stuck` from\nbefore that reset is refused. Every writer goes through `next_ladder`, which refuses\nunlisted moves, events of an older session, stale-timestamp events from an older episode\nin the same session, a second push in one episode, a second escalation to a lead already\ntold in this episode, and a late delivery of an older episode's message.",
           "oneOf": [
             {
               "properties": {
+                "floor": {
+                  "description": "When the last episode in this incarnation ended; a `Classify` at or before this\ninstant in the same session is refused as late.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "session": {
+                  "type": "string"
+                },
                 "stage": {
                   "const": "none",
                   "type": "string"

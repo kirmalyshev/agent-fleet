@@ -868,10 +868,12 @@ notification ladder in `state.stalls` (`classified` from `agent.stuck`, `pushed`
 first `msg.delivered` matching the standing `msg.sent` id) keyed by full agent id and guarded by
 session: a restart does not re-report (a re-up of the same pane and program keeps the ladder under
 the new session), an unwritten push retries on the next pass, same-short-name agents on different
-hosts never suppress each other, and a late push or delivery from an older session or episode is
-refused. Working (except a deaf non-queuing pane's ring blip while its unread tell stands), another
-state change, `agent.stuck` clear, a new incarnation, or `agent.down` resets the ladder. Each
-finding's detail says who was told, or that nobody was.
+hosts never suppress each other, and a late push, escalation, classification, or delivery from an
+older session or episode is refused. Working (except a deaf non-queuing pane's ring blip while its
+unread tell stands), another state change, or `agent.stuck` clear resets the ladder to `none` with
+a floor timestamp (so a late `agent.stuck` from before the reset cannot resurrect it); a new
+incarnation or `agent.down` drops the row. Each finding's detail says who was told, or that nobody
+was.
 
 A deaf agent is `STALLED` too, whatever its state's age: not `working`, with a tell (not a status
 report, an informational tell, a `DEADLETTER`/`UNREAD` or its own) rung at least twice and still
