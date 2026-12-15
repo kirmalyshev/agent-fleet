@@ -3927,6 +3927,7 @@ impl State {
             }
             Known::AgentUsage(d) => {
                 let usage = Move::Usage {
+                    session: d.session.as_deref(),
                     usage: Usage {
                         rss_kb: d.rss_kb,
                         cpu_pct: d.cpu_pct,
@@ -6544,6 +6545,7 @@ mod tests {
                     cpu_pct: None,
                     procs: None,
                     cwd: Some(cwd.into()),
+                    session: None,
                 }),
             )
         };
@@ -8474,6 +8476,115 @@ mod tests {
         );
         let s = State::fold(events.iter().chain([&down.into_event()]));
         assert!(s.agents.is_empty());
+    }
+
+    #[test]
+    fn an_older_agent_up_does_not_take_the_session_the_agent_is_in() {
+        let a = "agent:h/s/a".to_string();
+        let up = |id: &str, state, pane: &str| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state,
+                    pane: Some(pane.into()),
+                }),
+            )
+            .into_event();
+            e.id = id.into();
+            e
+        };
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let older_up = up(&older, AgentState::Idle, "w:1");
+        let newer_up = up(&newer, AgentState::Working, "w:2");
+        let s = State::fold([&newer_up, &older_up]);
+        assert_eq!(s.agents[&a].session, newer);
+        assert_eq!(s.agents[&a].state, AgentState::Working);
+        assert_eq!(s.agents[&a].pane.as_deref(), Some("w:2"));
+    }
+
+    #[test]
+    fn an_older_agent_up_does_not_revive_the_agents_last_session() {
+        let a = "agent:h/s/a".to_string();
+        let up = |id: &str| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event();
+            e.id = id.into();
+            e
+        };
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let down = ev(
+            ActorKind::Host,
+            Known::AgentDown(AgentDown {
+                agent: a.clone(),
+                reason: None,
+                session: Some(newer.clone()),
+            }),
+        )
+        .into_event();
+        let (newer_up, older_up) = (up(&newer), up(&older));
+        let s = State::fold([&newer_up, &down, &older_up]);
+        assert!(!s.agents.contains_key(&a));
+    }
+
+    #[test]
+    fn a_usage_sample_of_an_older_session_changes_nothing() {
+        let a = "agent:h/s/a".to_string();
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let mut up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.clone(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        up.id = newer.clone();
+        let usage = |session: Option<&str>, cwd: &str, random: u128| {
+            let mut data = serde_json::json!({ "agent": a, "cwd": cwd });
+            if let Some(session) = session {
+                data["session"] = session.into();
+            }
+            serde_json::from_value(serde_json::json!({
+                "id": ulid::Ulid::from_parts(4_000, random).to_string(),
+                "v": 1,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": { "kind": "host", "id": "host:h" },
+                "project": "p",
+                "type": "agent.usage",
+                "data": data,
+            }))
+            .unwrap()
+        };
+        let mut s = State::fold([&up]);
+        s.apply(&usage(Some(&newer), "/w/new", 1));
+        assert_eq!(
+            s.agents[&a].usage.as_ref().and_then(|u| u.cwd.as_deref()),
+            Some("/w/new")
+        );
+        s.apply(&usage(Some(&older), "/w/old", 2));
+        assert_eq!(
+            s.agents[&a].usage.as_ref().and_then(|u| u.cwd.as_deref()),
+            Some("/w/new")
+        );
+        assert_eq!(s.first_cwd.get(&a).map(String::as_str), Some("/w/new"));
     }
 
     /// #455 part 3: `agent.down` and `agent.state` that name an older session change nothing;

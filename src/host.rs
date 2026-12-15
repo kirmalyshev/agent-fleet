@@ -272,6 +272,8 @@ impl Config {
 struct Local {
     agent: String,
     state: AgentState,
+    /// The `agent.up` id this pane's reports are of; the fold refuses them for any other.
+    session: String,
     /// How many times this host has logged the agent turning `working`.
     working: u64,
     /// Bumped each time an agent is (re)detected in the pane. A watcher serves one generation.
@@ -1641,27 +1643,21 @@ impl Host {
         self.note_session(&agent, pane, info, asked);
         let state = agent_state(&info["agent_status"]);
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
-        let held = {
-            let mut panes = self.panes.lock().unwrap();
-            // The same agent re-detected keeps its counter, so a delivery in flight still sees it.
-            let same = panes.get(pane).filter(|l| l.agent == agent);
-            let held = same.map(|l| l.working);
-            let local = Local {
-                agent: agent.clone(),
-                state,
-                working: held.unwrap_or(0),
-                epoch,
-            };
-            panes.insert(pane.to_string(), local);
-            held.is_some()
-        };
+        // The same agent re-detected keeps its counter, so a delivery in flight still sees it.
+        let held = self
+            .panes
+            .lock()
+            .unwrap()
+            .get(pane)
+            .filter(|l| l.agent == agent)
+            .map(|l| l.working);
         let kind = info["agent"].as_str().map(str::to_string);
         // A pane this host let go (its `agent.down` may still be in flight) is a birth.
         let owed = self.owes_up(&agent);
         if owed {
             self.publish_cleared(&agent).await;
         }
-        let session = hub.filter(|_| held && !owed).and_then(|hub| {
+        let session = hub.filter(|_| held.is_some() && !owed).and_then(|hub| {
             hub.agents
                 .get(&agent)
                 .filter(|a| a.pane.as_deref() == Some(pane) && !a.session.is_empty())
@@ -1670,29 +1666,73 @@ impl Host {
         });
         let body = match session {
             Some(session) => Known::AgentSeen(AgentSeen {
-                agent,
+                agent: agent.clone(),
                 session,
                 state,
             }),
             None => Known::AgentUp(AgentUp {
-                agent,
+                agent: agent.clone(),
                 host: self.cfg.host.clone(),
                 kind,
                 state,
                 pane: Some(pane.to_string()),
             }),
         };
-        let born = match &body {
-            Known::AgentUp(up) => Some(up.agent.clone()),
-            _ => None,
+        let event = self.presence(body);
+        let born = matches!(&event.body, Known::AgentUp(_));
+        let event_id = event.id.clone();
+        let session = match &event.body {
+            Known::AgentSeen(seen) => seen.session.clone(),
+            Known::AgentUp(_) => event.id.clone(),
+            _ => unreachable!("a listing is a birth or a sighting"),
         };
-        if self.publish(self.presence(body)).await
-            && let Some(agent) = born
-        {
-            self.up_written(&agent);
+        self.panes.lock().unwrap().insert(
+            pane.to_string(),
+            Local {
+                agent: agent.clone(),
+                state,
+                session,
+                working: held.unwrap_or(0),
+                epoch,
+            },
+        );
+        if self.publish(event).await && born {
+            self.birth_folded(&agent, pane, &event_id, Some(epoch));
         }
         self.wake.notify_one();
         epoch
+    }
+
+    /// Records what the fold did with a birth this host wrote. A refused one (the clock stepped
+    /// back, so it is older than the agent's last session) never becomes what the pane speaks
+    /// for; when the fold has the agent in this same pane, the pane adopts that session.
+    fn birth_folded(&self, agent: &str, pane: &str, id: &str, epoch: Option<u64>) {
+        let current = |l: &Local| l.agent == agent && epoch.is_none_or(|e| l.epoch == e);
+        if self.session_of(agent).as_deref() == Some(id) {
+            self.up_written(agent);
+            if let Some(l) = self.panes.lock().unwrap().get_mut(pane)
+                && current(l)
+            {
+                l.session = id.into();
+            }
+            return;
+        }
+        eprintln!(
+            "agent-fleet host: agent.up of {agent} in {pane} refused: it is older than that agent's last session (did the clock step back?)"
+        );
+        let adopted = self.view().ok().and_then(|v| {
+            v.state
+                .agents
+                .get(agent)
+                .filter(|a| a.pane.as_deref() == Some(pane))
+                .map(|a| a.session.clone())
+        });
+        if let Some(session) = adopted
+            && let Some(l) = self.panes.lock().unwrap().get_mut(pane)
+            && current(l)
+        {
+            l.session = session;
+        }
     }
 
     /// The name of the known agent whose last session the unnamed agent in `pane` runs, unless
@@ -1761,8 +1801,10 @@ impl Host {
             pane: Some(pane.to_string()),
         };
         self.publish_cleared(&agent).await;
-        if self.publish(self.presence(Known::AgentUp(up))).await {
-            self.up_written(&agent);
+        let event = self.presence(Known::AgentUp(up));
+        let id = event.id.clone();
+        if self.publish(event).await {
+            self.birth_folded(&agent, pane, &id, None);
         }
     }
 
@@ -1926,12 +1968,14 @@ impl Host {
         if info["agent"].is_null() {
             return;
         }
-        let old = self
+        let (old, old_session) = self
             .panes
             .lock()
             .unwrap()
             .get(pane)
-            .map_or_else(|| self.agent_id(pane), |l| l.agent.clone());
+            .map_or_else(|| (self.agent_id(pane), None), |l| {
+                (l.agent.clone(), Some(l.session.clone()))
+            });
         let epoch = self.agent_up(pane, info).await;
         let new = self
             .panes
@@ -1941,7 +1985,7 @@ impl Host {
             .map(|l| l.agent.clone());
         let held = self.panes.lock().unwrap().values().any(|l| l.agent == old);
         if let Some(new) = new.filter(|n| *n != old && !held) {
-            let session = self.session_of(&old);
+            let session = old_session.or_else(|| self.session_of(&old));
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 agent: old,
                 reason: Some(format!("adopted as {}", crate::spawn::short(&new))),
@@ -1984,7 +2028,7 @@ impl Host {
             let closed = matches!(reason, "pane closed" | "workspace closed");
             let target = closed.then(|| self.retire_target(&l.agent)).flatten();
             self.publish(self.presence(Known::AgentDown(AgentDown {
-                session: self.session_of(&l.agent),
+                session: Some(l.session.clone()),
                 agent: l.agent.clone(),
                 reason: Some(reason.into()),
             })))
@@ -3800,13 +3844,15 @@ impl Host {
     /// Publishes a state change, then records it: a waiter that sees the record can rely on the
     /// event being in the log.
     async fn observe(&self, pane: &str, epoch: u64, state: AgentState) {
-        let agent = match self.panes.lock().unwrap().get(pane) {
-            Some(l) if l.epoch == epoch && l.state != state => l.agent.clone(),
+        let (agent, session) = match self.panes.lock().unwrap().get(pane) {
+            Some(l) if l.epoch == epoch && l.state != state => {
+                (l.agent.clone(), l.session.clone())
+            }
             _ => return,
         };
         let logged = self
             .publish(self.presence(Known::AgentState(AgentStateChanged {
-                session: self.session_of(&agent),
+                session: Some(session),
                 agent,
                 state,
             })))
@@ -4405,6 +4451,15 @@ impl Host {
         clones: &mut CloneScan,
         sweeps: &mut Sweeps,
     ) -> Result<()> {
+        // The pane records before the list answer: a replacement meanwhile gets none of a
+        // sample taken across it.
+        let panes: HashMap<String, Local> = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, l)| (p.clone(), l.clone()))
+            .collect();
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
         // off the runtime (a /proc walk or lsof blocks); the second needs cwds — `table` fills
@@ -4456,15 +4511,19 @@ impl Host {
             let tree = procs.tree(shell as u32);
             // Every pane herdr reports is managed, whether or not the fleet knows its agent yet.
             agent_pids.extend(&tree);
-            let Some(agent) = self
+            let Some(local) = panes.get(pane) else {
+                continue;
+            };
+            if !self
                 .panes
                 .lock()
                 .unwrap()
                 .get(pane)
-                .map(|l| l.agent.clone())
-            else {
+                .is_some_and(|l| l.epoch == local.epoch && l.agent == local.agent)
+            {
                 continue;
-            };
+            }
+            let agent = local.agent.clone();
             for dir in tree
                 .iter()
                 .filter_map(|p| procs.0.get(p))
@@ -4491,6 +4550,7 @@ impl Host {
                         cpu_pct: None,
                         procs: None,
                         cwd,
+                        session: Some(local.session.clone()),
                     })))
                     .await;
                 }
@@ -4514,6 +4574,7 @@ impl Host {
                 cpu_pct: Some(cpu_pct),
                 procs: Some(tree.len() as u32),
                 cwd,
+                session: Some(local.session.clone()),
             })))
             .await;
         }
@@ -8123,7 +8184,7 @@ pub(crate) mod tests {
     async fn a_changed_session_opens_a_new_agent_up() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
-        host.agent_up("w:1", &agent_info("a", "idle", "1")).await;
+        let epoch = host.agent_up("w:1", &agent_info("a", "idle", "1")).await;
         let session = || {
             host.view().unwrap().state.agents["agent:h/s/a"]
                 .session
@@ -8135,6 +8196,12 @@ pub(crate) mod tests {
         *fake.list.lock().unwrap() = vec![row];
         host.pane_shells().await.unwrap();
         assert_ne!(session(), before);
+        host.observe("w:1", epoch, AgentState::Working).await;
+        assert_eq!(
+            host.view().unwrap().state.agents["agent:h/s/a"].state,
+            AgentState::Working,
+            "the pane's reports are of the new session"
+        );
         // The fold hears it too: what was rung to the old conversation starts over.
         let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
         assert!(log.contains("\"agent.cleared\""), "{log}");
@@ -9688,6 +9755,128 @@ pub(crate) mod tests {
         // A detection (`agent_up`) is always a birth.
         host.agent_up("w:1", &info).await;
         assert_eq!(types(&host).last().unwrap(), "agent.up");
+    }
+
+    /// An `agent.up` of `a` this host did not write, newer than any it will.
+    fn replacement(host: &Host, pane: &str) -> Event {
+        let mut e = host
+            .presence(Known::AgentUp(AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some(pane.into()),
+            }))
+            .into_event();
+        e.id = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ".into();
+        e
+    }
+
+    fn up_session(host: &Host) -> Option<String> {
+        host.view()
+            .unwrap()
+            .state
+            .agents
+            .get("agent:h/s/a")
+            .map(|a| a.session.clone())
+    }
+
+    /// #502: a clock stepped back makes a new `agent.up` older than the session the id has.
+    /// The refused birth never borrows that session when it belongs to another pane.
+    #[tokio::test]
+    async fn a_refused_birth_never_speaks_for_another_panes_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        host.panes.lock().unwrap().remove("w:1");
+        let newer = replacement(&host, "w:8");
+        host.replica.lock().unwrap().append(&newer).unwrap();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        let epoch = host.agent_up("w:9", &info).await;
+        host.observe("w:9", epoch, AgentState::Working).await;
+        let state = host.view().unwrap().state.agents["agent:h/s/a"].state;
+        assert_eq!(state, AgentState::Idle, "the other pane's status");
+        host.agent_down("w:9", "pane closed").await;
+        assert_eq!(up_session(&host).as_deref(), Some(newer.id.as_str()));
+    }
+
+    /// #502: when the hub's newer session is this very pane's, a refused birth adopts it so
+    /// the pane's state and down still land.
+    #[tokio::test]
+    async fn an_up_the_fold_refuses_leaves_the_pane_speaking_for_the_hubs_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let newer = replacement(&host, "w:1");
+        host.replica.lock().unwrap().append(&newer).unwrap();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        host.agent_down("w:1", "pane closed").await;
+        assert_eq!(up_session(&host), None);
+    }
+
+    #[tokio::test]
+    async fn a_usage_sample_names_the_session_it_was_taken_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        let session = up_session(&host).unwrap();
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), u64::from(u32::MAX));
+        host.scan_once(
+            &mut HashMap::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Sweeps::load(dir.path()),
+        )
+        .await
+        .unwrap();
+        let events = host.replica.lock().unwrap().all().unwrap();
+        let usage = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::AgentUsage(u)) => Some(u),
+                _ => None,
+            })
+            .expect("a usage sample");
+        assert_eq!(serde_json::to_value(usage).unwrap()["session"], session);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_during_a_scan_gets_none_of_the_old_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), u64::from(u32::MAX));
+        let h = host.clone();
+        let path = dir.path().to_path_buf();
+        let scan = tokio::spawn(async move {
+            h.scan_once(
+                &mut HashMap::new(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Sweeps::load(&path),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        scan.await.unwrap().unwrap();
+        let events = host.replica.lock().unwrap().all().unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.body,
+                Body::Known(Known::AgentUsage(_))
+            )),
+            "a sample across the replacement is nobody's"
+        );
     }
 
     #[tokio::test]

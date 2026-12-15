@@ -419,6 +419,13 @@
                 "integer",
                 "null"
               ]
+            },
+            "session": {
+              "description": "The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
