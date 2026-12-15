@@ -14022,13 +14022,11 @@ profile = "devin"
     /// entry; the tell is the next pass's, from the folded state.
     #[tokio::test]
     async fn a_queue_retry_claims_before_its_child_and_closes_on_failure() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
         let exe = dir.path().join("fleet");
-        std::fs::write(&exe, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&exe, "#!/bin/sh\necho boom >&2\nexit 1\n");
         let mut s = State::default();
         s.queued.insert(
             "Q1".into(),
