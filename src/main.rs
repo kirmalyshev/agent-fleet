@@ -397,6 +397,10 @@ enum Cmd {
         /// until the limits allow, for up to 2 h, then tells you.
         #[arg(long)]
         no_queue: bool,
+        /// The `spawn.queued` this request retries (`re` = its id): the host's own queue retry
+        /// sets it, nothing else may.
+        #[arg(long, hide = true, value_name = "ID")]
+        queued: Option<String>,
     },
     /// Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester.
     Unqueue {
@@ -3644,6 +3648,7 @@ async fn main() -> Result<()> {
             dry_run,
             no_wait,
             no_queue,
+            queued,
         } => {
             let (repo, issue_n) = spawn::parse_target(target)?;
             let issue = match (issue_n, title) {
@@ -3890,13 +3895,12 @@ async fn main() -> Result<()> {
                 expect: Some(expect),
                 why: d.why.clone(),
             };
-            let id = ctx
-                .write(Envelope::new(
-                    me,
-                    &ctx.cli.project,
-                    Known::SpawnRequested(Box::new(req)),
-                ))
-                .await?;
+            let mut request =
+                Envelope::new(me, &ctx.cli.project, Known::SpawnRequested(Box::new(req)));
+            if let Some(q) = queued {
+                request = request.re(q.as_str());
+            }
+            let id = ctx.write(request).await?;
             // The host assigns the task on an ok `spawn.result`, issue or not (#376).
             if !no_wait {
                 spawn::wait_result(&ctx.client()?, &id).await?;
@@ -3936,6 +3940,9 @@ async fn main() -> Result<()> {
             let me = ctx.me().await?;
             if me.id != q.by {
                 bail!("{id} was queued by {}; only it can drop it", q.by);
+            }
+            if let crate::queued::Phase::Left { outcome, .. } = &q.phase {
+                bail!("{id} already left the queue: {outcome:?}");
             }
             let body = Known::SpawnUnqueued(SpawnUnqueued {
                 outcome: Unqueued::Dropped,
