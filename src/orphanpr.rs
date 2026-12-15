@@ -356,6 +356,24 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
             None => unknown = true,
         }
     }
+    // An agent briefly down may be back (#534): its spawn's worktree branch is still its own.
+    let now = chrono::Utc::now();
+    for id in s.agents.away_ids() {
+        if s.life(id, now) != crate::presence::Life::Down {
+            continue;
+        }
+        let branch = crate::spawn::find_spawn(s, id).and_then(|sp| {
+            let tree = sp.result.as_ref()?.worktree.as_deref()?;
+            let key = crate::state::worktree_key(&sp.request.host, tree);
+            s.worktrees.get(&key)?.state.branch.clone()
+        });
+        match branch {
+            Some(b) => {
+                set.insert(b);
+            }
+            None => unknown = true,
+        }
+    }
     (set, unknown)
 }
 
@@ -1075,6 +1093,42 @@ esac
         let s = state_with(&[("a", Some("/w/a/src"), Some("s-1"))]);
         let (set, unknown) = live_branches(&s);
         assert_eq!((set.contains("s-1"), unknown), (true, false));
+    }
+
+    #[test]
+    fn a_briefly_down_agents_spawn_branch_is_still_live() {
+        // #534: the orphan-PR close loses the branch of an agent that is briefly down (a
+        // herdr restart); it may be back, so its spawn's worktree branch is still its own.
+        let a = "agent:h/s/a";
+        let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
+        s.agents.remove(a);
+        s.agents
+            .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::minutes(2));
+        s.spawns.insert("p".into(), down_spawn(a));
+        let (set, unknown) = live_branches(&s);
+        assert_eq!((set.contains("s-1"), unknown), (true, false));
+        // Gone for good is not briefly down: its branch no longer shields its PRs.
+        s.agents
+            .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::hours(2));
+        let (set, unknown) = live_branches(&s);
+        assert_eq!((set.contains("s-1"), unknown), (false, false));
+    }
+
+    #[test]
+    fn a_briefly_down_agent_with_no_nameable_branch_makes_the_set_unknown() {
+        let mut s = state_with(&[]);
+        s.agents.insert_away(
+            "a".into(),
+            chrono::Utc::now() - chrono::Duration::minutes(2),
+        );
+        assert!(live_branches(&s).1);
+    }
+
+    fn down_spawn(agent: &str) -> crate::state::Spawn {
+        // Answered ok, into the worktree `/w/<agent>` `state_with` records with `s-1`.
+        let mut sp = crate::cache::tests::spawn(agent, "h", true);
+        sp.result.as_mut().unwrap().worktree = Some(format!("/w/{agent}"));
+        sp
     }
 
     #[test]

@@ -159,8 +159,9 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
 /// through `next`: an agent up holds it, a spawn claims it, a down kills it. One owner up holds
 /// the tree; with none up, one claiming or booting keeps it alive; an owner nothing remembers
 /// (no spawn, no down) is unproven and makes it `Foreign`; otherwise it is `Dead` since the
-/// latest owner's death. A claim unanswered, or a boot that never came up, for `DEAD_AFTER`
-/// counts as dead since its last activity. No owners: `Foreign`.
+/// latest owner's death. A claim unanswered past `spawn::REQUEST_MAX_AGE`, or a boot that
+/// never came up for `DEAD_AFTER`, counts as dead since its last activity. No owners:
+/// `Foreign`.
 pub fn tree_of(s: &State, owners: &[String], now: DateTime<Utc>) -> Tree {
     let each: Vec<Tree> = owners.iter().map(|o| owner_tree(s, o, now)).collect();
     let up: BTreeSet<String> = each
@@ -248,8 +249,14 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
         return fold(Tree::Held { owners: me() }, down);
     }
     // No down since the spawn: an unanswered claim or a boot that never came up goes stale.
+    // A claim past `REQUEST_MAX_AGE` can only ever be answered "expired", so it stops holding
+    // the tree once the stale-claim sweep can reach it (#534); a boot gets `DEAD_AFTER`.
     let last = sp.answered.unwrap_or(sp.since);
-    if now - last >= DEAD_AFTER {
+    let stale = match t {
+        Tree::Claimed { .. } => crate::spawn::REQUEST_MAX_AGE,
+        _ => DEAD_AFTER,
+    };
+    if now - last >= stale {
         t = match t {
             Tree::Claimed { spawn } => fold(
                 Tree::Claimed {

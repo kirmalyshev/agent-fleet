@@ -8,10 +8,58 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::event::AgentState;
-use crate::state::{Agent, Usage};
+use crate::state::{Agent, State, Usage};
+
+/// How long an agent is down before it counts as gone: until then it may be back (a herdr
+/// restart, a pane at its shell).
+const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
 
 /// How long an away agent is remembered.
 const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
+/// Where an agent's latest incarnation is in its life, judged against its latest spawn:
+/// derived here and only here; callers match on it instead of re-deriving (#502, #534).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Life {
+    /// Nothing remembers it: never seen, or its record pruned.
+    Unknown,
+    /// Not up, and the latest spawn under its id is not answered yet.
+    Requested {
+        at: DateTime<Utc>,
+    },
+    Up,
+    /// Down under `DOWN_FOR`: it may return.
+    Down,
+    /// Down `DOWN_FOR` or longer.
+    Gone,
+    /// A retire newer than its latest spawn removed it.
+    Retired,
+}
+
+impl State {
+    pub fn life(&self, agent: &str, now: DateTime<Utc>) -> Life {
+        if self.agents.contains_key(agent) {
+            return Life::Up;
+        }
+        let spawn = crate::spawn::find_spawn(self, agent);
+        if let Some(sp) = spawn
+            && sp.result.is_none()
+        {
+            return Life::Requested { at: sp.since };
+        }
+        let retired = self.retires.values().any(|r| {
+            r.request.agent == agent && r.removed() && spawn.is_none_or(|sp| r.since >= sp.since)
+        });
+        if retired {
+            return Life::Retired;
+        }
+        match self.agents.away_since(agent) {
+            Some(at) if now - at >= DOWN_FOR => Life::Gone,
+            Some(_) => Life::Down,
+            None => Life::Unknown,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 // One per agent in a map, moved rarely: boxing `Up` would cost more reading than it saves.
@@ -367,6 +415,96 @@ mod tests {
 
     fn t(s: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_000_000 + s, 0).unwrap()
+    }
+
+    fn agent() -> Agent {
+        Agent {
+            life: String::new(),
+            host: "h".into(),
+            kind: None,
+            pane: None,
+            state: AgentState::Idle,
+            since: t(0),
+            worked: None,
+            finished: None,
+            session: String::new(),
+            usage: None,
+        }
+    }
+
+    fn spawn(since: DateTime<Utc>, result: Option<serde_json::Value>) -> crate::state::Spawn {
+        serde_json::from_value(serde_json::json!({
+            "request": {
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+                "repo": "r", "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            },
+            "by": "human:x", "project": "p", "since": since, "result": result
+        }))
+        .unwrap()
+    }
+
+    fn retire(agent: &str, since: DateTime<Utc>) -> crate::state::Retire {
+        crate::state::Retire::requested(
+            crate::event::RetireRequested {
+                agent: agent.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/lead".into(),
+            "default".into(),
+            since,
+            None,
+        )
+        .answered(crate::event::RetireOutcome::Retired)
+    }
+
+    #[test]
+    fn life_is_one_answer_about_the_latest_incarnation() {
+        let now = t(100_000);
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        assert_eq!(s.life(a, now), Life::Unknown);
+        s.agents
+            .insert_away(a.into(), now - chrono::Duration::minutes(5));
+        assert_eq!(s.life(a, now), Life::Down);
+        s.agents.insert_away(a.into(), now - DOWN_FOR);
+        assert_eq!(s.life(a, now), Life::Gone);
+        // A spawn requested under the id is a new incarnation being born, not a dead one.
+        s.spawns.insert("sp".into(), spawn(t(50), None));
+        assert_eq!(s.life(a, now), Life::Requested { at: t(50) });
+        s.agents.insert(a.into(), agent());
+        assert_eq!(s.life(a, now), Life::Up);
+    }
+
+    #[test]
+    fn an_earlier_lifes_retire_is_not_a_new_requests_death() {
+        let now = t(100_000);
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.retires.insert("r".into(), retire(a, t(1)));
+        assert_eq!(s.life(a, now), Life::Retired);
+        s.spawns.insert("sp".into(), spawn(t(50), None));
+        assert_eq!(s.life(a, now), Life::Requested { at: t(50) });
+        // Answered and gone since: the old retire is older than this life and no longer says.
+        s.spawns.insert(
+            "sp".into(),
+            spawn(t(50), Some(serde_json::json!({"agent": a, "ok": false}))),
+        );
+        assert_eq!(s.life(a, now), Life::Unknown);
+    }
+
+    #[test]
+    fn an_older_open_request_makes_neither_life_nor_death_but_guards_hold() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.spawns.insert("old".into(), spawn(t(1), None));
+        let failed = serde_json::json!({ "agent": a, "ok": false });
+        s.spawns.insert("new".into(), spawn(t(2), Some(failed)));
+        assert_eq!(s.life(a, t(3)), Life::Unknown);
+        // Deletion guards still count any open request under the id as in use (#534).
+        assert!(crate::cache::in_use(&s, a));
     }
 
     fn up(session: &str) -> Move<'_> {
