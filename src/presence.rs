@@ -22,7 +22,7 @@ const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Life {
     /// Nothing remembers it: never seen, or its record pruned — or its spawn answered ok
-    /// and it is still booting.
+    /// under `DOWN_FOR` ago and it is still booting.
     Unknown,
     /// Not up, and the latest spawn under its id can still be answered or is being run.
     Requested {
@@ -30,7 +30,7 @@ pub enum Life {
     },
     Up,
     /// The log knows it ended — a down this incarnation lived, its spawn's failed answer,
-    /// or a request past the age it can run — under `DOWN_FOR` ago; it may still return.
+    /// a boot that never came up, or a request past the age it can run — under `DOWN_FOR` ago; it may still return.
     Down,
     /// The same for `DOWN_FOR` or longer.
     Gone,
@@ -69,14 +69,14 @@ impl State {
         // spawn's request (`tree_of`'s rule), counted from the answer when that came
         // first. With none, the death the log knows is the spawn's own — a failed
         // answer, or a request past the age it can still run. An answer of ok is a
-        // boot, not a down.
+        // boot until `DOWN_FOR` passes with no `agent.up` (`tree_of`'s `BootTimeout`).
         let down = match self.agents.away_since(agent) {
             Some(at) if spawn.is_none_or(|(_, sp)| at >= sp.since) => {
                 Some(at.max(spawn.and_then(|(_, sp)| sp.answered).unwrap_or(at)))
             }
             _ => spawn.and_then(|(_, sp)| match &sp.result {
-                Some(r) if !r.ok => Some(sp.answered.unwrap_or(sp.since)),
-                Some(_) => None,
+                Some(r) => Some(sp.answered.unwrap_or(sp.since))
+                    .filter(|at| !r.ok || now - *at >= DOWN_FOR),
                 None => Some(sp.since),
             }),
         };
@@ -564,7 +564,25 @@ mod tests {
         s.agents.insert_away(a.into(), t(10));
         let ok = serde_json::json!({ "agent": a, "ok": true });
         s.spawns.insert("sp".into(), spawn(t(20), Some(ok)));
-        assert_eq!(s.life(a, t(10_000)), Life::Unknown);
+        assert_eq!(s.life(a, t(21)), Life::Unknown);
+    }
+
+    #[test]
+    fn a_boot_that_never_came_up_is_gone_at_the_boots_bound() {
+        // Answered ok and no `agent.up` for `DOWN_FOR`: dead, as `tree::tree_of`'s
+        // `BootTimeout` reads it, with an older life's down on record or none.
+        let a = "agent:h/s/a";
+        let ok = serde_json::json!({ "agent": a, "ok": true });
+        let mut s = State::default();
+        let mut sp = spawn(t(20), Some(ok));
+        sp.answered = Some(t(30));
+        s.spawns.insert("sp".into(), sp);
+        for _ in 0..2 {
+            let just_before = t(30) + DOWN_FOR - chrono::Duration::seconds(1);
+            assert_eq!(s.life(a, just_before), Life::Unknown);
+            assert_eq!(s.life(a, t(30) + DOWN_FOR), Life::Gone);
+            s.agents.insert_away(a.into(), t(10));
+        }
     }
 
     #[test]

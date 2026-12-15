@@ -3325,19 +3325,21 @@ fn tail_bytes(s: &str, n: usize) -> String {
 /// whoever asked and to the agent's lead (once each): a `--no-wait` requester is not watching. A
 /// recipient outside the fleet tree is never rung on the fleet's own initiative — the
 /// coordinator hears (`State::outcome_recipient`).
-async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
+/// Whether the refusing `spawn.result` was recorded.
+async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) -> bool {
     let r = &sp.request;
-    host.publish(
-        host.presence(Known::SpawnResult(SpawnResult {
-            agent: r.agent.clone(),
-            ok: false,
-            pane: None,
-            worktree: None,
-            error: Some(error.to_string()),
-        }))
-        .re(id),
-    )
-    .await;
+    let recorded = host
+        .publish(
+            host.presence(Known::SpawnResult(SpawnResult {
+                agent: r.agent.clone(),
+                ok: false,
+                pane: None,
+                worktree: None,
+                error: Some(error.to_string()),
+            }))
+            .re(id),
+        )
+        .await;
     let mut to: Vec<String> = [r.lead.clone(), Some(sp.by.clone())]
         .into_iter()
         .flatten()
@@ -3355,6 +3357,7 @@ async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
         })))
         .await;
     }
+    recorded
 }
 
 /// Starts one spawn this process runs (#503). Takes the busy guard first, writes
@@ -3373,7 +3376,9 @@ async fn start_and_run(
     // answered "expired" now — an unstarted request that old holds no tree (#534), so
     // running it would race the stale-claim sweep that can already reach it.
     if Utc::now() - sp.since > REQUEST_MAX_AGE {
-        reject(host, id, sp, SPAWN_EXPIRED, state).await;
+        if !reject(host, id, sp, SPAWN_EXPIRED, state).await {
+            seen.remove(id);
+        }
         return;
     }
     // A restart that began meanwhile takes no new spawn: the new process runs it.
@@ -8981,6 +8986,25 @@ profile = "devin"
         );
         assert!(started_recorded(&host).is_empty());
         assert!(result(&host).is_none(), "nothing ran");
+    }
+
+    #[tokio::test]
+    async fn an_expiry_that_is_not_recorded_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), dir.path().join("herdr.sock"), false),
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("missing").join("spool.jsonl"),
+            ),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let mut sp = spawn_of(req(None));
+        sp.since = Utc::now() - REQUEST_MAX_AGE - chrono::Duration::minutes(1);
+        let mut seen = HashSet::from(["req1".to_string()]);
+        start_and_run(&host, "req1", &sp, &State::default(), RUN, &mut seen).await;
+        assert!(!seen.contains("req1"));
     }
 
     #[tokio::test]

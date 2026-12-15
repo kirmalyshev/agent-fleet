@@ -1074,8 +1074,8 @@ the host re-reads it each minute.
   long (`agent.down`, or the last spawn activity of an agent never up; a newer spawn still
   answerable means it may come back — an unstarted request past its age limit can only be
   answered `expired`, so it holds nothing, while one the host already started is running
-  and holds until `DEAD_AFTER` — and an up agent's or an unnamed tree is never touched), its
-  HEAD has no
+  and holds until `DEAD_AFTER` from the request — and an up agent's or an unnamed tree is
+  never touched), its HEAD has no
   commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
   branch (an open PR keeps it), and every process rooted in it is the login shell of a pane
   no agent runs in, childless — any other process keeps it. Such a tree's pane is closed,

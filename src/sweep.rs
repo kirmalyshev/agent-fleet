@@ -112,8 +112,8 @@ pub fn made_at(tree: &str) -> Option<SystemTime> {
 }
 
 /// The stretch `agent` was last up: `agents.since`..`now` while it is, else its latest answered
-/// spawn's landing..its `gone` (`now` when a host restart lost that record). `None` while
-/// nothing proves it was ever up.
+/// spawn's landing..its `gone`. `None` while nothing proves it was ever up, or with no down
+/// on record.
 fn up_since(
     s: &State,
     agent: &str,
@@ -245,7 +245,8 @@ pub async fn linked_trees(repo: &str) -> Vec<PathBuf> {
 }
 
 /// An agent that is gone for good: not up, no spawn in flight, and either a successful retire
-/// newer than its latest spawn, or it has been down for an hour with its spawn answered.
+/// newer than its latest spawn, or it has a down on record, is `Life::Gone` and its spawn is
+/// answered.
 pub fn retired(s: &State, agent: &str) -> bool {
     retired_at(s, agent, chrono::Utc::now())
 }
@@ -257,8 +258,12 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
     }
     match s.life(agent, now) {
         Life::Retired => true,
-        // Gone an hour with its spawn answered: closed. A tree nobody spawned is nobody's.
-        Life::Gone => crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result.is_some()),
+        // Gone with its spawn answered: closed. A tree nobody spawned is nobody's, and with no
+        // down on record nothing says a pane ever held it: deletion needs that proof.
+        Life::Gone => {
+            s.agents.away_since(agent).is_some()
+                && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result.is_some())
+        }
         Life::Unknown | Life::Requested { .. } | Life::Up | Life::Down => false,
     }
 }
@@ -3214,6 +3219,27 @@ mod tests {
         let mut down = State::default();
         down.agents.insert_away(a.into(), chrono::Utc::now());
         assert!(!retired(&down, a), "down, no spawn record");
+        let hours = chrono::Utc::now() + chrono::Duration::hours(2);
+        assert!(!retired_at(&down, a, hours), "nobody spawned it");
+        let mut failed = State::default();
+        failed
+            .spawns
+            .insert("p".into(), crate::cache::tests::spawn(a, "h", false));
+        assert!(
+            !retired_at(&failed, a, hours),
+            "failed spawn, no down on record: nothing says a pane ever held it"
+        );
+        let mut booted = State::default();
+        booted
+            .agents
+            .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::hours(3));
+        booted
+            .spawns
+            .insert("p".into(), crate::cache::tests::spawn(a, "h", true));
+        assert!(
+            retired_at(&booted, a, hours),
+            "down, spawned again, never booted"
+        );
         let mut landed = crate::cache::tests::spawn(a, "h", true);
         landed.since = chrono::Utc::now() - chrono::Duration::minutes(1);
         down.spawns.insert("p".into(), landed);

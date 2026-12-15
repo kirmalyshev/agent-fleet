@@ -687,9 +687,9 @@ pub fn hung(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<String
 /// Who a stuck agent's notice goes to: its declared lead, else an up root-coordinator, else
 /// nobody — and never the agent itself.
 pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
-    // A lead that went down or was retired passes the notice up its own chain (#268); one the
-    // log never saw up — or whose respawn is in flight — is still addressed, so its tells
-    // wait for it.
+    // A lead that is down, gone or retired passes the notice up its own chain (#268); one the
+    // log knows nothing of, or whose respawn is in flight or booting, is still addressed, so
+    // its tells wait for it.
     let now = Utc::now();
     let dead = |l: &str| {
         matches!(
@@ -1762,12 +1762,17 @@ mod tests {
         s.roles.insert(root.into(), role(None));
         s.agents
             .insert(root.into(), agent(AgentState::Idle, now, "/w/r", 0, 1));
-        s.agents
-            .insert_away(lead.into(), now - Duration::minutes(20));
+        // Never seen up: the request's age alone says it.
         let mut sp = crate::cache::tests::spawn(lead, "h", true);
         sp.result = None;
         sp.answered = None;
         sp.since = now - Duration::minutes(20);
+        s.spawns.insert("sp".into(), sp);
+        assert_eq!(escalate(&s, worker), Some(root));
+        // Answered ok and never booted, for longer than a boot takes.
+        let mut sp = crate::cache::tests::spawn(lead, "h", true);
+        sp.since = now - Duration::hours(2);
+        sp.answered = Some(sp.since);
         s.spawns.insert("sp".into(), sp);
         assert_eq!(escalate(&s, worker), Some(root));
     }

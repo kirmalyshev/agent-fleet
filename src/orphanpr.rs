@@ -359,7 +359,13 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
     // An agent briefly down may be back (#534): the branch of the tree it last landed in
     // is still its own — as is a respawning agent's. Retired and gone-for-good are not.
     let now = chrono::Utc::now();
-    for id in s.agents.not_up_ids() {
+    // The spawn records too: an away record expires while its landing still holds work.
+    let spawned = s
+        .spawns
+        .values()
+        .map(|sp| &sp.request.agent)
+        .filter(|id| crate::spawn::landed_tree(s, id).is_some());
+    for id in s.agents.not_up_ids().chain(spawned) {
         use crate::presence::Life;
         if matches!(s.life(id, now), Life::Up | Life::Retired | Life::Gone) {
             continue;
@@ -1156,6 +1162,46 @@ esac
         s.spawns.insert("q".into(), req);
         let (set, unknown) = live_branches(&s);
         assert_eq!((set.contains("s-1"), unknown), (true, false));
+    }
+
+    #[test]
+    fn a_respawn_with_no_presence_left_keeps_its_last_landing_live() {
+        // The away record expired (or was never written): only the spawn records name it.
+        let a = "agent:h/s/a";
+        let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
+        s.agents.remove(a);
+        s.spawns.insert("p".into(), down_spawn(a));
+        let mut req = crate::cache::tests::spawn(a, "h", true);
+        req.result = None;
+        req.answered = None;
+        req.since = chrono::Utc::now() - chrono::Duration::minutes(1);
+        s.spawns.insert("q".into(), req);
+        assert!(live_branches(&s).0.contains("s-1"));
+    }
+
+    #[test]
+    fn a_retired_agents_landing_is_not_live() {
+        let a = "agent:h/s/a";
+        let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
+        s.agents.remove(a);
+        s.agents.insert_away(a.into(), chrono::Utc::now());
+        s.spawns.insert("p".into(), down_spawn(a));
+        let retire = crate::state::Retire::requested(
+            crate::event::RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/lead".into(),
+            "default".into(),
+            chrono::Utc::now(),
+            None,
+        )
+        .answered(crate::event::RetireOutcome::Retired);
+        s.retires.insert("r".into(), retire);
+        assert_eq!(live_branches(&s), (Default::default(), false));
     }
 
     #[test]
