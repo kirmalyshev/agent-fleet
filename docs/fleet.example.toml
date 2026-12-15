@@ -91,7 +91,9 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               names; one variable may not appear in both env and unset_env. Values are typed
 #               into the pane and stay visible there, so use env for paths and options, never secrets.
 #               A claude profile with env = { CLAUDE_CONFIG_DIR = "~/.claude-work" } is a separate
-#               account: its quota is read and routed apart from the stock one. TMPDIR, TMP and
+#               account: its quota is read and routed apart from the stock one. A pane herdr restores
+#               after a restart is a fresh shell without these exports. Upgrade every host and CLI
+#               before adding env: an older binary refuses the whole file. TMPDIR, TMP and
 #               TEMP are overridden afterwards by the agent's scratch isolation
 #   prefix      the default agent name is prefix + issue number; profiles never share a prefix
 #   cap         live agents of this profile per repository; absent = no cap

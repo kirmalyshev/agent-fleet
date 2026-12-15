@@ -402,6 +402,14 @@ fn quota_account_label(raw: &str) -> String {
     out
 }
 
+/// `~/.claude`, spelled with the tilde or as this machine's absolute path (`Path` equality
+/// ignores a trailing slash).
+fn is_stock_claude_dir(dir: &str) -> bool {
+    directories::BaseDirs::new().is_some_and(|b| {
+        Path::new(&expand_tilde(dir, b.home_dir())) == b.home_dir().join(".claude")
+    })
+}
+
 /// The quota key a profile uses. Most profiles share their program's one account; a claude
 /// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
 /// configured value, so the key needs no knowledge of the target host's home directory.
@@ -409,7 +417,7 @@ pub(crate) fn quota_kind(profile: &Profile) -> String {
     if profile.kind == "claude"
         && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
         && !dir.is_empty()
-        && dir != "~/.claude"
+        && !is_stock_claude_dir(dir)
     {
         return format!("claude@{}", quota_account_label(dir));
     }
@@ -557,9 +565,11 @@ impl FleetConfig {
                         line_of(src, &format!("\"{v}\""))
                     );
                 }
-                if value.contains('\0') {
+                // A value is typed into a terminal: the line editor acts on a control character
+                // before the quoting does.
+                if value.chars().any(char::is_control) {
                     bail!(
-                        "fleet.toml: profile {name:?} env {v:?} contains NUL, which no environment value can hold{}",
+                        "fleet.toml: profile {name:?} env {v:?} contains a control character{}",
                         line_of(src, &format!("\"{v}\""))
                     );
                 }
@@ -7745,6 +7755,17 @@ profile = "devin"
         let c = cfg(&src).unwrap();
         assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude@~/.claude-work");
         assert_eq!(quota_kind(&c.profiles["devin"]), "devin");
+
+        let home = directories::BaseDirs::new().unwrap();
+        let abs = home.home_dir().join(".claude");
+        for stock in [
+            "~/.claude".to_string(),
+            "~/.claude/".to_string(),
+            abs.to_string_lossy().into_owned(),
+        ] {
+            let c = cfg(&src.replacen("~/.claude-work", &stock, 1)).unwrap();
+            assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude", "{stock}");
+        }
     }
 
     #[tokio::test]
@@ -9195,13 +9216,15 @@ profile = "devin"
             let e = cfg(&src).unwrap_err().to_string();
             assert!(e.contains("env"), "{bad}: {e}");
         }
-        let nul = CFG.replacen(
-            "unset_env = [\"X\"]",
-            "unset_env = [\"X\"]\nenv = { X = \"\\u0000\" }",
-            1,
-        );
-        let e = cfg(&nul).unwrap_err().to_string();
-        assert!(e.contains("NUL"), "{e}");
+        for bad in ["\\u0000", "\\u0003", "\\u001b", "\\r", "\\n", "\\u007f"] {
+            let src = CFG.replacen(
+                "unset_env = [\"X\"]",
+                &format!("unset_env = [\"X\"]\nenv = {{ X = \"a{bad}\" }}"),
+                1,
+            );
+            let e = cfg(&src).unwrap_err().to_string();
+            assert!(e.contains("control character"), "{bad}: {e}");
+        }
         let overlap = CFG.replacen(
             "unset_env = [\"X\"]",
             "unset_env = [\"X\"]\nenv = { X = \"x\" }",

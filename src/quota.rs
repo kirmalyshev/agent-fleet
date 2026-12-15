@@ -61,11 +61,31 @@ pub fn claude_file_for(config: &Path, home: &Path) -> Option<PathBuf> {
 /// The file this hook process writes: account-specific when it inherited `CLAUDE_CONFIG_DIR`,
 /// otherwise the stock account's file.
 pub fn claude_file_from_env() -> Option<PathBuf> {
-    let home = home()?;
-    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => claude_file_for(Path::new(&dir), &home),
+    claude_file_for_env(std::env::var_os("CLAUDE_CONFIG_DIR"), &home()?)
+}
+
+fn claude_file_for_env(config: Option<std::ffi::OsString>, home: &Path) -> Option<PathBuf> {
+    match config.filter(|v| !v.is_empty()) {
+        Some(dir) => claude_file_for(Path::new(&dir), home),
         None => claude_file(),
     }
+}
+
+/// The file the stock `claude` key reads: the newest one in the data dir `dir` that no profile's
+/// account owns. A `CLAUDE_CONFIG_DIR` a pane merely inherits gets its own file from the hook,
+/// and still counts for `claude`.
+pub fn newest_unclaimed_claude(dir: &Path, claimed: &[PathBuf]) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("claude-rate-limits") && name.ends_with(".json")
+        })
+        .map(|e| e.path())
+        .filter(|p| !claimed.contains(p))
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
 fn home() -> Option<PathBuf> {
@@ -872,6 +892,44 @@ mod tests {
         assert!(!changed(&q, &later));
         later.exhausted = true;
         assert!(changed(&q, &later));
+    }
+
+    #[test]
+    fn the_stock_claude_read_takes_unclaimed_account_files_and_never_a_claimed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, age: u64| {
+            let p = dir.path().join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+                .unwrap();
+            p
+        };
+        let stock = file("claude-rate-limits.json", 30);
+        let claimed = file("claude-rate-limits-00000000000000aa.json", 0);
+        file("claude-rate-limits.json.tmp", 0);
+        assert_eq!(
+            newest_unclaimed_claude(dir.path(), std::slice::from_ref(&claimed)),
+            Some(stock)
+        );
+        let inherited = file("claude-rate-limits-00000000000000bb.json", 10);
+        assert_eq!(
+            newest_unclaimed_claude(dir.path(), &[claimed]),
+            Some(inherited),
+            "a dir no profile names still counts for the stock key"
+        );
+    }
+
+    #[test]
+    fn the_hooks_file_follows_the_config_dir_it_inherited() {
+        let home = Path::new("/home/x");
+        let stock = claude_file();
+        for unset in [None, Some("".into()), Some("/home/x/.claude".into())] {
+            assert_eq!(claude_file_for_env(unset, home), stock);
+        }
+        assert_eq!(
+            claude_file_for_env(Some("/home/x/.claude-work".into()), home),
+            claude_file_for(Path::new("/home/x/.claude-work"), home)
+        );
     }
 
     #[test]

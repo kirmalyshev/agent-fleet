@@ -4358,12 +4358,7 @@ impl Host {
                 continue;
             };
             for profile in cfg.profiles.values() {
-                if profile.kind != "claude"
-                    || !profile
-                        .env
-                        .get("CLAUDE_CONFIG_DIR")
-                        .is_some_and(|v| !v.is_empty() && v != "~/.claude")
-                {
+                if profile.kind != "claude" || crate::spawn::quota_kind(profile) == "claude" {
                     continue;
                 }
                 let raw = &profile.env["CLAUDE_CONFIG_DIR"];
@@ -4405,17 +4400,25 @@ impl Host {
         ] {
             self.publish_quota(q, kind, read.flatten(), false).await;
         }
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let accounts: Vec<(String, PathBuf)> = self
+            .claude_account_sources()
+            .into_iter()
+            .filter_map(|(kind, dir)| {
+                Some((kind, crate::quota::claude_file_for(&dir, home.as_deref()?)?))
+            })
+            .collect();
+        let claimed: Vec<PathBuf> = accounts.iter().map(|(_, f)| f.clone()).collect();
+        let stock = crate::client::Paths::base()
+            .ok()
+            .and_then(|d| crate::quota::newest_unclaimed_claude(&d, &claimed));
         let mut claude = vec![(
             "claude".to_string(),
-            crate::quota::claude_file().map(|f| crate::quota::claude(host, &f)),
+            stock.map(|f| crate::quota::claude(host, &f)),
         )];
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-        for (kind, dir) in self.claude_account_sources() {
-            let read = home
-                .as_deref()
-                .and_then(|h| crate::quota::claude_file_for(&dir, h))
-                .map(|f| crate::quota::claude_account(host, &kind, &f));
-            claude.push((kind, read));
+        for (kind, file) in accounts {
+            let read = crate::quota::claude_account(host, &kind, &file);
+            claude.push((kind, Some(read)));
         }
         for (kind, read) in claude {
             self.publish_quota(q, &kind, read.flatten(), false).await;
