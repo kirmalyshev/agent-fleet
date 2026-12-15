@@ -154,20 +154,24 @@ A shell's `${VAR}` is left as is, so `run = "serve --port ${PORT}"` with
 - The main checkout is slot 0. A linked worktree claims the lowest free slot ≥ 1 on first use
   and keeps it while it exists; `dev down --release` frees it, as does `dev clean --execute` when
   it retires the worktree, and `dev prune` once the worktree is deleted and its services stopped.
-- Each user's claims are in `<data dir>/dev/slots.json` (worktree path → slot, for every
-  repository), changed under an exclusive `flock`.
+- Each user's claims are in `<data dir>/dev/slots.json` (worktree path → its slot and the
+  database it uses, for every repository), changed under an exclusive `flock`. A pre-state-machine
+  `dbs.json` is folded into it once, then removed.
 - Users on one machine share ports, so each user also publishes the slots they hold to
   `/var/tmp/agent-fleet-dev/<uid>.json` (temp file + rename, under the directory's `.lock`). A new
-  slot must be free in every user's file. Nobody writes another user's file. The directory must be
-  owned by root or by you, and sticky when others may write it; `dev` creates it `1777` when it is
-  missing. For several users, create it once as root: `sudo install -d -m 1777
-  /var/tmp/agent-fleet-dev`. `AGENT_FLEET_DEV_SHARED` names another directory.
-- A worktree that runs any `dev` command with a `[db]` records its rendered `name` in
-  `<data dir>/dev/dbs.json` (worktree path → name) and publishes the names of your worktrees that
-  still exist to `<shared dir>/<uid>.dbs.json`. `dev db reset|drop` refuses a name another entry
-  holds. `down --release` and `db drop` forget the worktree's name.
+  slot must be free in every user's file. Nobody writes another user's file, and a write a crash
+  interrupted is repaired on the next read: the shared files are a view of `slots.json`, derived
+  again on every read. The directory must be owned by root or by you, and sticky when others may
+  write it; `dev` creates it `1777` when it is missing. For several users, create it once as root:
+  `sudo install -d -m 1777 /var/tmp/agent-fleet-dev`. `AGENT_FLEET_DEV_SHARED` names another
+  directory.
+- A worktree that runs any `dev` command with a `[db]` records its rendered `name` in its claim
+  and publishes the names of your worktrees that still exist to `<shared dir>/<uid>.dbs.json`.
+  `dev db reset|drop` refuses a name another entry holds. `down --release` and `db drop` forget
+  the worktree's name, `dev prune` a deleted worktree's.
 - A worktree's state is in `<data dir>/dev/<slot>-<id>/`: `state.json` (the recorded set, and
-  each running service's process group, its leader's start time and env) and `<service>.log`. Nothing is written inside
+  each service's run: `starting`, `running` — the process group, its leader's start time and env —
+  or `failed`, until the next attempt or `down`) and `<service>.log`. Nothing is written inside
   the worktree.
 
 `<data dir>` is `AGENT_FLEET_HOME`, else the default instance's data directory.

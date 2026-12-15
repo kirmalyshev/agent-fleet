@@ -265,6 +265,58 @@ pub fn prs(slug: &str) -> Result<Vec<Pr>> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+/// What `clean` does with a worktree; the `ls` column and the `clean` lines
+/// derive from it (#648).
+enum Verdict {
+    /// A merged or closed PR's worktree: retire it, stopping `stops` first.
+    Retire { stops: Vec<crate::scan::Leftover> },
+    /// Something keeps it — the `blocked` reason.
+    Blocked { why: String },
+    /// Stale without a PR (`in main`, `pushed`): kept, never retired.
+    KeepStale { reason: &'static str },
+    /// Not stale.
+    Keep,
+}
+
+impl Verdict {
+    fn stops(&self) -> &[crate::scan::Leftover] {
+        match self {
+            Verdict::Retire { stops } => stops,
+            _ => &[],
+        }
+    }
+
+    fn retires(&self) -> bool {
+        matches!(self, Verdict::Retire { .. })
+    }
+}
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Verdict::Retire { .. } => f.write_str("retire (pr)"),
+            Verdict::Blocked { why } => write!(f, "keep: {why}"),
+            Verdict::KeepStale { reason } => write!(f, "keep ({reason})"),
+            Verdict::Keep => f.write_str("-"),
+        }
+    }
+}
+
+/// The one classification: only a `pr` finish retires, and never while a block
+/// stands; a non-pr staleness is kept with its reason.
+fn verdict(
+    reason: Option<&'static str>,
+    block: Option<String>,
+    stops: Vec<crate::scan::Leftover>,
+) -> Verdict {
+    match (reason, block) {
+        (Some("pr"), None) => Verdict::Retire { stops },
+        (_, Some(why)) => Verdict::Blocked { why },
+        (Some(r), None) => Verdict::KeepStale { reason: r },
+        (None, None) => Verdict::Keep,
+    }
+}
+
 /// A worktree and what `clean` does with it.
 struct Row {
     path: String,
@@ -272,12 +324,9 @@ struct Row {
     pr: String,
     ahead: String,
     dirty: usize,
-    /// `retire (pr)`, `keep: <why>`, `keep (<reason>)` or `-`.
-    verdict: String,
-    reason: Option<&'static str>,
-    retire: bool,
-    /// The processes clean stops before it retires this worktree.
-    stops: Vec<crate::scan::Leftover>,
+    /// The `stale()` reason when the branch is finished.
+    stale: Option<&'static str>,
+    verdict: Verdict,
     /// Its `dev` slot, ports and running services (`dev::line`).
     dev: Option<String>,
 }
@@ -350,12 +399,7 @@ fn scan(
         );
         let block = block.or_else(|| procs.is_none().then(|| "processes unknown".to_string()));
         let reason = branch.as_deref().and_then(|b| why(b, &tip));
-        let (verdict, retire) = match (reason, block) {
-            (Some("pr"), None) => ("retire (pr)".into(), true),
-            (_, Some(why)) => (format!("keep: {why}"), false),
-            (Some(r), None) => (format!("keep ({r})"), false),
-            (None, None) => ("-".into(), false),
-        };
+        let verdict = verdict(reason, block, stops);
         let pr = branch
             .as_deref()
             .and_then(|b| prs.iter().find(|p| p.branch == b))
@@ -373,10 +417,8 @@ fn scan(
             pr,
             ahead,
             dirty,
+            stale: reason,
             verdict,
-            reason,
-            retire,
-            stops: if retire { stops } else { vec![] },
             dev,
         });
     }
@@ -428,7 +470,8 @@ pub async fn run(
     }
     // One line per process clean stops, under its worktree's line.
     let stops = |r: &Row| -> String {
-        r.stops
+        r.verdict
+            .stops()
             .iter()
             .map(|l| {
                 let cmd: String = l.command.chars().take(100).collect();
@@ -470,17 +513,21 @@ pub async fn run(
             }
             continue;
         }
-        let retire: Vec<&Row> = sc.rows.iter().filter(|r| r.retire).collect();
+        let retire: Vec<&Row> = sc.rows.iter().filter(|r| r.verdict.retires()).collect();
         for r in &sc.rows {
-            if r.retire {
-                let b = r.branch.as_deref().unwrap_or("-");
-                out += &format!("  retire {} [{b}: pr]\n", r.path);
-                if let Some(d) = &r.dev {
-                    out += &format!("      dev down --release: {d}\n");
+            match &r.verdict {
+                Verdict::Retire { .. } => {
+                    let b = r.branch.as_deref().unwrap_or("-");
+                    out += &format!("  retire {} [{b}: pr]\n", r.path);
+                    if let Some(d) = &r.dev {
+                        out += &format!("      dev down --release: {d}\n");
+                    }
+                    out += &stops(r);
                 }
-                out += &stops(r);
-            } else if r.reason == Some("pr") {
-                out += &format!("  keep worktree {}: {}\n", r.path, &r.verdict[6..]);
+                Verdict::Blocked { why } if r.stale == Some("pr") => {
+                    out += &format!("  keep worktree {}: {why}\n", r.path);
+                }
+                _ => {}
             }
         }
         for (b, why) in &sc.delete {
@@ -508,14 +555,19 @@ pub async fn run(
                     continue;
                 }
             }
-            if !r.stops.is_empty() {
+            if !r.verdict.stops().is_empty() {
                 let protect = |table: &crate::scan::Procs, pid: u32| {
                     let at = chrono::Utc::now();
                     crate::scan::keep_covers_for_automation(s, table, &host, pid, at)
                         || crate::scan::keep_cover_unknown_for_automation(s, table, &host, pid, at)
                 };
-                match crate::scan::stop_guarded(&r.stops, &r.path, crate::scan::GRACE, &protect)
-                    .await
+                match crate::scan::stop_guarded(
+                    r.verdict.stops(),
+                    &r.path,
+                    crate::scan::GRACE,
+                    &protect,
+                )
+                .await
                 {
                     Ok(line) => out += &format!("  {line}\n"),
                     Err(e) => {
@@ -589,6 +641,34 @@ mod tests {
             })
             .collect();
         State::fold(&evs)
+    }
+
+    #[test]
+    fn the_verdict_is_one_decision_and_its_display_is_derived() {
+        let stops = vec![crate::scan::Leftover {
+            pid: 7,
+            started: None,
+            command: "x".into(),
+        }];
+        // A `pr` finish retires, and carries what clean stops before it does.
+        match verdict(Some("pr"), None, stops.clone()) {
+            Verdict::Retire { stops: s } => assert_eq!(s, stops),
+            _ => panic!(),
+        }
+        assert_eq!(verdict(Some("pr"), None, vec![]).to_string(), "retire (pr)");
+        // A block keeps whatever is stale, and a non-pr staleness never retires.
+        for reason in [Some("pr"), Some("in main"), None] {
+            match verdict(reason, Some("main checkout".into()), vec![]) {
+                Verdict::Blocked { why } => assert_eq!(why, "main checkout"),
+                _ => panic!("{reason:?}"),
+            }
+        }
+        assert_eq!(
+            verdict(Some("in main"), None, vec![]).to_string(),
+            "keep (in main)"
+        );
+        assert_eq!(verdict(None, None, vec![]).to_string(), "-");
+        assert!(verdict(Some("pushed"), None, vec![]).stops().is_empty());
     }
 
     #[test]

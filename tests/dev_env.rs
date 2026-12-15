@@ -210,6 +210,45 @@ fn a_failed_health_check_prints_the_log_and_stops_the_service() {
 }
 
 #[test]
+fn a_failed_up_is_remembered_until_the_next_attempt_or_down() {
+    let r = repo("false", 1);
+    assert!(!r.dev(&r.main, &["up", "--app"]).status.success());
+    let status = r.ok(&r.main, &["status"]);
+    assert!(status.contains("failed"), "{status}");
+    assert_eq!(r.info(&r.main)["services"]["app"]["running"], false);
+    // `down` clears the record: the failed service is stopped, not running.
+    r.ok(&r.main, &["down"]);
+    assert!(r.ok(&r.main, &["status"]).contains("stopped"));
+    // A fixed service starts again over the failed record: it is a new attempt,
+    // not a refused `up` on a running one.
+    let toml = r.main.join(".agent-fleet/dev.toml");
+    let text = fs::read_to_string(&toml).unwrap().replace("false", "true");
+    fs::write(&toml, text).unwrap();
+    r.ok(&r.main, &["up", "--app"]);
+    let status = r.ok(&r.main, &["status"]);
+    assert!(
+        status.contains("running") && status.contains("healthy"),
+        "{status}"
+    );
+    r.ok(&r.main, &["down"]);
+}
+
+#[test]
+fn a_crash_interrupted_publish_is_healed_on_the_next_read() {
+    let r = repo("true", 20);
+    let a = r.worktree("wt-a");
+    r.ok(&a, &["info"]);
+    let uid = unsafe { libc::getuid() };
+    let mine = r.home.join("shared").join(format!("{uid}.json"));
+    // A claim written to slots.json whose publish never ran (a crash between
+    // the two): the next read rewrites the shared view.
+    fs::write(&mine, "[]").unwrap();
+    r.ok(&a, &["info"]);
+    let healed: Vec<u32> = serde_json::from_str(&fs::read_to_string(&mine).unwrap()).unwrap();
+    assert_eq!(healed, [1], "the held slot is published again");
+}
+
+#[test]
 fn worktrees_get_their_own_slots_and_ports() {
     let r = repo("true", 20);
     let a = r.worktree("wt-a");
