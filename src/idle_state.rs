@@ -107,14 +107,19 @@ impl Episode {
 /// Suffix of the `idle_rung` key of an `UNMANAGED` ring.
 const UNMANAGED_KEY: &str = "#unmanaged";
 
-/// `State.idle` on the wire, phase one of two (#642): the old three fields are written, so an
-/// older peer and a rollback read them; `idle` is read and not written yet.
+// `State.idle` on the wire, phase one of two (#642): the old three fields are written, so an
+// older peer and a rollback read them; `idle` is read and not written yet. `//`, not `///`:
+// flattened, a doc comment here would describe the whole `/state`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 pub struct Wire {
+    /// When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`
+    /// (key: the id + `#unmanaged`).
     #[serde(default)]
     idle_rung: BTreeMap<String, DateTime<Utc>>,
+    /// Agents rung `IDLE` since they came up.
     #[serde(default)]
     lead_idled: BTreeSet<String>,
+    /// The last `HELD` text rung per agent and how many times in a row.
     #[serde(default)]
     held_streak: BTreeMap<String, (String, u32)>,
     #[serde(default, skip_serializing)]

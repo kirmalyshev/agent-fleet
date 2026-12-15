@@ -7813,7 +7813,6 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "`State.idle` on the wire, phase one of two (#642): the old three fields are written, so an\nolder peer and a rollback read them; `idle` is read and not written yet.",
       "properties": {
         "agents": {
           "additionalProperties": {
@@ -7950,6 +7949,7 @@
             "type": "array"
           },
           "default": {},
+          "description": "The last `HELD` text rung per agent and how many times in a row.",
           "type": "object"
         },
         "hogs": {
@@ -7990,6 +7990,7 @@
             "type": "string"
           },
           "default": {},
+          "description": "When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`\n(key: the id + `#unmanaged`).",
           "type": "object"
         },
         "job_sessions": {
@@ -8009,6 +8010,7 @@
         },
         "lead_idled": {
           "default": [],
+          "description": "Agents rung `IDLE` since they came up.",
           "items": {
             "type": "string"
           },

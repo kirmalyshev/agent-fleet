@@ -3817,6 +3817,12 @@ impl State {
         }
     }
 
+    /// `from` is `agent`'s recorded lead, or the coordinator when it has none.
+    fn is_lead_of(&self, from: &str, agent: &str) -> bool {
+        let lead = self.roles.get(agent).and_then(|r| r.lead.as_deref());
+        lead == Some(from) || (lead.is_none() && self.coordinator() == Some(from))
+    }
+
     /// A host's `IDLE`/`HELD`/`UNMANAGED`. Refused for an agent that is not up, and an idle
     /// ring also for one that works or has worked since the host decided (`re`: the stretch).
     fn host_ring(&mut self, d: &MsgSent, re: Option<&str>, ts: DateTime<Utc>) {
@@ -4489,6 +4495,8 @@ impl State {
                 if matches!(e.actor.kind, ActorKind::Agent | ActorKind::Human)
                     && e.actor.id != to
                     && self.agents.contains_key(&to)
+                    // A group letter is new work only from its lead.
+                    && (d.group.is_none() || self.is_lead_of(&e.actor.id, &to))
                 {
                     self.told.insert(to, ts);
                 }
@@ -10603,6 +10611,18 @@ mod tests {
         assert_eq!(s.told[a], t0 + chrono::Duration::minutes(1), "a peer too");
         s.apply(&at(2, lead, tell(a)));
         assert_eq!(s.told[a], t0 + chrono::Duration::minutes(2));
+        // a broadcast is new work only from its lead
+        for (mins, from) in [(7, peer), (8, lead)] {
+            let mut e = at(mins, from, tell(a));
+            let Body::Known(Known::MsgSent(m)) = &mut e.body else {
+                unreachable!()
+            };
+            m.group = Some("g".into());
+            s.apply(&e);
+            let want = if from == lead { 8 } else { 2 };
+            assert_eq!(s.told[a], t0 + chrono::Duration::minutes(want), "{from}");
+        }
+        s.apply(&at(2, lead, tell(a)));
         // neither its own tell nor one to an agent that is not up counts
         s.apply(&at(2, a, tell(a)));
         s.apply(&at(2, lead, tell("agent:h/s/ghost")));
