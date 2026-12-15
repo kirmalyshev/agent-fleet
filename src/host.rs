@@ -10269,6 +10269,24 @@ pub(crate) mod tests {
         assert_eq!(downs_b, 0, "the stale list downed the adoption");
     }
 
+    /// #535: two panes under one name. Closing the one the hub holds the agent in passes its
+    /// session to the other, so the other's close still ends the agent.
+    #[tokio::test]
+    async fn a_same_name_pane_takes_over_the_session_and_can_end_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:2", &info).await;
+        let up = |host: &Host| {
+            let view = host.view().unwrap();
+            view.state.agents.contains_key("agent:h/s/a")
+        };
+        host.agent_down("w:2", "pane closed").await;
+        assert!(up(&host), "w:1 still runs it");
+        host.agent_down("w:1", "pane closed").await;
+        assert!(!up(&host), "the last pane's close ends it");
+    }
+
     #[tokio::test]
     async fn an_adopted_pane_is_up_under_its_new_name_and_the_old_record_goes_down() {
         let dir = tempfile::tempdir().unwrap();
