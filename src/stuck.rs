@@ -1979,6 +1979,7 @@ profile = "work"
                     worktree: None,
                     in_place: false,
                     replaces: None,
+                    handoff: None,
                     expect: None,
                     why: String::new(),
                 },
@@ -1987,6 +1988,7 @@ profile = "work"
                 result: None,
                 since: Utc::now(),
                 answered: None,
+                handoff: Default::default(),
             },
         );
         assert_eq!(
