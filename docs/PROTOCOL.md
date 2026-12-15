@@ -117,7 +117,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change; a READY written after the end is evidence of a reopened PR's new attempt | | agent, host |
-| | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included), or the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule; the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work — kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. An accepted verdict at the current READY head is not displaced by a newer verdict for another sha. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
+| | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`), at_head? — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included), or the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule; the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work — kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. The newest accepted verdict at the PR's live head decides. The hub reads that head with `gh` as it takes the event and writes `at_head` (true or false) itself, dropping any value the writer sent. When the lookup fails the hub refuses the verdict (409, `hub could not read the PR head: <cause>`); it is absent only on events logged before the field. A verdict at the live head replaces a kept one at another sha, and a verdict the hub saw was not at the live head never does. An unobserved one does not erase a kept verdict at the live head or at the newest READY's sha unless it names the sha of a newer READY. A `changes` at a sha is replaced by a `ready` at that sha only from the same writer. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The PR lifecycle counts it only from the reviewer it names for the PR at that sha, and only once that reviewer spawn has answered ok; because replica order is not causal, the fold keeps a post that arrives before that proof and promotes it when the proof lands; `review-posted` then says the post is pending until the spawn result lands and exits 0, and exits non-zero only when the post does not count. A fresh READY starts a new attempt, which a prior attempt's post cannot satisfy. The comment remains the human-readable trail. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report; only `host:<host>` may write or clear it | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — one proof state keyed `<host>:<pid>`, with `started` the process-attempt id and `since` that attempt's first proof. A positive proof without `started` folds nothing; `stray in a live worktree` is the report-only state, every other proof the killable `Orphan` state. No `why` is the scan's clear: it touches no keep, nor the service state of its own attempt, and, for this or a newer attempt, leaves an `Unproved` tombstone even with no record yet, so a proof it superseded, folded late, is refused. While a keep stands, a proof of any attempt of that pid is refused. Only `host:<host>` may write or clear it. A write of an older process attempt, or a stale write of the same attempt, is refused. `kill` accepts the proof only from the `Orphan` state and only while the live process's start time is the recorded `started` exactly | | host |
@@ -1851,18 +1851,15 @@ base-branch `review` whose profile the working tree lacks is ignored and logged 
 checkout is pulled. When an agent spawned on this host and session from such a profile sends a `READY` tell naming `<owner/repo>#<pr>`
 (the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. Before spawning for one, and before telling the lead why it cannot, the host asks GitHub whether the PR is still open (one fresh positive answer lasts a minute, a negative one an hour; a failed check does nothing this tick): a READY of a PR merged or closed outside `agent-fleet merge` owes no review, so it neither resurrects a reviewer nor tells anyone (#610). While the lifecycle still owes the reviewer, the host
 writes the attempt: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
-and `task.assigned` to the reviewer with the worker's lead as lead. There is no new worktree
-for review (#569): a claude author reviews its own PR with review subagents in its own session,
+and `task.assigned` to the reviewer with the worker's lead as lead. The reviewer borrows the author's tree only when that tree can hold the PR (#569): the PR is in the worker's repository and the review profile is not pinned to another host. A claude author reviews its own PR with review subagents in its own session,
 and a reviewer spawn is only for an author that cannot run them. The first attempt's spawn is for
 `<review prefix>rv<pr>-<sha8>` of the review profile (a re-asked one at the same sha appends `-r2`,
-then `-r3` and so on, so a finished attempt's agent and task ids are never reused), in the worker's repository, on the
+then `-r3` and so on, so a finished attempt's agent and task ids are never reused). In the borrowed form it is in the worker's repository, on the
 worker's host, with `worktree` set to the tree the worker's spawn was answered `ok` with and
 `branch` the worker's: the reviewer opens in the author's tree, as a handoff does, and reuses its
-build. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
-the PR is in another repository than the worker's (a submodule's: the worker's tree does not hold
-its commit), when the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), when the review
-profile is pinned to another host, or when the review profile is claude and the worker host's
-last `host.health` lists the repository in `claude_untrusted` (the fleet never answers Claude's
+build. A review profile pinned to another host is honored rather than refused (#616): the reviewer starts there in its own fresh worktree. A PR of another repository than the worker's tree (a submodule's, say) likewise cannot borrow that tree, so the reviewer gets a fresh worktree on the pinned host, else the worker's. A fresh spawn leaves `worktree` unset and makes its own `branch` (the reviewer name); its brief fetches the PR's head and checks it out detached. The fresh worktree is in the PR's repository when the worker's host connects that repository (so its fleet.toml can be read), the host that will run the reviewer connects it too, and that fleet.toml knows the review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository, fetching the pull ref from the PR repository; a pinned host that connects the worker's repository but not the PR's therefore uses the worker's. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
+the borrowed form is required but the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), when the review profile is pinned to a host that has not reported here or whose last `host.health` does not list the checkout repository (that host could only fail the spawn), or when the review profile is claude and the target host's
+last `host.health` lists the checkout repository in `claude_untrusted` (the fleet never answers Claude's
 trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
 it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
 missing ("no reviewer host") at once. The worker's host also logs and tells the lead `BLOCKED`
@@ -1872,21 +1869,20 @@ worker keeps its task) and the worker's lead as lead. An existing task, agent or
 new `READY` at the same sha does nothing while that review is still due, requested or running; once it is posted or gone, a fresh `READY` asks the next attempt, and a `READY` at a new sha always starts a new reviewer. A `READY`
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
 spawn the hub refused is asked again next tick, and a spawn whose task write did not land has only that deterministic task and assignment retried. Since replica order is not causal, a reviewer spawn or result that folds before its READY is replayed from the canonical spawn table when the READY lands, and a result that folds before its request applies when that request lands; one written before a fresh same-sha READY remains the prior attempt's evidence. Replayed spawns are tried in request order, so one the independence rule refuses does not starve a later independent spawn. The reviewer is independent of the work: the current implementer and every replaced predecessor are refused as reviewers, and a handoff that would make the active reviewer the implementer does not move the work. The generic
-brief has the reviewer check that `git rev-parse HEAD` is the sha (else post a `not reviewed`
+brief's `@@TREE@@` paragraph names the form. In a borrowed tree the reviewer checks that `git rev-parse HEAD` is the sha (else post a `not reviewed`
 PR comment with no `REVIEW:` line, tell the lead `BLOCKED` and stop with its task open, so the
-merge gate keeps waiting for the lead), review the commit (`git diff`, `git show <sha>:<path>`)
-and build or test only while `git status --porcelain` is empty, post ONE PR comment whose last
-line is `REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, never check out,
-commit, stash, reset or edit anything in the tree, write `review.posted` with `agent-fleet review-posted <owner/repo>#<pr> <sha> <n>`, then `task done` its task and tell the lead
+merge gate keeps waiting for the lead) and never checks out, commits, stashes, resets or edits. In a fresh tree it first runs `git fetch <remote> pull/<pr>/head && git checkout --detach <sha>`, and before closing it restores the worktree with `git checkout <branch> && git submodule update --init --recursive` so `git status --short` prints nothing. Either way it reviews the commit (`git diff`, `git show <sha>:<path>`)
+and builds or tests only while `git status --porcelain` is empty, posts ONE PR comment whose last
+line is `REVIEW: <sha> <n findings>`, never writes a `VERDICT`, pushes or merges, writes `review.posted` with `agent-fleet review-posted <owner/repo>#<pr> <sha> <n>`, then `task done` its task and tells the lead
 `DONE`; the host appends that evidence command to a custom `review_brief` too. `auto_retire` then retires it (every task it owns ended). A repository's `review_brief`
-runs in the author's tree too, so it must not check out, switch or reset either. The tree is the
+may place `@@TREE@@` where the worktree instructions belong. A brief without that token is unchanged in the borrowed form; in the fresh form the tree paragraph is prepended, because a brief written before the token existed assumes the borrowed form and any conflicting checkout prohibition yields to the fresh tree's preparation and restoration. A borrowed tree is the
 author's, never the reviewer's (`review::borrowed`: the host-made reviewer spawn with
 `worktree` set, or a handoff of one, followed back through `replaces`): retiring the reviewer
 closes its pane and leaves the tree, as for an in-place agent, and is refused while its spawn is
 unanswered (its pane may still come up); the author's retire treats a reviewer in it as holding
-the tree from its request until an `agent.down` after its answer. `doctor` does not report the
-author and its reviewer in one tree as `duplicate`. Brief tokens:
-`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin`: the PR is always in the worker's repository) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
+the tree from its request until an `agent.down` after its answer. A fresh reviewer owns its tree, which retires with it. `doctor` does not report the
+author and its borrowing reviewer in one tree as `duplicate`. Brief tokens:
+`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin` when the reviewer checks out the PR's repository, else the PR repository's HTTPS git URL) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@ @@TREE@@` and `[vars]`. The lead
 still gives the deciding verdict (`agent-fleet verdict`, or the reviewer's own); `merge` reads
 the verdict and the independent-review state from the PR lifecycle, never from comments or the
 last-report projection, and waits for the reviewer's own `review.posted` before merging. No `review` key, nothing
@@ -2054,8 +2050,14 @@ handoff), it opens a `workspace.create` there instead and never removes the work
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
 refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the
-checkout the replaced agent used. A retire of an in-place agent closes its pane and removes
-nothing (neither `retire` hook nor `git worktree remove` runs). `agent-fleet spawn --brief <file>`
+checkout the replaced agent used. A successful spawn answers with its worktree's canonical path.
+A handoff or borrowed-tree reviewer request written on the tree's host canonicalizes the tree
+before `spawn.requested` is written; a writer away from the host cannot resolve its filesystem,
+and a log written before this rule may carry both spellings. The host opens a request's worktree,
+or an in-place checkout, by the canonical spelling too, and the fold judges a retire's ownership
+against the request and that answer: a request spelled through a symlink cannot slip a success
+past the retire's claim. A retire of an in-place agent closes its pane and removes nothing
+(neither `retire` hook nor `git worktree remove` runs). `agent-fleet spawn --brief <file>`
 sends the file as `brief` as written: no token rendering, no coordinator prompt; an empty file
 is refused. Then
 `ready` runs (new worktrees only, 15 min). Before any real command is typed, the pane's shell
@@ -2203,7 +2205,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    overrides; the reason is printed, carried on `merge.requested`/`merge.done`, and posted on the
    PR once the merge is issued. When the hub itself is unreadable the merge refuses (`cannot read
    the hub to check the due review; retry or --skip-review <reason>`); the skip overrides that too.
-   A carried READY (step 4's) uses the sha the READY named unless a newer worker READY has
+   Once the lifecycle carries a requested, running, posted or gone review, that evidence gates
+   the merge even when the base branch's fleet.toml can no longer reconstruct the routing;
+   only predicting a spawn not yet written depends on that config. A carried READY (step 4's)
+   uses the sha the READY named unless a newer worker READY has
    since reset the review due; then that newest READY's review gates the merge.
 6. Every submodule pin the PR moves (a `Subproject commit` change in its file list) moves forward
    from the base branch's: GitHub's compare says the PR's pin is `ahead` of (or `identical` to) the
