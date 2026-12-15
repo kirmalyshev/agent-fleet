@@ -353,9 +353,9 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
 /// Arithmetic guards proving each exported variable is visible to a child process at its exact
 /// value. `printenv` is that child process: it sees only exported variables, without a shell
 /// rewriting shell-special names first. Its output is wrapped in `x:` and `y` sentinels (the final
-/// `y` keeps every newline of the value intact, and the prefix makes a corrupted one-operand
-/// `expr` unparseable arithmetic); `expr` prints `1` only when the wrapped output is exact
-/// and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
+/// `y` keeps every newline of the value intact) and compared as `h` plus lowercase hex: some
+/// `expr` builds ignore whitespace in `=`, and the `h` keeps a numeric-looking hex string a
+/// string. `expr` prints `1` only when the output is exact and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
 /// reply can split the print off the export, but cannot make the print skip it.
 fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
     #[cfg(target_os = "macos")]
@@ -364,8 +364,11 @@ fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
     let expr = "/usr/bin/expr";
     env.iter()
         .flat_map(|(name, value)| {
-            let expected = crate::rotate::sh_quote(&format!("x:{}\ny", expand_tilde(value, home)));
-            let probe = format!("printf x:; /usr/bin/printenv {name}; printf y");
+            let bytes = format!("x:{}\ny", expand_tilde(value, home));
+            let expected = format!("h{}", bytes.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+            let probe = format!(
+                "printf h; {{ printf x:; /usr/bin/printenv {name}; printf y; }} | od -An -v -tx1 | tr -d ' \\n'"
+            );
             let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
             [g.clone(), g]
         })
@@ -8039,7 +8042,7 @@ profile = "devin"
                 "{guard}"
             );
         }
-        assert!(guard.contains("x:two words"), "{guard}");
+        assert!(guard.contains("h783a74776f"), "{guard}");
         let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
         let run = |setup: &str| {
             std::process::Command::new("sh")
