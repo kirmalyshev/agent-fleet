@@ -328,7 +328,11 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
     }
     value
         .strip_prefix("~/")
-        .map(|rest| home.join(rest).to_string_lossy().into_owned())
+        .map(|rest| {
+            home.join(rest.trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned()
+        })
         .unwrap_or_else(|| value.to_string())
 }
 
@@ -346,18 +350,22 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
         })
 }
 
-/// Arithmetic guards proving each exported variable is set to its exact value. POSIX `expr`
-/// prints `1` only when its two operands are equal and `0` when they are not, so the divisor is
-/// nonzero only on equality. `x:${VAR+x}$VAR` separates an exported empty value from an unset one;
-/// its colon also makes a corrupted one-operand `expr` print text arithmetic cannot even parse.
-/// Either
-/// way the arithmetic is invalid. The comparison runs inside the arithmetic expansion itself: a
-/// terminal reply can split the print off the export, but cannot make the print skip it.
+/// Arithmetic guards proving each exported variable is visible to a child process at its exact
+/// value. A child `/bin/sh` sees only exported variables; its `case` prints `1` only for the exact
+/// value and nothing otherwise, so the divisor is nonzero only on equality. `x:${VAR+x}$VAR`
+/// separates an exported empty value from an unset one. The comparison runs inside the arithmetic
+/// expansion itself: a terminal reply can split the print off the export, but cannot make the
+/// print skip it.
 fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
     env.iter()
         .flat_map(|(name, value)| {
             let expected = crate::rotate::sh_quote(&format!("x:x{}", expand_tilde(value, home)));
-            let g = format!(" + 0/$(expr \"x:${{{name}+x}}${name}\" = {expected})");
+            let comparison =
+                format!("case \"x:${{{name}+x}}${name}\" in {expected}) echo 1;; esac");
+            let g = format!(
+                " + 0/$(/bin/sh -c {})",
+                crate::rotate::sh_quote(&comparison)
+            );
             [g.clone(), g]
         })
         .collect()
@@ -541,10 +549,16 @@ impl FleetConfig {
                     );
                 }
             }
-            for v in p.env.keys() {
+            for (v, value) in &p.env {
                 if !is_env_name(v) {
                     bail!(
                         "fleet.toml: profile {name:?} env {v:?} is not a valid name{}",
+                        line_of(src, &format!("\"{v}\""))
+                    );
+                }
+                if value.contains('\0') {
+                    bail!(
+                        "fleet.toml: profile {name:?} env {v:?} contains NUL, which no environment value can hold{}",
                         line_of(src, &format!("\"{v}\""))
                     );
                 }
@@ -7384,13 +7398,13 @@ profile = "devin"
         for var in ["CONFIG", "EMPTY", "GLOB", "INJECT", "PLAIN", "SPACED"] {
             assert_eq!(
                 guard
-                    .matches(&format!("expr \"x:${{{var}+x}}${var}\""))
+                    .matches(&format!("case \"x:${{{var}+x}}${var}\""))
                     .count(),
                 2,
                 "{guard}"
             );
         }
-        assert!(guard.contains("'x:xtwo words'\\'' worth'"), "{guard}");
+        assert!(guard.contains("x:xtwo words"), "{guard}");
         let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
         let run = |setup: &str| {
             std::process::Command::new("sh")
@@ -7417,7 +7431,17 @@ profile = "devin"
             marker,
             "an unset variable is not an exported empty value"
         );
-        let no_rhs = print.replace(" = x:xone", "");
+        let unexported = line.replacen("export ", "", 1);
+        assert_ne!(
+            unexported, line,
+            "the export command itself was not corrupted"
+        );
+        assert_ne!(
+            String::from_utf8(run(&unexported).stdout).unwrap().trim(),
+            marker,
+            "a shell variable without the export attribute cannot satisfy the confirmation"
+        );
+        let no_rhs = print.replace("x:xone)", ")");
         assert_ne!(no_rhs, print, "the comparison itself was not corrupted");
         let corrupted_print = std::process::Command::new("sh")
             .arg("-c")
@@ -7427,7 +7451,7 @@ profile = "devin"
         assert_ne!(
             String::from_utf8(corrupted_print.stdout).unwrap().trim(),
             marker,
-            "a comparison corrupted into a tautology cannot confirm the export"
+            "a corrupted comparison cannot confirm the export"
         );
     }
 
@@ -7435,6 +7459,11 @@ profile = "devin"
     fn a_profile_env_value_expands_only_a_leading_tilde() {
         assert_eq!(expand_tilde("~", Path::new("/h")), "/h");
         assert_eq!(expand_tilde("~/x y", Path::new("/h")), "/h/x y");
+        assert_eq!(
+            expand_tilde("~//tmp/x", Path::new("/h")),
+            "/h/tmp/x",
+            "slashes after ~/ cannot make the join escape home"
+        );
         assert_eq!(expand_tilde("/~/x", Path::new("/h")), "/~/x");
         assert_eq!(expand_tilde("x~", Path::new("/h")), "x~");
     }
@@ -8898,6 +8927,13 @@ profile = "devin"
             let e = cfg(&src).unwrap_err().to_string();
             assert!(e.contains("env"), "{bad}: {e}");
         }
+        let nul = CFG.replacen(
+            "unset_env = [\"X\"]",
+            "unset_env = [\"X\"]\nenv = { X = \"\\u0000\" }",
+            1,
+        );
+        let e = cfg(&nul).unwrap_err().to_string();
+        assert!(e.contains("NUL"), "{e}");
         let overlap = CFG.replacen(
             "unset_env = [\"X\"]",
             "unset_env = [\"X\"]\nenv = { X = \"x\" }",
@@ -9891,7 +9927,7 @@ profile = "devin"
         for var in ["CLAUDE_CONFIG_DIR", "GREETING"] {
             assert_eq!(
                 export
-                    .matches(&format!("expr \"x:${{{var}+x}}${var}\""))
+                    .matches(&format!("case \"x:${{{var}+x}}${var}\""))
                     .count(),
                 2,
                 "{export}"

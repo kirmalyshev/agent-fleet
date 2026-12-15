@@ -2079,7 +2079,8 @@ unset. Bytes accepted by herdr are not enough: only the confirmation proves the 
 even if a terminal reply's semicolon split the typed command. On timeout the whole command is ctrl-c'd and retried, up to 5 tries.
 `env` entries follow as one `export` command, after the scrub and before the agent starts. Names
 obey the same variable-name rule; a name in both lists fails fleet.toml. Values are typed into the
-pane and stay visible there, so `env` is for paths and options, never secrets. Values are shell-quoted,
+pane and stay visible there, so `env` is for paths and options, never secrets. Values are shell-quoted
+(NUL is impossible in any environment value and fails fleet.toml),
 with `~` exactly or a leading `~/` expanded to the host user's home (`~user` stays literal), and the same
 confirmed-line mechanism proves every variable holds its exact value before the spawn proceeds.
 `TMPDIR`, `TMP` and `TEMP` are then exported as the agent's scratch dir, overriding profile `env`
