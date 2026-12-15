@@ -1179,6 +1179,17 @@ impl Spawn {
         }
     }
 
+    /// Fixtures only: put the record on `Running`.
+    #[cfg(test)]
+    pub(crate) fn set_start_for_test(&mut self, run: &str, at: DateTime<Utc>) {
+        self.phase = SpawnPhase::Running {
+            start: SpawnStart {
+                run: run.into(),
+                at,
+            },
+        };
+    }
+
     /// Fixtures only: give the record the terminal phase its answer describes.
     #[cfg(test)]
     pub(crate) fn with_answer_for_test(
