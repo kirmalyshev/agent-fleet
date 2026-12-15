@@ -5545,17 +5545,20 @@ impl Host {
                         scope: h.scope().map(str::to_string),
                         since: h.since(),
                     };
-                    let released = |pid, started| {
+                    let released = |pid, started, since| {
                         Known::ResourceReleased(ResourceReleased {
                             host: self.cfg.host.clone(),
                             resource: name.clone(),
                             pid,
                             started,
+                            since,
                         })
                     };
                     let body = match c {
-                        scan::LockChange::ReleasedAll => released(None, None),
-                        scan::LockChange::Released(s) => released(Some(s.pid()), s.started()),
+                        scan::LockChange::ReleasedAll => released(None, None, None),
+                        scan::LockChange::Released(s) => {
+                            released(Some(s.pid()), s.started(), Some(s.since()))
+                        }
                         scan::LockChange::Taken(h) => Known::ResourceTaken(hold(h)),
                         scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold(h)),
                     };

@@ -730,6 +730,10 @@ pub struct ResourceReleased {
     /// clear a later process's seat under the same pid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+    /// When the released seat took the lock or joined the queue: a release naming an
+    /// earlier seat does not clear a re-take by the same process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
 }
 
 /// A capacity rule: at most `max` worktrees hold any of `resources` on `host` at once, until

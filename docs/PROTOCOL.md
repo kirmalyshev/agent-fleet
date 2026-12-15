@@ -89,9 +89,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `worktree.retire_ended` | host, path, done (true: removed; false: kept), at (the `at` of the `worktree.retiring` it ends: an end of another attempt, or from another host, is refused) | | host |
 | | `worktree.procs` | host, path, procs, rss_kb, cpu_pct, names[], pids[], orphaned, read_at? (each scan; `procs: 0` once when they end; on macOS the working directories come from the scan's `lsof` read) | | host |
 | | `agent.quota` | host, kind, windows[] ({name, used_pct, resets_at?}), plan?, exhausted, read_at (each minute, when anything but `read_at` changes) | | host |
-| resource | `resource.taken` | host, resource, pid, started?, cwd?, scope?, since (`started`: the seat's process start — a later process under a reused pid is a different seat) | | host |
+| resource | `resource.taken` | host, resource, pid, started?, cwd?, scope?, since (`started`: the seat's process start — a later process under a reused pid is a different seat; a take or wait naming a seat a newer event of the same attempt already superseded folds nothing) | | host |
 | | `resource.waiting` | host, resource, pid, started?, cwd?, scope?, since | | host |
-| | `resource.released` | host, resource, pid?, started? (without `pid`: nobody holds or waits; a release naming `started` clears only the seat of that process attempt — a seat a reused pid took since is refused) | | host |
+| | `resource.released` | host, resource, pid?, started?, since? (without `pid`: nobody holds or waits; `started`/`since` name the released seat — a release of an earlier process attempt or an earlier seat of it clears no seat taken since) | | host |
 | | `resource.limit` | host, name, resources[], max, until? (empty `resources` removes it) | | agent, host |
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |

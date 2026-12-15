@@ -734,6 +734,27 @@ pub struct Hold {
     pub since: DateTime<Utc>,
 }
 
+impl Hold {
+    /// Whether an event naming `pid`/`started` speaks of this seat's process attempt.
+    /// A side that cannot name the start (an event or a record a binary wrote before
+    /// `started` existed) cannot disprove it is this attempt, so it matches — a
+    /// pid-only key, as the fold always ran.
+    fn same_attempt(&self, pid: u32, started: Option<DateTime<Utc>>) -> bool {
+        self.pid == pid && (started.is_none() || self.started.is_none() || self.started == started)
+    }
+
+    /// Whether this standing seat is a newer seat of the attempt the event names — the
+    /// event then belongs to an earlier seat and folds nothing.
+    fn newer_seat_of(
+        &self,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        since: DateTime<Utc>,
+    ) -> bool {
+        self.same_attempt(pid, started) && self.since > since
+    }
+}
+
 impl From<&ResourceHold> for Hold {
     fn from(d: &ResourceHold) -> Self {
         Self {
@@ -5791,27 +5812,53 @@ impl State {
                 }
             }
             Known::ResourceTaken(d) => {
+                let key = worktree_key(&d.host, &d.resource);
+                // An event naming a seat a newer event of the same attempt superseded —
+                // a late event of an earlier seat — folds nothing.
+                if self.resources.get(&key).is_some_and(|r| {
+                    r.holder
+                        .as_ref()
+                        .is_some_and(|h| h.newer_seat_of(d.pid, d.started, d.since))
+                        || r.waiting
+                            .iter()
+                            .any(|w| w.newer_seat_of(d.pid, d.started, d.since))
+                }) {
+                    return;
+                }
                 let r = self.resource_mut(&d.host, &d.resource);
                 // The seat, not the pid: an earlier process's queue entry under a reused
                 // pid is not this seat's.
-                r.waiting
-                    .retain(|w| !(w.pid == d.pid && w.started == d.started));
+                r.waiting.retain(|w| !w.same_attempt(d.pid, d.started));
                 r.holder = Some(d.into());
             }
             Known::ResourceWaiting(d) => {
+                let key = worktree_key(&d.host, &d.resource);
+                // The same late-event rule as a take: the standing seat it would
+                // rewind is refused.
+                if self.resources.get(&key).is_some_and(|r| {
+                    r.holder
+                        .as_ref()
+                        .is_some_and(|h| h.newer_seat_of(d.pid, d.started, d.since))
+                        || r.waiting
+                            .iter()
+                            .any(|w| w.newer_seat_of(d.pid, d.started, d.since))
+                }) {
+                    return;
+                }
                 let r = self.resource_mut(&d.host, &d.resource);
-                r.waiting
-                    .retain(|w| !(w.pid == d.pid && w.started == d.started));
+                r.waiting.retain(|w| !w.same_attempt(d.pid, d.started));
                 r.waiting.push(d.into());
                 r.waiting.sort_by_key(|w| w.since);
             }
             Known::ResourceReleased(d) => {
                 let key = worktree_key(&d.host, &d.resource);
                 if let (Some(r), Some(pid)) = (self.resources.get_mut(&key), d.pid) {
-                    // `started` names the attempt: a release of an earlier one misses a
-                    // seat a reused pid took since. `None` releases by pid alone.
-                    let gone =
-                        |h: &Hold| h.pid == pid && (d.started.is_none() || h.started == d.started);
+                    // `started` names the attempt, `since` the seat: a release of an
+                    // earlier one misses a seat a reused pid or a re-take took since.
+                    // `None` releases by pid alone.
+                    let gone = |h: &Hold| {
+                        h.same_attempt(pid, d.started) && d.since.is_none_or(|s| h.since == s)
+                    };
                     r.waiting.retain(|w| !gone(w));
                     if r.holder.as_ref().is_some_and(gone) {
                         r.holder = None;
@@ -15246,6 +15293,7 @@ mod tests {
                 resource: "sim".into(),
                 pid,
                 started: None,
+                since: None,
             })
         };
         let fold = |bodies: Vec<Known>| {
@@ -15298,6 +15346,7 @@ mod tests {
                 resource: "sim".into(),
                 pid: Some(5),
                 started,
+                since: None,
             })
         };
         let fold = |bodies: Vec<Known>| {
@@ -15323,6 +15372,37 @@ mod tests {
         );
         // A host that cannot name the start still releases by pid alone.
         let s = fold(vec![hold(5, at(30)), released(None)]);
+        assert!(s.resources.is_empty());
+
+        // The same process releasing and re-taking is two seats: the first seat's
+        // release, folded late, does not clear the second.
+        let seated = |at_seat: i64| {
+            Known::ResourceTaken(ResourceHold {
+                host: "h".into(),
+                resource: "sim".into(),
+                pid: 5,
+                started: at(30),
+                cwd: None,
+                scope: None,
+                since: DateTime::from_timestamp(at_seat, 0).unwrap(),
+            })
+        };
+        let released_at = |at_seat: i64| {
+            Known::ResourceReleased(ResourceReleased {
+                host: "h".into(),
+                resource: "sim".into(),
+                pid: Some(5),
+                started: at(30),
+                since: Some(DateTime::from_timestamp(at_seat, 0).unwrap()),
+            })
+        };
+        let s = fold(vec![seated(40), seated(50), released_at(40)]);
+        assert_eq!(
+            s.resources["h:sim"].holder.as_ref().map(|h| h.since),
+            Some(DateTime::from_timestamp(50, 0).unwrap()),
+            "the earlier seat's release does not clear the re-take"
+        );
+        let s = fold(vec![seated(40), seated(50), released_at(50)]);
         assert!(s.resources.is_empty());
     }
 

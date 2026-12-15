@@ -746,7 +746,7 @@ pub fn started_of(pid: u32) -> Option<DateTime<Utc>> {
             .args(["-o", "lstart=", "-p", &pid.to_string()])
             .output()
             .ok()?;
-        return parse_lstart(String::from_utf8_lossy(&out.stdout).trim());
+        parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

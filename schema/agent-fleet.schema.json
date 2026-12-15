@@ -1747,6 +1747,14 @@
             "resource": {
               "type": "string"
             },
+            "since": {
+              "description": "When the released seat took the lock or joined the queue: a release naming an\nearlier seat does not clear a re-take by the same process.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "started": {
               "description": "The released seat's process start: a release naming an earlier attempt does not\nclear a later process's seat under the same pid.",
               "format": "date-time",
