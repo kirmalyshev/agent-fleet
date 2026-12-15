@@ -271,7 +271,7 @@ are; a quota event whose `read_at` is older than the folded row does not overwri
 late the event arrives.
 
 A folded row is in one state at a time, read against the clock: **out by window** (a 100% window
-whose reset is still ahead), **out by flag** (else, an `exhausted` read under 30 min old),
+whose reset is still ahead), **out by flag** (else, an `exhausted` read at most 30 min old),
 **stale** (an older `exhausted` read, not believed) or **ok**. `exhausted_since` is the start of
 the current outage: a report that finds the account out keeps it only if the previous row was
 still out when that report was read, so a reset no report saw starts a new outage.

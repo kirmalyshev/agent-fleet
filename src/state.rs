@@ -537,8 +537,9 @@ pub struct Quota {
     pub read_at: DateTime<Utc>,
     /// When the report was folded in.
     pub ts: DateTime<Utc>,
-    /// When the reports first showed the account out; kept while it stays out, absent
-    /// while it does not.
+    /// When the reports first showed the account out. Kept while the previous row was still out
+    /// when the next report was read (`Quota::next`), absent while the account is not out. Read
+    /// it through `Quota::state_at`: it can outlive the outage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exhausted_since: Option<DateTime<Utc>>,
 }
@@ -7999,6 +8000,18 @@ mod tests {
             e.ts = at;
             e
         };
+        // A window still running keeps the outage's start.
+        let mut s = State::default();
+        s.apply(&report(false, Some(300), 0));
+        s.apply(&report(false, Some(300), 120));
+        assert_eq!(s.quotas["h:devin"].exhausted_since, Some(t0));
+        // The lapse is judged when the report was read, not when it was folded.
+        let mut s = State::default();
+        s.apply(&report(true, None, 0));
+        let mut late = report(true, None, 20);
+        late.ts = t0 + D::minutes(40);
+        s.apply(&late);
+        assert_eq!(s.quotas["h:devin"].exhausted_since, Some(t0));
         // A window reset that no report saw: the next outage is a new one.
         let mut s = State::default();
         s.apply(&report(false, Some(60), 0));
@@ -8069,6 +8082,8 @@ mod tests {
         });
         let q: Quota = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(q.exhausted_since, None);
+        // Out with no known start: any idle agent counts as stopped by it.
+        assert!(q.stopped_by_outage(q.read_at, q.read_at));
         assert_eq!(serde_json::to_value(&q).unwrap(), old);
     }
 
