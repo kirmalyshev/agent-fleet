@@ -207,9 +207,10 @@ by agent name goes through the hub, even on the agent's own host: the hub's appe
 order whose fold pins the agent's life, and only the host may write a retire's result. For a
 standing lead the refused `retire.result` is the logged refusal, and the request carries the
 replacement's reason as `replace_lead`. The host journals a taken request before running it and
-the exact answer before publishing it (`retire-spool` in the instance data dir): after a restart
-it sends that answer again rather than run the retire again, while a crash before the answer was
-complete takes the request up again.
+the exact answer and its follow-up events before publishing them (`retire-spool` in the instance
+data dir): after a restart it sends them again rather than run the retire again, while a crash
+before the answer was complete takes the request up again. A host that cannot write that journal
+refuses the request.
 
 `agent-fleet task rm --orphaned` is the coded backlog sweep for logs written before that rule:
 for every open task whose owner is gone, and every ownerless open task past `submitted`, it

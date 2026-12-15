@@ -12,6 +12,7 @@
 use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
+use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2486,16 +2487,22 @@ pub fn due(
 /// The host's retire journal directory, under the instance data dir.
 const SPOOL_DIR: &str = "retire-spool";
 
-/// What is durable about one taken request. `running` is overwritten by `answer` before the
-/// answer is published; a restart can then send the same answer again instead of running the
-/// retire again. A file still `running` after a crash means no answer was completed, so the
+/// What is durable about one taken request. `running` (with the tree of an unrecorded agent,
+/// once known: a rerun can no longer find it after the pane closed) is replaced by `answer`
+/// before anything is published; a restart then sends the same events again instead of running
+/// the retire again. A file still `running` after a crash means no answer was completed, so the
 /// request is taken up again.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 enum SpoolEntry {
-    Running,
+    Running {
+        tree: Option<String>,
+    },
     Answer {
-        answer: Box<Envelope<crate::event::Known>>,
+        id: String,
+        /// Not yet accepted: the follow-ups (the lead's BLOCKED, sweep requests), then the
+        /// `retire.result`.
+        send: Vec<Envelope<crate::event::Known>>,
     },
 }
 
@@ -2510,30 +2517,38 @@ fn spool_file(root: &Path, id: &str) -> PathBuf {
     root.join(SPOOL_DIR).join(format!("{safe}.json"))
 }
 
+fn read_spool(file: &Path) -> Result<SpoolEntry> {
+    Ok(serde_json::from_slice(&std::fs::read(file)?)?)
+}
+
 fn write_spool(root: &Path, id: &str, entry: &SpoolEntry) -> Result<()> {
     let file = spool_file(root, id);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = file.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(entry)?)
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(&serde_json::to_vec(entry)?)?;
+            f.sync_all()
+        })
         .with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, &file).with_context(|| format!("replace {}", file.display()))?;
     Ok(())
 }
 
-/// What `serve` remembers between ticks: the requests it has taken up, and the answers the hub
+/// What `serve` remembers between ticks: the requests it has taken up, and the events the hub
 /// did not take. `dir` is the instance data dir whose retire spool survives a host restart.
 pub struct Served {
     seen: std::collections::HashSet<String>,
-    unsent: Vec<(String, Envelope<crate::event::Known>)>,
+    unsent: Vec<(String, Vec<Envelope<crate::event::Known>>)>,
     dir: PathBuf,
 }
 
 impl Served {
-    /// Loads answers a previous host process completed but could not send. Running entries are
+    /// Loads what a previous host process completed but could not send. Running entries are
     /// deliberately not taken from here: their work may have stopped halfway, so the ordinary
-    /// request path runs them again and overwrites the entry.
+    /// request path runs them again.
     pub fn load(data_dir: &Path) -> Self {
         let mut unsent = Vec::new();
         if let Ok(files) = std::fs::read_dir(data_dir.join(SPOOL_DIR)) {
@@ -2541,18 +2556,9 @@ impl Served {
                 if file.extension().and_then(|x| x.to_str()) != Some("json") {
                     continue;
                 }
-                let read = std::fs::read(&file)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|b| serde_json::from_slice::<SpoolEntry>(&b).map_err(Into::into));
-                match read {
-                    Ok(SpoolEntry::Answer { answer }) => match answer.re.clone() {
-                        Some(id) => unsent.push((id, *answer)),
-                        None => eprintln!(
-                            "agent-fleet host: retire spool {} has an answer without re; ignored",
-                            file.display()
-                        ),
-                    },
-                    Ok(SpoolEntry::Running) => {}
+                match read_spool(&file) {
+                    Ok(SpoolEntry::Answer { id, send }) => unsent.push((id, send)),
+                    Ok(SpoolEntry::Running { .. }) => {}
                     Err(e) => eprintln!(
                         "agent-fleet host: retire spool {} is unreadable ({e:#}); ignored",
                         file.display()
@@ -2569,27 +2575,46 @@ impl Served {
         }
     }
 
-    fn write(&self, id: &str, entry: &SpoolEntry, what: &str) -> bool {
-        if let Err(e) = write_spool(&self.dir, id, entry) {
-            eprintln!("agent-fleet host: retire {id}: could not journal {what}: {e:#}");
-            false
-        } else {
-            true
+    /// `Some` when an earlier run of `id` stopped before its answer: the tree it had found.
+    fn interrupted(&self, id: &str) -> Option<Option<String>> {
+        match read_spool(&spool_file(&self.dir, id)) {
+            Ok(SpoolEntry::Running { tree }) => Some(tree),
+            _ => None,
         }
     }
 
-    fn running(&self, id: &str) -> bool {
-        self.write(id, &SpoolEntry::Running, "the running retire")
+    fn write(&self, id: &str, entry: &SpoolEntry) -> Result<()> {
+        write_spool(&self.dir, id, entry)
+            .inspect_err(|e| eprintln!("agent-fleet host: retire {id}: could not journal: {e:#}"))
     }
 
-    fn answer(&self, id: &str, answer: &Envelope<crate::event::Known>) {
-        self.write(
-            id,
-            &SpoolEntry::Answer {
-                answer: Box::new(answer.clone()),
-            },
-            "its answer",
-        );
+    /// Journals `send`, publishes it in order, and keeps what the hub refused for the next
+    /// tick (and, journaled, for the next process). A journal write that failed is retried then.
+    // ponytail: a follow-up the hub refuses for good is retried every tick; give it an age
+    // limit if that ever happens.
+    async fn deliver(
+        &mut self,
+        host: &crate::host::Host,
+        id: String,
+        send: Vec<Envelope<crate::event::Known>>,
+    ) {
+        let entry = |send: &Vec<_>| SpoolEntry::Answer {
+            id: id.clone(),
+            send: send.clone(),
+        };
+        let _ = self.write(&id, &entry(&send));
+        let mut left = Vec::new();
+        for e in send {
+            if !host.publish(e.clone()).await {
+                left.push(e);
+            }
+        }
+        if left.is_empty() {
+            self.clear(&id);
+        } else {
+            let _ = self.write(&id, &entry(&left));
+            self.unsent.push((id, left));
+        }
     }
 
     fn clear(&self, id: &str) {
@@ -2609,17 +2634,13 @@ impl Served {
 /// tick, one at a time, so a retire never overlaps another on this host.
 pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     let Ok(view) = host.view() else { return };
-    // An answer the hub did not take is sent again, never worked out again: the retire ran.
-    for (id, answer) in std::mem::take(&mut served.unsent) {
+    // What the hub did not take is sent again, never worked out again: the retire ran.
+    for (id, mut send) in std::mem::take(&mut served.unsent) {
+        // An answer to a request that no longer takes one is dropped; the follow-ups are not.
         if !view.state.retires.get(&id).is_some_and(|r| r.answerable()) {
-            served.clear(&id);
-            continue;
+            send.retain(|e| !matches!(e.body, crate::event::Known::RetireResult(_)));
         }
-        if host.publish(answer.clone()).await {
-            served.clear(&id);
-        } else {
-            served.unsent.push((id, answer));
-        }
+        served.deliver(host, id, send).await;
     }
     let ids = due(
         &view.state,
@@ -2643,16 +2664,26 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             served.seen.remove(&id);
             continue;
         };
-        // Nothing irreversible runs before the journal can say this host took the request.
-        // Without even that local write, leave it for a later tick rather than run untracked.
-        if !served.running(&id) {
-            served.seen.remove(&id);
-            continue;
-        }
-        let refusal = if expired(req, chrono::Utc::now()) {
+        // Nothing irreversible runs before the journal can say this host took the request:
+        // without even that local write it is refused rather than run untracked.
+        let interrupted = served.interrupted(&id);
+        let tree = interrupted.clone().flatten();
+        let unjournaled = served
+            .write(&id, &SpoolEntry::Running { tree: tree.clone() })
+            .err();
+        let refusal = if let Some(e) = unjournaled {
+            Some(done(
+                RetireOutcome::Refused,
+                format!("not run: this host cannot journal the retire ({e:#})"),
+            ))
+        } else if expired(req, chrono::Utc::now()) {
+            let ran = match interrupted {
+                Some(_) => "a host restart interrupted it, so it may have run in part",
+                None => "not run",
+            };
             Some(done(
                 RetireOutcome::Expired,
-                "not run: older than a retire request may be; ask again",
+                format!("{ran}: older than a retire request may be; ask again"),
             ))
         } else {
             stale(state, req).map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
@@ -2667,6 +2698,8 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .and_then(|d| d.parse::<Decide>().ok());
                 match unrecorded(state, &req.request.agent, &host.cfg.host) {
                     Ok(Some(u)) => {
+                        let tree = Some(u.tree.clone());
+                        let _ = served.write(&id, &SpoolEntry::Running { tree });
                         let recheck = || match host.view() {
                             Ok(v) => void(&v.state, &id),
                             Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
@@ -2689,6 +2722,24 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             .await,
                             req.project.clone(),
                         )
+                    }
+                    Ok(None) if tree.is_some() => {
+                        let tree = tree.expect("checked");
+                        let done = if Path::new(&tree).exists() {
+                            done(
+                                RetireOutcome::Refused,
+                                format!(
+                                    "a host restart interrupted this retire after its pane closed: run `agent-fleet retire --worktree {tree}` on {}",
+                                    host.cfg.host
+                                ),
+                            )
+                        } else {
+                            done(
+                                RetireOutcome::Gone,
+                                format!("{tree} was retired before a host restart"),
+                            )
+                        };
+                        (done, req.project.clone())
                     }
                     Ok(None) => (
                         done(
@@ -2733,38 +2784,33 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 (run_here(&here).await, req.project.clone())
             }
         };
-        let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
-        let answer = host.presence(crate::event::Known::RetireResult(answer));
-        let answer = answer.re(&id);
-        // The answer is durable before any follow-up write or publish is tried: a crash after
-        // the retire must send this answer, never run the retire again.
-        served.answer(&id, &answer);
+        let mut send = Vec::new();
         if let Some(body) = done.blocked {
-            host.publish(Envelope::new(
+            send.push(Envelope::new(
                 host.actor(),
                 &project,
                 crate::event::Known::MsgSent(body),
-            ))
-            .await;
+            ));
         }
-        for r in sweep_requests(
-            state,
-            &req.request.agent,
-            &crate::spawn::find_spawn(state, &req.request.agent)
-                .map(|sp| sp.request.repo.clone())
-                .unwrap_or_default(),
-            &host.cfg.host,
-            chrono::Utc::now(),
-            done.outcome,
-        ) {
-            host.publish(host.presence(crate::event::Known::TreesRequested(r)))
-                .await;
+        // Without a spawn record there is no repository to look for on other hosts.
+        if let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent) {
+            for r in sweep_requests(
+                state,
+                &req.request.agent,
+                &sp.request.repo,
+                &host.cfg.host,
+                chrono::Utc::now(),
+                done.outcome,
+            ) {
+                send.push(host.presence(crate::event::Known::TreesRequested(r)));
+            }
         }
-        if !host.publish(answer.clone()).await {
-            served.unsent.push((id, answer));
-        } else {
-            served.clear(&id);
-        }
+        let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
+        send.push(
+            host.presence(crate::event::Known::RetireResult(answer))
+                .re(&id),
+        );
+        served.deliver(host, id, send).await;
     }
 }
 
@@ -3594,7 +3640,7 @@ profile = "p"
         let journal = data.join(SPOOL_DIR).join(format!("{id}.json"));
         let journaled: SpoolEntry =
             serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
-        let SpoolEntry::Answer { answer } = journaled else {
+        let SpoolEntry::Answer { send, .. } = journaled else {
             panic!("the completed answer is journaled before its publish is tried");
         };
         // A new host process has none of the first one's memory: the spooled answer is what
@@ -3615,7 +3661,12 @@ profile = "p"
             })
             .map(|e| e.id)
             .collect();
-        assert_eq!(results, [answer.id], "the same answer, not a second run's");
+        let answer = &send.last().unwrap().id;
+        assert_eq!(
+            results,
+            [answer.clone()],
+            "the same answer, not a second run's"
+        );
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
     }
 
@@ -3655,7 +3706,7 @@ profile = "p"
         };
         wrote(&store, crate::event::Known::AgentUp(up), 2);
         let id = wrote(&store, asked(None), 1);
-        write_spool(&data, &id, &SpoolEntry::Running).unwrap();
+        write_spool(&data, &id, &SpoolEntry::Running { tree: None }).unwrap();
         serve(&host, &mut Served::load(&data)).await;
         let view = host.view().unwrap();
         let closed = view.state.retires[&id].closed().map(|c| c.0);
@@ -3666,6 +3717,79 @@ profile = "p"
             view.state.retires[&id]
         );
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_retire_interrupted_after_its_pane_closed_is_still_answered() {
+        for (removed, want) in [(true, RetireOutcome::Gone), (false, RetireOutcome::Refused)] {
+            let f = fx();
+            let data = f.co.parent().unwrap().to_path_buf();
+            let (sock, _) = herdr(&data);
+            let (host, store) = serving_host(&f, sock);
+            let id = wrote(&store, asked(None), 1);
+            let tree = Some(f.wt().to_string());
+            write_spool(&data, &id, &SpoolEntry::Running { tree }).unwrap();
+            if removed {
+                sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+            }
+            serve(&host, &mut Served::load(&data)).await;
+            let view = host.view().unwrap();
+            let closed = view.state.retires[&id].closed().unwrap();
+            assert_eq!(closed.0, want);
+            assert!(closed.1.contains(f.wt()), "{}", closed.1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_sends_the_journaled_follow_ups_too() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, _) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let id = wrote(&store, asked(None), 1);
+        let sweep = host.presence(crate::event::Known::TreesRequested(
+            crate::event::TreesRequested {
+                agent: "agent:h/s/t-1".into(),
+                host: "h2".into(),
+                repo: "o/r".into(),
+            },
+        ));
+        let answer = RetireResult::new("agent:h/s/t-1".into(), RetireOutcome::Gone, "gone".into());
+        let answer = host
+            .presence(crate::event::Known::RetireResult(answer))
+            .re(&id);
+        let entry = SpoolEntry::Answer {
+            id: id.clone(),
+            send: vec![sweep, answer],
+        };
+        write_spool(&data, &id, &entry).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        let view = host.view().unwrap();
+        assert_eq!(view.state.sweeps.len(), 1);
+        assert_eq!(
+            view.state.retires[&id].closed().unwrap().0,
+            RetireOutcome::Gone
+        );
+        assert!(!spool_file(&data, &id).exists());
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_journal_refuses_the_retire_and_runs_nothing() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        std::fs::write(data.join(SPOOL_DIR), "not a directory").unwrap();
+        let (sock, calls) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let id = wrote(&store, asked(None), 1);
+        serve(&host, &mut Served::load(&data)).await;
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&id].closed().unwrap();
+        assert_eq!(closed.0, RetireOutcome::Refused);
+        assert!(closed.1.contains("cannot journal"), "{}", closed.1);
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(f.wt.exists());
     }
 
     #[test]
@@ -3750,8 +3874,13 @@ profile = "p"
         )
         .into_event();
         store.append(&usage).unwrap();
+        wrote_peer(&store);
         let rid = wrote(&store, asked(None), 1);
         serve(&host, &mut Served::load(&data)).await;
+        assert!(
+            host.view().unwrap().state.sweeps.is_empty(),
+            "no repo to sweep"
+        );
         let view = host.view().unwrap();
         let closed = view.state.retires[&rid].closed().map(|c| c.0);
         assert_eq!(closed, Some(RetireOutcome::Retired));

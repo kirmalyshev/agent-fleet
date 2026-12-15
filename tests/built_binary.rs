@@ -231,3 +231,147 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_other_programs() 
     assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
+
+/// One HTTP exchange with the hub: (status line, body).
+fn http(addr: &str, method: &str, token: &str, body: &str) -> (String, String) {
+    use std::io::{Read, Write};
+    let path = if method == "GET" { "state" } else { "events" };
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        c,
+        "{method} /{path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut res = String::new();
+    c.read_to_string(&mut res).unwrap();
+    let (head, body) = res.split_once("\r\n\r\n").unwrap();
+    (head.lines().next().unwrap().into(), body.into())
+}
+
+/// A retire on the agent's own host, by a CLI holding an agent-scoped token: the log gets the
+/// request from the agent and the result from the host, which alone may write it (#546).
+#[test]
+fn a_local_retire_with_an_agent_token_is_asked_and_answered_through_the_hub() {
+    use std::time::{Duration, Instant};
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let agent = "agent:h/s/t-1";
+    let row = |id: &str, ty: &str, actor: &str, data: &str, re: &str| {
+        format!(
+            r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"2026-11-16T12:00:00Z","actor":{{"kind":"{}","id":"{actor}"}},"project":"p",{re}"data":{data}}}"#,
+            actor.split(':').next().unwrap()
+        )
+    };
+    let (req, res) = ("01J0000000000000000000000C", "01J0000000000000000000000D");
+    let spawn = row(
+        req,
+        "spawn.requested",
+        "agent:h/s/me",
+        &format!(
+            r#"{{"name":"t-1","agent":"{agent}","host":"h","session":"s","repo":"o/r","branch":"b","profile":"p","brief":"x","why":"t"}}"#
+        ),
+        "",
+    );
+    let spawned = row(
+        res,
+        "spawn.result",
+        "host:h",
+        &format!(r#"{{"agent":"{agent}","ok":true}}"#),
+        &format!(r#""re":"{req}","#),
+    );
+    let db = h.join("hub.db");
+    log(
+        &db,
+        &[
+            (req, "spawn.requested", &spawn),
+            (res, "spawn.result", &spawned),
+        ],
+    );
+    let token = h.join("agent-token");
+    let minted = run(
+        h,
+        &["mint-token", "agent:h", "--out", token.to_str().unwrap()],
+    );
+    assert!(minted.status.success(), "{minted:?}");
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let spawn_bin = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args(args)
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let host_token = h.join("host-token");
+    let _hub = Kill(spawn_bin(&[
+        "--token-file",
+        host_token.to_str().unwrap(),
+        "hub",
+        "--listen",
+        &addr,
+        "--db",
+        db.to_str().unwrap(),
+    ]));
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::net::TcpStream::connect(&addr).is_err() {
+        assert!(Instant::now() < until, "the hub did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let shared = std::fs::read_to_string(&host_token).unwrap();
+    let cli = spawn_bin(&[
+        "--hub",
+        &format!("http://{addr}"),
+        "--token-file",
+        token.to_str().unwrap(),
+        "--host-name",
+        "h",
+        "--as",
+        "agent:h/s/me",
+        "retire",
+        "t-1",
+    ]);
+    let id = loop {
+        assert!(Instant::now() < until, "no retire.requested");
+        let state = http(&addr, "GET", shared.trim(), "").1;
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let found = state["retires"].as_object().and_then(|r| r.keys().next());
+        if let Some(id) = found {
+            break id.clone();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let answer = row(
+        "01J0000000000000000000000E",
+        "retire.result",
+        "host:h",
+        &format!(r#"{{"agent":"{agent}","ok":true,"outcome":"retired","text":"retired by h"}}"#),
+        &format!(r#""re":"{id}","#),
+    )
+    .replace("2026-11-16T12:00:00Z", &chrono::Utc::now().to_rfc3339());
+    let posted = http(&addr, "POST", shared.trim(), &answer);
+    assert!(posted.0.contains("200"), "{posted:?}");
+    let out = cli.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("retired by h"));
+}

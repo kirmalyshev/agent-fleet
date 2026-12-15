@@ -4071,8 +4071,19 @@ async fn main() -> Result<()> {
             let (ty, id) = (e.body.type_name(), e.id.clone());
             // The hub's append order is the life-pinning order: a spooled request the host has
             // not seen is not a retire this command can wait on, so it is sent or refused here.
-            ctx.client()?.write_unspooled(&e).await?;
+            ctx.client()?.write_unspooled(&e).await.with_context(|| {
+                format!("{ty} {id}: if the hub did take it, {target_host} still runs it")
+            })?;
             println!("{ty} {id}");
+            let heard = state
+                .hosts
+                .get(&target_host)
+                .is_some_and(|h| chrono::Utc::now() - h.ts <= chrono::Duration::minutes(3));
+            if !heard {
+                eprintln!(
+                    "no health from {target_host} in 3 min: without its host agent nothing answers"
+                );
+            }
             eprintln!("{agent}: asked host {target_host} to retire it");
             let done = retire::wait_result(&ctx.client()?, &id).await?;
             if done.ok {
@@ -4084,6 +4095,9 @@ async fn main() -> Result<()> {
                     .client()?
                     .state()
                     .await
+                    .inspect_err(|e| {
+                        eprintln!("the other hosts' answers about their trees are unknown: {e:#}")
+                    })
                     .map(|s| {
                         s.sweeps
                             .iter()
