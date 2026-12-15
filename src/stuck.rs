@@ -3,6 +3,7 @@
 //! and `step` picks the single action a cause gets per episode — a `continue`, a key, a
 //! handoff or a word to the lead — logged as events.
 
+use crate::mux::Mux;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1057,7 +1058,7 @@ pub(crate) async fn screen(host: &Host, id: &str) -> Option<String> {
 /// A failed read counts as a herdr error; a reply without `read.text` is logged once, since
 /// every screen check would then go blind without a word.
 pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
-    let got = read_visible(&host.cfg.herdr_socket, target).await;
+    let got = read_visible(&host.cfg.mux, target).await;
     let text = got
         .as_ref()
         .ok()
@@ -1078,10 +1079,7 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
 }
 
 /// herdr's `agent.read` of `target`'s visible screen, ANSI stripped; the text is `read.text`.
-pub(crate) async fn read_visible(
-    sock: &std::path::Path,
-    target: &str,
-) -> anyhow::Result<serde_json::Value> {
+pub(crate) async fn read_visible(sock: &Mux, target: &str) -> anyhow::Result<serde_json::Value> {
     herdr_call(
         sock,
         "agent.read",
@@ -1947,7 +1945,7 @@ profile = "work"
         let cfg = crate::host::Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),

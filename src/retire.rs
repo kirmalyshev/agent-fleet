@@ -9,6 +9,7 @@
 //! B's open file is handed to the `retire` hook (`AGENT_FLEET_RETIRE_LOCK_FD`), so a script that
 //! takes B can prove it already holds it and re-enter instead of waiting on its own parent.
 
+use crate::mux::Mux;
 use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -734,8 +735,8 @@ pub fn checkout_for(
 pub fn pane_step<'a>(
     up: bool,
     pane: Option<&'a str>,
-    sock: Option<&'a Path>,
-) -> std::result::Result<Option<(&'a str, &'a Path)>, String> {
+    sock: Option<&'a Mux>,
+) -> std::result::Result<Option<(&'a str, &'a Mux)>, String> {
     if !up {
         return Ok(None);
     }
@@ -1181,7 +1182,7 @@ pub async fn guarded_panes(
     decide: Option<Decide>,
     wait: Duration,
     panes: &[String],
-    sock: &Path,
+    sock: &Mux,
 ) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
@@ -1468,7 +1469,7 @@ pub struct Here<'a> {
     /// The checkout to use when the repo is not registered: the CLI's own, if it is in one.
     pub cwd_checkout: Option<PathBuf>,
     pub data_dir: &'a Path,
-    pub sock: Option<PathBuf>,
+    pub sock: Option<Mux>,
     /// Asked again once the locks are held, which can take minutes: why not to go on.
     pub recheck: Option<Recheck<'a>>,
 }
@@ -1536,7 +1537,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     if (sp.request.in_place || borrowed) && sp.request.host == h.host {
         let up = h.state.agents.contains_key(&sp.request.agent);
         let pane = sp.result().and_then(|r| r.pane.clone());
-        let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
+        let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
         let closed = if step.is_some() && h.decide != Some(Decide::Keep) {
@@ -1593,7 +1594,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 machine: h.machine.clone(),
                 data_dir: h.data_dir,
             };
-            let mut d = try_path(&args, Some((&u, h.sock.as_deref())), h.recheck).await?;
+            let mut d = try_path(&args, Some((&u, h.sock.as_ref())), h.recheck).await?;
             // Only a refusal is a not-ok `Done` here: the lead hears of it as for a recorded tree.
             if !d.ok {
                 d.blocked = Some(blocked(sp, &sp.request.repo, sp.request.issue, &d.text));
@@ -1662,7 +1663,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         Ready::Go => {
             let pane = sp.result().and_then(|r| r.pane.clone());
             let up = h.state.agents.contains_key(&sp.request.agent);
-            let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
+            let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e}; nothing removed"))?;
             // Last thing before the pane: the locks and the assessment take minutes.
             if let Some(d) = refused_by(h.recheck) {
@@ -1724,7 +1725,7 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
     let step = pane_step(
         h.state.agents.contains_key(agent),
         pane.as_deref(),
-        h.sock.as_deref(),
+        h.sock.as_ref(),
     )
     .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
     if let Some(d) = refused_by(h.recheck) {
@@ -1959,7 +1960,7 @@ fn handed_to(state: &crate::state::State, agent: &str, host: &str, tree: &str) -
 /// agent's own claim on it allowed and its pane closed once the tree is read and found ready —
 /// a refusal leaves the agent up, as for a recorded spawn. A standing lead is always refused.
 #[cfg(test)]
-pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Path>) -> Done {
+pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Mux>) -> Done {
     run_unrecorded_rechecked(u, h, sock, None).await
 }
 
@@ -1967,7 +1968,7 @@ pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Path
 async fn run_unrecorded_rechecked(
     u: &Unrecorded,
     h: &PathArgs<'_>,
-    sock: Option<&Path>,
+    sock: Option<&Mux>,
     recheck: Option<Recheck<'_>>,
 ) -> Done {
     if matches!(
@@ -1986,7 +1987,7 @@ async fn run_unrecorded_rechecked(
 }
 
 /// Closes the pane of an `Unrecorded` agent, or says why nothing is removed.
-async fn close_unrecorded(u: &Unrecorded, sock: Option<&Path>, wt: &str) -> Result<()> {
+async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Result<()> {
     let (p, s) = match (u.pane.as_deref(), sock) {
         (Some(p), Some(s)) => (p, s),
         (None, _) => bail!(
@@ -2011,7 +2012,7 @@ async fn close_unrecorded(u: &Unrecorded, sock: Option<&Path>, wt: &str) -> Resu
 
 async fn try_path(
     h: &PathArgs<'_>,
-    up: Option<(&Unrecorded, Option<&Path>)>,
+    up: Option<(&Unrecorded, Option<&Mux>)>,
     recheck: Option<Recheck<'_>>,
 ) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
@@ -2789,7 +2790,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             run_unrecorded_rechecked(
                                 &u,
                                 &args,
-                                Some(&host.cfg.herdr_socket),
+                                Some(&host.cfg.mux),
                                 Some(&recheck),
                             )
                             .await,
@@ -2852,7 +2853,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                         .ok()
                         .and_then(|mut c| c.remove(&sp.request.repo)),
                     data_dir: &host.cfg.data_dir,
-                    sock: Some(host.cfg.herdr_socket.clone()),
+                    sock: Some(host.cfg.mux.clone()),
                 };
                 (run_here(&here).await, req.project.clone())
             }
@@ -3537,20 +3538,16 @@ profile = "p"
 
     /// A host over `f`'s checkout whose hub is unreachable: its writes spool and reach its own
     /// replica, so the view shows what `serve` answered.
-    fn serving_host(f: &Fx, sock: PathBuf) -> (crate::host::Host, crate::store::Store) {
+    fn serving_host(f: &Fx, sock: Mux) -> (crate::host::Host, crate::store::Store) {
         serving_host_of(f, sock, "http://127.0.0.1:1".into())
     }
 
-    fn serving_host_of(
-        f: &Fx,
-        sock: PathBuf,
-        hub: String,
-    ) -> (crate::host::Host, crate::store::Store) {
+    fn serving_host_of(f: &Fx, sock: Mux, hub: String) -> (crate::host::Host, crate::store::Store) {
         let dir = f.co.parent().unwrap();
         let cfg = crate::host::Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: sock,
+            mux: sock,
             replica: dir.join("replica.db"),
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),
@@ -4216,7 +4213,7 @@ profile = "p"
         f: &'a Fx,
         s: &'a crate::state::State,
         sp: &'a crate::state::Spawn,
-        sock: PathBuf,
+        sock: Mux,
         recheck: Recheck<'a>,
     ) -> Here<'a> {
         Here {
@@ -4977,7 +4974,7 @@ profile = "p"
     type Calls = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
     /// A herdr that answers every call with `reply` and records the methods.
-    fn herdr_replying(dir: &Path, reply: &'static str) -> (PathBuf, Calls) {
+    fn herdr_replying(dir: &Path, reply: &'static str) -> (Mux, Calls) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let sock = dir.join("herdr.sock");
         let l = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -4996,16 +4993,16 @@ profile = "p"
                 }
             }
         });
-        (sock, calls)
+        (Mux::herdr(sock), calls)
     }
 
     /// A herdr that answers every call ok.
-    fn herdr(dir: &Path) -> (PathBuf, Calls) {
+    fn herdr(dir: &Path) -> (Mux, Calls) {
         herdr_replying(dir, r#"{"id":"fleet","result":{}}"#)
     }
 
     /// `run_unrecorded` of `name` in `s`, against `f`'s tree, with no `--replace-lead`.
-    async fn retire_unrecorded(f: &Fx, s: &crate::state::State, name: &str, sock: &Path) -> Done {
+    async fn retire_unrecorded(f: &Fx, s: &crate::state::State, name: &str, sock: &Mux) -> Done {
         let u = unrecorded(s, name, "h")
             .unwrap()
             .expect("the marked first cwd proves the tree");
@@ -6396,7 +6393,7 @@ profile = "p"
 
     #[test]
     fn pane_step_closes_an_up_agents_pane_and_refuses_when_it_cannot() {
-        let s = Path::new("/sock");
+        let s = &Mux::herdr("/sock");
         assert_eq!(
             pane_step(false, None, None),
             Ok(None),

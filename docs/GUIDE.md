@@ -73,6 +73,7 @@ protocol can still change without notice.
 
 - **Rust** (stable, with `cargo`) to build. A host that runs `self-update` needs `cargo` too.
 - **[herdr](https://herdr.dev)**: the agents run in its panes, and the host reads presence from it.
+  Or **[Orca](https://orca.dev)** instead, per machine: see [Run on Orca](#run-on-orca).
 - **git**: worktrees for spawned agents, `self-update`.
 - **[gh](https://cli.github.com)**, signed in: `agent-fleet spawn` reads issues with it, and
   `doctor` uses it to find open PRs no agent owns.
@@ -614,6 +615,30 @@ shows them all on one screen.
 loopback (`--listen 127.0.0.1:7710 --listen <address>:7710`); it refuses `0.0.0.0`. On each other
 machine run a host with `AGENT_FLEET_HUB=http://<address>:7710` and a token file: a copy of the
 shared token, or better a token minted for that host (see [SECURITY.md](../SECURITY.md)).
+
+### Run on Orca
+
+A host runs its agents in herdr by default. To run them in Orca instead, set `mux` at the top of
+the machine's `fleet.toml` (only the machine's file sets it):
+
+```toml
+mux = "orca"
+```
+
+Then start the host without a herdr socket: `agent-fleet host --session <name>`. The host talks
+to the Orca runtime through the `orca` CLI (`orca-ide` on Linux), so Orca must be running: the app,
+or headless `ORCA_SERVE_RUNTIME=orcad orca serve`, or `orca serve service install` for a login
+service. On macOS the default `orca serve` (Electron) may stop by itself; the `orcad` runtime
+stays up.
+
+On Orca a spawn's new worktree is an Orca worktree (Orca places it); an existing tree's
+repository is added to Orca and set to show trees Orca did not make. The fleet's terminals are
+titled `fleet:<name>`; terminals without that prefix are not the fleet's. Orca pushes no events,
+so the host polls it every 2 s. A spawned agent's pane gets `AGENT_FLEET_AGENT` and
+`AGENT_FLEET_INSTANCE`, since Orca has no `HERDR_*` env for the CLI to ask. Spawn, presence and
+`ps`, tells and retire work on Orca; `hook` commands, `adopt`, `coordinator rotate` and `tui`
+focus still need herdr. [#626](https://github.com/kirmalyshev/agent-fleet/issues/626) maps every
+herdr call onto Orca.
 
 **Check presets.** The host knows nothing about any one toolchain until a project asks. It
 measures only the caches every toolchain fills (`~/.cache`, `~/.npm`, `~/.bun/install/cache`,

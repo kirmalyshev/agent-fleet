@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 
 use crate::client::{Client, Refused, Sent};
 use crate::event::*;
+pub use crate::mux::Mux;
 use crate::pane::{Local, Pane, PaneMove, PaneStore, PaneWrite};
 use crate::scan;
 use crate::state::State;
@@ -30,16 +31,30 @@ pub const HERDR_PROTOCOL: u64 = 22;
 
 // ---------- herdr socket API: newline-delimited JSON, one request per connection ----------
 
-/// An open herdr subscription. herdr ends it when the client hangs up, so the write half lives here too.
-struct Sub {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    _wr: OwnedWriteHalf,
+/// An open subscription. herdr ends it when the client hangs up, so the write half lives here
+/// too; Orca's is the shared poller's diffs (`mux::Feed`).
+enum Sub {
+    Herdr {
+        lines: Lines<BufReader<OwnedReadHalf>>,
+        _wr: OwnedWriteHalf,
+    },
+    Orca(crate::mux::Feed),
+}
+
+impl Sub {
+    /// The next event line; `None` when the multiplexer ended the subscription.
+    async fn next_line(&mut self) -> Result<Option<String>> {
+        match self {
+            Sub::Herdr { lines, .. } => Ok(lines.next_line().await?),
+            Sub::Orca(f) => Ok(f.next().await),
+        }
+    }
 }
 
 /// A request herdr certainly did not act on: never sent, or answered with an error. Any other
 /// failure leaves it unknown.
 #[derive(Debug)]
-struct NotTaken(String);
+pub(crate) struct NotTaken(pub(crate) String);
 
 impl std::fmt::Display for NotTaken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -65,7 +80,7 @@ async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> 
     if let Some(err) = res.get("error") {
         return Err(NotTaken(format!("herdr {method}: {err}")).into());
     }
-    Ok((res["result"].take(), Sub { lines, _wr: wr }))
+    Ok((res["result"].take(), Sub::Herdr { lines, _wr: wr }))
 }
 
 /// The agent an `agent.get` reply describes, or `None` when its pane holds none: herdr 0.9.5
@@ -75,18 +90,25 @@ pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
         .filter(|a| a.get("agent").is_some_and(|k| !k.is_null()))
 }
 
-pub async fn herdr_call(sock: &Path, method: &str, params: Value) -> Result<Value> {
-    Ok(send(sock, method, params).await?.0)
+/// One call in herdr's vocabulary, answered by the host's multiplexer (`mux`).
+pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value> {
+    match mux {
+        Mux::Herdr(sock) => Ok(send(sock, method, params).await?.0),
+        Mux::Orca(o) => o.call(method, params).await,
+    }
 }
 
-async fn herdr_subscribe(sock: &Path, subscriptions: Value) -> Result<Sub> {
-    Ok(send(
-        sock,
-        "events.subscribe",
-        json!({ "subscriptions": subscriptions }),
-    )
-    .await?
-    .1)
+async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<Sub> {
+    match mux {
+        Mux::Herdr(sock) => Ok(send(
+            sock,
+            "events.subscribe",
+            json!({ "subscriptions": subscriptions }),
+        )
+        .await?
+        .1),
+        Mux::Orca(o) => Ok(Sub::Orca(o.subscribe(&subscriptions).await?)),
+    }
 }
 
 /// Whether `w`, canonicalized, is canonical tree `real_t` or inside it. Removing the tree removes either.
@@ -236,7 +258,8 @@ fn agent_state(v: &Value) -> AgentState {
 pub struct Config {
     pub host: String,
     pub session: String,
-    pub herdr_socket: PathBuf,
+    /// The multiplexer this host runs its agents in.
+    pub mux: Mux,
     pub replica: PathBuf,
     pub data_dir: PathBuf,
     /// Repositories whose worktrees to watch besides the ones agents work in.
@@ -1551,7 +1574,7 @@ impl Host {
     /// describe is skipped.
     pub(crate) async fn pane_shells(&self) -> Result<Vec<(String, u32)>> {
         let asked = Instant::now();
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
+        let list = herdr_call(&self.cfg.mux, "agent.list", json!({})).await?;
         let Some(agents) = list["agents"].as_array() else {
             bail!("agent.list answered without agents");
         };
@@ -1567,7 +1590,7 @@ impl Host {
                 self.born_again(pane, a).await;
             }
             let target = json!({ "pane_id": pane });
-            let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
+            let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
                 Ok(info) => info,
                 Err(err) => {
                     bump(&self.n.herdr_errors);
@@ -1653,7 +1676,7 @@ impl Host {
             .await;
             let params = json!({ "target": pane, "name": name });
             // Timed: this runs under the one pane write permit.
-            let call = herdr_call(&self.cfg.herdr_socket, "agent.rename", params);
+            let call = herdr_call(&self.cfg.mux, "agent.rename", params);
             let renamed = tokio::time::timeout(Duration::from_secs(10), call).await;
             if let Err(e) = renamed.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer"))) {
                 bump(&self.n.herdr_errors);
@@ -1994,13 +2017,7 @@ impl Host {
 
     /// `agent-fleet adopt` renamed `pane` in herdr: register its agent under the new name.
     pub(crate) async fn adopt(self: &Arc<Self>, pane: &str) {
-        match herdr_call(
-            &self.cfg.herdr_socket,
-            "agent.get",
-            json!({ "target": pane }),
-        )
-        .await
-        {
+        match herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await {
             Ok(info) => self.adopted(pane, &info["agent"]).await,
             Err(e) => {
                 bump(&self.n.herdr_errors);
@@ -2981,7 +2998,7 @@ impl Host {
     /// pane. A failure means none are proved: every tree a holder sits in is kept.
     async fn shell_panes(&self) -> HashMap<u32, ShellPane> {
         let mut out = HashMap::new();
-        let Ok(list) = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await else {
+        let Ok(list) = herdr_call(&self.cfg.mux, "agent.list", json!({})).await else {
             return out;
         };
         for a in list["agents"].as_array().into_iter().flatten() {
@@ -2992,7 +3009,7 @@ impl Host {
                 continue;
             };
             let info = herdr_call(
-                &self.cfg.herdr_socket,
+                &self.cfg.mux,
                 "pane.process_info",
                 json!({ "pane_id": pane }),
             )
@@ -3104,15 +3121,11 @@ impl Host {
         // `unseen` counts only same-uid processes the probe could not read — other
         // uids' hardened daemons never land in it, as the orphan `judge` ignores.
         if !cx.wtl.contains_key(repo) {
-            let v = herdr_call(
-                &self.cfg.herdr_socket,
-                "worktree.list",
-                json!({ "cwd": repo }),
-            )
-            .await
-            .ok()
-            .and_then(|w| w["worktrees"].as_array().cloned())
-            .unwrap_or_default();
+            let v = herdr_call(&self.cfg.mux, "worktree.list", json!({ "cwd": repo }))
+                .await
+                .ok()
+                .and_then(|w| w["worktrees"].as_array().cloned())
+                .unwrap_or_default();
             cx.wtl.insert(repo.to_string(), v);
         }
         // The label an owner's spawn wrote on this worktree at `worktree.create`.
@@ -3345,7 +3358,7 @@ impl Host {
             Some(crate::retire::Decide::Stash),
             crate::retire::WAIT,
             &panes,
-            &self.cfg.herdr_socket,
+            &self.cfg.mux,
         )
         .await;
         let ended = match &outcome {
@@ -3851,7 +3864,7 @@ impl Host {
         // The hub's view, not the replica's: at start the replica may not have synced yet. Read
         // before the list so no session it names can be newer than the panes it is paired with.
         let hub = self.client.state().await.ok();
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
+        let list = herdr_call(&self.cfg.mux, "agent.list", json!({})).await?;
         let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
         // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
         let running: HashSet<&str> = entries
@@ -3984,14 +3997,9 @@ impl Host {
     /// `Ok` when the watch is over for good (agent gone, or superseded); `Err` when it was lost.
     async fn watch(self: &Arc<Self>, pane: &str, epoch: u64) -> Result<()> {
         let sub = json!([{ "type": "pane.agent_status_changed", "pane_id": pane }]);
-        let mut sub = herdr_subscribe(&self.cfg.herdr_socket, sub).await?;
+        let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
-        let info = herdr_call(
-            &self.cfg.herdr_socket,
-            "agent.get",
-            json!({ "target": pane }),
-        )
-        .await?;
+        let info = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await?;
         if running_agent(&info).is_none() {
             self.agent_down_of(pane, Some(epoch), "agent left the pane")
                 .await;
@@ -3999,7 +4007,7 @@ impl Host {
         }
         self.observe(pane, epoch, agent_state(&info["agent"]["agent_status"]))
             .await;
-        while let Some(line) = sub.lines.next_line().await? {
+        while let Some(line) = sub.next_line().await? {
             if !self.current(pane, epoch) {
                 return Ok(());
             }
@@ -4070,7 +4078,7 @@ impl Host {
     }
 
     async fn presence_once(self: &Arc<Self>) -> Result<()> {
-        let pong = herdr_call(&self.cfg.herdr_socket, "ping", json!({})).await?;
+        let pong = herdr_call(&self.cfg.mux, "ping", json!({})).await?;
         if pong["protocol"].as_u64() != Some(HERDR_PROTOCOL) {
             bail!(
                 "herdr speaks protocol {} but this agent-fleet build knows {HERDR_PROTOCOL}; presence is off",
@@ -4081,12 +4089,12 @@ impl Host {
             { "type": "pane.agent_detected" }, { "type": "pane.closed" },
             { "type": "pane.exited" }, { "type": "workspace.closed" }
         ]);
-        let mut sub = herdr_subscribe(&self.cfg.herdr_socket, subs).await?;
+        let mut sub = herdr_subscribe(&self.cfg.mux, subs).await?;
         for (pane, epoch) in self.inventory().await? {
             self.watch_pane(pane, epoch);
         }
         // One bad line or one failed lookup is logged and skipped.
-        while let Some(line) = sub.lines.next_line().await? {
+        while let Some(line) = sub.next_line().await? {
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
                 eprintln!("agent-fleet host: unreadable herdr event: {line}");
                 continue;
@@ -4096,7 +4104,7 @@ impl Host {
             match ev["event"].as_str().unwrap_or_default() {
                 "pane_agent_detected" => {
                     let target = json!({ "target": pane });
-                    match herdr_call(&self.cfg.herdr_socket, "agent.get", target).await {
+                    match herdr_call(&self.cfg.mux, "agent.get", target).await {
                         // Gone again before the read: nothing to bring up.
                         Ok(info) if running_agent(&info).is_none() => {}
                         Ok(info) => {
@@ -4387,7 +4395,7 @@ impl Host {
                 step,
                 crate::rotate::Step::OldGone | crate::rotate::Step::Starting { .. }
             ) && matches!(
-                crate::rotate::holds_agent(&self.cfg.herdr_socket, pane).await,
+                crate::rotate::holds_agent(&self.cfg.mux, pane).await,
                 Ok(true)
             ) {
                 let event = crate::rotate::RotationEvent::Finish {
@@ -4403,7 +4411,7 @@ impl Host {
                 }
                 return;
             }
-            let at_shell = crate::rotate::pane_at_shell(&self.cfg.herdr_socket, pane).await;
+            let at_shell = crate::rotate::pane_at_shell(&self.cfg.mux, pane).await;
             // Past the old session's exit with the pane unreadable, the dead child's work
             // may already be the new session starting in it: the NewIncarnation observation
             // completes the rotation, and a failure declared now would punish a success.
@@ -4698,7 +4706,7 @@ impl Host {
             .agents()
             .map(|(p, l)| (p.clone(), l.clone()))
             .collect();
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
+        let list = herdr_call(&self.cfg.mux, "agent.list", json!({})).await?;
         // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
         // off the runtime (a /proc walk or lsof blocks); the second needs cwds — `table` fills
         // them from lsof where `ps` has none (macOS) — or the proofs below see nothing.
@@ -4735,7 +4743,7 @@ impl Host {
                 .or(a["cwd"].as_str())
                 .map(str::to_string);
             let target = json!({ "pane_id": pane });
-            let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
+            let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
                 Ok(info) => info,
                 Err(err) => {
                     bump(&self.n.herdr_errors);
@@ -6073,7 +6081,7 @@ impl Host {
                         continue;
                     }
                 }
-                let answer = herdr_call(&self.cfg.herdr_socket, "agent.prompt", params).await;
+                let answer = herdr_call(&self.cfg.mux, "agent.prompt", params).await;
                 let Some(ring) = rings.get_mut(id) else {
                     continue;
                 };
@@ -6550,7 +6558,11 @@ pub(crate) async fn mail_hook(
     let sock = var("HERDR_SOCKET_PATH")?;
     let got = tokio::time::timeout(
         Duration::from_secs(1),
-        herdr_call(sock.as_ref(), "agent.get", json!({ "target": pane })),
+        herdr_call(
+            &crate::mux::Mux::herdr(sock),
+            "agent.get",
+            json!({ "target": pane }),
+        ),
     )
     .await
     .ok()?
@@ -6809,10 +6821,10 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
     unsafe { std::env::set_var("PATH", path) };
     let replica = Store::open(&cfg.replica)?;
     eprintln!(
-        "agent-fleet host: host={} session={} herdr={} replica={} ({} events)",
+        "agent-fleet host: host={} session={} mux={} replica={} ({} events)",
         cfg.host,
         cfg.session,
-        cfg.herdr_socket.display(),
+        cfg.mux.describe(),
         cfg.replica.display(),
         replica.len()?
     );
@@ -8127,7 +8139,7 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: sock,
+            mux: crate::mux::Mux::herdr(sock),
             replica: dir.join("replica.db"),
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),
@@ -12201,7 +12213,7 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12247,7 +12259,7 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12305,7 +12317,7 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12420,7 +12432,7 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12456,7 +12468,7 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),

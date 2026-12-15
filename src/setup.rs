@@ -489,6 +489,8 @@ struct Machine {
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
+    mux: MuxKind,
+    #[serde(default)]
     tells: TellsConfig,
     #[serde(default)]
     coordinator: CoordinatorConfig,
@@ -633,6 +635,27 @@ pub fn registered(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     match std::fs::read_to_string(&p) {
         Ok(src) => repos_of(&src).with_context(|| format!("{}", p.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+    }
+}
+
+/// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MuxKind {
+    #[default]
+    Herdr,
+    Orca,
+}
+
+/// `mux` in the machine's `fleet.toml` in `dir`; no file or no key, herdr.
+pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
+    let p = dir.join("fleet.toml");
+    match std::fs::read_to_string(&p) {
+        Ok(src) => Ok(toml::from_str::<Machine>(&src)
+            .with_context(|| format!("{}", p.display()))?
+            .mux),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MuxKind::Herdr),
         Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
     }
 }
@@ -1007,6 +1030,22 @@ pub fn skills_report(found: &[(&'static str, PathBuf, &'static str)]) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mux_is_herdr_unless_the_machine_file_says_orca() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "no file");
+        let f = d.path().join("fleet.toml");
+        std::fs::write(&f, "[repos]\n\"o/r\" = \"/x\"\n").unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "no key");
+        std::fs::write(&f, "mux = \"orca\"\n[repos]\n").unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Orca);
+        std::fs::write(&f, "mux = \"tmux\"\n").unwrap();
+        assert!(
+            mux_kind(d.path()).is_err(),
+            "an unknown multiplexer is refused"
+        );
+    }
 
     #[test]
     fn lock_notify_reads_the_locks_that_set_it() {
@@ -1689,7 +1728,7 @@ digest_sec = 0
         crate::host::Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: "/nonexistent".into(),
+            mux: crate::mux::Mux::herdr("/nonexistent"),
             replica: config_dir.join("replica.db"),
             data_dir: config_dir.to_path_buf(),
             repos: Vec::new(),

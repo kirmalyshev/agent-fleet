@@ -91,9 +91,13 @@ async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(S
     ) else {
         return None;
     };
-    let got = herdr_call(Path::new(&sock), "agent.get", json!({ "target": pane }))
-        .await
-        .ok()?;
+    let got = herdr_call(
+        &crate::mux::Mux::herdr(&sock),
+        "agent.get",
+        json!({ "target": pane }),
+    )
+    .await
+    .ok()?;
     let a = &got["agent"];
     let name = a["name"].as_str().unwrap_or(&pane).to_string();
     let program = a["agent"].as_str().unwrap_or("?").to_string();
