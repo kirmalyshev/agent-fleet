@@ -1631,7 +1631,10 @@ impl Host {
             })))
             .await;
             let params = json!({ "target": pane, "name": name });
-            if let Err(e) = herdr_call(&self.cfg.herdr_socket, "agent.rename", params).await {
+            // Timed: this runs under the one pane write permit.
+            let call = herdr_call(&self.cfg.herdr_socket, "agent.rename", params);
+            let renamed = tokio::time::timeout(Duration::from_secs(10), call).await;
+            if let Err(e) = renamed.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer"))) {
                 bump(&self.n.herdr_errors);
                 eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
             }
@@ -1672,12 +1675,18 @@ impl Host {
         };
         let born = matches!(body, Known::AgentUp(_));
         let event = self.presence(body);
+        let id = event.id.clone();
+        let written = self.publish(event).await;
+        // A session the hub never got would have it refuse every later report of this pane.
+        let session = seen_session
+            .or_else(|| (!written).then(|| self.session_of(&agent)).flatten())
+            .unwrap_or(id);
         let local = Local {
             agent: agent.clone(),
             state,
             working: held.unwrap_or(0),
             epoch,
-            session: seen_session.unwrap_or_else(|| event.id.clone()),
+            session,
             name: named
                 .map(str::to_string)
                 .or(kept.map(|(n, _)| n))
@@ -1687,7 +1696,7 @@ impl Host {
         if !write.apply(pane, PaneMove::Detected(local)) {
             return epoch;
         }
-        if self.publish(event).await && born {
+        if written && born {
             self.up_written(&agent);
         }
         self.wake.notify_one();
@@ -1770,9 +1779,10 @@ impl Host {
         };
         let event = self.presence(Known::AgentUp(up));
         self.publish_cleared(&l.agent).await;
-        if self.publish(event.clone()).await {
-            self.up_written(&l.agent);
+        if !self.publish(event.clone()).await {
+            return;
         }
+        self.up_written(&l.agent);
         write.apply(
             pane,
             PaneMove::Adopted {
@@ -2042,25 +2052,36 @@ impl Host {
         // herdr listing gap, leaves a live shell in the tree.
         let closed = matches!(reason, "pane closed" | "workspace closed");
         let target = closed.then(|| self.retire_target(&l.agent)).flatten();
-        self.publish(self.presence(Known::AgentDown(AgentDown {
-            session: Some(l.session.clone()),
-            agent: l.agent.clone(),
-            reason: Some(reason.into()),
-        })))
-        .await;
-        // The fold may have refused that down, or a newer incarnation registered meanwhile:
-        // then nothing here is this pane's to clean.
-        let ours = self.view().is_ok_and(|v| {
-            !v.state.agents.contains_key(&l.agent) && !crate::cache::respawning(&v.state, &l.agent)
-        }) && !write.agents().iter().any(|(_, o)| o.agent == l.agent);
-        if !ours {
+        let written = self
+            .publish(self.presence(Known::AgentDown(AgentDown {
+                session: Some(l.session.clone()),
+                agent: l.agent.clone(),
+                reason: Some(reason.into()),
+            })))
+            .await;
+        // A written down the fold did not take: a newer incarnation holds the name.
+        if written
+            && self
+                .view()
+                .is_ok_and(|v| v.state.agents.contains_key(&l.agent))
+        {
+            eprintln!(
+                "agent-fleet host: {} is up in a newer session: nothing cleaned",
+                l.agent
+            );
             return;
         }
         // A closed pane's agent is gone, so is any use of its scratch dir: remove it now,
         // not in the retire that may follow. That one can end minutes later, when a respawn
         // under the same name already uses the dir; and none follows for a handoff's old
         // agent, a tree already removed or, on a close alone, a repo without a `retire` hook.
-        if closed && let Some(d) = crate::tmpdir::dir(&l.agent) {
+        let respawning = self
+            .view()
+            .is_ok_and(|v| crate::cache::respawning(&v.state, &l.agent));
+        if closed
+            && !respawning
+            && let Some(d) = crate::tmpdir::dir(&l.agent)
+        {
             crate::tmpdir::remove_logged(&d);
         }
         if let Some((repo, wt, issue)) = target {
@@ -2081,14 +2102,17 @@ impl Host {
             .map(|(p, l)| (p, l.epoch))
             .collect();
         for (pane, epoch) in others {
-            write.apply(
-                &pane,
-                PaneMove::Adopted {
-                    epoch,
-                    session: closed.session.clone(),
-                    seen: report,
-                },
-            );
+            let adopted = PaneMove::Adopted {
+                epoch,
+                session: closed.session.clone(),
+                seen: report,
+            };
+            if !write.apply(&pane, adopted) {
+                eprintln!(
+                    "agent-fleet host: {pane} did not take {}'s session",
+                    closed.agent
+                );
+            }
         }
     }
 
@@ -3838,8 +3862,11 @@ impl Host {
             if live.contains(&l.agent) {
                 self.hand_over_ordered(l, report, &mut write);
             } else if l.agent.starts_with(&prefix) {
-                down.entry(l.agent.clone())
-                    .or_insert(Some(l.session.clone()));
+                let held = self.session_of(&l.agent).as_ref() == Some(&l.session);
+                let session = down.entry(l.agent.clone()).or_default();
+                if held || session.is_none() {
+                    *session = Some(l.session.clone());
+                }
             }
         }
         for (id, a) in &known.agents {
@@ -8276,6 +8303,10 @@ pub(crate) mod tests {
         // The fold hears it too: what was rung to the old conversation starts over.
         let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
         assert!(log.contains("\"agent.cleared\""), "{log}");
+        // The pane holds the new session too: its close is accepted.
+        host.agent_down("w:1", "pane closed").await;
+        let view = host.view().unwrap();
+        assert!(!view.state.agents.contains_key("agent:h/s/a"));
     }
 
     /// Makes every write of this host fail (no hub, no spool), or stops doing so.
@@ -9967,6 +9998,23 @@ pub(crate) mod tests {
         host.agent_down("w:5", "gone from herdr").await;
     }
 
+    /// #535: a shell report that could not be written is owed, though nothing says "was up" then.
+    #[tokio::test]
+    async fn an_unwritten_shell_report_is_told_by_the_next_inventory_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let shell: Value = serde_json::from_str(RESTORED_AT_SHELL).unwrap();
+        known_and_down(&host, "w").await;
+        break_writes(dir.path(), true);
+        host.at_shell("w:7", &shell, &HashSet::from(["agent:h/s/w".into()]))
+            .await;
+        assert!(told(&host).is_empty());
+        break_writes(dir.path(), false);
+        host.at_shell("w:7", &shell, &HashSet::new()).await;
+        host.at_shell("w:7", &shell, &HashSet::new()).await;
+        assert_eq!(told(&host).len(), 1);
+    }
+
     /// #404: herdr restores a claude in its pane with its session but without its name. The pane
     /// is that agent again: renamed in herdr, up under its name, and its role holds.
     #[tokio::test]
@@ -10315,6 +10363,44 @@ pub(crate) mod tests {
         assert!(up(&host), "w:1 still runs it");
         host.agent_down("w:1", "pane closed").await;
         assert!(!up(&host), "the last pane's close ends it");
+    }
+
+    /// #535: a pane that closes while `agent.list` is in flight stays closed.
+    #[tokio::test]
+    async fn a_stale_inventory_does_not_bring_back_a_closed_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        let row =
+            json!({ "name": "a", "agent": "claude", "agent_status": "idle", "pane_id": "w:1" });
+        *fake.list.lock().unwrap() = vec![row];
+        *fake.list_delay.lock().unwrap() = 150;
+        let h = host.clone();
+        let inventory = tokio::spawn(async move { h.inventory().await });
+        for _ in 0..100 {
+            if *fake.list_calls.lock().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        host.agent_down("w:1", "pane closed").await;
+        inventory.await.unwrap().unwrap();
+        assert!(!host.panes.lock().unwrap().contains_key("w:1"));
+        let view = host.view().unwrap();
+        assert!(!view.state.agents.contains_key("agent:h/s/a"));
+    }
+
+    /// #535: closing the pane that does not hold the session must not push its stale one on
+    /// the pane that does.
+    #[tokio::test]
+    async fn closing_the_older_same_name_pane_leaves_the_newer_session_able_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:2", &info).await;
+        host.agent_down("w:1", "pane closed").await;
+        host.agent_down("w:2", "pane closed").await;
+        let view = host.view().unwrap();
+        assert!(!view.state.agents.contains_key("agent:h/s/a"));
     }
 
     #[tokio::test]
