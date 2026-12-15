@@ -2742,8 +2742,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                         .clone()
                         .or_else(|| {
                             crate::spawn::find_spawn(state, &req.request.agent)?
-                                .result
-                                .as_ref()?
+                                .result()?
                                 .worktree
                                 .clone()
                         })
