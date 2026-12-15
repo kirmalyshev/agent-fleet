@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use rustix::fs::{FlockOperation, flock};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::event::{Envelope, Event, Known};
@@ -226,6 +227,14 @@ pub struct Flushed {
     pub left: usize,
     /// Why replay stopped with events left, so callers can say it instead of guessing.
     pub stuck: Option<String>,
+}
+
+/// The hub's verdict on one replayed event, as `spool.verdicts.jsonl` keeps it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Verdict {
+    pub id: String,
+    pub status: u16,
+    pub why: String,
 }
 
 /// A non-success answer from the hub. On POST it is a verdict on the event (400, 403, 409, 413,
@@ -484,6 +493,35 @@ impl Client {
         Ok(())
     }
 
+    /// Keeps the hub's verdict on a replayed event where the host finds it, whichever process
+    /// did the replay: its replica may hold the event.
+    fn record_verdict(&self, id: &str, r: &Refused) -> Result<()> {
+        let line = serde_json::to_string(&Verdict {
+            id: id.into(),
+            status: r.status.as_u16(),
+            why: r.message.clone(),
+        })?;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.spool.with_extension("verdicts.jsonl"))?;
+        f.write_all(format!("{line}\n").as_bytes())?;
+        Ok(())
+    }
+
+    /// Every refusal recorded so far. A torn last line is skipped: the replay that wrote it
+    /// still holds the event and records it again.
+    pub fn verdicts(&self) -> Result<Vec<Verdict>> {
+        match std::fs::read_to_string(self.spool.with_extension("verdicts.jsonl")) {
+            Ok(t) => Ok(t
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Replays the spool in order. Stops at the first transient failure and keeps the rest.
     /// Replay is safe to repeat: the hub ignores ids it already has.
     pub async fn flush_spool(&self) -> Result<Flushed> {
@@ -520,6 +558,9 @@ impl Client {
                 Ok(raw) => match self.post(&raw).await {
                     Post::Ok { .. } => out.sent += 1,
                     Post::Refused(r) => {
+                        if let Some(id) = raw["id"].as_str() {
+                            self.record_verdict(id, &r)?;
+                        }
                         self.reject(line, &format!("{} {r}", raw["id"]))?;
                         out.rejected += 1;
                     }
