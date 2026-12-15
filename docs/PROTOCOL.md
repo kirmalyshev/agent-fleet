@@ -313,7 +313,10 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host cannot read the
   task list, no task moves and the tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
-  go to the right agent.
+  go to the right agent. When that close could not land the replaced incarnation stays up in
+  the tree but holds it no longer: it went to the replacement, so its own `retire` closes only
+  its pane, and the `retire` of the chain's last agent closes it with its own before the tree
+  goes — never removed under it, never refused as another agent's tree.
 - **One handoff state per incarnation (#640).** The state is on the replaced agent's own spawn:
   `none`, `requested`, `replaced` (`old_closed`), `failed`, `suggested`; the table is
   `handoff::next`. `replaces` is read as that spawn's request id or the agent id, and `handoff`

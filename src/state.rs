@@ -3303,6 +3303,17 @@ impl State {
         })
     }
 
+    /// The replacement `by` on `agent`'s latest spawn, when the handoff that record opened was
+    /// answered ok (#640, #652): the work moved on, so the tree the spawn handed over belongs
+    /// to the replacement's own retire — never again to this incarnation's. A still-up
+    /// incarnation is a leftover the retire closes, not a writer to protect.
+    pub(crate) fn superseded(&self, agent: &str) -> Option<&str> {
+        match &self.spawn_of(agent)?.handoff {
+            crate::handoff::Handoff::Replaced { by, .. } => Some(by.as_str()),
+            _ => None,
+        }
+    }
+
     /// The newest agent whose successful spawn replaced `agent`, written by the host it names.
     /// The spawn result is the handoff point: an `agent.up` its brief reached before the spawn
     /// then failed moves nothing.
@@ -6811,7 +6822,10 @@ impl State {
                     .is_some_and(&names)
                     || s.request.worktree.as_deref().is_some_and(&names));
             let pending = s.result().is_none() && s.request.worktree.as_deref().is_some_and(&names);
-            let up = self.agents.contains_key(&s.request.agent);
+            // A replaced incarnation still up is a leftover a handoff failed to close
+            // (#652), not a holder: the chain's last agent owns the tree and retires it.
+            let up = self.agents.contains_key(&s.request.agent)
+                && self.superseded(&s.request.agent).is_none();
             let borrowed_root = crate::review::borrowed_root(self, s);
             let borrows_agent = borrowed_root
                 .and_then(|sp| crate::review::made_parts(&sp.request.why))
