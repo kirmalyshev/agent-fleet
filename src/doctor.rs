@@ -2188,12 +2188,12 @@ mod tests {
         let ans = |ok: bool, error: Option<&str>| {
             let r = if ok {
                 HostUpdate::Updated {
-                    commit: "abc1234".into(),
+                    commit: Some("abc1234".into()),
                 }
             } else {
                 HostUpdate::Failed {
                     commit: None,
-                    error: error.unwrap_or("no").to_string(),
+                    error: Some(error.unwrap_or("no").to_string()),
                 }
             };
             ("mac".to_string(), r)
@@ -2206,7 +2206,6 @@ mod tests {
                 by: "host:ops".into(),
                 since: now - Duration::minutes(mins),
                 host: host.map(String::from),
-                target: None,
                 results: results.into_iter().collect(),
             }
         };
@@ -2281,12 +2280,11 @@ mod tests {
             by: "host:ops".into(),
             since: now - Duration::minutes(mins),
             host: None,
-            target: None,
             results: results.into_iter().collect(),
         };
         let failed = HostUpdate::Failed {
             commit: None,
-            error: "boom".into(),
+            error: Some("boom".into()),
         };
         let mut s = State::default();
         s.hosts.insert("mac".into(), host(0));
@@ -2315,7 +2313,7 @@ mod tests {
                 vec![(
                     "mac".to_string(),
                     HostUpdate::Updated {
-                        commit: "abc1234".into(),
+                        commit: Some("abc1234".into()),
                     },
                 )],
             ),
@@ -2350,13 +2348,12 @@ mod tests {
         };
         let failed = HostUpdate::Failed {
             commit: Some("aaa".into()),
-            error: "cargo install: boom".into(),
+            error: Some("cargo install: boom".into()),
         };
         let up = crate::state::Update {
             by: "host:ops".into(),
             since: now - Duration::hours(5),
             host: None,
-            target: None,
             results: [("mac".to_string(), failed.clone())].into(),
         };
         s.updates.insert("a".into(), up.clone());
@@ -2377,7 +2374,7 @@ mod tests {
             "mac".to_string(),
             HostUpdate::Failed {
                 commit: None,
-                error: "cargo install: boom".into(),
+                error: Some("cargo install: boom".into()),
             },
         );
         s.updates.insert("a".into(), old);
@@ -2407,13 +2404,13 @@ mod tests {
         );
         let result = |ok: bool, commit: &str| {
             let r = if ok {
-                HostUpdate::Current {
-                    commit: commit.into(),
+                HostUpdate::Updated {
+                    commit: Some(commit.into()),
                 }
             } else {
                 HostUpdate::Failed {
                     commit: Some(commit.into()),
-                    error: "no".into(),
+                    error: Some("no".into()),
                 }
             };
             ("mac".to_string(), r)
@@ -2422,7 +2419,6 @@ mod tests {
             by: "host:ops".into(),
             since: now - Duration::minutes(mins),
             host: None,
-            target: None,
             results: results.into_iter().collect(),
         };
         s.updates
@@ -2483,12 +2479,11 @@ mod tests {
                 by: "host:ops".into(),
                 since: now - Duration::hours(30),
                 host: None,
-                target: None,
                 results: [(
                     "mac".to_string(),
                     HostUpdate::Failed {
                         commit: Some("aaa".into()),
-                        error: "boom".into(),
+                        error: Some("boom".into()),
                     },
                 )]
                 .into(),
@@ -2537,7 +2532,6 @@ mod tests {
                 by: "host:ops".into(),
                 since: now - Duration::minutes(90),
                 host: None,
-                target: None,
                 results: Default::default(),
             },
         );

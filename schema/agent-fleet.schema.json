@@ -2412,89 +2412,6 @@
             }
           ]
         },
-        "UpdateOutcome": {
-          "description": "What one host did with an update request. The shape makes the old ambiguous combinations\nunrepresentable: a success carries the commit it means, a failure always carries its error.",
-          "oneOf": [
-            {
-              "description": "The pulled head is the commit this binary already runs.",
-              "properties": {
-                "commit": {
-                  "type": "string"
-                },
-                "status": {
-                  "const": "current",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "commit"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The pull moved `main`, but no binary input changed, so `running` still runs.",
-              "properties": {
-                "running": {
-                  "type": "string"
-                },
-                "status": {
-                  "const": "skipped",
-                  "type": "string"
-                },
-                "target": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "running",
-                "target"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The binary was replaced by `commit`; the process restarts into it.",
-              "properties": {
-                "commit": {
-                  "type": "string"
-                },
-                "status": {
-                  "const": "replaced",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "commit"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The update failed; `running` is the commit the host still runs when that is known.",
-              "properties": {
-                "error": {
-                  "type": "string"
-                },
-                "running": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "status": {
-                  "const": "failed",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "error"
-              ],
-              "type": "object"
-            }
-          ]
-        },
         "UpdateRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and\nrestart when the pulled commits change the binary; a host's own timer asks only itself, with\n`host`.",
@@ -2507,7 +2424,7 @@
               ]
             },
             "target": {
-              "description": "The `origin/main` commit the requester saw. A restarted host that already runs it still\nanswers, however old the request is by then; without one, age alone decides.",
+              "description": "The `origin/main` commit the requester saw. Read only: no release writes it yet, as an\nolder hub refuses the unknown field.",
               "type": [
                 "string",
                 "null"
@@ -2518,18 +2435,31 @@
         },
         "UpdateResult": {
           "additionalProperties": false,
-          "description": "One host's answer to the `update.requested` named by `re`.",
+          "description": "One host's answer to the `update.requested` named by `re`.\n\nWritten in the shape every running binary reads (`deny_unknown_fields`, required `ok`). Also\nread in the `{host, outcome}` shape a later release will write (two-phase wire change).\nA legacy answer with no commit or no error still folds.",
           "properties": {
+            "commit": {
+              "description": "The commit the host runs once restarted (the one it runs now when nothing changed); on\nfailure, the one it still runs.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "host": {
               "type": "string"
             },
-            "outcome": {
-              "$ref": "#/$defs/UpdateOutcome"
+            "ok": {
+              "type": "boolean"
             }
           },
           "required": [
             "host",
-            "outcome"
+            "ok"
           ],
           "type": "object"
         },
@@ -7403,13 +7333,6 @@
               "description": "The request's `ts`; the update is pruned `UPDATE_KEPT` after it, unless a host still runs\nthe commit its failed answer reports.",
               "format": "date-time",
               "type": "string"
-            },
-            "target": {
-              "description": "The target the requester saw, when it knew one.",
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "required": [

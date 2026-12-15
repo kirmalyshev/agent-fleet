@@ -12991,6 +12991,17 @@ profile = "work"
             .zip([&co1, &_co2, &_co3, &co4, &_co5])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
+        // A close that lands during a drain retires nothing; the dead-tree sweep below takes
+        // the tree, as the restarted host's would.
+        host.drain("test".into(), tokio::time::Instant::now());
+        host.retire_closed(
+            "agent:h/s/dv".into(),
+            "o/r".into(),
+            wt1.to_string_lossy().into_owned(),
+            Some(1),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(wt1.exists(), "refused while draining");
         let mut by_lead = BTreeMap::new();
         host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600), false)
             .await;

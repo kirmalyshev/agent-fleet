@@ -1524,8 +1524,8 @@ pub struct UpdateRequested {
     /// Only this host runs it. Absent: every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The `origin/main` commit the requester saw. A restarted host that already runs it still
-    /// answers, however old the request is by then; without one, age alone decides.
+    /// The `origin/main` commit the requester saw. Read only: no release writes it yet, as an
+    /// older hub refuses the unknown field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
 }
@@ -1549,54 +1549,55 @@ pub struct SweepResult {
     pub report: String,
 }
 
-/// What one host did with an update request. The shape makes the old ambiguous combinations
-/// unrepresentable: a success carries the commit it means, a failure always carries its error.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum UpdateOutcome {
-    /// The pulled head is the commit this binary already runs.
-    Current { commit: String },
-    /// The pull moved `main`, but no binary input changed, so `running` still runs.
-    Skipped { running: String, target: String },
-    /// The binary was replaced by `commit`; the process restarts into it.
-    Replaced { commit: String },
-    /// The update failed; `running` is the commit the host still runs when that is known.
+/// One host's answer to the `update.requested` named by `re`.
+///
+/// Written in the shape every running binary reads (`deny_unknown_fields`, required `ok`). Also
+/// read in the `{host, outcome}` shape a later release will write (two-phase wire change).
+/// A legacy answer with no commit or no error still folds.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateResult {
+    pub host: String,
+    pub ok: bool,
+    /// The commit the host runs once restarted (the one it runs now when nothing changed); on
+    /// failure, the one it still runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The shape the next release writes; read only.
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum UpdateOutcome {
+    Current {
+        commit: String,
+    },
+    Skipped {
+        running: String,
+        #[allow(dead_code)]
+        target: String,
+    },
+    Replaced {
+        commit: String,
+    },
     Failed {
         running: Option<String>,
         error: String,
     },
 }
 
-impl UpdateOutcome {
-    /// The commit the waiter expects `host.health` to report. A failure is never done.
-    pub fn commit(&self) -> Option<&str> {
-        match self {
-            Self::Current { commit } | Self::Replaced { commit } => Some(commit),
-            Self::Skipped { running, .. } => Some(running),
-            Self::Failed { .. } => None,
-        }
-    }
-}
-
-/// One host's answer to the `update.requested` named by `re`.
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct UpdateResult {
-    pub host: String,
-    pub outcome: UpdateOutcome,
+struct UpdateResultNext {
+    host: String,
+    outcome: UpdateOutcome,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateResultNow {
-    host: String,
-    outcome: UpdateOutcome,
-}
-
-/// The pre-#644 wire shape. It is read so an existing log still folds; nothing writes it.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpdateResultLegacy {
     host: String,
     ok: bool,
     #[serde(default)]
@@ -1609,32 +1610,34 @@ struct UpdateResultLegacy {
 #[serde(untagged)]
 enum UpdateResultWire {
     Now(UpdateResultNow),
-    Legacy(UpdateResultLegacy),
+    Next(UpdateResultNext),
 }
 
 impl<'de> Deserialize<'de> for UpdateResult {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match UpdateResultWire::deserialize(d)? {
-            UpdateResultWire::Now(r) => Ok(Self {
+        Ok(match UpdateResultWire::deserialize(d)? {
+            UpdateResultWire::Now(r) => Self {
                 host: r.host,
-                outcome: r.outcome,
-            }),
-            UpdateResultWire::Legacy(r) => {
-                let outcome = match (r.ok, r.commit, r.error) {
-                    (true, Some(commit), None) => UpdateOutcome::Current { commit },
-                    (false, running, Some(error)) => UpdateOutcome::Failed { running, error },
-                    (ok, commit, error) => {
-                        return Err(serde::de::Error::custom(format!(
-                            "impossible legacy update.result: ok={ok}, commit={commit:?}, error={error:?}"
-                        )));
+                ok: r.ok,
+                commit: r.commit,
+                error: r.error,
+            },
+            UpdateResultWire::Next(r) => {
+                let (ok, commit, error) = match r.outcome {
+                    UpdateOutcome::Current { commit } | UpdateOutcome::Replaced { commit } => {
+                        (true, Some(commit), None)
                     }
+                    UpdateOutcome::Skipped { running, .. } => (true, Some(running), None),
+                    UpdateOutcome::Failed { running, error } => (false, running, Some(error)),
                 };
-                Ok(Self {
+                Self {
                     host: r.host,
-                    outcome,
-                })
+                    ok,
+                    commit,
+                    error,
+                }
             }
-        }
+        })
     }
 }
 
@@ -2031,6 +2034,44 @@ pub fn api_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_shapes_of_an_update_answer_and_ask_parse_strictly_and_the_old_one_is_written() {
+        let answer = |data: serde_json::Value| {
+            let mut v = serde_json::to_value(Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::UpdateRequested(UpdateRequested::default()),
+            ))
+            .unwrap();
+            v["type"] = "update.result".into();
+            v["re"] = v["id"].clone();
+            v["data"] = data;
+            match parse_strict(&v).map(|e| e.body) {
+                Ok(Known::UpdateResult(r)) => r,
+                other => panic!("{v}: {other:?}"),
+            }
+        };
+        let old = serde_json::json!({"host": "h", "ok": true, "commit": "abc"});
+        let next =
+            serde_json::json!({"host": "h", "outcome": {"status": "replaced", "commit": "abc"}});
+        for data in [old.clone(), next] {
+            assert_eq!(serde_json::to_value(answer(data)).unwrap(), old);
+        }
+        // Combinations no writer made, which the old reader took: still read.
+        assert!(answer(serde_json::json!({"host": "h", "ok": true})).ok);
+        assert!(!answer(serde_json::json!({"host": "h", "ok": false})).ok);
+        for data in [
+            serde_json::json!({"host": "h"}),
+            serde_json::json!({"host": "h", "target": "abc"}),
+        ] {
+            let ask: UpdateRequested = serde_json::from_value(data).unwrap();
+            assert_eq!(ask.host.as_deref(), Some("h"));
+        }
+    }
 
     #[test]
     fn in_place_defaults_to_false_and_is_only_written_when_true() {

@@ -14,7 +14,7 @@ use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
     MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, SpawnRequested,
     SpawnResult, StuckCause, SweepResult, TYPE_VERSION, TaskState, TreesRequested, TreesResult,
-    Unqueued, WorktreeProcs, WorktreeState,
+    Unqueued, UpdateResult, WorktreeProcs, WorktreeState,
 };
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
@@ -337,36 +337,26 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostUpdate {
     Asked,
-    Current {
-        commit: String,
-    },
     Updated {
-        commit: String,
+        commit: Option<String>,
     },
     Failed {
         commit: Option<String>,
-        error: String,
+        error: Option<String>,
     },
 }
 
 impl HostUpdate {
-    /// The one transition table: `Asked` accepts the first well-formed result; every terminal
-    /// state refuses a second or late one. The caller owns the actor and target-host checks.
-    fn next(&self, outcome: &crate::event::UpdateOutcome) -> Option<Self> {
-        use crate::event::UpdateOutcome as O;
-        match (self, outcome) {
-            (Self::Asked, O::Current { commit }) => Some(Self::Current {
-                commit: commit.clone(),
+    /// The one transition table: `Asked` accepts the first result; every terminal state refuses
+    /// a second or late one. The caller owns the actor and target-host checks.
+    fn next(&self, r: &UpdateResult) -> Option<Self> {
+        match self {
+            Self::Asked if r.ok => Some(Self::Updated {
+                commit: r.commit.clone(),
             }),
-            (Self::Asked, O::Skipped { running, .. }) => Some(Self::Current {
-                commit: running.clone(),
-            }),
-            (Self::Asked, O::Replaced { commit }) => Some(Self::Updated {
-                commit: commit.clone(),
-            }),
-            (Self::Asked, O::Failed { running, error }) => Some(Self::Failed {
-                commit: running.clone(),
-                error: error.clone(),
+            Self::Asked => Some(Self::Failed {
+                commit: r.commit.clone(),
+                error: r.error.clone(),
             }),
             _ => None,
         }
@@ -374,7 +364,7 @@ impl HostUpdate {
 
     pub fn commit(&self) -> Option<&str> {
         match self {
-            Self::Current { commit } | Self::Updated { commit } => Some(commit),
+            Self::Updated { commit } => commit.as_deref(),
             Self::Asked | Self::Failed { .. } => None,
         }
     }
@@ -388,13 +378,13 @@ impl HostUpdate {
 
     pub fn error(&self) -> Option<&str> {
         match self {
-            Self::Failed { error, .. } => Some(error),
+            Self::Failed { error, .. } => error.as_deref(),
             _ => None,
         }
     }
 
     pub fn ok(&self) -> bool {
-        !matches!(self, Self::Asked | Self::Failed { .. })
+        matches!(self, Self::Updated { .. })
     }
 }
 
@@ -440,13 +430,11 @@ mod results_wire {
             .into_iter()
             .map(|(host, a)| {
                 let r = if a.ok {
-                    HostUpdate::Updated {
-                        commit: a.commit.unwrap_or_default(),
-                    }
+                    HostUpdate::Updated { commit: a.commit }
                 } else {
                     HostUpdate::Failed {
                         commit: a.commit,
-                        error: a.error.unwrap_or_default(),
+                        error: a.error,
                     }
                 };
                 (host, r)
@@ -466,9 +454,6 @@ pub struct Update {
     /// The one host it asks, or every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The target the requester saw, when it knew one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
     /// Each host's answer, by host name. A missing entry is `HostUpdate::Asked`.
     #[serde(with = "results_wire")]
     #[schemars(with = "BTreeMap<String, results_wire::Answer>")]
@@ -5320,7 +5305,6 @@ impl State {
                         by: e.actor.id.clone(),
                         since: ts,
                         host: d.host.clone(),
-                        target: d.target.clone(),
                         results: BTreeMap::new(),
                     },
                 );
@@ -5333,7 +5317,7 @@ impl State {
                     && u.host.as_deref().is_none_or(|asked| asked == d.host)
                 {
                     let from = u.results.get(&d.host).cloned().unwrap_or(HostUpdate::Asked);
-                    if let Some(to) = from.next(&d.outcome) {
+                    if let Some(to) = from.next(d) {
                         u.results.insert(d.host.clone(), to);
                     }
                 }
@@ -15021,9 +15005,9 @@ mod tests {
     fn update_result(host: &str, commit: &str) -> Known {
         Known::UpdateResult(UpdateResult {
             host: host.into(),
-            outcome: crate::event::UpdateOutcome::Replaced {
-                commit: commit.into(),
-            },
+            ok: true,
+            commit: Some(commit.into()),
+            error: None,
         })
     }
 
@@ -15118,17 +15102,46 @@ mod tests {
     }
 
     #[test]
+    fn an_old_shape_request_and_answer_parse_strictly_and_fold() {
+        let req = by(
+            "host:h",
+            Known::UpdateRequested(UpdateRequested {
+                host: Some("h".into()),
+                target: None,
+            }),
+        );
+        let id = req.id.clone();
+        let mut wire =
+            serde_json::to_value(by("host:h", update_result("h", "abc")).re(&id)).unwrap();
+        // The literal old writer's data, and the combination its reader also took.
+        for (data, want) in [
+            (
+                serde_json::json!({"host": "h", "ok": true, "commit": "abc"}),
+                Some("abc"),
+            ),
+            (serde_json::json!({"host": "h", "ok": true}), None),
+        ] {
+            wire["data"] = data;
+            let mut s = State::default();
+            s.apply(&req.clone().into_event());
+            s.apply(&crate::event::parse_strict(&wire).unwrap().into_event());
+            let got = &s.updates[&id].results["h"];
+            assert!(got.ok());
+            assert_eq!(got.commit(), want);
+        }
+    }
+
+    #[test]
     fn update_answers_in_state_keep_the_shape_old_binaries_read() {
         let u = Update {
             by: "host:h".into(),
             since: Utc::now(),
             host: None,
-            target: None,
             results: [(
                 "h".to_string(),
                 HostUpdate::Failed {
                     commit: Some("aaa".into()),
-                    error: "boom".into(),
+                    error: Some("boom".into()),
                 },
             )]
             .into(),
@@ -15231,10 +15244,9 @@ mod tests {
             ActorKind::Host,
             Known::UpdateResult(UpdateResult {
                 host: "h".into(),
-                outcome: crate::event::UpdateOutcome::Failed {
-                    running: Some("aaa".into()),
-                    error: "boom".into(),
-                },
+                ok: false,
+                commit: Some("aaa".into()),
+                error: Some("boom".into()),
             }),
         )
         .re(&id);
@@ -15282,10 +15294,9 @@ mod tests {
                 ActorKind::Host,
                 Known::UpdateResult(UpdateResult {
                     host: "h".into(),
-                    outcome: crate::event::UpdateOutcome::Failed {
-                        running: Some("aaa".into()),
-                        error: "no".into(),
-                    },
+                    ok: false,
+                    commit: Some("aaa".into()),
+                    error: Some("no".into()),
                 }),
             )
             .re(&ids[ids.len() - 1]);
@@ -15339,12 +15350,12 @@ mod tests {
         let res = |h: &str, ok: bool, commit: Option<&str>| {
             let r = if ok {
                 HostUpdate::Updated {
-                    commit: commit.unwrap_or("abc1234").to_string(),
+                    commit: Some(commit.unwrap_or("abc1234").to_string()),
                 }
             } else {
                 HostUpdate::Failed {
                     commit: commit.map(String::from),
-                    error: "no".to_string(),
+                    error: Some("no".to_string()),
                 }
             };
             (h.to_string(), r)
@@ -15353,7 +15364,6 @@ mod tests {
             by: "host:x".into(),
             since: now - chrono::Duration::hours(hours),
             host: None,
-            target: None,
             results: results.into_iter().collect(),
         };
         let mut s = State::default();
@@ -15415,17 +15425,16 @@ mod tests {
             by: "host:x".into(),
             since: now - chrono::Duration::hours(hours),
             host: None,
-            target: None,
             results: [(
                 "a".to_string(),
                 if ok {
                     HostUpdate::Updated {
-                        commit: "aaa".to_string(),
+                        commit: Some("aaa".to_string()),
                     }
                 } else {
                     HostUpdate::Failed {
                         commit: Some("aaa".to_string()),
-                        error: "no".to_string(),
+                        error: Some("no".to_string()),
                     }
                 },
             )]

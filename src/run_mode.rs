@@ -12,6 +12,7 @@ pub(crate) enum Mode {
         behind_since: Option<DateTime<Utc>>,
     },
     Draining {
+        behind_since: Option<DateTime<Utc>>,
         since: DateTime<Utc>,
         deadline: tokio::time::Instant,
         for_commit: String,
@@ -46,13 +47,14 @@ impl Mode {
                 Some(Self::Serving { behind_since: None })
             }
             (
-                Self::Serving { .. },
+                Self::Serving { behind_since },
                 ModeEvent::Replaced {
                     at,
                     deadline,
                     for_commit,
                 },
             ) => Some(Self::Draining {
+                behind_since: *behind_since,
                 since: *at,
                 deadline: *deadline,
                 for_commit: for_commit.clone(),
@@ -124,8 +126,8 @@ impl Run {
 
     pub(crate) fn behind_since(&self) -> Option<DateTime<Utc>> {
         match self.mode {
-            Mode::Serving { behind_since } => behind_since,
-            _ => None,
+            Mode::Serving { behind_since } | Mode::Draining { behind_since, .. } => behind_since,
+            Mode::Exiting => None,
         }
     }
 
@@ -157,6 +159,7 @@ mod tests {
 
     fn draining() -> Mode {
         Mode::Draining {
+            behind_since: None,
             since: Utc::now(),
             deadline: tokio::time::Instant::now(),
             for_commit: "abc".into(),
@@ -221,6 +224,7 @@ mod tests {
             !run.apply(ModeEvent::CaughtUp),
             "draining cannot serve again"
         );
+        assert_eq!(run.behind_since(), Some(first), "kept for host.health");
         assert!(matches!(run.mode(), Mode::Draining { .. }));
     }
 
