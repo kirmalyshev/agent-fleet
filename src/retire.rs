@@ -3664,7 +3664,7 @@ profile = "p"
         let answer = &send.last().unwrap().id;
         assert_eq!(
             results,
-            [answer.clone()],
+            std::slice::from_ref(answer),
             "the same answer, not a second run's"
         );
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
