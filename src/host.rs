@@ -1455,18 +1455,12 @@ impl Host {
             let replica = self.replica.lock().unwrap();
             // A refused row may already be folded: start over without it.
             // ponytail: reads every verdict each call; the file only grows on a refusal.
-            for v in self.client.verdicts()? {
-                let to = Standing::Refused {
-                    status: v.status,
-                    why: v.why,
-                };
-                if replica.advance(&v.id, to)? {
-                    eprintln!(
-                        "agent-fleet host: {} was refused by the hub; dropped from this host's state",
-                        v.id
-                    );
-                    *cur = Arc::new(View::default());
-                }
+            for v in self.client.apply_verdicts(&replica)? {
+                eprintln!(
+                    "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
+                    v.id, v.status, v.why
+                );
+                *cur = Arc::new(View::default());
             }
             let last = cur.state.last.clone();
             match replica.after(last.as_deref(), usize::MAX >> 1) {

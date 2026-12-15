@@ -68,7 +68,12 @@ impl Standing {
                     why: why.into(),
                 }
             }
-            None => Standing::Local,
+            None if c == "local" => Standing::Local,
+            // Unknown: not folded by the tail query either.
+            None => Standing::Refused {
+                status: 0,
+                why: c.into(),
+            },
         }
     }
 }
@@ -330,6 +335,34 @@ mod tests {
         assert!(s.advance(&e.id, Standing::Accepted).unwrap());
         assert!(!s.advance(&e.id, refused()).unwrap());
         assert_eq!(s.all().unwrap(), vec![e]);
+    }
+
+    /// Rollback both ways: a log from before `standing` reads and migrates, and the insert an
+    /// older binary makes still works on the migrated log.
+    #[test]
+    fn old_and_new_binaries_share_one_log() {
+        const OLD_INSERT: &str =
+            "INSERT OR IGNORE INTO events (id, type, json, at) VALUES (?1, 't', ?2, 0)";
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("replica.db");
+        let (old, later) = (ev(1), ev(2));
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                 type TEXT NOT NULL, json TEXT NOT NULL, at INTEGER)",
+        )
+        .unwrap();
+        let insert = |e: &Event| {
+            conn.execute(OLD_INSERT, params![e.id, serde_json::to_string(e).unwrap()])
+                .unwrap()
+        };
+        insert(&old);
+        let read_only = Store::open_readonly(&db).unwrap().all().unwrap();
+        assert_eq!(read_only, vec![old.clone()]);
+        let new = Store::open(&db).unwrap();
+        insert(&later);
+        assert_eq!(new.all().unwrap(), vec![old.clone(), later]);
+        assert!(!new.advance(&old.id, refused()).unwrap(), "accepted");
     }
 
     #[test]
