@@ -430,9 +430,10 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
         // A spawn's own tree (recorded, or marked in its git dir) is the `forgotten` rule's,
         // with its waits.
         .filter(|(_, w)| {
-            !s.spawns.values().any(|sp| {
-                sp.result.as_ref().and_then(|r| r.worktree.as_deref()) == Some(&w.state.path)
-            }) && crate::scan::marked_agent(&w.state.path).is_none()
+            !s.spawns
+                .values()
+                .any(|sp| sp.result().and_then(|r| r.worktree.as_deref()) == Some(&w.state.path))
+                && crate::scan::marked_agent(&w.state.path).is_none()
         })
         .filter_map(|(k, w)| {
             let path = std::path::Path::new(&w.state.path);
@@ -492,7 +493,7 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         .and_then(|a| a.worked)
         .is_some_and(|w| w > since)
         || s.spawns.values().any(|o| {
-            o.request.agent == agent && o.since > since && o.result.as_ref().is_some_and(|r| r.ok)
+            o.request.agent == agent && o.since > since && o.result().is_some_and(|r| r.ok)
         })
 }
 
@@ -1475,7 +1476,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
     }
     for sp in s.spawns.values() {
-        match &sp.result {
+        match sp.result() {
             None if now - sp.since >= SPAWN_UNANSWERED => out.push(finding(
                 "spawn",
                 &sp.request.agent,
@@ -1487,7 +1488,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             )),
             Some(r)
                 if !r.ok
-                    && sp.answered.is_some_and(|t| now - t < SPAWN_FAILED)
+                    && sp.answered().is_some_and(|t| now - t < SPAWN_FAILED)
                     && !spawned_since(s, &sp.request.agent, sp.since) =>
             {
                 out.push(finding(
@@ -1813,24 +1814,26 @@ mod tests {
     }
 
     fn successful_cache_spawn(id: &str, now: DateTime<Utc>) -> crate::state::Spawn {
-        crate::state::Spawn {
-            request: serde_json::from_value(serde_json::json!({
+        crate::state::Spawn::requested(
+            serde_json::from_value(serde_json::json!({
                 "name": id.rsplit('/').next().unwrap(), "agent": id, "host": "h", "session": "s",
                 "repo": "owner/repo", "branch": "b", "profile": "p", "brief": "x", "why": "t"
             }))
             .unwrap(),
-            by: "x".into(),
-            project: "p".into(),
-            result: Some(crate::event::SpawnResult {
+            "x".into(),
+            "p".into(),
+            now,
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
                 agent: id.into(),
                 ok: true,
                 pane: None,
                 worktree: None,
                 error: None,
             }),
-            since: now,
-            answered: Some(now),
-        }
+            Some(now),
+        )
     }
 
     #[test]
@@ -2081,7 +2084,7 @@ mod tests {
         // A respawn of dv-1 in flight reuses its trees: not forgotten.
         let mut again = successful_cache_spawn("agent:mac/s/dv-1", now);
         again.request.host = "mac".into();
-        again.result = None;
+        again.set_result_for_test(None);
         s.spawns.insert("c".into(), again);
         assert!(extra_findings(&s, "h").is_empty(), "respawning");
     }
@@ -2147,7 +2150,7 @@ mod tests {
         s.spawns
             .insert("a".into(), successful_cache_spawn("agent:h/s/dv-3", now));
         let mut again = successful_cache_spawn("agent:h/s/dv-3", now);
-        again.result = None;
+        again.set_result_for_test(None);
         s.spawns.insert("b".into(), again);
         assert!(cache_findings(&s, "h", root).is_empty());
         assert!(cache_apply(&s, "h", root).await.is_empty());
@@ -3556,14 +3559,7 @@ mod tests {
         .unwrap();
         s.spawns.insert(
             "e1".into(),
-            crate::state::Spawn {
-                request: req,
-                by: "host:h".into(),
-                project: "r".into(),
-                result: None,
-                since: now,
-                answered: None,
-            },
+            crate::state::Spawn::requested(req, "host:h".into(), "r".into(), now),
         );
         assert!(
             kinds(&findings(&s, now)).is_empty(),
@@ -4135,23 +4131,27 @@ mod tests {
     fn a_failed_spawn_clears_once_the_agent_works_or_a_later_spawn_succeeds() {
         let now = Utc::now();
         let id = "agent:h/s/a";
-        let spawn = |ok, since: DateTime<Utc>| crate::state::Spawn {
-            request: serde_json::from_value(serde_json::json!({
-                "name": "a", "agent": id, "host": "h", "session": "s", "repo": "r",
-                "branch": "b", "profile": "p", "brief": "x", "why": "t"
-            }))
-            .unwrap(),
-            by: "x".into(),
-            project: "p".into(),
-            result: Some(crate::event::SpawnResult {
-                agent: id.into(),
-                ok,
-                pane: None,
-                worktree: None,
-                error: (!ok).then(|| "no pane".into()),
-            }),
-            since,
-            answered: Some(since),
+        let spawn = |ok, since: DateTime<Utc>| {
+            crate::state::Spawn::requested(
+                serde_json::from_value(serde_json::json!({
+                    "name": "a", "agent": id, "host": "h", "session": "s", "repo": "r",
+                    "branch": "b", "profile": "p", "brief": "x", "why": "t"
+                }))
+                .unwrap(),
+                "x".into(),
+                "p".into(),
+                since,
+            )
+            .with_answer_for_test(
+                Some(crate::event::SpawnResult {
+                    agent: id.into(),
+                    ok,
+                    pane: None,
+                    worktree: None,
+                    error: (!ok).then(|| "no pane".into()),
+                }),
+                Some(since),
+            )
         };
         let failed = now - Duration::minutes(10);
         let mut s = State::default();

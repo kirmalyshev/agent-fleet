@@ -361,10 +361,7 @@ pub fn due(
             profile,
             lead: ready_lead,
             tree: sp.and_then(|sp| {
-                let r = sp
-                    .result
-                    .as_ref()
-                    .filter(|r| r.ok && !sp.request.in_place)?;
+                let r = sp.result().filter(|r| r.ok && !sp.request.in_place)?;
                 Some((r.worktree.clone()?, sp.request.branch.clone()))
             }),
         };
@@ -1060,13 +1057,13 @@ mod tests {
             Known::SpawnRequested(Box::new(req)),
         );
         for sp in s.spawns.values_mut() {
-            sp.result = Some(crate::event::SpawnResult {
+            sp.set_result_for_test(Some(crate::event::SpawnResult {
                 agent: "agent:h/s/dv-7".into(),
                 ok: true,
                 pane: None,
                 worktree: Some("/w/dv-7".into()),
                 error: None,
-            });
+            }));
         }
         apply(
             &mut s,
@@ -1154,7 +1151,7 @@ mod tests {
     fn a_skip_of_a_due_review_names_its_pr() {
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
-            sp.result = None;
+            sp.set_result_for_test(None);
         }
         tell(&mut s, "READY", "o/r#12", SHA);
         let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
@@ -1204,7 +1201,7 @@ mod tests {
         let ready = |s: &mut State| tell(s, "READY", "o/r#12", SHA);
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
-            sp.result = None;
+            sp.set_result_for_test(None);
         }
         ready(&mut s);
         let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
@@ -1218,7 +1215,7 @@ mod tests {
         assert!(due(&s, "h", "s", &repos(TOML, None)).remove(0).is_err());
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
-            sp.result.as_mut().unwrap().ok = false;
+            sp.result_mut_for_test().unwrap().ok = false;
         }
         ready(&mut s);
         assert!(due(&s, "h", "s", &repos(TOML, None)).remove(0).is_err());
@@ -1322,7 +1319,7 @@ mod tests {
         // without one (pruned, failed or in place) does not block a cross-repository review.
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
-            sp.result = None;
+            sp.set_result_for_test(None);
         }
         tell(&mut s, "READY", "other/repo#7", SHA);
         let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();

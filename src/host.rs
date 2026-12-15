@@ -93,7 +93,7 @@ fn claims_on(state: &State, host: &str, t: &str, marked: Option<&str>) -> Vec<(S
     state
         .spawns
         .iter()
-        .filter(|(_, s)| s.result.is_none() && s.request.host == host)
+        .filter(|(_, s)| s.result().is_none() && s.request.host == host)
         .filter(|(_, s)| {
             s.request
                 .worktree
@@ -176,7 +176,7 @@ fn came_alive(
             .filter(|s| {
                 [
                     s.request.worktree.as_deref(),
-                    s.result.as_ref().and_then(|r| r.worktree.as_deref()),
+                    s.result().and_then(|r| r.worktree.as_deref()),
                 ]
                 .into_iter()
                 .flatten()
@@ -1006,7 +1006,7 @@ fn spawn_claims(
         if s.request.host != host {
             continue; // another host's spawn claims trees on its own machine
         }
-        match &s.result {
+        match s.result() {
             // Unanswered: a handoff's request names the tree it lands in.
             None => {
                 if let Some(w) = s.request.worktree.as_deref()
@@ -1041,7 +1041,7 @@ fn spawn_claims(
         .values()
         .filter(|s| {
             s.request.host == host
-                && match &s.result {
+                && match s.result() {
                     None => true,
                     Some(r) => r.ok && !up.contains(&s.request.agent),
                 }
@@ -1080,7 +1080,7 @@ fn ground_trees(
     for s in state.spawns.values().filter(|s| s.request.host == host) {
         for w in [
             s.request.worktree.as_deref(),
-            s.result.as_ref().and_then(|r| r.worktree.as_deref()),
+            s.result().and_then(|r| r.worktree.as_deref()),
         ]
         .into_iter()
         .flatten()
@@ -2169,12 +2169,12 @@ impl Host {
         let spawned_trees: HashSet<String> = state
             .spawns
             .values()
-            .filter_map(|s| s.result.as_ref()?.worktree.as_deref().map(scan::real))
+            .filter_map(|s| s.result()?.worktree.as_deref().map(scan::real))
             .collect();
         let now = Utc::now();
         for (agent, tops) in tops {
             let own = crate::spawn::find_spawn(state, agent)
-                .and_then(|s| s.result.as_ref()?.worktree.as_deref().map(scan::real));
+                .and_then(|s| s.result()?.worktree.as_deref().map(scan::real));
             // Another agent's herdr worktree, or any tree under herdr's directory, is never an
             // agent's "extra": only scratch trees and other checkouts' worktrees are.
             let tops: Vec<String> = tops
@@ -2380,8 +2380,7 @@ impl Host {
             .values()
             .filter(|s| live.contains(&s.request.agent))
             .filter_map(|s| {
-                s.result
-                    .as_ref()
+                s.result()
                     .and_then(|r| r.worktree.as_deref())
                     .or(s.request.worktree.as_deref())
             })
@@ -2916,8 +2915,7 @@ impl Host {
                         .worktree
                         .as_deref()
                         .is_some_and(|w| scan::real(w) == t)
-                        || s.result
-                            .as_ref()
+                        || s.result()
                             .and_then(|r| r.worktree.as_deref())
                             .is_some_and(|w| scan::real(w) == t))
             })
@@ -3049,8 +3047,7 @@ impl Host {
             .values()
             .filter(|s| {
                 !crate::review::borrowed(cx.state, s)
-                    && s.result
-                        .as_ref()
+                    && s.result()
                         .and_then(|r| r.worktree.as_deref())
                         .is_some_and(|w| scan::real(w) == t)
             })
@@ -3416,8 +3413,7 @@ impl Host {
             for (w, made_it) in [
                 (s.request.worktree.as_deref(), false),
                 (
-                    s.result
-                        .as_ref()
+                    s.result()
                         .filter(|r| r.ok)
                         .and_then(|r| r.worktree.as_deref()),
                     // `retire_target`'s rule: only a spawn that pinned no path made the tree.
@@ -3482,12 +3478,11 @@ impl Host {
                             .worktree
                             .as_deref()
                             .is_some_and(|w| scan::real(w) == t)
-                            || s.result
-                                .as_ref()
+                            || s.result()
                                 .and_then(|r| r.worktree.as_deref())
                                 .is_some_and(|w| scan::real(w) == t))
                 })
-                .map(|s| s.answered.unwrap_or(s.since))
+                .map(|s| s.answered().unwrap_or(s.since))
                 .min()
                 .or_else(|| {
                     scan::worktree_gitdir(&t)
@@ -3559,7 +3554,7 @@ impl Host {
         let spawned: HashSet<String> = state
             .spawns
             .values()
-            .filter_map(|s| s.result.as_ref()?.worktree.as_deref().map(scan::real))
+            .filter_map(|s| s.result()?.worktree.as_deref().map(scan::real))
             .collect();
         let mut roots: Vec<PathBuf> = vec![PathBuf::from(format!(
             "/tmp/claude-{}",
@@ -7056,7 +7051,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_spawns_tree_is_a_grave_only_once_it_has_been_dead_as_long_as_a_retire_waits() {
         let s = answered_state(false, vec![]);
-        let answered = s.spawns.values().next().unwrap().answered.unwrap();
+        let answered = s.spawns.values().next().unwrap().answered().unwrap();
         let all = vec![("/w/a".to_string(), true)];
         let trees = ground_trees(&s, "h", &all, answered + chrono::Duration::minutes(10));
         assert_eq!(
@@ -7097,7 +7092,7 @@ pub(crate) mod tests {
     #[test]
     fn a_tree_a_retire_owns_is_not_kill_ground() {
         let s = answered_state(false, vec![retiring()]);
-        let answered = s.spawns.values().next().unwrap().answered.unwrap();
+        let answered = s.spawns.values().next().unwrap().answered().unwrap();
         let now = answered + chrono::Duration::hours(2);
         let all = vec![("/w/a".to_string(), true)];
         let trees = ground_trees(&s, "h", &all, now);
@@ -12559,7 +12554,7 @@ pub(crate) mod tests {
         .into_event();
         host.replica.lock().unwrap().append(&ev).unwrap();
         let v = host.view().unwrap();
-        assert!(v.state.spawns[&id].result.as_ref().is_some_and(|r| r.ok));
+        assert!(v.state.spawns[&id].result().is_some_and(|r| r.ok));
         let got = host.claim_tree("/w/d", Utc::now(), None, &[], HOUR).await;
         assert!(got.is_err_and(|why| why.contains("not dead")));
     }

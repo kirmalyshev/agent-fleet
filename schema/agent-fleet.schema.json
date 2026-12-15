@@ -6345,7 +6345,7 @@
           "type": "object"
         },
         "Spawn": {
-          "description": "A `spawn.requested` and the `spawn.result` that answered it. `by` and `project` come from the\nrequest's envelope.",
+          "description": "A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come\nfrom the request's envelope. The answer's result and time live together on the terminal\nphase, and the host run lives on `Running`: no combination the machine cannot reach is\nrepresentable.",
           "properties": {
             "answered": {
               "description": "The answering event's `ts`; finished spawns are pruned 24 h after it.",
@@ -6379,6 +6379,17 @@
               "description": "The request's `ts`.",
               "format": "date-time",
               "type": "string"
+            },
+            "started": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpawnStart"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The host process and time while the spawn runs."
             }
           },
           "required": [
@@ -7806,14 +7817,6 @@
           },
           "default": {},
           "description": "The latest `agent.signal` per agent, keyed by agent id; cleared when a `prompt` or\n`turn_end` signal opens a new episode, and when the agent turns `working` or goes down.",
-          "type": "object"
-        },
-        "spawn_started": {
-          "additionalProperties": {
-            "$ref": "#/$defs/SpawnStart"
-          },
-          "default": {},
-          "description": "The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).",
           "type": "object"
         },
         "spawned": {

@@ -227,8 +227,8 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
         });
     };
     let mut t = fold(Tree::Foreign, Event::SpawnRequested { spawn: id.clone() });
-    if let Some(r) = &sp.result {
-        let at = sp.answered.unwrap_or(sp.since);
+    if let Some(r) = sp.result() {
+        let at = sp.answered().unwrap_or(sp.since);
         t = fold(
             t,
             Event::SpawnResult {
@@ -240,7 +240,7 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
     }
     if let Some(g) = gone.filter(|g| *g >= sp.since) {
         // It was up, then went down; a down recorded before the answer counts from the answer.
-        let at = g.max(sp.answered.unwrap_or(sp.since));
+        let at = g.max(sp.answered().unwrap_or(sp.since));
         let down = Event::AgentDown {
             agent: agent.into(),
             at,
@@ -248,7 +248,7 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
         return fold(Tree::Held { owners: me() }, down);
     }
     // No down since the spawn: an unanswered claim or a boot that never came up goes stale.
-    let last = sp.answered.unwrap_or(sp.since);
+    let last = sp.answered().unwrap_or(sp.since);
     if now - last >= DEAD_AFTER {
         t = match t {
             Tree::Claimed { spawn } => fold(
@@ -546,8 +546,8 @@ mod tests {
         since: DateTime<Utc>,
         answered: Option<(bool, DateTime<Utc>)>,
     ) -> crate::state::Spawn {
-        crate::state::Spawn {
-            request: crate::event::SpawnRequested {
+        crate::state::Spawn::requested(
+            crate::event::SpawnRequested {
                 name: "x".into(),
                 agent: agent.into(),
                 host: "h".into(),
@@ -565,18 +565,20 @@ mod tests {
                 expect: None,
                 why: String::new(),
             },
-            by: "agent:h/s/q".into(),
-            project: "p".into(),
-            result: answered.map(|(ok, _)| crate::event::SpawnResult {
+            "agent:h/s/q".into(),
+            "p".into(),
+            since,
+        )
+        .with_answer_for_test(
+            answered.map(|(ok, _)| crate::event::SpawnResult {
                 agent: agent.into(),
                 ok,
                 pane: None,
                 worktree: None,
                 error: None,
             }),
-            since,
-            answered: answered.map(|(_, t)| t),
-        }
+            answered.map(|(_, t)| t),
+        )
     }
 
     fn of(s: &crate::state::State, owners: &[&str], now: i64) -> Tree {
