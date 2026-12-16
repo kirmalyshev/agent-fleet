@@ -263,8 +263,8 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         grace: u64,
     },
-    /// Declare a process on this host intentional: it — and a descendant inside the
-    /// declared working tree that started at or after it — gets no ORPHAN verdict or kill
+    /// Declare a process on this host intentional: it — and each descendant of it,
+    /// whatever the descendant's working directory — gets no ORPHAN verdict or kill
     /// suggestion while the keep holds — until `--until` passes, the process exits, the
     /// owning agent retires, or, with no `--until` set, the owner stays down past a
     /// restart's length. Only the agent
@@ -3277,21 +3277,7 @@ async fn main() -> Result<()> {
                 .map_or_else(Default::default, |s| doctor::killable(s, now, &host));
             // The scan is minutes old: the pid must still be the process the proof recorded (its
             // start time, every platform), and a cwd-backed proof's directory must still contain it.
-            // A descendant keep's cover needs the live cwd too, which macOS only has through
-            // the lsof-backed table. If the table or this pid's cwd cannot be read while a
-            // cwd-declared keep stands, fail closed: the keep may cover this pid and the
-            // missing cwd cannot disprove it.
-            let has_covering_keep = state.as_ref().is_some_and(|s| {
-                s.kepts()
-                    .any(|k| k.host == host && k.cwd.is_some() && s.keep_live(k, now))
-            });
-            let live_table = if has_covering_keep {
-                scan::table_wait().await
-            } else {
-                None
-            };
-            let table_unknown = has_covering_keep && live_table.is_none();
-            let live = live_table.unwrap_or_else(scan::Procs::read);
+            let live = scan::Procs::read();
             // Both signals bind the attempt `pinned` read, never whatever later reuses its pid:
             // the checks and the hung confirmation can take seconds.
             let first_started: std::collections::HashMap<u32, Option<chrono::DateTime<Utc>>> = pids
@@ -3308,11 +3294,9 @@ async fn main() -> Result<()> {
             let still_orphaned = |pid: u32| {
                 let started = live.0.get(&pid).and_then(|p| p.started);
                 orphans.get(&pid).is_some_and(|proof| {
-                    let keep_covered = table_unknown
-                        || state.as_ref().is_some_and(|s| {
-                            crate::scan::keep_covers(s, &live, &host, pid, now)
-                                || crate::scan::keep_cover_unknown(s, &live, &host, pid, now)
-                        });
+                    let keep_covered = state
+                        .as_ref()
+                        .is_some_and(|s| crate::scan::keep_covers(s, &live, &host, pid, now));
                     let cwd =
                         cwd_of_live(pid).map(|c| c.trim_end_matches(" (deleted)").to_string());
                     let here = doctor::proof_cwd_matches(proof, cwd.as_deref());

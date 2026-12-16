@@ -1465,14 +1465,14 @@
         },
         "ProcessKept": {
           "additionalProperties": false,
-          "description": "An agent's declaration that a process on `host` it runs on purpose is not an orphan:\nthe watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the\nprocess exits (`proc.unkept`), the owning `agent` retires, or — with no `until`\nset — the owning agent stays down past a restart's length. A descendant inside the\ndeclared `cwd` tree, started at or after the kept process, shares the cover. Written by the owning agent or its lead — or,\nfor a process no worktree owns, by the agent named in `--for` itself, a domain-lead or\nthe root-coordinator (`agent` is then `--for` or the caller). A second keep for the same\n`<host>:<pid>` replaces the first.",
+          "description": "An agent's declaration that a process on `host` it runs on purpose is not an orphan:\nthe watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the\nprocess exits (`proc.unkept`), the owning `agent` retires, or — with no `until`\nset — the owning agent stays down past a restart's length. A descendant that started at or after the kept\nprocess shares the cover whatever its own cwd. Written by the owning agent or its lead — or,\nfor a process no worktree owns, by the agent named in `--for` itself, a domain-lead or\nthe root-coordinator (`agent` is then `--for` or the caller). A second keep for the same\n`<host>:<pid>` replaces the first.",
           "properties": {
             "agent": {
               "description": "The agent the process belongs to; its retire ends the keep.",
               "type": "string"
             },
             "cwd": {
-              "description": "Where the process ran when declared: a descendant inside this tree, started at or\nafter the kept process, is covered by the same keep.",
+              "description": "Where the process ran when declared. Descendant cover walks parentage instead:\na descendant of the kept process is covered whatever its cwd.",
               "type": [
                 "string",
                 "null"
@@ -5035,7 +5035,7 @@
               "type": "string"
             },
             "cwd": {
-              "description": "Where the process ran when declared: a descendant inside this tree, started at or\nafter the kept process, is covered by the same keep.",
+              "description": "Where the process ran when declared. Descendant cover walks parentage instead:\na descendant of the kept process is covered whatever its cwd.",
               "type": [
                 "string",
                 "null"

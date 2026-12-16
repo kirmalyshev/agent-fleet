@@ -1378,7 +1378,7 @@ async fn stop_detached_in(
     let mut notes = Vec::new();
     let mut stopped: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // The retiring agent's own keeps end with the retire, so they are no veto here. Another
-    // agent's cover — proved, or undecidable while the covered cwd is unreadable — is.
+    // agent's cover is.
     let protect = |table: &crate::scan::Procs, pid: u32| {
         let at = chrono::Utc::now();
         crate::scan::keep_protected_except(state, table, host, pid, at, agent)

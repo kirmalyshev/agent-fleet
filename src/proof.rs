@@ -58,8 +58,8 @@ pub struct Kept {
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: `keep_of` matches on it so a reused pid is not covered.
     pub started: DateTime<Utc>,
-    /// Where the process ran when declared: a descendant inside this tree, started at or
-    /// after the kept process, is covered by the same keep.
+    /// Where the process ran when declared. Descendant cover walks parentage instead:
+    /// a descendant of the kept process is covered whatever its cwd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// When declared.

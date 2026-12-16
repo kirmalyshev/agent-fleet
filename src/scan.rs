@@ -1599,9 +1599,9 @@ pub fn inside(cwd: &str, dir: &str) -> bool {
 }
 
 /// Whether a live keep covers `pid` in this process table: the pid itself, or a descendant
-/// of the still-running process the keep named, inside that keep's cwd tree and started at
-/// or after it. Callers about to signal use the live table so a keep written after the last
-/// scan still vetoes the signal.
+/// of the still-running process the keep named, whatever its cwd, started at or after it.
+/// Callers about to signal use the live table so a keep written after the last scan still
+/// vetoes the signal.
 pub fn keep_covers(
     state: &crate::state::State,
     procs: &Procs,
@@ -1617,7 +1617,6 @@ pub fn keep_covers(
             host,
             pid,
             p.started,
-            p.cwd.as_deref(),
             |k| {
                 procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
                     && procs.under_any(pid, &HashSet::from([k.pid]))
@@ -1625,50 +1624,6 @@ pub fn keep_covers(
             now,
         )
         .is_some()
-}
-
-/// Whether `pid` may be a keep-covered descendant whose cover cannot be proved because its
-/// own cwd is unreadable. Only a live keep whose process still runs the named attempt and
-/// whose descendant `pid` is — inside the time bound the cover declares — makes this true;
-/// callers about to prove or signal it fail closed.
-pub fn keep_cover_unknown(
-    state: &crate::state::State,
-    procs: &Procs,
-    host: &str,
-    pid: u32,
-    now: DateTime<Utc>,
-) -> bool {
-    !keeps_cover_unknown_if(state, procs, host, pid, |k| state.keep_live(k, now)).is_empty()
-}
-
-fn keeps_cover_unknown_if<'a>(
-    state: &'a crate::state::State,
-    procs: &Procs,
-    host: &str,
-    pid: u32,
-    live: impl Fn(&crate::state::Kept) -> bool,
-) -> Vec<&'a crate::state::Kept> {
-    let Some(p) = procs.0.get(&pid) else {
-        return Vec::new();
-    };
-    if p.cwd.is_some() {
-        return Vec::new();
-    }
-    let Some(started) = p.started else {
-        return Vec::new();
-    };
-    state
-        .kepts()
-        .filter(|k| {
-            k.host == host
-                && k.pid != pid
-                && k.cwd.is_some()
-                && live(k)
-                && started >= k.started
-                && procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
-                && procs.under_any(pid, &HashSet::from([k.pid]))
-        })
-        .collect()
 }
 
 /// The keep covering `pid` under the automation rule: an `until`-less keep lapsed only
@@ -1687,7 +1642,6 @@ fn covering_keeps_for_automation<'a>(
         host,
         pid,
         p.started,
-        p.cwd.as_deref(),
         |k| {
             procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
                 && procs.under_any(pid, &HashSet::from([k.pid]))
@@ -1708,33 +1662,56 @@ pub fn keep_covers_for_automation(
     !covering_keeps_for_automation(state, procs, host, pid, now).is_empty()
 }
 
-/// The keep that may cover `pid`, with the automation liveness rule, when its unreadable
-/// cwd cannot disprove the cover.
-fn covering_keeps_unknown_for_automation<'a>(
-    state: &'a crate::state::State,
-    procs: &Procs,
-    host: &str,
-    pid: u32,
-    now: DateTime<Utc>,
-) -> Vec<&'a crate::state::Kept> {
-    keeps_cover_unknown_if(state, procs, host, pid, |k| {
-        k.until.is_none() || state.keep_live(k, now)
-    })
-}
-
-/// `keep_cover_unknown` with the automation liveness rule.
-pub fn keep_cover_unknown_for_automation(
+/// Drop every scan proof a standing keep record or live cover spares after the proof has
+/// descended through the process tree: the kept pid itself and its whole subtree, whatever
+/// each descendant's cwd.
+pub fn spare_kept(
     state: &crate::state::State,
     procs: &Procs,
     host: &str,
-    pid: u32,
+    proved: &mut HashMap<u32, String>,
     now: DateTime<Utc>,
-) -> bool {
-    !covering_keeps_unknown_for_automation(state, procs, host, pid, now).is_empty()
+) {
+    proved.retain(|pid, _| {
+        state.keep(host, *pid).is_none()
+            && !keep_covers_for_automation(state, procs, host, *pid, now)
+    });
+}
+
+/// Finish one scan's orphan proofs in the host's order. Proof first descends through the
+/// live parentage, then the independent spare rules and finally the keep cover drop what is
+/// intentional. The order is load-bearing: a kept process can carry proof down to a descendant
+/// its own cover does not prove, such as an older process attempt.
+pub fn finalize_orphan_proofs(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    proved: &mut HashMap<u32, String>,
+    now: DateTime<Utc>,
+) -> HashMap<u32, String> {
+    descendants(procs, proved);
+    spare_detached(procs, proved);
+    spare_fleet_waits(procs, proved);
+    // A service manager's own process is intentional however it reparents: it
+    // carries no orphan proof, and `proc.service` names its unit for the views.
+    let serviced = spare_services(procs, proved);
+    // A zombie has exited: nothing to prove orphaned or to kill. No live start, no
+    // proof: the scan cannot name the process attempt a later kill would have to match.
+    proved.retain(|p, _| {
+        procs
+            .0
+            .get(p)
+            .is_some_and(|x| !x.zombie && x.started.is_some())
+    });
+    // What a live keep covers is no orphan: the kept pid, or a descendant of it
+    // started at or after it, whatever its cwd. It carries no proof, so the reports
+    // skip it, no hot-group stop can prove it killable, and a stale record clears below.
+    spare_kept(state, procs, host, proved, now);
+    serviced
 }
 
 /// Whether a stop that ends `retiring`'s own keeps must still spare `pid` for another
-/// agent's cover — proved, or undecidable from an unreadable cwd.
+/// agent's cover.
 pub fn keep_protected_except(
     state: &crate::state::State,
     procs: &Procs,
@@ -1746,9 +1723,6 @@ pub fn keep_protected_except(
     covering_keeps_for_automation(state, procs, host, pid, now)
         .iter()
         .any(|k| k.agent != retiring)
-        || covering_keeps_unknown_for_automation(state, procs, host, pid, now)
-            .iter()
-            .any(|k| k.agent != retiring)
 }
 
 /// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
@@ -1911,7 +1885,7 @@ pub async fn stop(
 }
 
 /// `stop`, with `protected` naming a pid the proof outside this function may not signal (a
-/// live keep's cover, proved or undecidable). A protected named leftover refuses the whole
+/// live keep's cover). A protected named leftover refuses the whole
 /// stop before TERM; the group sweep honors it too.
 pub async fn stop_guarded(
     them: &[Leftover],
@@ -2030,7 +2004,7 @@ pub async fn stop_identified(
 }
 
 /// `stop_identified`, with `protected` naming a pid the proof outside this function may not
-/// signal (a live keep's cover, proved or undecidable). Both the targets and the group
+/// signal (a live keep's cover). Both the targets and the group
 /// members swept up with them honor it.
 pub async fn stop_identified_guarded(
     them: &[Leftover],
@@ -3253,7 +3227,7 @@ pub async fn stop_group_guarded(
     // The members standing at signal time, identity-pinned: while a member of a process
     // group lives the group exists and no new group can take its id, so a surviving member
     // — not the leader, which a TERM may take first — is what proves the group below. The
-    // table is cwd-aware too: a descendant keep's cover cannot be judged without one.
+    // table is cwd-aware too: the stop functions' other path proofs need one.
     let first = read().await?;
     if !first
         .0
@@ -3505,7 +3479,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_live_keep_covers_its_process_and_the_descendants_it_declares() {
+    fn a_live_keep_covers_its_process_and_whole_subtree() {
         let now = Utc::now();
         let started = now - chrono::Duration::minutes(5);
         let mut t = procs(&[
@@ -3532,16 +3506,230 @@ pub(crate) mod tests {
             since: started,
         });
         assert!(keep_covers(&s, &t, "h", 60, now));
-        assert!(keep_covers(&s, &t, "h", 61, now), "declared descendant");
+        assert!(keep_covers(&s, &t, "h", 61, now), "descendant");
         assert!(
-            !keep_covers(&s, &t, "h", 62, now),
-            "outside the declared cwd tree"
+            keep_covers(&s, &t, "h", 62, now),
+            "a descendant outside the kept process cwd tree is covered too"
         );
         t.0.get_mut(&60).unwrap().started = Some(now);
         assert!(
             !keep_covers(&s, &t, "h", 61, now),
             "a reused keep pid covers nothing"
         );
+    }
+
+    #[test]
+    fn a_kept_subtree_drops_a_live_tree_proof_whatever_the_descendants_cwd() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(1);
+        let mut t = procs(&[
+            (60, 1, 60, "bash"),
+            (61, 60, 60, "sh"),
+            (62, 61, 62, "sh"),
+            (70, 1, 70, "unrelated"),
+        ]);
+        for (pid, cwd) in [
+            (60, "/wt/live"),
+            (61, "/wt/live"),
+            (62, "/"),
+            (70, "/wt/live"),
+        ] {
+            let p = t.0.get_mut(&pid).unwrap();
+            p.started = Some(started + chrono::Duration::minutes(1));
+            p.cwd = Some(cwd.into());
+        }
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/wt/live".into()),
+            since: started,
+        });
+        let trees = vec!["/wt/live".to_string()];
+        let mut proved: HashMap<u32, String> =
+            live_strays(&t, &before, &trees, &HashSet::new(), now, ORPHAN_MIN)
+                .into_iter()
+                .map(|(pid, why)| (pid, why.to_string()))
+                .collect();
+        assert_eq!(
+            proved.keys().copied().collect::<BTreeSet<_>>(),
+            [60, 70].into_iter().collect()
+        );
+        let serviced = finalize_orphan_proofs(&s, &t, "h", &mut proved, now);
+        assert!(serviced.is_empty());
+        assert_eq!(
+            proved.keys().copied().collect::<BTreeSet<_>>(),
+            [70].into_iter().collect(),
+            "only the unrelated stray keeps its proof: {proved:?}"
+        );
+    }
+
+    #[test]
+    fn a_kept_subtree_drops_an_unheld_tree_proof_whatever_the_descendants_cwd() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(1);
+        let mut t = procs(&[
+            (60, 1, 60, "bash"),
+            (61, 60, 60, "sh"),
+            (62, 61, 62, "sh"),
+            (70, 1, 70, "unrelated"),
+        ]);
+        for (pid, cwd) in [
+            (60, "/wt/free"),
+            (61, "/wt/free"),
+            (62, "/"),
+            (70, "/wt/free"),
+        ] {
+            let p = t.0.get_mut(&pid).unwrap();
+            p.started = Some(started + chrono::Duration::minutes(1));
+            p.cwd = Some(cwd.into());
+        }
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/wt/free".into()),
+            since: started,
+        });
+        let trees = vec!["/wt/free".to_string()];
+        let mut proved: HashMap<u32, String> =
+            unheld_strays(&t, &before, &trees, &HashSet::new(), now)
+                .into_iter()
+                .map(|(pid, why)| (pid, why.to_string()))
+                .collect();
+        assert_eq!(
+            proved.keys().copied().collect::<BTreeSet<_>>(),
+            [60, 70].into_iter().collect()
+        );
+        let serviced = finalize_orphan_proofs(&s, &t, "h", &mut proved, now);
+        assert!(serviced.is_empty());
+        assert_eq!(
+            proved.keys().copied().collect::<BTreeSet<_>>(),
+            [70].into_iter().collect(),
+            "only the unrelated stray keeps its proof: {proved:?}"
+        );
+    }
+
+    #[test]
+    fn a_dead_kept_process_covers_no_descendant() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[(61, 60, 60, "worker")]);
+        let child = t.0.get_mut(&61).unwrap();
+        child.started = Some(started + chrono::Duration::minutes(1));
+        child.cwd = Some("/".into());
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/wt/live".into()),
+            since: started,
+        });
+        assert!(!keep_covers(&s, &t, "h", 61, now));
+        assert!(!keep_covers_for_automation(&s, &t, "h", 61, now));
+        let mut proved = HashMap::from([(61, "stray in a live worktree".to_string())]);
+        spare_kept(&s, &t, "h", &mut proved, now);
+        assert_eq!(
+            proved.keys().copied().collect::<Vec<_>>(),
+            vec![61],
+            "a dead kept process covers nothing: {proved:?}"
+        );
+    }
+
+    #[test]
+    fn finalize_orphan_proofs_descends_before_it_spares_a_kept_process() {
+        let now = Utc::now();
+        let root_started = now - chrono::Duration::hours(2);
+        let child_started = now - chrono::Duration::hours(1);
+        let kept_started = now - chrono::Duration::minutes(30);
+        let mut t = procs(&[
+            (50, 1, 50, "root"),
+            (60, 50, 60, "bash"),
+            (61, 60, 60, "worker"),
+        ]);
+        for (pid, started) in [(50, root_started), (60, kept_started), (61, child_started)] {
+            let p = t.0.get_mut(&pid).unwrap();
+            p.started = Some(started);
+            p.cwd = Some("/wt/free".into());
+        }
+        t.0.get_mut(&61).unwrap().cwd = Some("/".into());
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started: kept_started,
+            cwd: Some("/wt/free".into()),
+            since: kept_started,
+        });
+        let mut proved = HashMap::from([(50, "stray in an unheld worktree".to_string())]);
+        let serviced = finalize_orphan_proofs(&s, &t, "h", &mut proved, now);
+        assert!(serviced.is_empty());
+        assert_eq!(
+            proved.keys().copied().collect::<BTreeSet<_>>(),
+            [50, 61].into_iter().collect(),
+            "the kept pid is spared after its inherited proof descends: {proved:?}"
+        );
+    }
+
+    #[test]
+    fn an_until_less_keep_of_a_down_owner_still_spares_automatic_proof() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[(60, 1, 60, "server"), (61, 60, 60, "worker")]);
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        let child = t.0.get_mut(&61).unwrap();
+        child.started = Some(started + chrono::Duration::minutes(1));
+        child.cwd = Some("/".into());
+        let mut s = crate::state::State::default();
+        s.agents.insert_away(
+            "agent:h/s/a".into(),
+            now - crate::state::KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
+        );
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: None,
+            started,
+            cwd: Some("/wt/free".into()),
+            since: started,
+        });
+        assert!(
+            !keep_covers(&s, &t, "h", 61, now),
+            "an owner down past the grace lapses the keep itself"
+        );
+        assert!(
+            keep_covers_for_automation(&s, &t, "h", 61, now),
+            "automation does not use the owner being down as license"
+        );
+        let mut proved = HashMap::from([(61, "stray in an unheld worktree".to_string())]);
+        spare_kept(&s, &t, "h", &mut proved, now);
+        assert!(proved.is_empty(), "automation cover: {proved:?}");
     }
 
     #[test]
@@ -3571,7 +3759,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_descendant_keep_cover_with_no_live_cwd_is_unknown_not_disproved() {
+    fn a_descendant_keep_cover_does_not_depend_on_cwd() {
         let now = Utc::now();
         let started = now - chrono::Duration::minutes(5);
         let mut t = procs(&[(60, 1, 60, "server"), (61, 60, 60, "worker")]);
@@ -3593,19 +3781,18 @@ pub(crate) mod tests {
             since: started,
         });
         assert!(
-            keep_cover_unknown(&s, &t, "h", 61, now),
-            "the unreadable cwd cannot disprove the declared descendant cover"
+            keep_covers(&s, &t, "h", 61, now),
+            "an unreadable cwd cannot disprove descent"
         );
         t.0.get_mut(&61).unwrap().cwd = Some("/elsewhere".into());
         assert!(
-            !keep_cover_unknown(&s, &t, "h", 61, now),
-            "a readable cwd decides the cover instead"
+            keep_covers(&s, &t, "h", 61, now),
+            "a readable cwd outside the kept process tree does not either"
         );
-        t.0.get_mut(&61).unwrap().cwd = None;
         t.0.get_mut(&61).unwrap().ppid = 1;
         assert!(
-            !keep_cover_unknown(&s, &t, "h", 61, now),
-            "no descent from the kept process means no cover to doubt"
+            !keep_covers(&s, &t, "h", 61, now),
+            "no descent from the kept process means no cover"
         );
     }
 
