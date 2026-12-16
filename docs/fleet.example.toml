@@ -59,6 +59,9 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # as committed on the default branch and run by the disk sweep
 #                                # under pressure — never run from this file)
 
+# [hub]                          # the hub on this machine; only this machine file sets it
+# open_asks = false              # open the board's Inbox in this machine's browser when an ask lands there
+
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
 # rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
 #                                # (once per claude session); off when absent

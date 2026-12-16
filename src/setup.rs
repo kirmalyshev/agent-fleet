@@ -272,6 +272,28 @@ impl TellsConfig {
     }
 }
 
+/// `[hub]` in the machine's fleet.toml: what the hub on this machine does beyond serving the log.
+/// Only the machine's file sets it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubConfig {
+    /// Open the board's Inbox in this machine's browser when an ask lands there (#761).
+    #[serde(default)]
+    pub open_asks: bool,
+}
+
+/// The machine's `[hub]`, or its defaults when there is no fleet.toml.
+pub fn hub_config(dir: &Path) -> Result<HubConfig> {
+    let p = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HubConfig::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
+    Ok(m.hub)
+}
+
 /// `[sweep]` in the machine's fleet.toml: when the host drops stale standing cargo target caches
 /// under `~/.cache` (#428). Only the machine's file sets it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -488,6 +510,8 @@ impl TickConfig {
 struct Machine {
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    hub: HubConfig,
     #[serde(default)]
     tells: TellsConfig,
     #[serde(default)]
@@ -1125,6 +1149,20 @@ mod tests {
                 .to_string()
                 .contains("coordinator.rotate_at_tokens")
         );
+    }
+
+    /// #761: `[hub] open_asks` is off unless the machine's file turns it on, and the file stays a
+    /// valid fleet config for `spawn`.
+    #[test]
+    fn the_hub_opens_asks_only_when_the_machine_file_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!hub_config(dir.path()).unwrap().open_asks);
+        let src = "brief = \"brief.md\"\n[hub]\nopen_asks = true\n";
+        std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
+        assert!(hub_config(dir.path()).unwrap().open_asks);
+        toml::from_str::<crate::spawn::FleetConfig>(src).unwrap();
+        std::fs::write(dir.path().join("fleet.toml"), "[hub]\nopen = true\n").unwrap();
+        assert!(hub_config(dir.path()).is_err(), "an unknown key is refused");
     }
 
     #[test]

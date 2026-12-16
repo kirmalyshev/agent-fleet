@@ -657,3 +657,31 @@ fn write_script(path: &std::path::Path, body: &str) {
         .success();
     assert!(ok, "write {}", path.display());
 }
+
+/// #761: `ask --image` reads and checks every picture before it raises anything, so a wrong file
+/// is refused with no hub in reach and nothing written.
+#[test]
+fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("notes.txt");
+    std::fs::write(&file, "<svg onload=alert(1)>").unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "--hub",
+            "http://127.0.0.1:9",
+            "ask",
+            "task:p/1",
+            "which one?",
+            "--image",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("not a PNG, JPEG, GIF or WebP picture"),
+        "{err}"
+    );
+    assert!(!home.path().join("data").exists(), "nothing spooled");
+}

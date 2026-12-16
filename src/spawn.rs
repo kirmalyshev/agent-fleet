@@ -92,6 +92,11 @@ pub struct FleetConfig {
     /// `[tells]`: host-wide doorbell delivery. Only the machine's fleet.toml sets it.
     #[serde(default)]
     pub tells: crate::setup::TellsConfig,
+    /// `[hub]`: the hub's own switches (`setup::hub_config`). Only the machine's fleet.toml sets
+    /// it; accepted and ignored in a checkout's.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub hub: crate::setup::HubConfig,
     /// `[sweep]`: stale cargo target caches under disk pressure (the machine's fleet.toml only)
     /// and `clean`, a checkout's own cleanup argv, honored only from its committed file (#430).
     #[serde(default)]
