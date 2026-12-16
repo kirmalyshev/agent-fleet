@@ -1678,6 +1678,38 @@ pub fn spare_kept(
     });
 }
 
+/// Finish one scan's orphan proofs in the host's order. Proof first descends through the
+/// live parentage, then the independent spare rules and finally the keep cover drop what is
+/// intentional. The order is load-bearing: a kept process can carry proof down to a descendant
+/// its own cover does not prove, such as an older process attempt.
+pub fn finalize_orphan_proofs(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    proved: &mut HashMap<u32, String>,
+    now: DateTime<Utc>,
+) -> HashMap<u32, String> {
+    descendants(procs, proved);
+    spare_detached(procs, proved);
+    spare_fleet_waits(procs, proved);
+    // A service manager's own process is intentional however it reparents: it
+    // carries no orphan proof, and `proc.service` names its unit for the views.
+    let serviced = spare_services(procs, proved);
+    // A zombie has exited: nothing to prove orphaned or to kill. No live start, no
+    // proof: the scan cannot name the process attempt a later kill would have to match.
+    proved.retain(|p, _| {
+        procs
+            .0
+            .get(p)
+            .is_some_and(|x| !x.zombie && x.started.is_some())
+    });
+    // What a live keep covers is no orphan: the kept pid, or a descendant of it
+    // started at or after it, whatever its cwd. It carries no proof, so the reports
+    // skip it, no hot-group stop can prove it killable, and a stale record clears below.
+    spare_kept(state, procs, host, proved, now);
+    serviced
+}
+
 /// Whether a stop that ends `retiring`'s own keeps must still spare `pid` for another
 /// agent's cover.
 pub fn keep_protected_except(
@@ -3526,12 +3558,12 @@ pub(crate) mod tests {
                 .into_iter()
                 .map(|(pid, why)| (pid, why.to_string()))
                 .collect();
-        descendants(&t, &mut proved);
         assert_eq!(
             proved.keys().copied().collect::<BTreeSet<_>>(),
-            [60, 61, 62, 70].into_iter().collect()
+            [60, 70].into_iter().collect()
         );
-        spare_kept(&s, &t, "h", &mut proved, now);
+        let serviced = finalize_orphan_proofs(&s, &t, "h", &mut proved, now);
+        assert!(serviced.is_empty());
         assert_eq!(
             proved.keys().copied().collect::<BTreeSet<_>>(),
             [70].into_iter().collect(),
@@ -3579,16 +3611,86 @@ pub(crate) mod tests {
                 .into_iter()
                 .map(|(pid, why)| (pid, why.to_string()))
                 .collect();
-        descendants(&t, &mut proved);
         assert_eq!(
             proved.keys().copied().collect::<BTreeSet<_>>(),
-            [60, 61, 62, 70].into_iter().collect()
+            [60, 70].into_iter().collect()
         );
-        spare_kept(&s, &t, "h", &mut proved, now);
+        let serviced = finalize_orphan_proofs(&s, &t, "h", &mut proved, now);
+        assert!(serviced.is_empty());
         assert_eq!(
             proved.keys().copied().collect::<BTreeSet<_>>(),
             [70].into_iter().collect(),
             "only the unrelated stray keeps its proof: {proved:?}"
+        );
+    }
+
+    #[test]
+    fn a_dead_kept_process_covers_no_descendant() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[(61, 60, 60, "worker")]);
+        let child = t.0.get_mut(&61).unwrap();
+        child.started = Some(started + chrono::Duration::minutes(1));
+        child.cwd = Some("/".into());
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/wt/live".into()),
+            since: started,
+        });
+        assert!(!keep_covers(&s, &t, "h", 61, now));
+        assert!(!keep_covers_for_automation(&s, &t, "h", 61, now));
+        let mut proved = HashMap::from([(61, "stray in a live worktree".to_string())]);
+        spare_kept(&s, &t, "h", &mut proved, now);
+        assert_eq!(
+            proved.keys().copied().collect::<Vec<_>>(),
+            vec![61],
+            "a dead kept process covers nothing: {proved:?}"
+        );
+    }
+
+    #[test]
+    fn finalize_orphan_proofs_descends_before_it_spares_a_kept_process() {
+        let now = Utc::now();
+        let root_started = now - chrono::Duration::hours(2);
+        let child_started = now - chrono::Duration::hours(1);
+        let kept_started = now - chrono::Duration::minutes(30);
+        let mut t = procs(&[
+            (50, 1, 50, "root"),
+            (60, 50, 60, "bash"),
+            (61, 60, 60, "worker"),
+        ]);
+        for (pid, started) in [(50, root_started), (60, kept_started), (61, child_started)] {
+            let p = t.0.get_mut(&pid).unwrap();
+            p.started = Some(started);
+            p.cwd = Some("/wt/free".into());
+        }
+        t.0.get_mut(&61).unwrap().cwd = Some("/".into());
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started: kept_started,
+            cwd: Some("/wt/free".into()),
+            since: kept_started,
+        });
+        let mut proved = HashMap::from([(50, "stray in an unheld worktree".to_string())]);
+        let serviced = finalize_orphan_proofs(&s, &t, "h", &mut proved, now);
+        assert!(serviced.is_empty());
+        assert_eq!(
+            proved.keys().copied().collect::<BTreeSet<_>>(),
+            [50, 61].into_iter().collect(),
+            "the kept pid is spared after its inherited proof descends: {proved:?}"
         );
     }
 

@@ -1914,7 +1914,7 @@ nothing, a live claim wins over a scan proof of the same attempt, a proof of a n
 is a new process rather than a write against the old one, and an older attempt's late event
 is refused. A scan clear ends only a scan-proof state, a keep's end only the keep state, and
 a service clear only the service state. A descendant of the kept process, started at or after it,
-is covered the same whatever its cwd — only the scan, walking real parentage, clears its record; where only the records are read — `doctor`'s findings,
+is covered the same whatever its cwd, across worktree and agent-tree boundaries — only the scan, walking real parentage, clears its record; where only the records are read — `doctor`'s findings,
 `proc`'s verdict — a keep answers for the pid it names alone, so a reparented stray that
 shares the tree but not the parentage keeps proving. Nor does a process with a live
 `agent-fleet` process at or under it, or anything under such a process: a shell backgrounded
@@ -2100,7 +2100,9 @@ swept), an ssh ControlMaster or its ProxyCommand (a `git push` in the tree can l
 there), a live browser's crashpad handler, under a live parent the fleet cannot name (an ssh shell, an editor), in another
 agent's tree or the caller's own is never stopped, and a descendant that left the leftover's
 group — a setsid'd daemon — is a tree of its own. Nor is a process another agent's keep
-covers under the automatic-stop rule; because a
+covers stopped under the automatic-stop rule: its cover crosses agent trees, so a descendant
+of one agent's kept process stays covered in the retiring agent's tree, and the other agent's
+retire or tree cleanup leaves it alone; because a
 detached job's group signal is indivisible, one covered member refuses the whole group. Only
 the retire of the owning agent itself exempts that agent's keeps, which the successful retire
 ends; a tree cleanup retires no agent and honors them. With no `retire` hook to judge it a tree
