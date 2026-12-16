@@ -845,8 +845,12 @@ agent's last session), are moved directly. Ids are matched whole, never inside t
 
 The agent's host moves its own record of the pane, its saved session, its incarnation counters
 and the tells it is ringing to the new id in place, then renames the herdr pane (on Orca the
-terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the pane id kept); a
-herdr rename that fails is tried again 5 minutes later. A re-listing of a pane the hub holds under the new id
+terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the pane id kept). On
+herdr its own workspace follows (#795): a workspace with only this pane, still labelled with the old
+name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
+keeping that suffix; a shared or hand-relabelled workspace keeps its label,
+and a missing one is skipped. A herdr rename, of the pane or of that workspace, that fails is tried
+again 5 minutes later. A re-listing of a pane the hub holds under the new id
 keeps it (and its counters), even while herdr still says the old name. An inventory that read the
 hub before a rename does not take the old id down while the pane holds its session under the new
 id. The worktree, the branch and the scratch dir keep their names; the disk sweep takes the
