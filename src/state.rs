@@ -7488,13 +7488,24 @@ impl State {
         let Some(replacing) = self.spawns.get(replacement) else {
             return;
         };
-        let Some(replaces) = replacing.request.replaces.as_deref() else {
+        if replacing.request.replaces.is_none() {
+            return;
+        }
+        // The handoff itself names the replacement request, so a legacy `replaces` (an agent
+        // id) still resolves to the incarnation the request opened even when a newer
+        // incarnation of that agent has appeared since (#640).
+        let target = self.spawns.iter().find_map(|(id, sp)| match &sp.handoff {
+            crate::handoff::Handoff::Requested { spawn, .. }
+            | crate::handoff::Handoff::Failed { spawn, .. }
+                if spawn == replacement =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        let Some(target) = target else {
             return;
         };
-        let Some((target, _)) = self.replacement_target(replaces) else {
-            return;
-        };
-        let target = target.clone();
         let input = crate::handoff::Input::Result {
             spawn: replacement.to_string(),
             agent: d.agent.clone(),
@@ -15993,6 +16004,87 @@ mod tests {
                 "a replacement answered {error:?} is not a live handoff"
             );
         }
+    }
+
+    #[test]
+    fn a_pending_replacement_has_no_authority_and_a_successful_retry_does() {
+        let (a, b, c) = ("agent:h/s/a", "agent:h/s/b", "agent:h/s/c");
+        let target = spawn_req_ev(a, None);
+        let first = assign_ev(a, a).into_event();
+        let failed_req = handoff_req_ev(b, a);
+        let failed = spawn_result_ev(&failed_req, b, false, Some("brief did not start"));
+        let retry_req = handoff_req_ev(c, a);
+        let retry_ok = spawn_result_ev(&retry_req, c, true, None);
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: c.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let mut s = State::fold([&target, &first, &failed_req]);
+        assert!(
+            !s.takes_over(b, a, "host:h"),
+            "a requested but unanswered replacement is no authority"
+        );
+        s.apply(&failed);
+        assert!(!s.takes_over(b, a, "host:h"));
+        s.apply(&retry_req);
+        assert!(
+            !s.takes_over(c, a, "host:h"),
+            "the retry's request alone is no authority either"
+        );
+        s.apply(&retry_ok);
+        assert!(
+            s.takes_over(c, a, "host:h"),
+            "the successful retry is the handoff"
+        );
+        s.apply(&takeover);
+        assert_eq!(s.owner_of("task:p/1"), Some(c));
+    }
+
+    #[test]
+    fn a_legacy_handoff_result_closes_the_incarnation_it_requested() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let first = assign_ev(a, a).into_event();
+        let replacement = handoff_req_ev(b, a);
+        let later_incarnation = spawn_req_ev(a, None);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        // The later incarnation folds before the replacement's result. The result still belongs
+        // to the incarnation whose handoff names this replacement request.
+        let s = State::fold([
+            &target,
+            &first,
+            &replacement,
+            &later_incarnation,
+            &ok,
+            &takeover,
+        ]);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
     }
 
     #[test]

@@ -310,10 +310,12 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   replacement spawned still moves (#545). One it finished stays so. The spawn's own task moves
   when it is open and unowned then (even one released meanwhile: it is the spawn's). Each
   takeover names the attempt it acts on. When the hub refuses that attempt as stale, the host
-  re-reads the hub and retries once against the authoritative attempt if the task is still the replaced agent's open work (or an orphan whose last owner is
-  the replaced agent). A task that still cannot move is named in the lead's `HANDOFF` tell
-  (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host cannot read the
-  task list, no task moves and the tell says so. The replaced agent's pane and workspace are
+  re-reads the hub and retries once against the authoritative attempt if the task is still
+  the replaced agent's open work (or an orphan whose last owner is the replaced agent), or is
+  the spawn's own open unowned task. A task that still cannot move is named in the lead's
+  `HANDOFF` tell (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host
+  cannot read the task list or the handoff state proving its success, no task moves and the
+  tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent. When that close could not land the replaced incarnation stays up in
   the tree but holds it no longer: it went to the replacement, so its own `retire` closes only
@@ -324,8 +326,8 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `handoff::next`. `replaces` is read as that spawn's request id or the agent id, and `handoff`
   as who asked (`quota`, `worn`, `manual`; absent reads as `manual`). Writers still send the
   agent id and no `handoff`, so an older peer takes the event; the new shape ships later.
-  A request is never spooled: the hub answers `409` to a second one while one is open or
-  done. A host asks nothing on its own after
+  A request is never spooled: the hub answers `409` to one whose target has no spawn record,
+  and to a second one while one is open or done. A host asks nothing on its own after
   `HANDOFF?`. A failed or expired spawn allows a retry. Task takeover authority and the
   replacement's work list read this state too: only `replaced` counts, never a bare
   `spawn.requested` scan. The PR lifecycle's implementer binding moves at that successful
@@ -444,7 +446,8 @@ ULID that arrives late is still returned after the cursor, so a follower never m
 ## State
 
 `GET /state` returns `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
-keyed by agent id, `spawns` (the request, who asked, the result and answer time) keyed by
+keyed by agent id, `spawns` (the request, who asked, the result and answer time, and that
+incarnation's replacement state when it is not `none`) keyed by
 `spawn.requested` id, `spawn_started` (the run and time of each started one)
 — kept for 24 h after its answer (or its request, when unanswered), and never while the agent
 is still up — `early_spawn_results` (answers whose request has not folded yet, kept the same 24 h)

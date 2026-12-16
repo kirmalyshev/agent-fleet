@@ -1546,7 +1546,7 @@ fn handoff_tell_result(
     };
     let what = if !tasks_known {
         format!(
-            "Its task list could not be read, so no task was moved. {old} was left running; move or release its tasks before closing it."
+            "Its task list or handoff state could not be read, so no task was moved. {old} was left running; move or release its tasks before closing it."
         )
     } else if !untransferred.is_empty() {
         format!(
@@ -3906,15 +3906,30 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
         .await;
     }
     // A handoff moves what the old agent still owns now, not at the request.
-    let (tasks, tasks_known): (Vec<(String, Option<String>)>, bool) =
-        match (&r.replaces, host.view()) {
-            (None, _) => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
-            (Some(_), Ok(v)) => (handoff_attempts(&v.state, r), true),
-            (Some(_), Err(e)) => {
-                eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
+    let (tasks, tasks_known): (Vec<(String, Option<String>)>, bool) = match (
+        &r.replaces,
+        host.view(),
+    ) {
+        (None, _) => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
+        (Some(replaces), Ok(v)) => {
+            let old = v.state.replaced_agent(replaces);
+            if v.state
+                .takes_over(&r.agent, old, &format!("host:{}", r.host))
+            {
+                (handoff_attempts(&v.state, r), true)
+            } else {
+                eprintln!(
+                    "agent-fleet host: handoff of {}: its successful result has not folded into the handoff state",
+                    r.agent
+                );
                 (Vec::new(), false)
             }
-        };
+        }
+        (Some(_), Err(e)) => {
+            eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
+            (Vec::new(), false)
+        }
+    };
     let mut untransferred = Vec::new();
     for (task, attempt) in &tasks {
         if let Err(err) = assign_task(host, sp, task, attempt.as_deref()).await {
@@ -4531,12 +4546,16 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
 /// Whether this request is the replacement its target incarnation's handoff table accepted.
 /// A second initiator's request that still reached a replica is inert: it is never run (#640).
 fn accepted_replacement(state: &State, id: &str, sp: &Spawn) -> bool {
-    let Some(replaces) = sp.request.replaces.as_deref() else {
+    if sp.request.replaces.is_none() {
         return true;
-    };
+    }
+    // The request id is unique, and the incarnation that accepted it names it in its own
+    // handoff. Scanning that fact is immune to a newer incarnation of a legacy agent-id
+    // `replaces` appearing before this host runs the request.
     state
-        .replacement_target(replaces)
-        .is_some_and(|(_, target)| crate::handoff::requests(&target.handoff, id))
+        .spawns
+        .values()
+        .any(|target| crate::handoff::requests(&target.handoff, id))
 }
 
 /// The unanswered requests for this host/session, split into `expired` (answered "expired",
@@ -7758,6 +7777,14 @@ profile = "devin"
         crate::state::Spawn::requested(r, "agent:h/s/me".into(), "p".into(), Utc::now())
     }
 
+    /// The replacement's own request event, with the id the direct `execute` call uses.
+    fn replacement_asked(r: &SpawnRequested, id: &str) -> Event {
+        let mut e =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        e.id = id.into();
+        e
+    }
+
     /// The replacement request and its successful answer, folded as the host's replica has
     /// them once the spawn is done.
     fn fold_replacement_success(s: &mut State, r: &SpawnRequested) {
@@ -9623,6 +9650,9 @@ profile = "devin"
             state.apply(&e);
             host.replica.lock().unwrap().append(&e).unwrap();
         }
+        let asked = replacement_asked(&r, "req1");
+        state.apply(&asked);
+        host.replica.lock().unwrap().append(&asked).unwrap();
         execute(&host, "req1", &spawn_of(r), &state, busy(&host)).await;
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
@@ -9644,6 +9674,62 @@ profile = "devin"
         assert_eq!(pane_close["pane_id"], "w9:p1");
         assert_eq!(ws_close["workspace_id"], "ws9");
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_handoff_without_folded_takeover_proof_leaves_the_replaced_agent_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let wt = dir.path().join("existing");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("workspace.create", vec![ws_created(wt.to_str().unwrap())]),
+                (
+                    "agent.get",
+                    vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+                ),
+            ],
+        )
+        .await;
+        let old = "agent:h/s/dv-7";
+        let mut state = State::default();
+        for e in spawned_old(old) {
+            state.apply(&e);
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some(old.into());
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        // The request itself is absent here, so the ok answer cannot become `replaced` in the
+        // target's handoff state. An empty move list must not read as "nothing was owned".
+        execute(&host, "req1", &spawn_of(r), &state, busy(&host)).await;
+
+        let calls = stub.calls();
+        assert!(
+            !calls.contains(&"pane.close".into()) && !calls.contains(&"workspace.close".into()),
+            "no handoff proof is not a clean handoff: {calls:?}"
+        );
+        let tell = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "HANDOFF" => Some(m.clone()),
+                _ => None,
+            })
+            .expect("the lead is told");
+        assert!(
+            tell.text.contains("handoff state could not be read")
+                && !tell.text.contains("took over"),
+            "{}",
+            tell.text
+        );
     }
 
     #[tokio::test]
@@ -9892,10 +9978,13 @@ profile = "devin"
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
+        let asked = replacement_asked(&r, "req1");
+        host.replica.lock().unwrap().append(&asked).unwrap();
         let mut state = State::default();
         for e in &old_spawn {
             state.apply(e);
         }
+        state.apply(&asked);
         execute(&host, "req1", &spawn_of(r), &state, busy(&host)).await;
 
         let events = host.client.all_events().await.unwrap();
@@ -9960,6 +10049,8 @@ profile = "devin"
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
+        let asked = replacement_asked(&r, "req1");
+        host.replica.lock().unwrap().append(&asked).unwrap();
         execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
 
         let calls = stub.calls();
@@ -10001,6 +10092,11 @@ profile = "devin"
         r.replaces = Some("agent:h/s/dv-7".into());
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
+        for e in spawned_old("agent:h/s/dv-7") {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let asked = replacement_asked(&r, "req1");
+        host.replica.lock().unwrap().append(&asked).unwrap();
         execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         let got = stub.calls.lock().unwrap().clone();
         let create = got.iter().find(|(m, _)| m == "workspace.create");
@@ -10842,6 +10938,29 @@ profile = "devin"
             s.apply(e);
         }
         assert!(replacement_open(&s, "agent:h/s/dv-7"));
+    }
+
+    #[test]
+    fn a_replacement_is_accepted_on_the_incarnation_that_named_it() {
+        let old = "agent:h/s/dv-7";
+        let mut s = State::default();
+        for e in spawned_old(old) {
+            s.apply(&e);
+        }
+        let mut replacement = req(None);
+        replacement.agent = "agent:h/s/dv-7-2".into();
+        replacement.name = "dv-7-2".into();
+        replacement.replaces = Some(old.into());
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(replacement))).into_event();
+        s.apply(&asked);
+        // A legacy `replaces` names the agent id. A newer incarnation of it must not make the
+        // host read the open request as another incarnation's or as inert.
+        let mut newer = req(None);
+        newer.agent = old.into();
+        newer.name = "dv-7".into();
+        s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(newer))).into_event());
+        assert!(accepted_replacement(&s, &asked.id, &s.spawns[&asked.id]));
     }
 
     #[test]
