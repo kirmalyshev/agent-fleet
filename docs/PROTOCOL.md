@@ -674,7 +674,10 @@ default) or `orca`. Everything below speaks herdr's vocabulary. On Orca (`src/mu
 answers each method through the `orca` CLI instead, in herdr's reply shape: a pane is an Orca
 terminal (its handle), its name the `fleet:<name>` title the host gave it, and the subscribed
 events are the diffs of one poll of Orca's terminals and agents every 2 s, since Orca pushes
-none. A method with no Orca equivalent fails as `unknown_method`.
+none. A terminal gone from the poll is `pane.closed`, and an agent status subscription on it
+ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
+close (the agent's scratch dir goes with a close, #726). A method with no Orca equivalent fails
+as `unknown_method`.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence

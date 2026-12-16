@@ -316,6 +316,14 @@ impl Feed {
                     return None;
                 }
             };
+            // herdr drops a closed pane's status subscription; the close itself is
+            // `pane_closed`'s to tell. Read as the agent leaving, it skipped the close (#726).
+            let closed = self.wants.iter().any(|w| {
+                matches!(w, Want::Status(h) if self.prev.contains_key(h) && !new.contains_key(h))
+            });
+            if closed {
+                return None;
+            }
             self.queue.extend(diff(&self.prev, &new, &self.wants));
             self.prev = new;
         }
@@ -1377,6 +1385,46 @@ pub(crate) mod tests {
                 .await
                 .is_err(),
             "no second pane_closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_terminal_ends_its_status_watch_and_is_told_closed_not_left() {
+        // #726: read as the agent leaving, the close never took the agent's scratch dir.
+        let d = tempfile::tempdir().unwrap();
+        let o = stub(d.path());
+        three(d.path());
+        let mut one = o
+            .subscribe(&json!([{ "type": "pane.agent_status_changed", "pane_id": "term_busy" }]))
+            .await
+            .unwrap();
+        let mut all = o
+            .subscribe(&json!([{ "type": "pane.closed" }]))
+            .await
+            .unwrap();
+        // w-2's terminal is closed: gone from both lists.
+        answer(d.path(), "agent-list", json!({ "agents": [] }));
+        answer(
+            d.path(),
+            "terminal-list",
+            json!({ "terminals": [
+                terminal("term_own", "~", "/home", "t0"),
+                terminal("term_idle", "fleet:w-1", "/trees/w-1", "t1"),
+            ] }),
+        );
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            tokio::time::timeout(wait, one.next()).await.unwrap(),
+            None,
+            "the watch ends, as herdr drops a closed pane's subscription"
+        );
+        let l = tokio::time::timeout(wait, all.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&l).unwrap(),
+            json!({ "event": "pane_closed", "data": { "pane_id": "term_busy" } })
         );
     }
 
