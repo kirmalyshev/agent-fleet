@@ -2431,7 +2431,7 @@ pub async fn wait_sweeps(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let s = client.state().await.ok();
-        let answer = |id: &str| s.as_ref()?.sweeps.get(id)?.result.clone();
+        let answer = |id: &str| s.as_ref()?.sweeps.get(id)?.result().cloned();
         if asked.iter().all(|(_, id)| answer(id).is_some())
             || tokio::time::Instant::now() >= deadline
         {
@@ -2447,25 +2447,43 @@ pub async fn wait_sweeps(
     }
 }
 
+/// The `trees.requested` this host still owes: naming it, unanswered, not expired, and — when
+/// a request names the retire that asked — of a retire that removed the agent. A kept or
+/// refused retire's agent still uses its trees, so a request written for it is refused here.
+/// `seen` holds the ones already taken up (`Running`, host-local: the fold cannot see them).
+fn due_sweeps(
+    state: &crate::state::State,
+    host: &str,
+    seen: &mut std::collections::HashSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<(String, crate::event::TreesRequested)> {
+    seen.retain(|id| state.sweeps.get(id).is_some_and(|w| w.result().is_none()));
+    state
+        .sweeps
+        .iter()
+        .filter(|(id, w)| {
+            w.request.host == host
+                && w.result().is_none()
+                && !w.expired(now)
+                && w.retire.as_ref().is_none_or(|r| {
+                    state
+                        .retires
+                        .get(r)
+                        .is_none_or(|x| x.closed().is_none_or(|(outcome, _)| outcome.removed()))
+                })
+                && seen.insert((*id).clone())
+        })
+        .map(|(id, w)| (id.clone(), w.request.clone()))
+        .collect()
+}
+
 /// The host's side of `trees.requested`: each asked of this host, unanswered and young, once.
 /// Its clones of the repository are its connected checkout and every main checkout its worktree
 /// reports name (`clones`); an answer says what went and what stayed.
 pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections::HashSet<String>) {
     let Ok(view) = host.view() else { return };
     let state = &view.state;
-    let now = chrono::Utc::now();
-    seen.retain(|id| state.sweeps.get(id).is_some_and(|w| w.result.is_none()));
-    let due: Vec<(String, crate::event::TreesRequested)> = state
-        .sweeps
-        .iter()
-        .filter(|(id, w)| {
-            w.request.host == host.cfg.host
-                && w.result.is_none()
-                && now - w.since <= crate::spawn::REQUEST_MAX_AGE
-                && seen.insert((*id).clone())
-        })
-        .map(|(id, w)| (id.clone(), w.request.clone()))
-        .collect();
+    let due = due_sweeps(state, &host.cfg.host, seen, chrono::Utc::now());
     for (id, req) in due {
         // Two host agents (herdr sessions) on one machine both see the request: one machine
         // lock, and a request already answered when it is taken is left alone.
@@ -2474,10 +2492,12 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
             seen.remove(&id);
             continue;
         };
-        if host
-            .view()
-            .is_ok_and(|v| v.state.sweeps.get(&id).is_some_and(|w| w.result.is_some()))
-        {
+        if host.view().is_ok_and(|v| {
+            v.state
+                .sweeps
+                .get(&id)
+                .is_some_and(|w| w.result().is_some())
+        }) {
             continue;
         }
         let Some(_busy) = host.busy_guard(format!("tree sweep of {}", req.agent)) else {
@@ -2996,7 +3016,10 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 chrono::Utc::now(),
                 done.outcome,
             ) {
-                send.push(host.presence(crate::event::Known::TreesRequested(r)));
+                send.push(
+                    host.presence(crate::event::Known::TreesRequested(r))
+                        .re(&id),
+                );
             }
         }
         let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
@@ -3010,6 +3033,71 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn due_sweeps_owes_only_live_requests_and_none_of_a_retire_that_kept_the_agent() {
+        use crate::event::{RetireOutcome, RetireRequested, TreesRequested};
+        use crate::retire_state::Retire;
+        use crate::state::{State, Sweep};
+        let now = chrono::Utc::now();
+        let mut s = State::default();
+        let mut retire = |id: &str, outcome| {
+            s.retires.insert(
+                id.into(),
+                Retire::requested(
+                    RetireRequested {
+                        agent: "agent:h/s/t-1".into(),
+                        host: "h".into(),
+                        decide: None,
+                        rule: None,
+                        replace_lead: None,
+                    },
+                    "agent:h/s/a".into(),
+                    "p".into(),
+                    now,
+                    None,
+                )
+                .answered(outcome),
+            );
+        };
+        retire("kept", RetireOutcome::Kept);
+        retire("gone", RetireOutcome::Gone);
+        let mut sweep = |id: &str, host: &str, retire: Option<&str>, since| {
+            s.sweeps.insert(
+                id.into(),
+                Sweep::requested(
+                    TreesRequested {
+                        agent: "agent:h/s/t-1".into(),
+                        host: host.into(),
+                        repo: "o/r".into(),
+                    },
+                    "host:h".into(),
+                    retire.map(str::to_string),
+                    since,
+                ),
+            );
+        };
+        sweep("of-kept", "me", Some("kept"), now);
+        sweep("of-gone", "me", Some("gone"), now);
+        sweep("of-nothing", "me", None, now);
+        sweep("of-other-host", "h2", Some("gone"), now);
+        sweep("of-unknown-retire", "me", Some("no-such"), now);
+        sweep(
+            "old",
+            "me",
+            Some("gone"),
+            now - crate::spawn::REQUEST_MAX_AGE - chrono::Duration::seconds(1),
+        );
+        let mut seen = std::collections::HashSet::new();
+        let mut ids: Vec<_> = super::due_sweeps(&s, "me", &mut seen, now)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["of-gone", "of-nothing", "of-unknown-retire"]);
+        // Taken up already: not asked again.
+        assert!(super::due_sweeps(&s, "me", &mut seen, now).is_empty());
+    }
 
     #[tokio::test]
     async fn retire_of_an_in_place_agent_succeeds_and_touches_no_tree() {

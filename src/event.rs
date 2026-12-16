@@ -706,6 +706,9 @@ pub struct ResourceHold {
     /// The host's name for it, e.g. `sim` or `build.1`.
     pub resource: String,
     pub pid: u32,
+    /// When the process started: tells the seat from a later process's under a reused pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// What the process says it is doing.
@@ -723,6 +726,14 @@ pub struct ResourceReleased {
     pub resource: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// The released seat's process start: a release naming an earlier attempt does not
+    /// clear a later process's seat under the same pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
+    /// When the released seat took the lock or joined the queue: a release naming an
+    /// earlier seat does not clear a re-take by the same process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
 }
 
 /// A capacity rule: at most `max` worktrees hold any of `resources` on `host` at once, until
@@ -974,6 +985,12 @@ pub struct AgentUnmanaged {
     /// When it was first seen unmanaged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
+    /// The process's start: pins the record against pid reuse — a set records it, a clear
+    /// names the start it clears and is refused for a record started at another time.
+    /// Absent in events from a binary that does not write it; an unnamed clear still
+    /// clears, as it always has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
 }
 
 /// A process an agent started that the watch tick found hung: at most 1% CPU, no change to a
@@ -2183,6 +2200,46 @@ mod tests {
             .error()
             .is_none()
         );
+    }
+
+    #[test]
+    fn the_seat_fields_read_the_old_wire_shape_and_write_none_of_their_own() {
+        // Events are deny_unknown_fields: the deployed binary refuses an event carrying
+        // `started`/`since`, so until phase 2 every writer sends none and the serialized
+        // event is byte-identical. Both directions are pinned here.
+        let hold: ResourceHold = serde_json::from_value(serde_json::json!({
+            "host": "h", "resource": "r", "pid": 7, "since": "2025-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(hold.started.is_none());
+        assert!(!serde_json::to_string(&hold).unwrap().contains("started"));
+
+        let released: ResourceReleased = serde_json::from_value(serde_json::json!({
+            "host": "h", "resource": "r", "pid": 7
+        }))
+        .unwrap();
+        assert!(released.started.is_none() && released.since.is_none());
+        let s = serde_json::to_string(&released).unwrap();
+        assert!(!s.contains("started") && !s.contains("since"), "{s}");
+
+        let unmanaged: AgentUnmanaged = serde_json::from_value(serde_json::json!({
+            "host": "h", "pid": 7, "program": "claude"
+        }))
+        .unwrap();
+        assert!(unmanaged.started.is_none());
+        assert!(
+            !serde_json::to_string(&unmanaged)
+                .unwrap()
+                .contains("started")
+        );
+
+        // And a peer that does write them is still read.
+        let hold: ResourceHold = serde_json::from_value(serde_json::json!({
+            "host": "h", "resource": "r", "pid": 7,
+            "started": "2025-01-01T00:00:00Z", "since": "2025-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(hold.started.is_some());
     }
 
     #[test]

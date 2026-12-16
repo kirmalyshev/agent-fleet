@@ -41,14 +41,11 @@ pub struct State {
     pub tasks: BTreeMap<String, Task>,
     /// Open blockers by the id of their `blocker.raised`.
     pub blockers: BTreeMap<String, Blocker>,
-    /// Open asks by the id of their `ask.raised`.
-    pub asks: BTreeMap<String, Ask>,
-    /// Asks answered on the board, by the id of their `ask.raised`; kept for 24 h after the ack.
-    #[serde(default)]
-    pub answers: BTreeMap<String, Answered>,
-    /// Asks withdrawn (`ask.withdrawn`), by the id of their `ask.raised`; kept for 24 h.
-    #[serde(default)]
-    pub withdrawn: BTreeMap<String, Withdrawn>,
+    /// Asks by the id of their `ask.raised`: open, answered (kept for 24 h after the ack) or
+    /// withdrawn (24 h), as one `AskState`.
+    #[serde(flatten, with = "ask_wire")]
+    #[schemars(with = "AskWire")]
+    pub asks: BTreeMap<String, AskState>,
     /// Undelivered doorbells by the id of their `msg.sent`.
     /// Required: an older hub's `/state` must fail to parse, not read as an empty inbox.
     pub mail: BTreeMap<String, Mail>,
@@ -745,15 +742,41 @@ pub struct Resource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Hold {
     pub pid: u32,
+    /// The process's start: the seat's key with `pid` — a later process under the same
+    /// pid is a different seat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
     pub cwd: Option<String>,
     pub scope: Option<String>,
     pub since: DateTime<Utc>,
+}
+
+impl Hold {
+    /// Whether an event naming `pid`/`started` speaks of this seat's process attempt.
+    /// A side that cannot name the start (an event or a record a binary wrote before
+    /// `started` existed) cannot disprove it is this attempt, so it matches — a
+    /// pid-only key, as the fold always ran.
+    fn same_attempt(&self, pid: u32, started: Option<DateTime<Utc>>) -> bool {
+        self.pid == pid && (started.is_none() || self.started.is_none() || self.started == started)
+    }
+
+    /// Whether this standing seat is a newer seat of the attempt the event names — the
+    /// event then belongs to an earlier seat and folds nothing.
+    fn newer_seat_of(
+        &self,
+        pid: u32,
+        started: Option<DateTime<Utc>>,
+        since: DateTime<Utc>,
+    ) -> bool {
+        self.same_attempt(pid, started) && self.since > since
+    }
 }
 
 impl From<&ResourceHold> for Hold {
     fn from(d: &ResourceHold) -> Self {
         Self {
             pid: d.pid,
+            started: d.started,
             cwd: d.cwd.clone(),
             scope: d.scope.clone(),
             since: d.since,
@@ -1257,6 +1280,168 @@ pub struct Withdrawn {
     pub at: DateTime<Utc>,
 }
 
+/// An `ask.raised` and how far it got, as one state. The wire writes the three as the
+/// `asks`/`answers`/`withdrawn` maps it always had.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskState {
+    /// Open on the board.
+    Open(Ask),
+    /// The operator answered; `acked` flips when the asker's host saw it take the tell.
+    Answered(Answered),
+    /// Withdrawn unanswered: the record alone.
+    Withdrawn(Withdrawn),
+}
+
+/// What may move an ask: the `ask.answered`/`ask.withdrawn` bodies, or a `msg.delivered` of
+/// the answer's own tell (`msg` is its event id).
+pub enum AskMove<'a> {
+    Answered {
+        d: &'a crate::event::AskAnswered,
+        at: DateTime<Utc>,
+    },
+    Withdrawn {
+        reason: &'a str,
+        by: &'a str,
+        at: DateTime<Utc>,
+    },
+    Delivered {
+        msg: &'a str,
+        at: DateTime<Utc>,
+    },
+}
+
+impl AskState {
+    /// The transition table; `None`: refused — an answered or withdrawn ask moves no more,
+    /// except the one `msg.delivered` that flips the answer's ack.
+    pub fn next(&self, e: &AskMove) -> Option<AskState> {
+        match (self, e) {
+            (AskState::Open(ask), AskMove::Answered { d, at }) => {
+                Some(AskState::Answered(Answered {
+                    ask: ask.clone(),
+                    answer: d.answer.clone(),
+                    approve: d.approve,
+                    approves: d.approves.clone(),
+                    msg: d.msg.clone(),
+                    at: *at,
+                    acked: None,
+                }))
+            }
+            (AskState::Open(ask), AskMove::Withdrawn { reason, by, at }) => {
+                Some(AskState::Withdrawn(Withdrawn {
+                    ask: ask.clone(),
+                    reason: (*reason).into(),
+                    by: (*by).into(),
+                    at: *at,
+                }))
+            }
+            (AskState::Answered(a), AskMove::Delivered { msg, at })
+                if a.msg == *msg && a.acked.is_none() =>
+            {
+                let mut a = a.clone();
+                a.acked = Some(*at);
+                Some(AskState::Answered(a))
+            }
+            _ => None,
+        }
+    }
+
+    /// The ask itself, however far it got.
+    #[cfg(test)]
+    pub fn ask(&self) -> &Ask {
+        match self {
+            AskState::Open(a) => a,
+            AskState::Answered(a) => &a.ask,
+            AskState::Withdrawn(w) => &w.ask,
+        }
+    }
+
+    /// While it is still open.
+    pub fn open(&self) -> Option<&Ask> {
+        match self {
+            AskState::Open(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The answer record, once there is one.
+    #[cfg(test)]
+    pub fn answered(&self) -> Option<&Answered> {
+        match self {
+            AskState::Answered(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The withdrawal record, once there is one.
+    #[cfg(test)]
+    pub fn withdrawal(&self) -> Option<&Withdrawn> {
+        match self {
+            AskState::Withdrawn(w) => Some(w),
+            _ => None,
+        }
+    }
+}
+
+// `State.asks` on the wire: the three maps it always was, so an older peer and a rollback
+// read them; one enum inside. `//`, not `///`: flattened, a doc comment here would describe
+// the whole `/state`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+pub struct AskWire {
+    /// Open asks by the id of their `ask.raised`.
+    pub asks: BTreeMap<String, Ask>,
+    /// Asks answered on the board; kept for 24 h after the ack.
+    #[serde(default)]
+    pub answers: BTreeMap<String, Answered>,
+    /// Asks withdrawn; kept for 24 h.
+    #[serde(default)]
+    pub withdrawn: BTreeMap<String, Withdrawn>,
+}
+
+pub mod ask_wire {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        asks: &BTreeMap<String, AskState>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut w = AskWire::default();
+        for (id, a) in asks {
+            match a {
+                AskState::Open(ask) => {
+                    w.asks.insert(id.clone(), ask.clone());
+                }
+                AskState::Answered(a) => {
+                    w.answers.insert(id.clone(), a.clone());
+                }
+                AskState::Withdrawn(x) => {
+                    w.withdrawn.insert(id.clone(), x.clone());
+                }
+            }
+        }
+        w.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, AskState>, D::Error> {
+        let w = AskWire::deserialize(d)?;
+        let mut out = BTreeMap::new();
+        out.extend(w.asks.into_iter().map(|(id, a)| (id, AskState::Open(a))));
+        out.extend(
+            w.answers
+                .into_iter()
+                .map(|(id, a)| (id, AskState::Answered(a))),
+        );
+        out.extend(
+            w.withdrawn
+                .into_iter()
+                .map(|(id, x)| (id, AskState::Withdrawn(x))),
+        );
+        Ok(out)
+    }
+}
+
 /// How long an acked answer stays in the state, measured against later events' `ts`.
 pub const ANSWER_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
@@ -1705,11 +1890,208 @@ pub struct JobSession {
     pub started: DateTime<Utc>,
 }
 
-/// A hot process-group report and when it was last refreshed.
+/// A hot process group's record, one value with named states: `Hot` while the group's last
+/// report qualifies, `Stopped` once the host's stop path has stopped every proved-orphan
+/// member — terminal for that start, kept for display. A cleared group leaves no record.
+/// `hog_next` is the transition table; the wire shape is `HogWire`'s.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "HogWire", into = "HogWire")]
+#[schemars(with = "HogWire")]
 pub struct Hog {
+    /// The group's identity and last report payload, whatever the phase.
+    pub group: HogGroup,
+    pub(crate) phase: HogPhase,
+    /// When the last event for it folded.
+    pub ts: DateTime<Utc>,
+}
+
+/// The group identity and display payload a `proc.hog` report carries, shared by both
+/// phases of a `Hog` record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HogGroup {
+    pub host: String,
+    /// The process-group id.
+    pub pgid: u32,
+    /// The first members, at most `hog::MAX_PIDS`; shorter than `procs` when truncated.
+    pub pids: Vec<u32>,
+    /// Live members when the sample was taken.
+    pub procs: u32,
+    /// Summed CPU in percent of one core at the last report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<u32>,
+    /// Root-first parent chain of the hottest member, `name(pid)` entries.
+    pub chain: Vec<String>,
+    /// The oldest member start: the group's identity against pgid reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
+    /// When the first hot sample in this run was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// The `Hog` phases: only `Stopped` has data of its own — what the stop path reported.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HogPhase {
+    /// Still hot: the group's last report qualified.
+    Hot,
+    /// Every member proved an orphan and the host stopped them. Terminal for this
+    /// `started`: a later hot report naming it is refused — the stop is the record's
+    /// answer — while a reused pgid's new start writes a fresh `Hot` over it.
+    Stopped {
+        /// How the stop ended, as the stop path reports it.
+        how: String,
+        /// When the stop ran.
+        at: DateTime<Utc>,
+    },
+}
+
+impl Hog {
+    /// `Some((how, at))` once the host stopped the group.
+    pub fn stopped(&self) -> Option<(&str, DateTime<Utc>)> {
+        match &self.phase {
+            HogPhase::Stopped { how, at } => Some((how.as_str(), *at)),
+            HogPhase::Hot => None,
+        }
+    }
+}
+
+/// `Hog`'s wire shape: the record as one `proc.hog` body plus its refresh time, as written
+/// before the phase enum — `stopped`/`stopped_at` present marks `Stopped`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HogWire {
     pub hog: ProcessHog,
     pub ts: DateTime<Utc>,
+}
+
+impl From<HogWire> for Hog {
+    fn from(w: HogWire) -> Hog {
+        let HogWire { hog: d, ts } = w;
+        let phase = match (d.stopped.clone(), d.stopped_at) {
+            (Some(how), at) => HogPhase::Stopped {
+                how,
+                at: at.unwrap_or(ts),
+            },
+            (None, _) => HogPhase::Hot,
+        };
+        Hog {
+            group: HogGroup {
+                host: d.host,
+                pgid: d.pgid,
+                pids: d.pids,
+                procs: d.procs,
+                cpu_pct: d.cpu_pct,
+                chain: d.chain,
+                started: d.started,
+                since: d.since,
+            },
+            phase,
+            ts,
+        }
+    }
+}
+
+impl From<Hog> for HogWire {
+    fn from(h: Hog) -> HogWire {
+        let Hog {
+            group: g,
+            phase,
+            ts,
+        } = h;
+        let (stopped, stopped_at) = match phase {
+            HogPhase::Hot => (None, None),
+            HogPhase::Stopped { how, at } => (Some(how), Some(at)),
+        };
+        HogWire {
+            hog: ProcessHog {
+                host: g.host,
+                pgid: g.pgid,
+                procs: g.procs,
+                pids: g.pids,
+                cpu_pct: g.cpu_pct,
+                chain: g.chain,
+                started: g.started,
+                since: g.since,
+                stopped,
+                stopped_at,
+            },
+            ts,
+        }
+    }
+}
+
+/// What `hog_next` allows a `proc.hog` event to do to the record it names.
+enum HogMove {
+    /// Write this record.
+    Store(Box<Hog>),
+    /// Remove it.
+    Clear,
+}
+
+/// The `proc.hog` table (`Hog` records are only ever written by the host they name — the
+/// caller gates that): `(none) -> Hot`; `Hot -> Hot` keeps `since` while the oldest member
+/// start matches; `Hot -> Stopped` for the same start; `Stopped` is terminal for its start.
+/// A stop or a clear names the group's `started` — one naming another start is a dead
+/// group's event and refused. Any event older than the record is refused.
+fn hog_next(prev: Option<&Hog>, d: &ProcessHog, ts: DateTime<Utc>) -> Option<HogMove> {
+    if prev.is_some_and(|h| ts < h.ts) {
+        return None;
+    }
+    // A side that cannot name the start (a record or event a binary wrote before
+    // `started` existed) cannot disprove it is this attempt, so it matches.
+    let same = prev.is_some_and(|h| {
+        h.group.started.is_none() || d.started.is_none() || h.group.started == d.started
+    });
+    // The report data a store keeps: the event's, with `since` kept from the record while
+    // the start matches.
+    let group = |d: &ProcessHog| HogGroup {
+        host: d.host.clone(),
+        pgid: d.pgid,
+        pids: d.pids.clone(),
+        procs: d.procs,
+        cpu_pct: d.cpu_pct,
+        chain: d.chain.clone(),
+        started: d
+            .started
+            .or(prev.filter(|_| same).and_then(|h| h.group.started)),
+        since: prev
+            .filter(|_| same)
+            .and_then(|h| h.group.since)
+            .or(d.since)
+            .or(Some(ts)),
+    };
+    if d.cpu_pct.is_none() && d.stopped.is_none() {
+        // A clear names the start it clears; an older binary's names nothing and still
+        // clears, as it always has.
+        return match prev {
+            Some(_) if d.started.is_none() || same => Some(HogMove::Clear),
+            _ => None,
+        };
+    }
+    if let Some(how) = &d.stopped {
+        return match prev {
+            // `Hot -> Stopped` for the same start only: a stop for a group never reported
+            // or for another start is refused; `Stopped` is terminal.
+            Some(h) if same && h.stopped().is_none() => Some(HogMove::Store(Box::new(Hog {
+                group: group(d),
+                phase: HogPhase::Stopped {
+                    how: how.clone(),
+                    at: d.stopped_at.unwrap_or(ts),
+                },
+                ts,
+            }))),
+            _ => None,
+        };
+    }
+    match prev {
+        // `Stopped -> Hot` for the same start is refused; a different start is a new
+        // group on the reused pgid and writes a fresh `Hot`.
+        Some(h) if h.stopped().is_some() && same => None,
+        _ => Some(HogMove::Store(Box::new(Hog {
+            group: group(d),
+            phase: HogPhase::Hot,
+            ts,
+        }))),
+    }
 }
 
 /// How long a hog report stays in the state, measured against later events' `ts`.
@@ -1729,6 +2111,14 @@ pub struct Unmanaged {
     pub cwd: Option<String>,
     /// First seen unmanaged.
     pub since: DateTime<Utc>,
+    /// The process's start: the record's identity against pid reuse — a clear must name it.
+    /// Absent in records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
+    /// The last report's event time: a set older than it — a spool's late replay — folds
+    /// nothing. Absent in records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<DateTime<Utc>>,
 }
 
 /// A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come
@@ -2020,16 +2410,127 @@ pub struct SpawnStart {
     pub at: DateTime<Utc>,
 }
 
-/// A `trees.requested` and the `trees.result` that answered it.
+/// A `trees.requested` and what it stands at. `Expired` is a `Requested` older than the
+/// window a host still picks it up in — derived, since nothing writes it; `Running`, a host
+/// having taken it up, lives only in that host's `serve_sweeps`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "SweepWire", into = "SweepWire")]
+#[schemars(with = "SweepWire")]
 pub struct Sweep {
     pub request: TreesRequested,
     /// Who asked (the request's actor id).
     pub by: String,
+    /// The `retire.requested` that asked (`re` on the request event), when one did.
+    pub retire: Option<String>,
+    /// The request's `ts`.
+    pub since: DateTime<Utc>,
+    phase: SweepPhase,
+}
+
+/// What a sweep request stands at inside the reducer: asked, or answered and how (`Failed` is
+/// `ok: false` — no clone of the repository there, or the host could not look).
+#[derive(Debug, Clone, PartialEq)]
+enum SweepPhase {
+    Requested,
+    Done { answer: TreesResult },
+    Failed { answer: TreesResult },
+}
+
+/// What `/state` shows: the shape older peers read and write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "Sweep")]
+pub struct SweepWire {
+    pub request: TreesRequested,
+    /// Who asked (the request's actor id).
+    pub by: String,
+    /// The `retire.requested` that asked (`re` on the request event), when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<TreesResult>,
     /// The request's `ts`.
     pub since: DateTime<Utc>,
+}
+
+impl From<SweepWire> for Sweep {
+    fn from(w: SweepWire) -> Self {
+        let phase = match w.result {
+            Some(answer) if answer.ok => SweepPhase::Done { answer },
+            Some(answer) => SweepPhase::Failed { answer },
+            None => SweepPhase::Requested,
+        };
+        Self {
+            request: w.request,
+            by: w.by,
+            retire: w.retire,
+            since: w.since,
+            phase,
+        }
+    }
+}
+
+impl From<Sweep> for SweepWire {
+    fn from(s: Sweep) -> Self {
+        let result = match s.phase {
+            SweepPhase::Done { answer } | SweepPhase::Failed { answer } => Some(answer),
+            SweepPhase::Requested => None,
+        };
+        Self {
+            request: s.request,
+            by: s.by,
+            retire: s.retire,
+            result,
+            since: s.since,
+        }
+    }
+}
+
+impl Sweep {
+    pub fn requested(
+        request: TreesRequested,
+        by: String,
+        retire: Option<String>,
+        since: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            request,
+            by,
+            retire,
+            since,
+            phase: SweepPhase::Requested,
+        }
+    }
+
+    /// The answer, once the host it names gave one.
+    pub fn result(&self) -> Option<&TreesResult> {
+        match &self.phase {
+            SweepPhase::Done { answer } | SweepPhase::Failed { answer } => Some(answer),
+            SweepPhase::Requested => None,
+        }
+    }
+
+    /// Still unanswered past the window a host picks a request up in.
+    pub fn expired(&self, now: DateTime<Utc>) -> bool {
+        matches!(self.phase, SweepPhase::Requested)
+            && now - self.since > crate::spawn::REQUEST_MAX_AGE
+    }
+
+    /// The transition table; `None`: refused — a second answer, or one from a host the
+    /// request does not name.
+    fn next(&self, actor: &str, answer: &TreesResult) -> Option<SweepPhase> {
+        match (&self.phase, actor == format!("host:{}", self.request.host)) {
+            (SweepPhase::Requested, true) => Some(if answer.ok {
+                SweepPhase::Done {
+                    answer: answer.clone(),
+                }
+            } else {
+                SweepPhase::Failed {
+                    answer: answer.clone(),
+                }
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// A `merge.requested` and the `merge.result` that answered it.
@@ -5335,7 +5836,10 @@ impl State {
             Known::WorktreeState(_) => {}
             Known::WorktreeProcs(d) => {
                 let key = worktree_key(&d.host, &d.path);
-                if d.procs == 0 {
+                if self.worktree_procs.get(&key).is_some_and(|p| ts < p.ts) {
+                    // An event older than the record — a spool's late replay — changes
+                    // nothing: it must not clear or rewind a newer report.
+                } else if d.procs == 0 {
                     self.worktree_procs.remove(&key);
                 } else {
                     self.worktree_procs.insert(
@@ -5348,21 +5852,55 @@ impl State {
                 }
             }
             Known::ResourceTaken(d) => {
+                let key = worktree_key(&d.host, &d.resource);
+                // An event naming a seat a newer event of the same attempt superseded —
+                // a late event of an earlier seat — folds nothing.
+                if self.resources.get(&key).is_some_and(|r| {
+                    r.holder
+                        .as_ref()
+                        .is_some_and(|h| h.newer_seat_of(d.pid, d.started, d.since))
+                        || r.waiting
+                            .iter()
+                            .any(|w| w.newer_seat_of(d.pid, d.started, d.since))
+                }) {
+                    return;
+                }
                 let r = self.resource_mut(&d.host, &d.resource);
-                r.waiting.retain(|w| w.pid != d.pid);
+                // The seat, not the pid: an earlier process's queue entry under a reused
+                // pid is not this seat's.
+                r.waiting.retain(|w| !w.same_attempt(d.pid, d.started));
                 r.holder = Some(d.into());
             }
             Known::ResourceWaiting(d) => {
+                let key = worktree_key(&d.host, &d.resource);
+                // The same late-event rule as a take: the standing seat it would
+                // rewind is refused.
+                if self.resources.get(&key).is_some_and(|r| {
+                    r.holder
+                        .as_ref()
+                        .is_some_and(|h| h.newer_seat_of(d.pid, d.started, d.since))
+                        || r.waiting
+                            .iter()
+                            .any(|w| w.newer_seat_of(d.pid, d.started, d.since))
+                }) {
+                    return;
+                }
                 let r = self.resource_mut(&d.host, &d.resource);
-                r.waiting.retain(|w| w.pid != d.pid);
+                r.waiting.retain(|w| !w.same_attempt(d.pid, d.started));
                 r.waiting.push(d.into());
                 r.waiting.sort_by_key(|w| w.since);
             }
             Known::ResourceReleased(d) => {
                 let key = worktree_key(&d.host, &d.resource);
                 if let (Some(r), Some(pid)) = (self.resources.get_mut(&key), d.pid) {
-                    r.waiting.retain(|w| w.pid != pid);
-                    if r.holder.as_ref().is_some_and(|h| h.pid == pid) {
+                    // `started` names the attempt, `since` the seat: a release of an
+                    // earlier one misses a seat a reused pid or a re-take took since.
+                    // `None` releases by pid alone.
+                    let gone = |h: &Hold| {
+                        h.same_attempt(pid, d.started) && d.since.is_none_or(|s| h.since == s)
+                    };
+                    r.waiting.retain(|w| !gone(w));
+                    if r.holder.as_ref().is_some_and(gone) {
                         r.holder = None;
                     }
                     if r.holder.is_some() || !r.waiting.is_empty() {
@@ -5633,6 +6171,8 @@ impl State {
                     self.roles.remove(&d.agent);
                 }
             }
+            // The record is the newest heartbeat only: one folded late rewinds nothing.
+            Known::HostHealth(d) if self.hosts.get(&d.host).is_some_and(|h| h.ts >= ts) => {}
             Known::HostHealth(d) => {
                 self.hosts.insert(
                     d.host.clone(),
@@ -5744,7 +6284,7 @@ impl State {
             Known::AskRaised(d) => {
                 self.asks.insert(
                     e.id.clone(),
-                    Ask {
+                    AskState::Open(Ask {
                         project: e.project.clone(),
                         task: e.task.clone(),
                         by: e.actor.id.clone(),
@@ -5754,40 +6294,27 @@ impl State {
                         context: d.context.clone(),
                         cause: d.cause.clone(),
                         since: ts,
-                    },
+                    }),
                 );
             }
             Known::AskAnswered(d) => {
                 if let Some(re) = &e.re
-                    && let Some(ask) = self.asks.remove(re)
+                    && let Some(ask) = self.asks.get_mut(re)
+                    && let Some(next) = ask.next(&AskMove::Answered { d, at: ts })
                 {
-                    self.answers.insert(
-                        re.clone(),
-                        Answered {
-                            ask,
-                            answer: d.answer.clone(),
-                            approve: d.approve,
-                            approves: d.approves.clone(),
-                            msg: d.msg.clone(),
-                            at: ts,
-                            acked: None,
-                        },
-                    );
+                    *ask = next;
                 }
             }
             Known::AskWithdrawn(d) => {
                 if let Some(re) = &e.re
-                    && let Some(ask) = self.asks.remove(re)
+                    && let Some(ask) = self.asks.get_mut(re)
+                    && let Some(next) = ask.next(&AskMove::Withdrawn {
+                        reason: &d.reason,
+                        by: &e.actor.id,
+                        at: ts,
+                    })
                 {
-                    self.withdrawn.insert(
-                        re.clone(),
-                        Withdrawn {
-                            ask,
-                            reason: d.reason.clone(),
-                            by: e.actor.id.clone(),
-                            at: ts,
-                        },
-                    );
+                    *ask = next;
                 }
             }
             Known::MsgSent(d) => {
@@ -6020,8 +6547,10 @@ impl State {
                         },
                     );
                     if from_host {
-                        for a in self.answers.values_mut().filter(|a| &a.msg == re) {
-                            a.acked.get_or_insert(ts);
+                        for a in self.asks.values_mut() {
+                            if let Some(next) = a.next(&AskMove::Delivered { msg: re, at: ts }) {
+                                *a = next;
+                            }
                         }
                         if d.attempts != Some(0) {
                             self.stall_delivered(re, &d.to, ts);
@@ -6166,19 +6695,41 @@ impl State {
                 let key = format!("{}:{}", d.host, d.pid);
                 match &d.program {
                     Some(program) => {
-                        self.unmanaged.insert(
-                            key,
-                            Unmanaged {
-                                host: d.host.clone(),
-                                pid: d.pid,
-                                program: program.clone(),
-                                cwd: d.cwd.clone(),
-                                since: d.since.unwrap_or(ts),
-                            },
-                        );
+                        // A report older than the record — a spool's late replay — is an
+                        // older attempt's event changing the state: refused.
+                        if !self
+                            .unmanaged
+                            .get(&key)
+                            .is_some_and(|u| u.ts.is_some_and(|t| ts < t))
+                        {
+                            self.unmanaged.insert(
+                                key,
+                                Unmanaged {
+                                    host: d.host.clone(),
+                                    pid: d.pid,
+                                    program: program.clone(),
+                                    cwd: d.cwd.clone(),
+                                    since: d.since.unwrap_or(ts),
+                                    started: d.started,
+                                    ts: Some(ts),
+                                },
+                            );
+                        }
                     }
                     None => {
-                        self.unmanaged.remove(&key);
+                        // A clear names the start of the process it reports gone — one
+                        // naming another start is a dead process's, not this record's,
+                        // and the reused pid's record stays. A record that cannot name
+                        // its start cannot disprove it is that attempt, and an older
+                        // binary's clear names nothing: both still clear, as always.
+                        if d.started.is_none()
+                            || self
+                                .unmanaged
+                                .get(&key)
+                                .is_some_and(|u| u.started.is_none() || u.started == d.started)
+                        {
+                            self.unmanaged.remove(&key);
+                        }
                     }
                 }
             }
@@ -6286,11 +6837,16 @@ impl State {
             Known::ProcessDetached(d) => {
                 let key = format!("{}:{}", d.host, d.pid);
                 match d.started {
+                    // An event older than the record — a spool's late replay — is refused:
+                    // a stale set must not rewind a reused pid's record.
                     Some(started)
                         if e.actor.kind == crate::event::ActorKind::Agent
                             && e.actor.id == d.agent
                             && agent_host(&d.agent) == Some(d.host.as_str())
-                            && self.detached.get(&key).is_none_or(|x| x.agent == d.agent) =>
+                            && self
+                                .detached
+                                .get(&key)
+                                .is_none_or(|x| x.agent == d.agent && ts >= x.since) =>
                     {
                         if let Some(sid) = d.sid {
                             let j = self
@@ -6351,7 +6907,11 @@ impl State {
                                 }
                             }
                             None => {
-                                self.detached.remove(&key);
+                                // The clear is refused when the record is newer: a
+                                // spool's late replay must not take a reused pid's.
+                                if self.detached.get(&key).is_none_or(|x| ts >= x.since) {
+                                    self.detached.remove(&key);
+                                }
                             }
                         }
                     }
@@ -6365,24 +6925,14 @@ impl State {
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::ProcessHog(d) => {
                 let key = format!("{}:{}", d.host, d.pgid);
-                if d.cpu_pct.is_none() && d.stopped.is_none() {
-                    self.hogs.remove(&key);
-                } else {
-                    let since = self
-                        .hogs
-                        .get(&key)
-                        .filter(|h| h.hog.started == d.started)
-                        .and_then(|h| h.hog.since);
-                    self.hogs.insert(
-                        key,
-                        Hog {
-                            hog: ProcessHog {
-                                since: since.or(d.since).or(Some(ts)),
-                                ..d.clone()
-                            },
-                            ts,
-                        },
-                    );
+                match hog_next(self.hogs.get(&key), d, ts) {
+                    Some(HogMove::Store(h)) => {
+                        self.hogs.insert(key, *h);
+                    }
+                    Some(HogMove::Clear) => {
+                        self.hogs.remove(&key);
+                    }
+                    None => {}
                 }
             }
             // Kill proof: only the host it names may report or clear it.
@@ -6495,22 +7045,16 @@ impl State {
             Known::TreesRequested(d) => {
                 self.sweeps.insert(
                     e.id.clone(),
-                    Sweep {
-                        request: d.clone(),
-                        by: e.actor.id.clone(),
-                        result: None,
-                        since: ts,
-                    },
+                    Sweep::requested(d.clone(), e.actor.id.clone(), e.re.clone(), ts),
                 );
             }
             // Only the host it names may answer, and only once.
             Known::TreesResult(d) => {
                 if let Some(re) = &e.re
                     && let Some(w) = self.sweeps.get_mut(re)
-                    && w.result.is_none()
-                    && e.actor.id == format!("host:{}", w.request.host)
+                    && let Some(phase) = w.next(&e.actor.id, d)
                 {
-                    w.result = Some(d.clone());
+                    w.phase = phase;
                 }
             }
             Known::MergeRequested(d) => {
@@ -6678,9 +7222,11 @@ impl State {
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
-        self.answers
-            .retain(|_, a| e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT);
-        self.withdrawn.retain(|_, w| e.ts - w.at <= ANSWER_KEPT);
+        self.asks.retain(|_, a| match a {
+            AskState::Open(_) => true,
+            AskState::Answered(a) => e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT,
+            AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
+        });
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.mail
             .retain(|_, m| m.ended().is_none_or(|at| e.ts - at <= READ_KEPT));
@@ -7199,23 +7745,24 @@ impl State {
                 .map(|r| r.level)
                 .filter(|l| *l >= Level::ImplementationLead)
         };
-        let open = self.asks.iter().filter_map(|(id, ask)| {
-            Some(InboxItem {
-                id: id.clone(),
-                level: level(&ask.by)?,
-                ask: ask.clone(),
-                answer: None,
+        self.asks
+            .iter()
+            .filter_map(|(id, a)| match a {
+                AskState::Open(ask) => Some(InboxItem {
+                    id: id.clone(),
+                    level: level(&ask.by)?,
+                    ask: ask.clone(),
+                    answer: None,
+                }),
+                AskState::Answered(a) => Some(InboxItem {
+                    id: id.clone(),
+                    level: level(&a.ask.by)?,
+                    ask: a.ask.clone(),
+                    answer: Some(a.clone()),
+                }),
+                AskState::Withdrawn(_) => None,
             })
-        });
-        let answered = self.answers.iter().filter_map(|(id, a)| {
-            Some(InboxItem {
-                id: id.clone(),
-                level: level(&a.ask.by)?,
-                ask: a.ask.clone(),
-                answer: Some(a.clone()),
-            })
-        });
-        open.chain(answered).collect()
+            .collect()
     }
 
     /// Open tasks with no live owner, leaving out a `submitted` task that has no owner: that
@@ -9518,6 +10065,7 @@ mod tests {
                 program: Some("claude".into()),
                 cwd: None,
                 since: None,
+                started: None,
             })
         };
         s.apply(&from("host:h", orphan("g")).into_event());
@@ -9774,6 +10322,7 @@ mod tests {
     #[test]
     fn an_unmanaged_report_folds_and_clears() {
         let mut s = State::default();
+        let t0 = Utc::now();
         let seen = ev(
             ActorKind::Host,
             Known::AgentUnmanaged(AgentUnmanaged {
@@ -9782,6 +10331,7 @@ mod tests {
                 program: Some("claude".into()),
                 cwd: Some("/tmp".into()),
                 since: None,
+                started: Some(t0),
             }),
         )
         .into_event();
@@ -9789,6 +10339,7 @@ mod tests {
         let u = &s.unmanaged["h:42"];
         assert_eq!(u.program, "claude");
         assert_eq!(u.since, seen.ts);
+        assert_eq!(u.started, Some(t0));
         let clear = ev(
             ActorKind::Host,
             Known::AgentUnmanaged(AgentUnmanaged {
@@ -9797,11 +10348,74 @@ mod tests {
                 program: None,
                 cwd: None,
                 since: None,
+                started: Some(t0),
             }),
         )
         .into_event();
         s.apply(&clear);
         assert!(s.unmanaged.is_empty());
+    }
+
+    #[test]
+    fn an_unmanaged_clear_names_its_processs_start() {
+        let mut s = State::default();
+        let t0 = Utc::now();
+        let rep = |program: Option<&str>, started| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUnmanaged(AgentUnmanaged {
+                    host: "h".into(),
+                    pid: 42,
+                    program: program.map(str::to_string),
+                    cwd: None,
+                    since: None,
+                    started,
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&rep(Some("claude"), Some(t0)));
+        // A clear naming another start is a dead process's, not this one's: the pid was
+        // reused and the record must stay.
+        s.apply(&rep(None, Some(t0 + chrono::Duration::minutes(1))));
+        assert!(s.unmanaged.contains_key("h:42"));
+        s.apply(&rep(None, Some(t0)));
+        assert!(s.unmanaged.is_empty());
+        // An older binary's clear names nothing and still clears, as it always has.
+        s.apply(&rep(Some("claude"), Some(t0)));
+        s.apply(&rep(None, None));
+        assert!(s.unmanaged.is_empty());
+        // A record that cannot name its start cannot disprove it is the attempt a
+        // started clear names: it clears too.
+        s.apply(&rep(Some("claude"), None));
+        s.apply(&rep(None, Some(t0)));
+        assert!(s.unmanaged.is_empty());
+    }
+
+    #[test]
+    fn an_unmanaged_set_older_than_the_record_folds_nothing() {
+        let mut s = State::default();
+        let t0 = Utc::now();
+        let rep = |program: &str, started| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUnmanaged(AgentUnmanaged {
+                    host: "h".into(),
+                    pid: 42,
+                    program: Some(program.into()),
+                    cwd: None,
+                    since: None,
+                    started,
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&rep("claude", Some(t0)));
+        // A report older than the record — a spool's late replay — is refused.
+        let mut stale = rep("zsh", Some(t0));
+        stale.ts -= chrono::Duration::minutes(5);
+        s.apply(&stale);
+        assert_eq!(s.unmanaged["h:42"].program, "claude");
     }
 
     #[test]
@@ -10664,14 +11278,108 @@ mod tests {
         s.apply(&first);
         s.apply(&hog(Some(83), None));
         let h = &s.hogs["h:100"];
-        assert_eq!(h.hog.since, Some(first.ts), "the first hot report dates it");
-        assert_eq!(h.hog.cpu_pct, Some(83));
+        assert_eq!(
+            h.group.since,
+            Some(first.ts),
+            "the first hot report dates it"
+        );
+        assert_eq!(h.group.cpu_pct, Some(83));
+        assert!(h.stopped().is_none());
         s.apply(&hog(None, Some("TERM 100, 101")));
         let h = &s.hogs["h:100"];
-        assert_eq!(h.hog.stopped.as_deref(), Some("TERM 100, 101"));
-        assert!(h.hog.cpu_pct.is_none(), "a stopped group is no longer hot");
+        assert_eq!(h.stopped().map(|(how, _)| how), Some("TERM 100, 101"));
         s.apply(&hog(None, None));
         assert!(s.hogs.is_empty(), "an empty report clears it");
+    }
+
+    #[test]
+    fn the_hog_table() {
+        let t0 = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let t1 = t0 + chrono::Duration::minutes(10);
+        let rep = |cpu_pct: Option<u32>, stopped: Option<&str>, started| {
+            ev(
+                ActorKind::Host,
+                Known::ProcessHog(ProcessHog {
+                    host: "h".into(),
+                    pgid: 100,
+                    procs: 2,
+                    pids: vec![100, 101],
+                    cpu_pct,
+                    chain: Vec::new(),
+                    started,
+                    since: None,
+                    stopped: stopped.map(str::to_string),
+                    stopped_at: stopped.map(|_| Utc::now()),
+                }),
+            )
+            .into_event()
+        };
+        let hot = rep(Some(80), None, Some(t0));
+        let stop = rep(Some(80), Some("TERM"), Some(t0));
+        let clear = rep(None, None, Some(t0));
+        let mut s = State::default();
+        // A clear or a stop for a group never reported is refused.
+        s.apply(&clear);
+        s.apply(&stop);
+        assert!(s.hogs.is_empty());
+        // (none) -> Hot -> Hot keeps `since` while the start matches.
+        s.apply(&hot);
+        let since = s.hogs["h:100"].group.since;
+        s.apply(&rep(Some(83), None, Some(t0)));
+        assert_eq!(s.hogs["h:100"].group.since, since);
+        // A different start is a different group on the reused pgid: `since` resets.
+        let next = rep(Some(84), None, Some(t1));
+        let next_ts = next.ts;
+        s.apply(&next);
+        let h = &s.hogs["h:100"];
+        assert_eq!(
+            h.group.since,
+            Some(next_ts),
+            "a different start is a new group: since resets"
+        );
+        assert_eq!(h.group.started, Some(t1));
+        // A stop or clear naming another start is a dead group's: refused.
+        s.apply(&rep(Some(80), Some("KILL"), Some(t0)));
+        s.apply(&rep(None, None, Some(t0)));
+        let h = &s.hogs["h:100"];
+        assert!(h.stopped().is_none(), "another start's stop is refused");
+        // Hot -> Stopped for the same start.
+        s.apply(&rep(Some(80), Some("TERM"), Some(t1)));
+        assert!(s.hogs["h:100"].stopped().is_some());
+        // Stopped is terminal: a second stop and a hot report for the same start refuse.
+        let mut later = rep(Some(99), Some("KILL"), Some(t1));
+        later.ts += chrono::Duration::seconds(1);
+        s.apply(&later);
+        assert_eq!(
+            s.hogs["h:100"].stopped().map(|(how, _)| how),
+            Some("TERM"),
+            "a second stop report changes nothing"
+        );
+        let mut hot_again = rep(Some(90), None, Some(t1));
+        hot_again.ts += chrono::Duration::seconds(2);
+        s.apply(&hot_again);
+        assert!(
+            s.hogs["h:100"].stopped().is_some(),
+            "a hot report for a stopped start is refused"
+        );
+        // A reused pgid's new start writes a fresh Hot.
+        let mut new_group = rep(Some(70), None, Some(t1 + chrono::Duration::hours(1)));
+        new_group.ts += chrono::Duration::seconds(3);
+        s.apply(&new_group);
+        assert!(s.hogs["h:100"].stopped().is_none());
+        // An event older than the record is refused.
+        let mut stale = rep(None, None, s.hogs["h:100"].group.started);
+        stale.ts = s.hogs["h:100"].ts - chrono::Duration::minutes(1);
+        s.apply(&stale);
+        assert!(
+            s.hogs.contains_key("h:100"),
+            "a stale replay changes nothing"
+        );
+        // A clear naming the record's start removes it.
+        let mut end = rep(None, None, s.hogs["h:100"].group.started);
+        end.ts = s.hogs["h:100"].ts + chrono::Duration::seconds(1);
+        s.apply(&end);
+        assert!(s.hogs.is_empty());
     }
 
     #[test]
@@ -12251,6 +12959,116 @@ mod tests {
             s.job_sessions.is_empty(),
             "a's record is no newer than itself"
         );
+    }
+
+    /// A `proc.detached` event older than the record it would touch is refused: a spool's
+    /// late replay must not clear a reused pid's record, nor an old set resurrect one.
+    #[test]
+    fn a_late_detached_event_is_refused() {
+        use crate::event::ProcessDetached;
+        let a = "agent:h/s/a";
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        let set = |started, ts| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ProcessDetached(ProcessDetached {
+                    host: "h".into(),
+                    pid: 10,
+                    agent: a.into(),
+                    cmd: Some("sleep 60".into()),
+                    started: Some(started),
+                    sid: None,
+                }),
+            );
+            e.actor.id = a.into();
+            let mut e = e.into_event();
+            e.ts = ts;
+            e
+        };
+        let clear = |ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::ProcessDetached(ProcessDetached {
+                    host: "h".into(),
+                    pid: 10,
+                    agent: a.into(),
+                    cmd: None,
+                    started: None,
+                    sid: None,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        let mut s = State::default();
+        s.apply(&set(t0, t0));
+        // The pid is reused: a new job's record lands.
+        s.apply(&set(
+            t0 + chrono::Duration::minutes(5),
+            t0 + chrono::Duration::minutes(30),
+        ));
+        // The dead job's clear, written before the re-run and replayed late, is refused.
+        s.apply(&clear(t0 + chrono::Duration::minutes(10)));
+        assert!(
+            s.detached.contains_key("h:10"),
+            "a stale clear must not remove a newer record"
+        );
+        // So is a stale set replayed over it.
+        s.apply(&set(t0, t0));
+        assert_eq!(
+            s.detached["h:10"].started,
+            t0 + chrono::Duration::minutes(5),
+            "a stale set must not rewind the record"
+        );
+        // A fresh clear removes it.
+        s.apply(&clear(t0 + chrono::Duration::minutes(40)));
+        assert!(s.detached.is_empty());
+    }
+
+    /// A `worktree.procs` event older than the record it would touch is refused: a spool's
+    /// late replay must not clear a live report or rewind it to an older one.
+    #[test]
+    fn a_late_worktree_procs_event_is_refused() {
+        let rep = |procs: u32, ts| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::WorktreeProcs(WorktreeProcs {
+                    host: "h".into(),
+                    path: "/w".into(),
+                    procs,
+                    rss_kb: 1,
+                    cpu_pct: 0,
+                    names: Vec::new(),
+                    pids: Vec::new(),
+                    orphaned: false,
+                    read_at: None,
+                }),
+            )
+            .into_event();
+            e.ts = ts;
+            e
+        };
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        let mut s = State::default();
+        s.apply(&rep(2, t0));
+        // A report written before the clear, replayed after it, does not clear it.
+        s.apply(&rep(3, t0 + chrono::Duration::minutes(20)));
+        s.apply(&rep(0, t0 + chrono::Duration::minutes(10)));
+        assert_eq!(
+            s.worktree_procs[&worktree_key("h", "/w")].procs.procs,
+            3,
+            "a stale clear must not remove a newer record"
+        );
+        s.apply(&rep(1, t0 + chrono::Duration::minutes(15)));
+        assert_eq!(
+            s.worktree_procs[&worktree_key("h", "/w")].procs.procs,
+            3,
+            "a stale report must not rewind a newer one"
+        );
+        // A fresh clear removes it.
+        s.apply(&rep(0, t0 + chrono::Duration::minutes(30)));
+        assert!(s.worktree_procs.is_empty());
     }
 
     /// #455: `agent.up` opens a session (its own event id); `agent.seen` is the heartbeat of one
@@ -14590,6 +15408,7 @@ mod tests {
             host: "h".into(),
             resource: "sim".into(),
             pid,
+            started: None,
             cwd: None,
             scope: None,
             since,
@@ -14599,6 +15418,8 @@ mod tests {
                 host: "h".into(),
                 resource: "sim".into(),
                 pid,
+                started: None,
+                since: None,
             })
         };
         let fold = |bodies: Vec<Known>| {
@@ -14627,6 +15448,251 @@ mod tests {
         assert!(
             fold(reset).resources.is_empty(),
             "a release without pid clears it"
+        );
+    }
+
+    #[test]
+    fn a_release_names_the_earlier_seat_and_misses_a_reused_pid() {
+        let since = Utc::now();
+        let at = |s: i64| Some(DateTime::from_timestamp(s, 0).unwrap());
+        let hold = |pid, started| {
+            Known::ResourceTaken(ResourceHold {
+                host: "h".into(),
+                resource: "sim".into(),
+                pid,
+                started,
+                cwd: None,
+                scope: None,
+                since,
+            })
+        };
+        let released = |started| {
+            Known::ResourceReleased(ResourceReleased {
+                host: "h".into(),
+                resource: "sim".into(),
+                pid: Some(5),
+                started,
+                since: None,
+            })
+        };
+        let fold = |bodies: Vec<Known>| {
+            let events: Vec<Event> = bodies
+                .into_iter()
+                .map(|b| ev(ActorKind::Host, b).into_event())
+                .collect();
+            State::fold(&events)
+        };
+        // The seat's pid was reused: the release of the earlier attempt is refused.
+        let s = fold(vec![hold(5, at(10)), released(at(10)), hold(5, at(30))]);
+        let r = &s.resources["h:sim"];
+        assert_eq!(
+            r.holder.as_ref().map(|h| h.started),
+            Some(at(30)),
+            "a different start under one pid is a different seat"
+        );
+        let s = fold(vec![hold(5, at(30)), released(at(10))]);
+        assert_eq!(
+            s.resources["h:sim"].holder.as_ref().map(|h| h.started),
+            Some(at(30)),
+            "the earlier attempt's release does not clear the later seat"
+        );
+        // A host that cannot name the start still releases by pid alone.
+        let s = fold(vec![hold(5, at(30)), released(None)]);
+        assert!(s.resources.is_empty());
+
+        // The same process releasing and re-taking is two seats: the first seat's
+        // release, folded late, does not clear the second.
+        let seated = |at_seat: i64| {
+            Known::ResourceTaken(ResourceHold {
+                host: "h".into(),
+                resource: "sim".into(),
+                pid: 5,
+                started: at(30),
+                cwd: None,
+                scope: None,
+                since: DateTime::from_timestamp(at_seat, 0).unwrap(),
+            })
+        };
+        let released_at = |at_seat: i64| {
+            Known::ResourceReleased(ResourceReleased {
+                host: "h".into(),
+                resource: "sim".into(),
+                pid: Some(5),
+                started: at(30),
+                since: Some(DateTime::from_timestamp(at_seat, 0).unwrap()),
+            })
+        };
+        let s = fold(vec![seated(40), seated(50), released_at(40)]);
+        assert_eq!(
+            s.resources["h:sim"].holder.as_ref().map(|h| h.since),
+            Some(DateTime::from_timestamp(50, 0).unwrap()),
+            "the earlier seat's release does not clear the re-take"
+        );
+        let s = fold(vec![seated(40), seated(50), released_at(50)]);
+        assert!(s.resources.is_empty());
+    }
+
+    /// The scan→wire→fold path for a seat that vanished under a standing holder of the
+    /// same pid: the pid-only release is followed by the surviving seat's re-announce,
+    /// and the lock stays held.
+    #[test]
+    fn a_release_while_the_pid_still_holds_reannounces_the_seat() {
+        let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
+        let seat = |waiting: bool, since: i64| {
+            if waiting {
+                crate::scan::Seat::Waiting {
+                    pid: 5,
+                    started: None,
+                    cwd: Some("/w".into()),
+                    scope: None,
+                    since: at(since),
+                }
+            } else {
+                crate::scan::Seat::Holding {
+                    pid: 5,
+                    started: None,
+                    cwd: Some("/w".into()),
+                    scope: None,
+                    since: at(since),
+                }
+            }
+        };
+        let prev = crate::scan::Lock {
+            holder: Some(seat(false, 20)),
+            waiting: vec![seat(true, 10)],
+        };
+        let now = crate::scan::Lock {
+            holder: Some(seat(false, 20)),
+            waiting: vec![],
+        };
+        let bodies: Vec<Known> = crate::scan::lock_changes(None, &prev)
+            .iter()
+            .chain(crate::scan::lock_changes(Some(&prev), &now).iter())
+            .map(|c| crate::host::lock_change_event("h", "sim", c))
+            .collect();
+        let events: Vec<Event> = bodies
+            .into_iter()
+            .map(|b| ev(ActorKind::Host, b).into_event())
+            .collect();
+        let s = State::fold(&events);
+        let r = &s.resources["h:sim"];
+        assert_eq!(
+            r.holder.as_ref().map(|h| h.pid),
+            Some(5),
+            "the standing seat survives the release of its sibling"
+        );
+        assert!(r.waiting.is_empty());
+    }
+
+    /// A pid holding a lock re-queues (a new waiter file under the same pid): the release
+    /// of the old queue entry clears every seat of the pid on the wire, so the surviving
+    /// hold must be announced again ahead of the new waiter — folded after the waiter, the
+    /// older take reads as a late event of an earlier seat and the lock shows free while
+    /// held.
+    #[test]
+    fn a_requeued_waiter_of_the_holders_pid_keeps_the_hold() {
+        let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
+        let seat = |waiting: bool, since: i64| {
+            if waiting {
+                crate::scan::Seat::Waiting {
+                    pid: 5,
+                    started: None,
+                    cwd: None,
+                    scope: None,
+                    since: at(since),
+                }
+            } else {
+                crate::scan::Seat::Holding {
+                    pid: 5,
+                    started: None,
+                    cwd: None,
+                    scope: None,
+                    since: at(since),
+                }
+            }
+        };
+        let prev = crate::scan::Lock {
+            holder: Some(seat(false, 20)),
+            waiting: vec![seat(true, 30)],
+        };
+        let now = crate::scan::Lock {
+            holder: Some(seat(false, 20)),
+            waiting: vec![seat(true, 60)],
+        };
+        let bodies: Vec<Known> = crate::scan::lock_changes(None, &prev)
+            .iter()
+            .chain(crate::scan::lock_changes(Some(&prev), &now).iter())
+            .map(|c| crate::host::lock_change_event("h", "sim", c))
+            .collect();
+        let events: Vec<Event> = bodies
+            .into_iter()
+            .map(|b| ev(ActorKind::Host, b).into_event())
+            .collect();
+        let s = State::fold(&events);
+        let r = &s.resources["h:sim"];
+        assert_eq!(
+            r.holder.as_ref().map(|h| (h.pid, h.since)),
+            Some((5, at(20))),
+            "the standing hold survives its pid's re-queue"
+        );
+        assert_eq!(r.waiting.len(), 1);
+        assert_eq!(r.waiting[0].since, at(60));
+    }
+
+    /// A pid takes the lock while its own older queue entry still stands. The take wipes
+    /// the pid's waiting seats on the fold, and the entry cannot be announced again —
+    /// a pid's seats are one attempt on the wire, so the newer seat's narrative wins
+    /// (`started` on the wire is what will tell them apart). The queue entry resurfaces
+    /// only if the pid's hold releases without it.
+    #[test]
+    fn a_take_drops_the_pids_older_queue_entry_on_the_wire() {
+        let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
+        let seat = |pid: u32, waiting: bool, since: i64| {
+            if waiting {
+                crate::scan::Seat::Waiting {
+                    pid,
+                    started: None,
+                    cwd: None,
+                    scope: None,
+                    since: at(since),
+                }
+            } else {
+                crate::scan::Seat::Holding {
+                    pid,
+                    started: None,
+                    cwd: None,
+                    scope: None,
+                    since: at(since),
+                }
+            }
+        };
+        let prev = crate::scan::Lock {
+            holder: Some(seat(7, false, 10)),
+            waiting: vec![seat(5, true, 15)],
+        };
+        let now = crate::scan::Lock {
+            holder: Some(seat(5, false, 20)),
+            waiting: vec![seat(5, true, 15)],
+        };
+        let bodies: Vec<Known> = crate::scan::lock_changes(None, &prev)
+            .iter()
+            .chain(crate::scan::lock_changes(Some(&prev), &now).iter())
+            .map(|c| crate::host::lock_change_event("h", "sim", c))
+            .collect();
+        let events: Vec<Event> = bodies
+            .into_iter()
+            .map(|b| ev(ActorKind::Host, b).into_event())
+            .collect();
+        let s = State::fold(&events);
+        let r = &s.resources["h:sim"];
+        assert_eq!(
+            r.holder.as_ref().map(|h| (h.pid, h.since)),
+            Some((5, at(20))),
+            "the fresh take lands"
+        );
+        assert!(
+            r.waiting.is_empty(),
+            "the older queue entry of the holder's pid cannot re-land on this wire"
         );
     }
 
@@ -16184,8 +17250,8 @@ mod tests {
         .re(&aid);
         w.actor.id = "agent:h/s/dl".into();
         s.apply(&w.into_event());
-        assert!(s.asks.is_empty(), "gone from the open asks");
-        let w = &s.withdrawn[&aid];
+        assert!(s.asks[&aid].open().is_none(), "gone from the open asks");
+        let w = s.asks[&aid].withdrawal().unwrap();
         assert_eq!(w.reason, "merged already");
         assert_eq!(w.by, "agent:h/s/dl");
         assert_eq!(w.ask.question, "ship it?", "the ask itself is kept");
@@ -16194,7 +17260,7 @@ mod tests {
         let mut late = ask_by("agent:h/s/dl", "later");
         late.ts = w.at + ANSWER_KEPT + chrono::Duration::seconds(1);
         s.apply(&late);
-        assert!(!s.withdrawn.contains_key(&aid));
+        assert!(!s.asks.contains_key(&aid));
     }
 
     #[test]
@@ -16213,7 +17279,7 @@ mod tests {
         ));
         let ask = ask_by("agent:h/s/worker", "ship it?");
         s.apply(&ask);
-        let a = &s.asks[&ask.id];
+        let a = s.asks[&ask.id].ask();
         assert!(s.may_withdraw("agent:h/s/worker", a), "the asker");
         assert!(s.may_withdraw("agent:h/s/lead", a), "its lead");
         assert!(s.may_withdraw("agent:h/s/root", a), "the root");
@@ -16254,7 +17320,10 @@ mod tests {
         .re(&aid);
         ans.actor.id = "human:board".into();
         s.apply(&ans.into_event());
-        assert!(s.asks.is_empty(), "an answered ask is no longer open");
+        assert!(
+            s.asks[&aid].answered().is_some(),
+            "an answered ask is no longer open"
+        );
         let item = &s.inbox()[0];
         assert_eq!(item.answer.as_ref().map(|a| a.answer.as_str()), Some("b"));
         assert_eq!(item.answer.as_ref().and_then(|a| a.acked), None, "sent");
@@ -16278,6 +17347,131 @@ mod tests {
             s.inbox()[0].answer.as_ref().unwrap().acked.is_some(),
             "acked"
         );
+    }
+
+    #[test]
+    fn the_ask_table_refuses_a_second_answer_a_late_withdrawal_and_a_second_ack() {
+        let mut s = State::default();
+        let ask = ask_by("agent:h/s/dl", "ship it?");
+        let aid = ask.id.clone();
+        s.apply(&ask);
+        let answered = || {
+            ev(
+                ActorKind::Human,
+                Known::AskAnswered(AskAnswered {
+                    answer: "b".into(),
+                    approve: false,
+                    approves: None,
+                    msg: "m1".into(),
+                }),
+            )
+            .re(&aid)
+            .into_event()
+        };
+        s.apply(&answered());
+        let an = s.asks[&aid].answered().unwrap().clone();
+        // A second answer, a late withdrawal and a delivered of another tell move nothing.
+        s.apply(&answered());
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }),
+            )
+            .re(&aid)
+            .into_event(),
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/dl".into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: None,
+                    ack: false,
+                    session: None,
+                }),
+            )
+            .re("m-other")
+            .into_event(),
+        );
+        assert_eq!(s.asks[&aid].answered(), Some(&an));
+        // The answer's own tell acks it once; a second delivered does not move the time.
+        let ack = |mid: &str| {
+            ev(
+                ActorKind::Host,
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/dl".into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: None,
+                    ack: false,
+                    session: None,
+                }),
+            )
+            .re(mid)
+            .into_event()
+        };
+        s.apply(&ack("m1"));
+        let first = s.asks[&aid].answered().unwrap().acked.unwrap();
+        let mut later = ack("m1");
+        later.ts = first + chrono::Duration::seconds(1);
+        s.apply(&later);
+        assert_eq!(s.asks[&aid].answered().unwrap().acked, Some(first));
+        // A withdrawn ask refuses everything too.
+        let ask2 = ask_by("agent:h/s/dl", "another?");
+        s.apply(&ask2);
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }),
+            )
+            .re(&ask2.id)
+            .into_event(),
+        );
+        s.apply(
+            &ev(
+                ActorKind::Human,
+                Known::AskAnswered(AskAnswered {
+                    answer: "b".into(),
+                    approve: false,
+                    approves: None,
+                    msg: "m2".into(),
+                }),
+            )
+            .re(&ask2.id)
+            .into_event(),
+        );
+        assert!(s.asks[&ask2.id].withdrawal().is_some());
+    }
+
+    #[test]
+    fn asks_answers_and_withdrawn_keep_their_wire_maps() {
+        let old = serde_json::json!({
+            "asks": {"a1": {"project": "", "task": null, "by": "agent:h/s/a", "question": "q?",
+                            "options": [], "recommendation": null, "context": null,
+                            "since": "2026-01-01T00:00:00Z"}},
+            "answers": {"a2": {"ask": {"project": "", "task": null, "by": "agent:h/s/a",
+                                       "question": "q2?", "options": [], "recommendation": null,
+                                       "context": null, "since": "2026-01-01T00:00:00Z"},
+                               "answer": "yes", "approve": true, "approves": "q2?", "msg": "m1",
+                               "at": "2026-01-01T00:01:00Z", "acked": "2026-01-01T00:02:00Z"}},
+            "withdrawn": {"a3": {"ask": {"project": "", "task": null, "by": "agent:h/s/a",
+                                         "question": "q3?", "options": [], "recommendation": null,
+                                         "context": null, "since": "2026-01-01T00:00:00Z"},
+                                 "reason": "moot", "by": "agent:h/s/a",
+                                 "at": "2026-01-01T00:03:00Z"}},
+        });
+        #[derive(Serialize, Deserialize)]
+        struct Holder {
+            #[serde(flatten, with = "crate::state::ask_wire")]
+            asks: BTreeMap<String, AskState>,
+        }
+        let h: Holder = serde_json::from_value(old.clone()).unwrap();
+        assert!(h.asks["a1"].open().is_some());
+        assert!(h.asks["a2"].answered().unwrap().approve);
+        assert_eq!(h.asks["a3"].withdrawal().unwrap().reason, "moot");
+        assert_eq!(serde_json::to_value(&h).unwrap(), old);
     }
 
     /// #548: the hub reads `agent.cleared` before any host writes it, so a rollback to it replays
@@ -16713,27 +17907,54 @@ mod tests {
                 host: "box".into(),
                 repo: "o/r".into(),
             }),
-        );
+        )
+        .re("retire-1");
         let id = req.id.clone();
         s.apply(&req.into_event());
-        assert_eq!(s.sweeps[&id].request.host, "box");
-        let answer = |host: &str, text: &str| {
+        let w = &s.sweeps[&id];
+        assert_eq!(w.request.host, "box");
+        assert_eq!(w.retire.as_deref(), Some("retire-1"));
+        assert_eq!(w.phase, SweepPhase::Requested);
+        let answer = |host: &str, ok: bool, text: &str| {
             by(
                 host,
                 Known::TreesResult(TreesResult {
                     agent: "agent:mac/s/dv-1".into(),
-                    ok: true,
+                    ok,
                     text: text.into(),
                 }),
             )
             .re(&id)
             .into_event()
         };
-        s.apply(&answer("host:mac", "mac"));
-        assert!(s.sweeps[&id].result.is_none(), "another host cannot answer");
-        s.apply(&answer("host:box", "first"));
-        s.apply(&answer("host:box", "second"));
-        assert_eq!(s.sweeps[&id].result.as_ref().unwrap().text, "first");
+        s.apply(&answer("host:mac", true, "mac"));
+        assert!(
+            s.sweeps[&id].result().is_none(),
+            "another host cannot answer"
+        );
+        s.apply(&answer("host:box", false, "no clone"));
+        s.apply(&answer("host:box", true, "second"));
+        assert_eq!(
+            s.sweeps[&id].phase,
+            SweepPhase::Failed {
+                answer: TreesResult {
+                    agent: "agent:mac/s/dv-1".into(),
+                    ok: false,
+                    text: "no clone".into()
+                }
+            },
+            "the first answer stands; a second is refused"
+        );
+        // A request nobody answered within the host's pickup window is expired — derived,
+        // since nothing writes it.
+        let w = &s.sweeps[&id];
+        assert!(!w.expired(w.since + crate::spawn::REQUEST_MAX_AGE));
+        let mut s2 = State::default();
+        s2.apply(&by("host:mac", Known::TreesRequested(w.request.clone())).into_event());
+        let w2 = s2.sweeps.values().next().unwrap();
+        assert!(
+            w2.expired(w2.since + crate::spawn::REQUEST_MAX_AGE + chrono::Duration::seconds(1))
+        );
     }
 
     fn by(id: &str, body: Known) -> Envelope<Known> {
@@ -17235,6 +18456,45 @@ mod tests {
         );
         s.apply(&health(None));
         assert_eq!(s.hosts["h"].started, None, "an old host says nothing");
+    }
+
+    #[test]
+    fn an_older_host_health_does_not_rewind_the_record() {
+        let mut s = State::default();
+        let health = |commit: &str, plus: i64| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::HostHealth(Box::new(HostHealth {
+                    host: "h".into(),
+                    disk_free: 1,
+                    disk_total: 2,
+                    agents: 0,
+                    machine: None,
+                    disk: None,
+                    repos: Vec::new(),
+                    claude_untrusted: None,
+                    commit: Some(commit.into()),
+                    behind_since: None,
+                    stats: None,
+                })),
+            );
+            e.ts += chrono::Duration::seconds(plus);
+            e.into_event()
+        };
+        let first = health("aaa", 10);
+        let at = first.ts;
+        s.apply(&first);
+        // Folded late: a heartbeat older than the stored one rewinds nothing.
+        s.apply(&health("bbb", 5));
+        assert_eq!(
+            s.hosts["h"].commit.as_deref(),
+            Some("aaa"),
+            "a late older heartbeat is refused"
+        );
+        assert_eq!(s.hosts["h"].ts, at);
+        // A newer one replaces.
+        s.apply(&health("ccc", 20));
+        assert_eq!(s.hosts["h"].commit.as_deref(), Some("ccc"));
     }
 
     #[test]

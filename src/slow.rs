@@ -456,6 +456,7 @@ pub fn asks(
     };
     s.asks
         .iter()
+        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
         .filter(|(_, a)| {
             live_ask(s, a)
                 && (escalation(a) || now - a.since >= Duration::minutes(cfg.ask_min as i64))
@@ -542,7 +543,12 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     }
     let mut open_asks: Vec<(&String, &crate::state::Ask)> = Vec::new();
     let mut moot_asks: Vec<(&String, &crate::state::Ask, String)> = Vec::new();
-    for (id, a) in s.asks.iter().filter(|(_, a)| live_ask(s, a)) {
+    for (id, a) in s
+        .asks
+        .iter()
+        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter(|(_, a)| live_ask(s, a))
+    {
         match moot(s, a) {
             Some(why) => moot_asks.push((id, a, why)),
             None => open_asks.push((id, a)),
@@ -865,9 +871,11 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
         let mine = |a: &crate::state::Ask| {
             a.by.starts_with("host:") && a.cause.as_deref() == Some(key.as_str())
         };
-        let settled = s.asks.values().any(mine)
-            || s.answers.values().any(|x| mine(&x.ask) && x.at >= since)
-            || s.withdrawn.values().any(|x| mine(&x.ask) && x.at >= since);
+        let settled = s.asks.values().any(|x| match x {
+            crate::state::AskState::Open(a) => mine(a),
+            crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
+            crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
+        });
         let resets_soon = key.starts_with("quota:") && card.until.is_some_and(|u| u - now <= min);
         if now - since < min || settled || resets_soon {
             continue;
@@ -879,7 +887,11 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
             action: card.action.clone(),
         });
     }
-    for (id, a) in &s.asks {
+    for (id, a) in s
+        .asks
+        .iter()
+        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+    {
         if let Some(key) = a.cause.as_deref()
             && a.by.starts_with("host:")
             && !cards.contains_key(key)
@@ -1890,7 +1902,7 @@ mod tests {
         log.push(reviewer_spawn("sp8", 20, "agent:h/s/rv8", 8));
         log.push(spawn_failed("sp8", 21, "agent:h/s/rv8", &trust_error()));
         let s = fold(&log);
-        assert!(s.asks["esc1"].cause.is_some());
+        assert!(s.asks["esc1"].ask().cause.is_some());
         assert!(escalations(&s, "h", at(60), &cfg).is_empty());
         // The operator trusts the folder: the host's health stops listing it, and the ask goes.
         log.push(health("hh", 70, &[]));
@@ -1973,11 +1985,11 @@ mod tests {
         let inbox = s.inbox();
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].level, Level::RootCoordinator);
-        let ask = &s.asks[&e.id];
+        let ask = s.asks[&e.id].ask();
         assert!(s.may_withdraw("host:other", ask), "the root may move hosts");
         assert!(!s.may_withdraw("agent:h/s/x", ask));
         s.apply(&role("role-root", 0, ROOT, Level::RootCoordinator, None));
-        assert!(s.may_withdraw(ROOT, &s.asks[&e.id].clone()));
+        assert!(s.may_withdraw(ROOT, &s.asks[&e.id].ask().clone()));
     }
 
     const CX: &str = "agent:h/s/cx";

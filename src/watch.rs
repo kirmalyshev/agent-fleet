@@ -1534,29 +1534,32 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
     let mut tick = tokio::time::interval(EVERY);
     // A stalled tick must not fire the next ones back to back: streaks count real intervals.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first look waits a full interval: at start the replica may not have caught up, and a
-    // live agent missing from it would look like an orphan's owner gone.
-    let mut last_prs = Some(std::time::Instant::now());
     // The `gh` step runs on its own task: a slow `gh` never delays the next tick, and a step
-    // still running is not started twice.
-    let mut prs: Option<tokio::task::JoinHandle<()>> = None;
+    // still running is not started twice. The first look waits a full interval: at start the
+    // replica may not have caught up, and a live agent missing from it would look like an
+    // orphan's owner gone.
+    let mut prs: crate::host::Job<()> = crate::host::Job::Idle {
+        last: Some(std::time::Instant::now()),
+    };
     loop {
         tick.tick().await;
         if let Err(err) = once(&host, &mut w).await {
             eprintln!("agent-fleet host: watch: {err:#}");
         }
-        if last_prs.is_none_or(|t| t.elapsed() >= ORPHAN_PR_EVERY)
-            && prs.as_ref().is_none_or(|h| h.is_finished())
-        {
-            last_prs = Some(std::time::Instant::now());
+        if !prs.running() && prs.last().is_none_or(|t| t.elapsed() >= ORPHAN_PR_EVERY) {
             let host = host.clone();
-            prs = Some(tokio::spawn(async move {
+            prs.start(async move {
                 match tokio::time::timeout(ORPHAN_PR_TIMEOUT, orphan_prs(&host)).await {
                     Ok(Err(err)) => eprintln!("agent-fleet host: orphan PRs: {err:#}"),
                     Err(_) => eprintln!("agent-fleet host: orphan PRs: timed out"),
                     Ok(Ok(())) => {}
                 }
-            }));
+            });
+        }
+        // Collected: a failed or timed-out step is the task's own report; a panicked one
+        // must not wedge the next interval.
+        if let Some(Err(e)) = prs.take_finished().await {
+            eprintln!("agent-fleet host: orphan PRs task: {e}");
         }
     }
 }
@@ -1574,8 +1577,19 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
     if cfgs.is_empty() {
         return Ok(());
     }
-    let view = host.view()?;
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    orphan_apply(host, &gh, cfgs).await
+}
+
+/// One pass of the orphan-PR check on the configured repos: scan on one view, then the
+/// acts. Each close re-reads live branches on a state folded at the close — an agent
+/// that took the branch since the scan refuses it.
+async fn orphan_apply(
+    host: &Arc<Host>,
+    gh: &str,
+    cfgs: Vec<crate::orphanpr::Config>,
+) -> anyhow::Result<()> {
+    let view = host.view()?;
     let now = Utc::now();
     let mut seen = std::collections::BTreeSet::new();
     for mut cfg in cfgs {
@@ -1583,14 +1597,19 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
         if let Some(r) = &mut cfg.repos {
             r.retain(|r| seen.insert(r.clone()));
         }
-        let (orphans, errs) = crate::orphanpr::scan(&gh, &view.state, &cfg, now).await;
+        let (orphans, errs) = crate::orphanpr::scan(gh, &view.state, &cfg, now).await;
         for (repo, e) in errs {
             eprintln!("agent-fleet host: orphan PRs: {repo}: {e}");
         }
         for act in crate::orphanpr::acts(orphans, &view.state, &view.events, now) {
             match act {
                 crate::orphanpr::Act::Close(o) => {
-                    let note = crate::orphanpr::close_note(&gh, &o).await;
+                    let note = crate::orphanpr::close_note(
+                        gh,
+                        || async { host.view().map(|v| v.state.clone()) },
+                        &o,
+                    )
+                    .await;
                     eprintln!("agent-fleet host: orphan PR {}#{}{note}", o.repo, o.number);
                 }
                 crate::orphanpr::Act::Tell { to, key, text } => {
@@ -1689,10 +1708,10 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     for (name, dir) in &host.cfg.locks {
         let l = crate::scan::read_lock(dir);
         if let Some(h) = &l.holder {
-            holders.insert(h.pid, name.clone());
+            holders.insert(h.pid(), name.clone());
         }
         for q in l.waiting {
-            seen.waiting.insert(q.pid, (name.clone(), q.since));
+            seen.waiting.insert(q.pid(), (name.clone(), q.since()));
         }
     }
     let kept_at = Utc::now();
@@ -4860,6 +4879,7 @@ mod tests {
                 holder: None,
                 waiting: vec![crate::state::Hold {
                     pid: 40,
+                    started: None,
                     cwd: None,
                     scope: None,
                     since: at(-40),
@@ -5175,6 +5195,144 @@ mod tests {
         assert_eq!(
             e.text(4),
             "0% CPU, output not a file, no working child for 4m; deepest: xcrun simctl bootstatus ABC -b"
+        );
+    }
+
+    /// The orphan close folds the state at the close, not the scan's view: an agent that
+    /// takes the PR's branch while `gh pr view` is out refuses the close. The scan reads
+    /// an empty replica; between it and `gh pr close`, the agent's `agent.up`, `agent.usage`
+    /// and `worktree.state` land.
+    #[tokio::test]
+    async fn the_orphan_close_reads_the_live_state_not_the_scans() {
+        use crate::event::{
+            Actor, ActorKind, AgentState, AgentUp, AgentUsage, Envelope, WorktreeState,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let landed = dir.path().join("landed");
+        let bin = dir.path().join("gh");
+        crate::write_script(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+echo "$@" >> {calls:?}
+case "$1 $2 $6" in
+  "pr list open") echo '[{{"number":1,"headRefName":"s-1","headRefOid":"sha1","isDraft":false,"updatedAt":"2026-11-01T00:00:00Z","closingIssuesReferences":[{{"id":"I_x","number":5,"repository":{{"id":"R_x","name":"r","owner":{{"id":"U_x","login":"o"}}}},"url":"https://github.com/o/r/issues/5"}}],"files":[{{"path":"src/a.rs"}}]}}]' ;;
+  "pr list merged") echo '[{{"number":9,"closingIssuesReferences":[{{"id":"I_x","number":5,"repository":{{"id":"R_x","name":"r","owner":{{"id":"U_x","login":"o"}}}},"url":"https://github.com/o/r/issues/5"}}]}}]' ;;
+  "issue list all") echo '[{{"number":5,"state":"CLOSED"}}]' ;;
+  "pr view"*)
+    for i in $(seq 1 12000); do [ -f {landed:?} ] && break; sleep 0.005; done
+    echo '{{"number":1,"headRefOid":"sha1","headRefName":"s-1","state":"OPEN"}}' ;;
+  "pr close"*) : ;;
+  *) echo "unexpected: $@" >&2; exit 1 ;;
+esac
+"#
+            ),
+        );
+        let replica = dir.path().join("replica.db");
+        let host = std::sync::Arc::new(Host::new(
+            crate::host::Config {
+                host: "h".into(),
+                session: "s".into(),
+                mux: crate::mux::Mux::herdr(dir.path().join("herdr.sock")),
+                replica: replica.clone(),
+                data_dir: dir.path().to_path_buf(),
+                repos: Vec::new(),
+                checkouts: Default::default(),
+                config_dir: None,
+                locks: Vec::new(),
+                stall_min: 15,
+                waiting_min: 10,
+                stuck_act: false,
+            },
+            crate::client::Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            crate::store::Store::open(&replica).unwrap(),
+        ));
+        // While `gh pr view` is out, an agent lands on the branch the scan found orphaned.
+        let (h2, calls2, landed2) = (host.clone(), calls.clone(), landed.clone());
+        let late = tokio::spawn(async move {
+            for _ in 0..2000 {
+                if std::fs::read_to_string(&calls2)
+                    .map(|t| t.contains("pr view"))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let actor = || Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let events = [
+                Envelope::new(
+                    actor(),
+                    "p",
+                    Known::AgentUp(AgentUp {
+                        agent: "agent:h/s/a".into(),
+                        host: "h".into(),
+                        kind: Some("claude".into()),
+                        state: AgentState::Working,
+                        pane: Some("w:1".into()),
+                    }),
+                ),
+                Envelope::new(
+                    actor(),
+                    "p",
+                    Known::AgentUsage(AgentUsage {
+                        agent: "agent:h/s/a".into(),
+                        rss_kb: None,
+                        cpu_pct: None,
+                        procs: None,
+                        cwd: Some("/w/a/src".into()),
+                        session: None,
+                    }),
+                ),
+                Envelope::new(
+                    actor(),
+                    "p",
+                    Known::WorktreeState(WorktreeState {
+                        host: "h".into(),
+                        path: "/w/a".into(),
+                        repo: "/r".into(),
+                        branch: Some("s-1".into()),
+                        head: "abc".into(),
+                        unpushed: 0,
+                        dirty: 0,
+                        dirty_submodules: 0,
+                        files: vec![],
+                        last_commit: Utc::now(),
+                        in_main: false,
+                        herdr: false,
+                    }),
+                ),
+            ];
+            {
+                let r = h2.replica.lock().unwrap();
+                for e in events {
+                    r.append(&e.into_event()).unwrap();
+                }
+            }
+            std::fs::write(&landed2, "x").unwrap();
+        });
+        let cfg = crate::orphanpr::Config {
+            repos: Some(vec!["o/r".into()]),
+            apply: true,
+            ..Default::default()
+        };
+        orphan_apply(&host, bin.to_str().unwrap(), vec![cfg])
+            .await
+            .unwrap();
+        late.await.unwrap();
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(calls.contains("pr view"), "{calls}");
+        assert!(
+            !calls.contains("pr close"),
+            "an agent took the branch mid-close: the close must refuse\n{calls}"
         );
     }
 }

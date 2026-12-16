@@ -64,6 +64,8 @@ impl Default for Config {
 pub struct Pr {
     pub number: u64,
     pub head: String,
+    /// The head commit the snapshot saw: a `Closing` decision re-reads it before acting.
+    pub head_sha: String,
     pub draft: bool,
     pub updated: DateTime<Utc>,
     /// Issues the PR closes.
@@ -83,13 +85,17 @@ pub struct Snapshot {
     pub issues: BTreeMap<u64, String>,
 }
 
+/// #649's `OrphanPr`, the two states a quiet, unowned PR leaves `classify` in — `Owned` and
+/// `Quiet` produce no orphan, `Closed` is the applied answer. `Closing` carries the
+/// snapshot's head sha: `close` re-reads the head and the live branches before
+/// `gh pr close` and refuses when either moved since the snapshot.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    /// A newer merged PR closes the same issue (`by`), or every issue it closes is closed already
-    /// (`None`): close it with a comment, keep the branch.
-    Close { by: Option<u64> },
+pub enum OrphanPr {
     /// Tell the root coordinator; why a person has to look.
-    Report(&'static str),
+    Reported(&'static str),
+    /// A newer merged PR closes the same issue (`by`), or every issue it closes is closed
+    /// already (`None`): close it with a comment, keep the branch.
+    Closing { by: Option<u64>, head_sha: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,7 +104,7 @@ pub struct Orphan {
     pub number: u64,
     pub age: Duration,
     pub detail: String,
-    pub action: Action,
+    pub action: OrphanPr,
 }
 
 fn guarded(files: &[String], patterns: &[String]) -> bool {
@@ -139,13 +145,16 @@ pub fn classify(
             && pr.closes.iter().all(|i| closed(i) || newer(i).is_some());
         let by = pr.closes.iter().find_map(newer);
         let action = if pr.draft {
-            Action::Report("a draft waits for a person")
+            OrphanPr::Reported("a draft waits for a person")
         } else if pr.files.len() >= FILES_CAP || guarded(&pr.files, &cfg.guarded) {
-            Action::Report("touches a guarded surface, waits for a person")
+            OrphanPr::Reported("touches a guarded surface, waits for a person")
         } else if covered {
-            Action::Close { by }
+            OrphanPr::Closing {
+                by,
+                head_sha: pr.head_sha.clone(),
+            }
         } else {
-            Action::Report("a newer merged PR or a closed issue does not cover all its issues")
+            OrphanPr::Reported("a newer merged PR or a closed issue does not cover all its issues")
         };
         let issues = if pr.closes.is_empty() {
             "closes no issue".to_string()
@@ -230,7 +239,7 @@ pub async fn fetch(bin: &str, repo: &str) -> Result<Snapshot> {
             "--limit",
             "100",
             "--json",
-            "number,headRefName,isDraft,updatedAt,closingIssuesReferences,files",
+            "number,headRefName,headRefOid,isDraft,updatedAt,closingIssuesReferences,files",
         ],
     )
     .await?;
@@ -283,6 +292,7 @@ pub async fn fetch(bin: &str, repo: &str) -> Result<Snapshot> {
         Some(Pr {
             number: p["number"].as_u64()?,
             head: p["headRefName"].as_str()?.to_string(),
+            head_sha: p["headRefOid"].as_str()?.to_string(),
             draft: p["isDraft"].as_bool()?,
             updated: p["updatedAt"].as_str()?.parse().ok()?,
             closes: closes(p, repo).0,
@@ -312,8 +322,86 @@ pub async fn fetch(bin: &str, repo: &str) -> Result<Snapshot> {
     })
 }
 
-/// Close PR `n` with a comment; the branch stays.
-pub async fn close(bin: &str, repo: &str, n: u64, by: Option<u64>) -> Result<()> {
+/// `close`'s answer: the close ran, or the re-check refused it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloseOut {
+    /// `gh pr close` ran; the branch is kept.
+    Closed,
+    /// What moved since the snapshot: the PR is left open.
+    Refused(String),
+}
+
+/// The `Closing` re-check, the pure half of `close`: the head `gh` reads now must be the
+/// snapshot's `snap_sha`, and no live or returning agent may own `head` — nor may an
+/// agent's branch be unknown (`live_branches`' `unknown`, the earlier guard of the kind).
+/// `Err` is what changed; a refused close is left open, never reported as closed.
+fn close_gate(
+    snap_sha: &str,
+    now_sha: &str,
+    head: &str,
+    live: &BTreeSet<String>,
+    unknown: bool,
+) -> Result<(), String> {
+    if now_sha != snap_sha {
+        return Err("its head moved since the scan".to_string());
+    }
+    if unknown {
+        return Err("an agent's branch is unknown".to_string());
+    }
+    if live.contains(head) {
+        return Err("an agent owns the branch now".to_string());
+    }
+    Ok(())
+}
+
+/// Close PR `n` with a comment; the branch stays. First the `Closing` re-check: `gh pr
+/// view` must still name the snapshot's `snap_sha` and the PR must still be open, and
+/// `live_branches` on a state folded NOW — `fresh` re-reads it after `gh` answered; the
+/// scan's state is stale by the time the close runs — must still find no owner, else
+/// the close is refused: the comment claims "no live agent owns this branch" only while
+/// that still holds.
+pub async fn close<F, Fut>(
+    bin: &str,
+    repo: &str,
+    n: u64,
+    by: Option<u64>,
+    snap_sha: &str,
+    fresh: F,
+) -> Result<CloseOut>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::state::State>>,
+{
+    let v = gh(
+        bin,
+        &[
+            "pr",
+            "view",
+            &n.to_string(),
+            "-R",
+            repo,
+            "--json",
+            "headRefOid,headRefName,state",
+        ],
+    )
+    .await?;
+    if v["state"].as_str() != Some("OPEN") {
+        return Ok(CloseOut::Refused(format!(
+            "it is {}",
+            v["state"].as_str().unwrap_or("gone")
+        )));
+    }
+    let s = fresh().await.context("the live state is unreadable")?;
+    let (live, unknown) = live_branches(&s);
+    if let Err(why) = close_gate(
+        snap_sha,
+        v["headRefOid"].as_str().unwrap_or_default(),
+        v["headRefName"].as_str().unwrap_or_default(),
+        &live,
+        unknown,
+    ) {
+        return Ok(CloseOut::Refused(why));
+    }
     let why = match by {
         Some(by) => format!("#{by} merged since and closes the same issue"),
         None => "the issue it closes is closed already".to_string(),
@@ -340,7 +428,7 @@ pub async fn close(bin: &str, repo: &str, n: u64, by: Option<u64>) -> Result<()>
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(())
+    Ok(CloseOut::Closed)
 }
 
 /// Head branches of the worktrees live agents work in, and whether some agent has none we can
@@ -411,8 +499,8 @@ pub async fn scan(
     }
     if unknown {
         for o in &mut found {
-            if matches!(o.action, Action::Close { .. }) {
-                o.action = Action::Report("an agent's branch is unknown, so nothing is closed");
+            if matches!(o.action, OrphanPr::Closing { .. }) {
+                o.action = OrphanPr::Reported("an agent's branch is unknown, so nothing is closed");
             }
         }
     }
@@ -461,15 +549,23 @@ fn missing(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// The `--apply` outcome of one orphan, as a finding-detail suffix: a `Close` runs `gh pr close`,
-/// a report adds nothing.
-pub async fn close_note(bin: &str, o: &Orphan) -> String {
+/// The `--apply` outcome of one orphan, as a finding-detail suffix: a `Closing` re-checks
+/// then runs `gh pr close`, a report adds nothing. `fresh` folds the state at the close —
+/// the scan's snapshot is stale by then (`close` re-reads live branches through it).
+pub async fn close_note<F, Fut>(bin: &str, fresh: F, o: &Orphan) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::state::State>>,
+{
     match &o.action {
-        Action::Close { by } => match close(bin, &o.repo, o.number, *by).await {
-            Ok(()) => "; closed, branch kept".into(),
-            Err(e) => format!("; close failed: {e:#}"),
-        },
-        Action::Report(_) => String::new(),
+        OrphanPr::Closing { by, head_sha } => {
+            match close(bin, &o.repo, o.number, *by, head_sha, fresh).await {
+                Ok(CloseOut::Closed) => "; closed, branch kept".into(),
+                Ok(CloseOut::Refused(why)) => format!("; left open: {why}"),
+                Err(e) => format!("; close failed: {e:#}"),
+            }
+        }
+        OrphanPr::Reported(_) => String::new(),
     }
 }
 
@@ -488,8 +584,8 @@ pub enum Act {
 /// A report is told again only after this long without a change.
 pub const RETELL: Duration = Duration::days(7);
 
-/// Close each `Close`; tell the root coordinator of each `Report` it was not told of within
-/// `RETELL` (the log is the dedupe across restarts).
+/// Close each `Closing`; tell the root coordinator of each `Reported` it was not told of
+/// within `RETELL` (the log is the dedupe across restarts).
 pub fn acts(
     orphans: Vec<Orphan>,
     s: &crate::state::State,
@@ -499,7 +595,7 @@ pub fn acts(
     let root = root_of(s);
     let mut out = Vec::new();
     for o in orphans {
-        if matches!(o.action, Action::Close { .. }) {
+        if matches!(o.action, OrphanPr::Closing { .. }) {
             out.push(Act::Close(o));
             continue;
         }
@@ -635,6 +731,7 @@ mod tests {
         Pr {
             number: n,
             head: head.into(),
+            head_sha: format!("sha{n}"),
             draft: false,
             updated: now() - Duration::days(days_old),
             closes: closes.to_vec(),
@@ -673,7 +770,7 @@ mod tests {
         assert_eq!(o.len(), 1);
         assert_eq!(
             o[0].action,
-            Action::Report("a newer merged PR or a closed issue does not cover all its issues")
+            OrphanPr::Reported("a newer merged PR or a closed issue does not cover all its issues")
         );
         assert_eq!(o[0].age, Duration::days(4));
         assert!(o[0].detail.contains("4d"), "{}", o[0].detail);
@@ -683,7 +780,13 @@ mod tests {
     #[test]
     fn a_pr_a_newer_merged_pr_supersedes_is_closed() {
         let o = run(&snap(vec![pr(1, "s-1", 4, &[5])]), &[]);
-        assert_eq!(o[0].action, Action::Close { by: Some(9) });
+        assert_eq!(
+            o[0].action,
+            OrphanPr::Closing {
+                by: Some(9),
+                head_sha: "sha1".into()
+            }
+        );
         assert!(o[0].detail.contains("#5 closed"), "{}", o[0].detail);
     }
 
@@ -692,15 +795,21 @@ mod tests {
         let mut s = snap(vec![pr(20, "s-1", 4, &[5]), pr(21, "s-2", 4, &[5, 6])]);
         s.merged.clear();
         let o = run(&s, &[]);
-        assert_eq!(o[0].action, Action::Close { by: None });
-        assert!(matches!(o[1].action, Action::Report(_)), "#6 is open");
+        assert_eq!(
+            o[0].action,
+            OrphanPr::Closing {
+                by: None,
+                head_sha: "sha20".into()
+            }
+        );
+        assert!(matches!(o[1].action, OrphanPr::Reported(_)), "#6 is open");
     }
 
     #[test]
     fn one_covered_issue_of_two_is_not_enough() {
         // PR closes 5 and 6; a newer merged PR closes only 5, and 6 is open.
         let o = run(&snap(vec![pr(1, "s-1", 4, &[5, 6])]), &[]);
-        assert!(matches!(o[0].action, Action::Report(_)), "{o:?}");
+        assert!(matches!(o[0].action, OrphanPr::Reported(_)), "{o:?}");
     }
 
     #[test]
@@ -709,7 +818,7 @@ mod tests {
         p.foreign = true;
         assert!(matches!(
             run(&snap(vec![p]), &[])[0].action,
-            Action::Report(_)
+            OrphanPr::Reported(_)
         ));
     }
 
@@ -876,7 +985,7 @@ mod tests {
         let old = [told("o/r#2", now() - Duration::days(9))];
         assert!(
             acts(
-                vec![orphan(2, Action::Report("a draft waits for a person"))],
+                vec![orphan(2, OrphanPr::Reported("a draft waits for a person"))],
                 &s,
                 &old,
                 now()
@@ -885,7 +994,7 @@ mod tests {
         );
     }
 
-    fn orphan(n: u64, action: Action) -> Orphan {
+    fn orphan(n: u64, action: OrphanPr) -> Orphan {
         Orphan {
             repo: "o/r".into(),
             number: n,
@@ -936,8 +1045,14 @@ mod tests {
         let s = with_root();
         let mk = || {
             vec![
-                orphan(1, Action::Close { by: Some(9) }),
-                orphan(2, Action::Report("a draft waits for a person")),
+                orphan(
+                    1,
+                    OrphanPr::Closing {
+                        by: Some(9),
+                        head_sha: "sha1".into(),
+                    },
+                ),
+                orphan(2, OrphanPr::Reported("a draft waits for a person")),
             ]
         };
         let a = acts(mk(), &s, &[], now());
@@ -989,7 +1104,7 @@ mod tests {
     fn an_older_merged_pr_does_not_supersede() {
         let mut s = snap(vec![pr(20, "s-1", 4, &[6])]);
         s.merged = BTreeMap::from([(9, vec![6])]);
-        assert!(matches!(run(&s, &[])[0].action, Action::Report(_)));
+        assert!(matches!(run(&s, &[])[0].action, OrphanPr::Reported(_)));
     }
 
     /// A fake `gh` answering each call from canned JSON, logging `pr close` calls.
@@ -1001,9 +1116,10 @@ mod tests {
             &format!(
                 r#"#!/bin/sh
 case "$1 $2 $6" in
-  "pr list open") echo '[{{"number":1,"headRefName":"s-1","isDraft":false,"updatedAt":"2026-11-01T00:00:00Z","closingIssuesReferences":[{{"id":"I_x","number":5,"repository":{{"id":"R_x","name":"r","owner":{{"id":"U_x","login":"o"}}}},"url":"https://github.com/o/r/issues/5"}}],"files":[{{"path":"src/a.rs"}}]}},{{"number":2,"headRefName":"s-2","isDraft":false,"updatedAt":"2026-11-01T00:00:00Z","closingIssuesReferences":[{{"id":"I_y","number":6,"repository":{{"id":"R_x","name":"r","owner":{{"id":"U_x","login":"o"}}}},"url":"https://github.com/o/r/issues/6"}}],"files":[{{"path":"src/b.rs"}}]}}]' ;;
+  "pr list open") echo '[{{"number":1,"headRefName":"s-1","headRefOid":"sha1","isDraft":false,"updatedAt":"2026-11-01T00:00:00Z","closingIssuesReferences":[{{"id":"I_x","number":5,"repository":{{"id":"R_x","name":"r","owner":{{"id":"U_x","login":"o"}}}},"url":"https://github.com/o/r/issues/5"}}],"files":[{{"path":"src/a.rs"}}]}},{{"number":2,"headRefName":"s-2","headRefOid":"sha2","isDraft":false,"updatedAt":"2026-11-01T00:00:00Z","closingIssuesReferences":[{{"id":"I_y","number":6,"repository":{{"id":"R_x","name":"r","owner":{{"id":"U_x","login":"o"}}}},"url":"https://github.com/o/r/issues/6"}}],"files":[{{"path":"src/b.rs"}}]}}]' ;;
   "pr list merged") echo '[{{"number":9,"closingIssuesReferences":[{{"id":"I_x","number":5,"repository":{{"id":"R_x","name":"r","owner":{{"id":"U_x","login":"o"}}}},"url":"https://github.com/o/r/issues/5"}}]}}]' ;;
   "issue list all") echo '[{{"number":5,"state":"CLOSED"}},{{"number":6,"state":"OPEN"}}]' ;;
+  "pr view"*) echo '{{"number":1,"headRefOid":"sha1","headRefName":"s-1","state":"OPEN"}}' ;;
   "pr close"*) echo "$@" >> {log:?} ;;
   *) echo "unexpected: $@" >&2; exit 1 ;;
 esac
@@ -1025,9 +1141,18 @@ esac
         let (found, errs) = scan(&bin, &s, &cfg, "2026-11-16T12:00:00Z".parse().unwrap()).await;
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0].action, Action::Close { by: Some(9) });
-        assert!(matches!(found[1].action, Action::Report(_)));
-        close(&bin, "o/r", 1, Some(9)).await.unwrap();
+        assert_eq!(
+            found[0].action,
+            OrphanPr::Closing {
+                by: Some(9),
+                head_sha: "sha1".into()
+            }
+        );
+        assert!(matches!(found[1].action, OrphanPr::Reported(_)));
+        let out = close(&bin, "o/r", 1, Some(9), "sha1", || async { Ok(s.clone()) })
+            .await
+            .unwrap();
+        assert_eq!(out, CloseOut::Closed);
         let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(calls.starts_with("pr close 1 -R o/r --comment"), "{calls}");
         assert!(!calls.contains("--delete-branch"), "{calls}");
@@ -1253,8 +1378,30 @@ esac
         let (found, _) = scan(&bin, &blind, &cfg, "2026-11-16T12:00:00Z".parse().unwrap()).await;
         assert_eq!(found.len(), 2);
         assert!(
-            found.iter().all(|o| matches!(o.action, Action::Report(_))),
+            found
+                .iter()
+                .all(|o| matches!(o.action, OrphanPr::Reported(_))),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn the_close_gate_refuses_a_moved_or_newly_owned_or_unknown_branch() {
+        let live = BTreeSet::from(["s-2".to_string()]);
+        let gate =
+            |sha, live: &BTreeSet<String>, unknown| close_gate("sha1", sha, "s-1", live, unknown);
+        assert!(gate("sha1", &live, false).is_ok());
+        assert_eq!(
+            gate("sha9", &live, false),
+            Err("its head moved since the scan".to_string())
+        );
+        assert_eq!(
+            gate("sha1", &live, true),
+            Err("an agent's branch is unknown".to_string())
+        );
+        assert_eq!(
+            gate("sha1", &BTreeSet::from(["s-1".to_string()]), false),
+            Err("an agent owns the branch now".to_string())
         );
     }
 
@@ -1276,7 +1423,7 @@ esac
         big.files = (0..FILES_CAP).map(|i| format!("f{i}")).collect();
         assert!(matches!(
             run(&snap(vec![big]), &[])[0].action,
-            Action::Report(_)
+            OrphanPr::Reported(_)
         ));
         let none = pr(3, "s-3", 4, &[]);
         assert!(
@@ -1328,7 +1475,13 @@ esac
         );
         let e = fetch(bad.to_str().unwrap(), "o/r").await.unwrap_err();
         assert!(format!("{e:#}").contains("unreadable PR"), "{e:#}");
-        assert!(close("/nonexistent/gh", "o/r", 1, Some(9)).await.is_err());
+        assert!(
+            close("/nonexistent/gh", "o/r", 1, Some(9), "sha1", || async {
+                Ok(crate::state::State::default())
+            })
+            .await
+            .is_err()
+        );
     }
 
     #[test]
@@ -1340,7 +1493,7 @@ esac
         let mut p = pr(3, "s-3", 4, &[5]);
         p.files = vec!["docs/PROTOCOL.md".into()];
         for o in run(&snap(vec![d, g, p]), &[]) {
-            assert!(matches!(o.action, Action::Report(_)), "{o:?}");
+            assert!(matches!(o.action, OrphanPr::Reported(_)), "{o:?}");
         }
     }
 }

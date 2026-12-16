@@ -149,15 +149,17 @@ impl Hub {
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
         if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re) {
-            if self.state.answers.contains_key(ask) {
-                return Err(Reject::Conflict(format!("{ask} is already answered")));
-            }
-            if self.state.withdrawn.contains_key(ask) {
-                return Err(Reject::Conflict(format!("{ask} is already withdrawn")));
-            }
             match self.state.asks.get(ask) {
+                Some(crate::state::AskState::Answered(_)) => {
+                    return Err(Reject::Conflict(format!("{ask} is already answered")));
+                }
+                Some(crate::state::AskState::Withdrawn(_)) => {
+                    return Err(Reject::Conflict(format!("{ask} is already withdrawn")));
+                }
                 None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
-                Some(a) if !self.state.may_withdraw(&e.actor.id, a) => {
+                Some(crate::state::AskState::Open(a))
+                    if !self.state.may_withdraw(&e.actor.id, a) =>
+                {
                     return Err(Reject::Forbidden(format!(
                         "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator)",
                         e.actor.id
@@ -186,11 +188,12 @@ impl Hub {
     /// the answer is never recorded without its message. `approve` makes it an approval of the
     /// exact question text. Only an ask in the Inbox (a lead's or the coordinator's) can be answered.
     pub fn answer(&mut self, ask: &str, answer: &str, approve: bool) -> Result<Accepted, Reject> {
-        if self.state.answers.contains_key(ask) {
-            return Err(Reject::Conflict(format!("{ask} is already answered")));
-        }
-        let Some(open) = self.state.asks.get(ask).cloned() else {
-            return Err(Reject::BadRequest(format!("no open ask {ask}")));
+        let open = match self.state.asks.get(ask) {
+            Some(crate::state::AskState::Answered(_)) => {
+                return Err(Reject::Conflict(format!("{ask} is already answered")));
+            }
+            Some(crate::state::AskState::Open(a)) => a.clone(),
+            _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
         if !self.state.inbox().iter().any(|i| i.id == ask) {
             return Err(Reject::Forbidden(format!(
@@ -391,45 +394,127 @@ fn restart_in_place(exe: &Path) -> ! {
     std::process::exit(crate::update::RESTART_STATUS)
 }
 
-/// Watches a file's identity. A replacement counts once the same new identity is seen on two
-/// polls in a row: a copy still being written (`cargo install` over a running binary, a hand
-/// `cp`) changes it more than once.
-struct Settle {
-    start: Option<(u64, u64)>,
-    pending: Option<(u64, u64)>,
+/// A file's identity: enough to tell one binary from its replacement.
+type FileId = (u64, u64);
+
+/// What the file at the followed path is this poll: `Same` is the binary the hub started as, or
+/// a file briefly missing (a rename's in-between is not a change).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Now {
+    Same,
+    Other(FileId),
 }
 
+/// What the check said about the `Checking` file, with what the file is now.
 #[derive(Debug, PartialEq)]
-enum Seen {
-    Quiet,
-    Settling,
-    /// A new file that has stayed the same for two polls.
-    Replaced((u64, u64)),
+enum FollowEvent {
+    /// A poll read the file's identity.
+    Poll { now: Now, at: tokio::time::Instant },
+    /// `verify` answered: `why` is its refusal reason when it has one. `retry` is how soon an
+    /// inconclusive one is asked again.
+    Checked {
+        verdict: Result<(), String>,
+        definite: bool,
+        now: Now,
+        at: tokio::time::Instant,
+        retry: Duration,
+    },
 }
 
-impl Settle {
-    fn new(start: Option<(u64, u64)>) -> Self {
-        Settle {
-            start,
-            pending: None,
+/// The hub's follow of its own binary as one state: a file that stays replaced for two polls is
+/// checked; a check that passes while the file still stands ends in `Exec`. A definite refusal
+/// keeps that file out for good — a revert and return does not ask again — while a check that
+/// proved nothing is asked again after `retry`.
+#[derive(Debug, Clone, PartialEq)]
+enum Follow {
+    /// The file is the running binary (or briefly missing).
+    Quiet,
+    /// A different file seen once; it must stand for two polls in a row.
+    Settling(FileId),
+    /// Settled: the check is running. `said` is the refusal reason already logged, kept from a
+    /// `Retry` so a repeated one is not said twice.
+    Checking { id: FileId, said: Option<String> },
+    /// The check said no for good (does not run, a rollback): the file stays out.
+    Refused { id: FileId, why: String },
+    /// The check proved nothing: asked again at `at`.
+    Retry {
+        id: FileId,
+        why: String,
+        at: tokio::time::Instant,
+    },
+    /// Passed and still there: hand the exec to the caller.
+    Exec(FileId),
+}
+
+impl Follow {
+    /// The transition table; `None`: not a legal move, nothing changes. `Checking` is the only
+    /// state a `Checked` may land on — a verdict for no running check, or of an older file,
+    /// is refused; `Exec` is terminal.
+    fn next(&self, e: &FollowEvent) -> Option<Follow> {
+        match (self, e) {
+            (
+                Follow::Quiet,
+                FollowEvent::Poll {
+                    now: Now::Other(id),
+                    ..
+                },
+            ) => Some(Follow::Settling(*id)),
+            (Follow::Settling(p), FollowEvent::Poll { now, .. }) => match now {
+                Now::Other(id) if id == p => Some(Follow::Checking {
+                    id: *id,
+                    said: None,
+                }),
+                Now::Other(id) => Some(Follow::Settling(*id)),
+                Now::Same => Some(Follow::Quiet),
+            },
+            (
+                Follow::Refused { id, .. },
+                FollowEvent::Poll {
+                    now: Now::Other(other),
+                    ..
+                },
+            ) if other != id => Some(Follow::Settling(*other)),
+            (Follow::Retry { id, why, at }, FollowEvent::Poll { now, at: t }) => match now {
+                Now::Other(other) if other == id => (t >= at).then(|| Follow::Checking {
+                    id: *id,
+                    said: Some(why.clone()),
+                }),
+                Now::Other(other) => Some(Follow::Settling(*other)),
+                Now::Same => Some(Follow::Quiet),
+            },
+            (
+                Follow::Checking { id, .. },
+                FollowEvent::Checked {
+                    verdict,
+                    definite,
+                    now,
+                    at,
+                    retry,
+                },
+            ) => match (verdict, definite, now) {
+                (Ok(()), _, Now::Other(still)) if still == id => Some(Follow::Exec(*id)),
+                (Ok(()), _, Now::Other(still)) => Some(Follow::Settling(*still)),
+                (Ok(()), _, Now::Same) => Some(Follow::Quiet),
+                (Err(why), true, _) => Some(Follow::Refused {
+                    id: *id,
+                    why: why.clone(),
+                }),
+                (Err(why), false, _) => Some(Follow::Retry {
+                    id: *id,
+                    why: why.clone(),
+                    at: *at + *retry,
+                }),
+            },
+            _ => None,
         }
     }
 
-    /// `now`: the file's identity this poll; none when it is briefly missing.
-    fn step(&mut self, now: Option<(u64, u64)>) -> Seen {
-        match now {
-            Some(id) if Some(id) != self.start => {
-                if self.pending == Some(id) {
-                    Seen::Replaced(id)
-                } else {
-                    self.pending = Some(id);
-                    Seen::Settling
-                }
-            }
-            _ => {
-                self.pending = None;
-                Seen::Quiet
-            }
+    /// The refusal reason a `Refused` or `Retry` carries, and whether it is definite.
+    fn why(&self) -> Option<(&str, bool)> {
+        match self {
+            Follow::Refused { why, .. } => Some((why, true)),
+            Follow::Retry { why, .. } => Some((why, false)),
+            _ => None,
         }
     }
 }
@@ -451,47 +536,53 @@ async fn follow_binary<V, Fut>(
     Fut: std::future::Future<Output = Result<(), crate::update::Refusal>>,
 {
     use crate::update::Refusal;
-    let mut settle = Settle::new(start);
-    // A definite refusal stands until the file is replaced again; one that proved nothing (a
-    // timeout, git unavailable) is asked again after `retry`, logged when its reason changes.
-    let mut refused: Option<(u64, u64)> = None;
-    let mut retry_at: Option<tokio::time::Instant> = None;
-    let mut said = String::new();
+    let mut state = Follow::Quiet;
     loop {
         tokio::time::sleep(poll).await;
-        let Seen::Replaced(id) = settle.step(file_id(&path)) else {
-            retry_at = None;
-            said.clear();
-            continue;
+        let at = tokio::time::Instant::now();
+        let now = match file_id(&path) {
+            Some(id) if Some(id) != start => Now::Other(id),
+            _ => Now::Same,
         };
-        if refused == Some(id) || retry_at.is_some_and(|t| tokio::time::Instant::now() < t) {
-            continue;
+        if let Some(next) = state.next(&FollowEvent::Poll { now, at }) {
+            state = next;
         }
-        let verdict = verify().await;
-        let (why, definite) = match &verdict {
-            Ok(()) => {
-                // The checks took a while: if the file was replaced again meanwhile, what passed
-                // is not what would be run. Look at the new one (the settle state sees it).
-                if file_id(&path) != Some(id) {
-                    continue;
-                }
-                changed();
-                return;
-            }
-            Err(r) => (r.why().to_string(), matches!(r, Refusal::Definite(_))),
+        let Follow::Checking { said, .. } = &state else {
+            continue;
         };
-        if said != why {
+        let said = said.clone();
+        let (verdict, definite) = match verify().await {
+            Ok(()) => (Ok(()), false),
+            Err(r) => (Err(r.why().to_string()), matches!(r, Refusal::Definite(_))),
+        };
+        // The checks took a while: if the file was replaced again meanwhile, what passed is not
+        // what would be run. Look at the new one (the poll sees it).
+        let still = match file_id(&path) {
+            Some(other) if Some(other) != start => Now::Other(other),
+            _ => Now::Same,
+        };
+        let at = tokio::time::Instant::now();
+        if let Some(next) = state.next(&FollowEvent::Checked {
+            verdict,
+            definite,
+            now: still,
+            at,
+            retry,
+        }) {
+            state = next;
+        }
+        if let Follow::Exec(_) = &state {
+            changed();
+            return;
+        }
+        if let Some((why, definite)) = state.why()
+            && said.as_deref() != Some(why)
+        {
             eprintln!(
                 "agent-fleet hub: {} was replaced but is not followed{}: {why}",
                 path.display(),
                 if definite { "" } else { " yet" }
             );
-            said = why;
-        }
-        if definite {
-            refused = Some(id);
-        } else {
-            retry_at = Some(tokio::time::Instant::now() + retry);
         }
     }
 }
@@ -982,7 +1073,7 @@ mod tests {
 
     /// A clone with two commits and a fake binary: `--version` says `says`; anything else is the
     /// check, which records its arguments and exits `code` (after `sleep` seconds).
-    struct Follow {
+    struct FollowFx {
         _dir: tempfile::TempDir,
         clone: PathBuf,
         exe: PathBuf,
@@ -991,7 +1082,7 @@ mod tests {
         new: String,
     }
 
-    fn follow_fx() -> Follow {
+    fn follow_fx() -> FollowFx {
         let dir = tempfile::tempdir().unwrap();
         let clone = dir.path().join("clone");
         std::fs::create_dir(&clone).unwrap();
@@ -1016,7 +1107,7 @@ mod tests {
         git(&["commit", "-q", "--allow-empty", "-m", "two"]);
         let new = git(&["rev-parse", "HEAD"]);
         let (exe, argv) = (dir.path().join("agent-fleet"), dir.path().join("argv"));
-        Follow {
+        FollowFx {
             _dir: dir,
             clone,
             exe,
@@ -1026,7 +1117,7 @@ mod tests {
         }
     }
 
-    fn script(f: &Follow, says: &str, code: i32, sleep: u32) {
+    fn script(f: &FollowFx, says: &str, code: i32, sleep: u32) {
         let body = format!(
             "#!/bin/sh\ncase \"$1\" in --version) echo 'agent-fleet 0.1.0 {says}'; exit 0;; esac\n\
              echo \"$@\" > {}\nsleep {sleep}\necho boom >&2\nexit {code}\n",
@@ -1128,23 +1219,112 @@ mod tests {
 
     #[test]
     fn a_replacement_counts_only_once_the_same_new_file_stays_for_two_polls() {
-        let (old, a, b) = (Some((1, 1)), Some((1, 2)), Some((1, 3)));
-        let mut w = Settle::new(old);
-        assert_eq!(w.step(old), Seen::Quiet);
-        assert_eq!(w.step(a), Seen::Settling, "first sight of a new file");
+        let (a, b) = ((1, 2), (1, 3));
+        let at = tokio::time::Instant::now();
+        let poll = |now: Now| FollowEvent::Poll { now, at };
+        let step = |s: &Follow, now: Now| s.next(&poll(now)).unwrap_or_else(|| s.clone());
+        let s = Follow::Quiet;
+        assert_eq!(s.next(&poll(Now::Same)), None);
+        let s = step(&s, Now::Other(a));
+        assert_eq!(s, Follow::Settling(a), "first sight of a new file");
+        let s = step(&s, Now::Other(b));
         assert_eq!(
-            w.step(b),
-            Seen::Settling,
+            s,
+            Follow::Settling(b),
             "it changed again: still being written"
         );
-        assert_eq!(w.step(b), Seen::Replaced((1, 3)));
+        let s = step(&s, Now::Other(b));
+        assert_eq!(s, Follow::Checking { id: b, said: None });
         // Missing or back to the old one in between: start over.
-        let mut w = Settle::new(old);
-        assert_eq!(w.step(a), Seen::Settling);
-        assert_eq!(w.step(None), Seen::Quiet);
-        assert_eq!(w.step(a), Seen::Settling);
-        assert_eq!(w.step(old), Seen::Quiet);
-        assert_eq!(w.step(a), Seen::Settling);
+        let s = Follow::Settling(a);
+        assert_eq!(step(&s, Now::Same), Follow::Quiet);
+        let s = Follow::Settling(a);
+        assert_eq!(step(&s, Now::Same), Follow::Quiet);
+    }
+
+    #[test]
+    fn the_follow_table() {
+        let (a, b) = ((1, 2), (1, 3));
+        let at = tokio::time::Instant::now();
+        let later = at + Duration::from_secs(60);
+        let poll = |now: Now, at| FollowEvent::Poll { now, at };
+        let checked = |verdict: Result<(), String>, definite, now, at| FollowEvent::Checked {
+            verdict,
+            definite,
+            now,
+            at,
+            retry: RETRY,
+        };
+        // A settle and a pass while the file stands: exec.
+        let s = Follow::Checking { id: a, said: None };
+        assert_eq!(
+            s.next(&checked(Ok(()), false, Now::Other(a), at)),
+            Some(Follow::Exec(a))
+        );
+        // A pass on a file that moved again meanwhile: settle the new one.
+        let s = Follow::Checking { id: a, said: None };
+        assert_eq!(
+            s.next(&checked(Ok(()), false, Now::Other(b), at)),
+            Some(Follow::Settling(b))
+        );
+        // A definite refusal keeps the file out: the same id never checks again, a revert and
+        // return does not ask either, and a different file settles.
+        let s = Follow::Checking { id: a, said: None };
+        let r = s
+            .next(&checked(Err("no".into()), true, Now::Other(a), at))
+            .unwrap();
+        assert_eq!(
+            r,
+            Follow::Refused {
+                id: a,
+                why: "no".into()
+            }
+        );
+        assert_eq!(r.next(&poll(Now::Other(a), later)), None, "kept out");
+        // A revert keeps the refusal, so its return is not asked either.
+        assert_eq!(r.next(&poll(Now::Same, at)), None);
+        assert_eq!(r.next(&poll(Now::Other(a), later)), None);
+        assert_eq!(
+            r.next(&poll(Now::Other(b), at)),
+            Some(Follow::Settling(b)),
+            "a different file settles"
+        );
+        // An inconclusive check is asked again at `at`, not before.
+        let s = Follow::Checking {
+            id: a,
+            said: Some("t/o".into()),
+        };
+        let r = s
+            .next(&checked(Err("t/o".into()), false, Now::Other(a), at))
+            .unwrap();
+        let at_next = at + RETRY;
+        assert_eq!(
+            r,
+            Follow::Retry {
+                id: a,
+                why: "t/o".into(),
+                at: at_next
+            }
+        );
+        assert_eq!(
+            r.next(&poll(Now::Other(a), at)),
+            None,
+            "not before its retry"
+        );
+        assert_eq!(
+            r.next(&poll(Now::Other(a), at_next)),
+            Some(Follow::Checking {
+                id: a,
+                said: Some("t/o".into())
+            })
+        );
+        // A verdict for no running check is refused, as is a poll while one runs.
+        let s = Follow::Quiet;
+        assert_eq!(s.next(&checked(Ok(()), false, Now::Other(a), at)), None);
+        let s = Follow::Checking { id: a, said: None };
+        assert_eq!(s.next(&poll(Now::Other(b), at)), None);
+        // Exec is terminal.
+        assert_eq!(Follow::Exec(a).next(&poll(Now::Other(b), at)), None);
     }
 
     #[tokio::test]
@@ -2049,7 +2229,7 @@ mod tests {
         assert_eq!(h.state.inbox().len(), 1);
 
         h.answer(&ask, "b", false).unwrap();
-        assert!(h.state.asks.is_empty());
+        assert!(h.state.asks[&ask].open().is_none());
         let msgs = h.state.msgs();
         let (mid, m) = msgs.iter().next().expect("a doorbell is queued");
         assert_eq!(
@@ -2057,8 +2237,9 @@ mod tests {
             (lead, "ANSWER", "b")
         );
         assert_eq!(m.reference, ask);
-        assert_eq!(h.state.answers[&ask].msg, *mid);
-        assert_eq!(h.state.answers[&ask].acked, None, "sent");
+        let answered = h.state.asks[&ask].answered().unwrap();
+        assert_eq!(answered.msg, *mid);
+        assert_eq!(answered.acked, None, "sent");
 
         let ack = Envelope::new(
             Actor {
@@ -2077,7 +2258,10 @@ mod tests {
         )
         .re(mid.clone());
         h.submit(&serde_json::to_value(ack).unwrap()).unwrap();
-        assert!(h.state.answers[&ask].acked.is_some(), "acked");
+        assert!(
+            h.state.asks[&ask].answered().unwrap().acked.is_some(),
+            "acked"
+        );
         // Both board events are in the log, with a human actor on the answer.
         let log = h.store.after(None, 100).unwrap();
         assert!(log.iter().any(|e| e.actor.kind == ActorKind::Human
@@ -2089,7 +2273,7 @@ mod tests {
         let mut h = hub();
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::RootCoordinator);
         h.answer(&ask, "yes", true).unwrap();
-        let a = &h.state.answers[&ask];
+        let a = h.state.asks[&ask].answered().unwrap();
         assert!(a.approve);
         assert_eq!(a.approves.as_deref(), Some("which one?"));
         let msgs = h.state.msgs();
@@ -2105,7 +2289,7 @@ mod tests {
             h.answer(&ask, "a", false),
             Err(Reject::Forbidden(_))
         ));
-        assert!(h.state.msgs().is_empty() && h.state.answers.is_empty());
+        assert!(h.state.msgs().is_empty() && h.state.asks[&ask].answered().is_none());
 
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::ImplementationLead);
         assert!(matches!(
@@ -2190,7 +2374,7 @@ mod tests {
             withdraw(&mut h, "agent:h/s/other", &aid),
             Err(Reject::Forbidden(_))
         ));
-        assert!(h.state.asks.contains_key(&aid));
+        assert!(h.state.asks[&aid].open().is_some());
         assert!(matches!(
             withdraw(&mut h, "agent:h/s/other", "nope"),
             Err(Reject::BadRequest(_))
@@ -2220,8 +2404,8 @@ mod tests {
             }
             let aid2 = h2.state.asks.keys().next().unwrap().clone();
             withdraw(&mut h2, actor, &aid2).unwrap_or_else(|e| panic!("{actor}: {e:?}"));
-            assert!(h2.state.asks.is_empty());
-            assert!(h2.state.withdrawn[&aid2].by == actor);
+            assert!(h2.state.asks[&aid2].open().is_none());
+            assert!(h2.state.asks[&aid2].withdrawal().unwrap().by == actor);
         }
 
         // The lead withdraws the original ask; a second withdrawal is a conflict.
@@ -2230,7 +2414,7 @@ mod tests {
             withdraw(&mut h, worker, &aid),
             Err(Reject::Conflict(_))
         ));
-        assert_eq!(h.state.withdrawn[&aid].reason, "stale");
+        assert_eq!(h.state.asks[&aid].withdrawal().unwrap().reason, "stale");
     }
 
     #[test]
@@ -2242,7 +2426,7 @@ mod tests {
             withdraw(&mut h, "agent:h/s/lead", &ask),
             Err(Reject::Conflict(_))
         ));
-        assert!(h.state.asks.is_empty() && h.state.withdrawn.is_empty());
+        assert!(h.state.asks[&ask].answered().is_some());
     }
 
     #[tokio::test]

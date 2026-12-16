@@ -5,7 +5,7 @@ use crate::presence::older;
 use crate::tell::{Delivery, Key, Mail, Move, next_delivery};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -454,6 +454,65 @@ fn bump(c: &AtomicU64) {
 /// How often the host reads the locks it watches.
 const LOCKS_EVERY: Duration = Duration::from_secs(5);
 
+/// A hold or queue seat on the wire: `started` stays `None` until every deployed
+/// binary reads it (events are `deny_unknown_fields`); #698's phase 2 writes it.
+fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
+    ResourceHold {
+        host: host.to_string(),
+        resource: resource.to_string(),
+        pid: h.pid(),
+        started: None,
+        cwd: h
+            .cwd()
+            .map(str::to_string)
+            .or_else(|| scan::cwd_of(h.pid())),
+        scope: h.scope().map(str::to_string),
+        since: h.since(),
+    }
+}
+
+/// The wire form of one `lock_changes` move. A release names only its pid (the seat's
+/// `started`/`since` stay `None` for the same phase-1 reason), which is why
+/// `lock_changes` re-announces a pid's surviving seats right behind it.
+pub(crate) fn lock_change_event(host: &str, resource: &str, c: &scan::LockChange<'_>) -> Known {
+    match c {
+        scan::LockChange::ReleasedAll => Known::ResourceReleased(ResourceReleased {
+            host: host.to_string(),
+            resource: resource.to_string(),
+            pid: None,
+            started: None,
+            since: None,
+        }),
+        scan::LockChange::Released(s) => Known::ResourceReleased(ResourceReleased {
+            host: host.to_string(),
+            resource: resource.to_string(),
+            pid: Some(s.pid()),
+            started: None,
+            since: None,
+        }),
+        scan::LockChange::Taken(h) => Known::ResourceTaken(hold_wire(host, resource, h)),
+        scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold_wire(host, resource, h)),
+    }
+}
+
+/// `agent.unmanaged` on the wire, set or clear: `started` stays `None` for phase 1.
+fn unmanaged_wire(
+    host: &str,
+    pid: u32,
+    program: Option<String>,
+    cwd: Option<String>,
+    since: Option<DateTime<Utc>>,
+) -> AgentUnmanaged {
+    AgentUnmanaged {
+        host: host.to_string(),
+        pid,
+        program,
+        cwd,
+        since,
+        started: None,
+    }
+}
+
 /// How often the host samples agents' processes and the worktrees.
 const SCAN_EVERY: Duration = Duration::from_secs(300);
 
@@ -497,9 +556,7 @@ struct Quotas {
     /// When `devin auth status` last ran.
     devin_status: Option<Instant>,
     /// The asynchronous `agy /usage` probe; joining it never blocks the scan loop.
-    agy_probe: Option<tokio::task::JoinHandle<Option<AgentQuota>>>,
-    /// When the last agy probe started.
-    agy_probe_started: Option<Instant>,
+    agy_probe: Job<Option<AgentQuota>>,
 }
 
 /// `name` is a runnable file on PATH.
@@ -2365,10 +2422,8 @@ impl Host {
         named: &BTreeMap<String, Option<String>>,
         state: &crate::state::State,
     ) {
-        if sw.job.as_ref().is_some_and(|j| j.is_finished())
-            && let Some(job) = sw.job.take()
-        {
-            match job.await {
+        if let Some(res) = sw.job.take_finished().await {
+            match res {
                 Ok(mut done) => {
                     for id in std::mem::take(&mut done.asked) {
                         let body = Known::SweepResult(crate::event::SweepResult {
@@ -2387,10 +2442,8 @@ impl Host {
                 Err(e) => eprintln!("agent-fleet host: disk sweep task: {e}"),
             }
         }
-        if sw.clean_job.as_ref().is_some_and(|j| j.is_finished())
-            && let Some(job) = sw.clean_job.take()
-        {
-            match job.await {
+        if let Some(res) = sw.clean_job.take_finished().await {
+            match res {
                 Ok(Some(r)) => sw.schedule.note_clean(r, &self.cfg.data_dir),
                 Ok(None) => {}
                 Err(e) => eprintln!("agent-fleet host: repo clean task: {e}"),
@@ -2453,7 +2506,7 @@ impl Host {
                 Err(e) => eprintln!("agent-fleet host: agent-trees.json: {e:#}"),
             }
         }
-        if sw.job.is_some() {
+        if sw.job.running() {
             return;
         }
         let live: BTreeSet<String> = sw
@@ -2572,12 +2625,12 @@ impl Host {
         // goes on its own task: 15 minutes of it must not hold the reaping below.
         let clean = why.is_some()
             && !checkouts.is_empty()
-            && sw.clean_job.is_none()
+            && !sw.clean_job.running()
             && sw.schedule.clean_due(home_disk, now, &self.cfg.data_dir);
         if clean && let Some(w) = why {
             let dirs = checkouts.clone();
             let host = self.clone();
-            sw.clean_job = Some(tokio::spawn(async move {
+            sw.clean_job.start(async move {
                 let Some(_busy) = host.busy_guard("repo cleans") else {
                     eprintln!(
                         "agent-fleet host: draining: repo cleans left for the restarted host"
@@ -2585,7 +2638,7 @@ impl Host {
                     return None;
                 };
                 host.run_repo_cleans(dirs, w).await
-            }));
+            });
         }
         // SAFETY: getuid only reads the process's real user id.
         let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
@@ -2678,13 +2731,13 @@ impl Host {
                 .collect(),
         };
         let host = self.clone();
-        sw.job = Some(tokio::spawn(async move {
+        sw.job.start(async move {
             let Some(_busy) = host.busy_guard("disk sweep") else {
                 eprintln!("agent-fleet host: draining: the sweep is left for the restarted host");
                 return SweepDone::default();
             };
             host.run_sweep(job).await
-        }));
+        });
     }
 
     /// The removals (see `sweep_once`): reap each retired agent, then sweep orphans when due.
@@ -4178,9 +4231,10 @@ impl Host {
             .unwrap_or_else(|| self.cfg.data_dir.clone());
         let mut disk: Option<(u64, u64, DateTime<Utc>)> = None;
         let breakdown = Arc::new(Mutex::new(None::<(DateTime<Utc>, Vec<DiskEntry>)>));
-        let breakdown_running = Arc::new(AtomicBool::new(false));
         let sizes = Arc::new(Mutex::new(Sizes::new()));
-        let mut breakdown_sampled: Option<Instant> = None;
+        // One breakdown at a time; a panicked task is collected as the job's `Err` and the
+        // job goes `Idle` — never a flag stuck running (the bug the `Job` replaced).
+        let mut dust: Job<()> = Job::default();
         loop {
             tick.tick().await;
             match rustix::fs::statvfs(&worktree_volume) {
@@ -4189,12 +4243,13 @@ impl Host {
                 }
                 Err(err) => eprintln!("agent-fleet host: statvfs: {err}"),
             }
-            if breakdown_sampled.is_none_or(|t| t.elapsed() >= DUST_EVERY)
-                && !breakdown_running.swap(true, Ordering::Relaxed)
+            if let Some(res) = dust.take_finished().await
+                && let Err(e) = res
             {
-                breakdown_sampled = Some(Instant::now());
+                eprintln!("agent-fleet host: disk breakdown task: {e}");
+            }
+            if !dust.running() && dust.last().is_none_or(|t| t.elapsed() >= DUST_EVERY) {
                 let cache = breakdown.clone();
-                let running = breakdown_running.clone();
                 let volume = worktree_volume.clone();
                 let checkouts = self
                     .cfg
@@ -4204,7 +4259,7 @@ impl Host {
                 let ios = self.cfg.ios();
                 let sizes = sizes.clone();
                 let host = self.clone();
-                tokio::spawn(async move {
+                dust.start(async move {
                     let cache_agents = host
                         .view()
                         .map(|v| crate::cache::spawn_names(&v.state, &host.cfg.host))
@@ -4216,7 +4271,6 @@ impl Host {
                     if !entries.is_empty() {
                         *cache.lock().unwrap() = Some((Utc::now(), entries));
                     }
-                    running.store(false, Ordering::Relaxed);
                 });
             }
             let Some((disk_free, disk_total, sampled_at)) = disk else {
@@ -4690,19 +4744,16 @@ impl Host {
         for (kind, read) in claude {
             self.publish_quota(q, &kind, read.flatten(), false).await;
         }
-        if q.agy_probe.is_none()
-            && q.agy_probe_started
+        if !q.agy_probe.running()
+            && q.agy_probe
+                .last()
                 .is_none_or(|t| t.elapsed() >= AGY_PROBE_EVERY)
             && on_path("agy")
         {
-            q.agy_probe_started = Some(Instant::now());
-            q.agy_probe = Some(tokio::spawn(agy_probe(host.clone())));
+            q.agy_probe.start(agy_probe(host.clone()));
         }
-        if q.agy_probe.as_ref().is_some_and(|p| p.is_finished()) {
-            let read = match q.agy_probe.take() {
-                Some(p) => p.await.ok().flatten(),
-                None => None,
-            };
+        if let Some(res) = q.agy_probe.take_finished().await {
+            let read = res.ok().flatten();
             // Unlike the file/cache readers, this probe's `read_at` is the only freshness fact
             // the fleet has. Publish it even when the buckets are unchanged; a suppressed
             // heartbeat would look exactly like a dead probe ten minutes later.
@@ -4860,7 +4911,7 @@ impl Host {
             .locks
             .iter()
             .filter_map(|(_, dir)| scan::read_lock(dir).holder)
-            .map(|h| h.pid)
+            .map(|h| h.pid())
             .collect();
         let mut hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
         let view = self.scan_view().await?;
@@ -4947,25 +4998,25 @@ impl Host {
             let key = format!("{}:{pid}", self.cfg.host);
             let known = state.unmanaged.get(&key);
             if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd) {
-                self.publish(self.presence(Known::AgentUnmanaged(AgentUnmanaged {
-                    host: self.cfg.host.clone(),
+                self.publish(self.presence(Known::AgentUnmanaged(unmanaged_wire(
+                    &self.cfg.host,
                     pid,
-                    program: Some(p.name.clone()),
-                    cwd: p.cwd.clone(),
-                    since: Some(chrono::Utc::now()),
-                })))
+                    Some(p.name.clone()),
+                    p.cwd.clone(),
+                    Some(chrono::Utc::now()),
+                ))))
                 .await;
             }
         }
         for u in state.unmanaged.values() {
             if u.host == self.cfg.host && !seen.contains(&u.pid) {
-                self.publish(self.presence(Known::AgentUnmanaged(AgentUnmanaged {
-                    host: self.cfg.host.clone(),
-                    pid: u.pid,
-                    program: None,
-                    cwd: None,
-                    since: None,
-                })))
+                self.publish(self.presence(Known::AgentUnmanaged(unmanaged_wire(
+                    &self.cfg.host,
+                    u.pid,
+                    None,
+                    None,
+                    None,
+                ))))
                 .await;
             }
         }
@@ -5505,18 +5556,18 @@ impl Host {
             }
         }
         for h in state.hogs.values() {
-            if h.hog.host == self.cfg.host
-                && h.hog.stopped.is_none()
-                && !active.contains(&h.hog.pgid)
+            if h.group.host == self.cfg.host
+                && h.stopped().is_none()
+                && !active.contains(&h.group.pgid)
             {
                 self.publish(self.presence(Known::ProcessHog(ProcessHog {
                     host: self.cfg.host.clone(),
-                    pgid: h.hog.pgid,
+                    pgid: h.group.pgid,
                     procs: 0,
                     pids: Vec::new(),
                     cpu_pct: None,
                     chain: Vec::new(),
-                    started: h.hog.started,
+                    started: h.group.started,
                     since: None,
                     stopped: None,
                     stopped_at: None,
@@ -5547,32 +5598,19 @@ impl Host {
             tick.tick().await;
             for (name, dir) in &self.cfg.locks {
                 let now = scan::read_lock(dir);
+                let had: BTreeSet<_> = seen
+                    .get(name)
+                    .map(|b| b.holder.iter().chain(&b.waiting).map(|s| s.key()).collect())
+                    .unwrap_or_default();
                 let mut ok = true;
                 let mut grants = Vec::new();
                 for c in scan::lock_changes(seen.get(name), &now) {
-                    let hold = |h: &scan::Hold| ResourceHold {
-                        host: self.cfg.host.clone(),
-                        resource: name.clone(),
-                        pid: h.pid,
-                        cwd: h.cwd.clone().or_else(|| scan::cwd_of(h.pid)),
-                        scope: h.scope.clone(),
-                        since: h.since,
-                    };
-                    let released = |pid| {
-                        Known::ResourceReleased(ResourceReleased {
-                            host: self.cfg.host.clone(),
-                            resource: name.clone(),
-                            pid,
-                        })
-                    };
-                    let body = match c {
-                        scan::LockChange::ReleasedAll => released(None),
-                        scan::LockChange::Released(pid) => released(Some(pid)),
-                        scan::LockChange::Taken(h) => Known::ResourceTaken(hold(h)),
-                        scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold(h)),
-                    };
+                    let body = lock_change_event(&self.cfg.host, name, &c);
+                    // A re-announced standing seat (`key` already seen) is no grant.
                     let taken = match &c {
-                        scan::LockChange::Taken(h) => Some(hold(h)),
+                        scan::LockChange::Taken(h) if !had.contains(&h.key()) => {
+                            Some(hold_wire(&self.cfg.host, name, h))
+                        }
                         _ => None,
                     };
                     ok &= self.publish(self.presence(body)).await;
@@ -6905,6 +6943,79 @@ pub fn path_with_system_dirs(path: &std::ffi::OsStr) -> std::ffi::OsString {
     std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
 }
 
+/// A background job of a scan or health loop, one value with named states: at most one task
+/// runs at a time. `start` is refused while `Running`; `take_finished` collects the task
+/// once — a panicked task's `JoinError` is its `Err` — and the job is `Idle` either way,
+/// `last` the run's start, so a panic can never wedge a loop the way a flag left `true`
+/// would (the disk breakdown once ran on such a flag).
+pub(crate) enum Job<T> {
+    /// Nothing runs; `last` is when the last run started, `None` when it never has.
+    Idle { last: Option<Instant> },
+    /// A task runs, since `started`.
+    Running {
+        handle: tokio::task::JoinHandle<T>,
+        started: Instant,
+    },
+}
+
+impl<T> Default for Job<T> {
+    fn default() -> Self {
+        Job::Idle { last: None }
+    }
+}
+
+impl<T> Job<T> {
+    /// A task is running.
+    pub(crate) fn running(&self) -> bool {
+        matches!(self, Job::Running { .. })
+    }
+
+    /// The running task finished (still `Running` until collected).
+    #[cfg(test)]
+    pub(crate) fn finished(&self) -> bool {
+        matches!(self, Job::Running { handle, .. } if handle.is_finished())
+    }
+
+    /// When the last run started — while `Running`, the current run's.
+    pub(crate) fn last(&self) -> Option<Instant> {
+        match self {
+            Job::Idle { last } => *last,
+            Job::Running { started, .. } => Some(*started),
+        }
+    }
+
+    /// Spawn `fut` as the job. Refused while a task runs.
+    pub(crate) fn start(&mut self, fut: impl std::future::Future<Output = T> + Send + 'static)
+    where
+        T: Send + 'static,
+    {
+        if self.running() {
+            return;
+        }
+        *self = Job::Running {
+            handle: tokio::spawn(fut),
+            started: Instant::now(),
+        };
+    }
+
+    /// `Some(result)` once, when the running task finished — a panic is its `Err`. The job
+    /// is `Idle` from then on, `last` the finished run's start.
+    pub(crate) async fn take_finished(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        match self {
+            Job::Running { handle, .. } if handle.is_finished() => {}
+            _ => return None,
+        }
+        let Job::Running { handle, started } = std::mem::replace(self, Job::Idle { last: None })
+        else {
+            unreachable!("checked running")
+        };
+        *self = Job::Idle {
+            last: Some(started),
+        };
+        Some(handle.await)
+    }
+}
+
 /// What the disk sweep remembers between scans (#424).
 struct Sweeps {
     attr: crate::sweep::Attribution,
@@ -6914,9 +7025,9 @@ struct Sweeps {
     /// `attr` changed and is not saved yet.
     dirty: bool,
     /// The running removal task, at most one.
-    job: Option<tokio::task::JoinHandle<SweepDone>>,
+    job: Job<SweepDone>,
     /// The running repo-clean task, at most one and never inside `job` (#430).
-    clean_job: Option<tokio::task::JoinHandle<Option<String>>>,
+    clean_job: Job<Option<String>>,
     /// `sweep.requested` ids this process answered, ahead of the hub's state (#226).
     sent: HashSet<String>,
 }
@@ -7025,8 +7136,8 @@ impl Sweeps {
             schedule: crate::sweep::Schedule::load(dir),
             told: HashSet::new(),
             dirty: false,
-            job: None,
-            clean_job: None,
+            job: Job::default(),
+            clean_job: Job::default(),
             sent: HashSet::new(),
         }
     }
@@ -7104,6 +7215,98 @@ fn agent_tree_roots() -> Vec<PathBuf> {
 pub(crate) mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    /// `Job`: at most one task runs, `take_finished` collects it once, and a panicked task
+    /// returns the job to `Idle` with its `Err` — never stuck `Running`.
+    #[tokio::test]
+    async fn a_job_collects_once_and_a_panic_returns_it_to_idle() {
+        let mut j: Job<u8> = Job::default();
+        assert!(j.last().is_none() && !j.running());
+        j.start(async { 1 });
+        assert!(j.running());
+        let out = loop {
+            if let Some(r) = j.take_finished().await {
+                break r;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(matches!(out, Ok(1)));
+        assert!(matches!(j, Job::Idle { last: Some(_) }));
+        assert!(j.take_finished().await.is_none(), "collected once");
+        // A panic is the task's `Err`, and the job is Idle for the next due.
+        j.start(async { panic!("gone") });
+        let out = loop {
+            if let Some(r) = j.take_finished().await {
+                break r;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(out.unwrap_err().is_panic());
+        assert!(!j.running(), "a panic must not hold Running forever");
+        // Refused: start while running.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        j.start(async move {
+            rx.await.ok();
+            2
+        });
+        j.start(async { 3 });
+        assert!(j.running());
+        tx.send(()).unwrap();
+        let out = loop {
+            if let Some(r) = j.take_finished().await {
+                break r;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(
+            matches!(out, Ok(2)),
+            "the refused spawn never replaced the job"
+        );
+    }
+
+    /// Phase 1 of the seat fields: the writers' serialized events carry no `started`,
+    /// and a release no `since` — byte-identical to what an old binary reads.
+    #[test]
+    fn lock_and_unmanaged_writers_send_none_of_the_seat_fields() {
+        let seat = scan::Seat::Holding {
+            pid: 5,
+            started: Some(Utc::now()),
+            cwd: Some("/w".into()),
+            scope: None,
+            since: Utc::now(),
+        };
+        for c in [
+            scan::LockChange::Taken(&seat),
+            scan::LockChange::Waiting(&seat),
+        ] {
+            let v = serde_json::to_value(lock_change_event("h", "sim", &c)).unwrap();
+            let d = &v["data"];
+            assert!(d.get("started").is_none(), "{v}");
+            assert!(d.get("since").is_some(), "the old field stays: {v}");
+        }
+        for c in [
+            scan::LockChange::ReleasedAll,
+            scan::LockChange::Released(&seat),
+        ] {
+            let v = serde_json::to_value(lock_change_event("h", "sim", &c)).unwrap();
+            let d = &v["data"];
+            assert!(
+                d.get("started").is_none() && d.get("since").is_none(),
+                "{v}"
+            );
+        }
+        let v = serde_json::to_value(unmanaged_wire(
+            "h",
+            5,
+            Some("claude".into()),
+            Some("/w".into()),
+            Some(Utc::now()),
+        ))
+        .unwrap();
+        assert!(v.get("started").is_none(), "{v}");
+        let v = serde_json::to_value(unmanaged_wire("h", 5, None, None, None)).unwrap();
+        assert!(v.get("started").is_none(), "{v}");
+    }
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.
     fn stale_state(after: Vec<Known>) -> (State, DateTime<Utc>) {
@@ -13711,7 +13914,7 @@ profile = "work"
         let state = crate::state::State::default();
         host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
             .await;
-        assert!(sw.job.is_none() && sw.clean_job.is_none());
+        assert!(!sw.job.running() && !sw.clean_job.running());
         assert!(!dir.path().join("sweep-last.json").exists(), "no claim");
     }
 
@@ -13734,7 +13937,7 @@ profile = "work"
         let mut state = crate::state::State::default();
         host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
             .await;
-        assert!(sw.job.is_none(), "nothing due, nobody asked");
+        assert!(!sw.job.running(), "nothing due, nobody asked");
         let ask = |h: &str| crate::state::DiskSweep {
             by: "agent:h/s/a".into(),
             since: Utc::now(),
@@ -13744,13 +13947,13 @@ profile = "work"
         state.disk_sweeps.insert("theirs".into(), ask("other"));
         host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
             .await;
-        assert!(sw.job.is_none(), "another host's ask");
+        assert!(!sw.job.running(), "another host's ask");
         state.disk_sweeps.insert("ask-1".into(), ask("h"));
         host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
             .await;
-        assert!(sw.job.is_some(), "asked: a sweep at once");
+        assert!(sw.job.running(), "asked: a sweep at once");
         for _ in 0..500 {
-            if sw.job.as_ref().is_some_and(|j| j.is_finished()) {
+            if sw.job.finished() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -13759,7 +13962,7 @@ profile = "work"
             .await;
         assert!(sw.sent.contains("ask-1"));
         assert!(
-            sw.job.is_none(),
+            !sw.job.running(),
             "answered here: not run again before the hub says so"
         );
         let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
@@ -13810,7 +14013,7 @@ profile = "work"
                 host.sweep_once(&mut sw2, &none, &[], &BTreeMap::new(), &state)
                     .await;
                 for _ in 0..500 {
-                    if sw2.job.as_ref().is_none_or(|j| j.is_finished()) {
+                    if !sw2.job.running() || sw2.job.finished() {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -14003,7 +14206,7 @@ profile = "work"
         let saved = crate::sweep::load(dir.path());
         assert!(saved["agent:h/s/x-1"].contains(&wt.to_string_lossy().into_owned()));
         assert!(
-            !sw.dirty && sw.job.is_none(),
+            !sw.dirty && !sw.job.running(),
             "attribution saved, nothing due"
         );
         // The unproven record also survives the agent's retire.
