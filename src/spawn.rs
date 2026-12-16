@@ -343,6 +343,13 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+/// Whether the spawn runs in the host's own checkout: `--in-place` asks for it outright, and
+/// a lead — a domain-lead or the root coordinator, which writes no code — runs there by
+/// default; `--branch` is the opt-out.
+pub fn in_place(flag: bool, branch: &Option<String>, level: Level) -> bool {
+    flag || (branch.is_none() && matches!(level, Level::DomainLead | Level::RootCoordinator))
+}
+
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca pane has no such env, so it is told its agent id and the instance.
 fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
@@ -11023,6 +11030,55 @@ profile = "devin"
         );
         assert_eq!(out.worktree.as_deref(), Some("/main"));
         assert_eq!(out.replaces.as_deref(), Some("agent:h/s/dv-7"));
+    }
+
+    #[test]
+    fn a_lead_level_defaults_to_in_place_and_branch_or_another_level_to_a_worktree() {
+        for level in [Level::DomainLead, Level::RootCoordinator] {
+            assert!(in_place(false, &None, level), "{level}");
+            assert!(
+                !in_place(false, &Some("b".into()), level),
+                "{level} --branch"
+            );
+        }
+        for level in [Level::ImplementationLead, Level::Implementer] {
+            assert!(!in_place(false, &None, level), "{level}");
+        }
+        assert!(in_place(true, &None, Level::Implementer), "--in-place");
+    }
+
+    #[test]
+    fn a_lead_spawn_handed_off_in_place_keeps_its_level_place_and_checkout() {
+        // The level default (#702) writes `in_place` on the request; the handoff carries it,
+        // the level and the checkout home forward.
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "implementer brief").unwrap();
+        let mut r = req(None);
+        r.in_place = true;
+        r.level = Some(Level::DomainLead);
+        let mut sp = spawn_of(r);
+        sp.set_result_for_test(Some(SpawnResult {
+            agent: sp.request.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: Some("/main".into()),
+            error: None,
+        }));
+        let out = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "sonnet",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(out.in_place, "a default in-place lead stays in place");
+        assert_eq!(out.worktree.as_deref(), Some("/main"));
+        assert_eq!(out.level, Some(Level::DomainLead));
     }
 
     #[test]
