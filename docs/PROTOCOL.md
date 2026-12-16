@@ -319,7 +319,7 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). Only
   the call's own gone codes count — `pane_not_found`/`terminal_not_found` on a pane close,
   `workspace_not_found` on a workspace close; another refusal is a real failure. A workspace's
-  close counts its panes only on herdr, where it takes them with it — Orca's is a no-op that
+  close counts its panes on herdr and tmux, where it takes them with it — Orca's is a no-op that
   proves nothing about the pane. When the pane verifiably stays open the tell names the fleet
   way to close it: `agent-fleet retire <old> --pane-only`, which only an agent a handoff
   replaced may take — its host closes the pane and nothing else; a downed agent's recorded
@@ -670,11 +670,18 @@ spool, so a tell spooled for days arrives expired and goes to the coordinator, n
 ## Presence (herdr)
 
 The host runs its agents in one multiplexer, the machine fleet.toml's `mux`: `herdr` (the
-default) or `orca`. Everything below speaks herdr's vocabulary. On Orca (`src/mux.rs`) the host
+default), `orca` or `tmux`. Everything below speaks herdr's vocabulary. On Orca (`src/mux.rs`) the host
 answers each method through the `orca` CLI instead, in herdr's reply shape: a pane is an Orca
 terminal (its handle), its name the `fleet:<name>` title the host gave it, and the subscribed
 events are the diffs of one poll of Orca's terminals and agents every 2 s, since Orca pushes
-none. A method with no Orca equivalent fails as `unknown_method`.
+none. On tmux (`src/tmux.rs`) the host answers through the `tmux` CLI on its own server
+(`tmux -L agent-fleet-<instance> -f /dev/null`), in the session named after the fleet session: a
+workspace is a window (`@N`, marked `@fleet`; only a marked window or its panes is closed), a
+pane a pane (`%N`), its name the pane option `@fleet_name`, its agent the shallowest agent
+program in its process tree, its `agent_status` the screen's verdict or `unknown`, and the
+events the same 2 s poll's diffs. A target tmux cannot find is `pane_not_found`,
+`workspace_not_found` or `session_not_found` (the server exits with its last pane). A method
+with no Orca or tmux equivalent fails as `unknown_method`.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence
@@ -1581,7 +1588,7 @@ agent start`; the read-only and admin forms (`--version`, `--help`, `auth status
 exit (`claude -p`, `codex exec`, `agy -p`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
 the caller's pane tree, so the host counts them as managed. And the host's process scan reports every
 agent-program process it finds outside all of herdr's pane trees as `agent.unmanaged` (a process
-is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, the host's own process tree is excluded, and so is
+is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, or on a tmux host a tmux server, the host's own process tree is excluded, and so is
 a program's own infrastructure — an `app-server` or `daemon` in the subcommand slot (the
 first argument; a `daemon` inside a `-p` prompt is no daemon), as in `codex app-server
 daemon` or `claude daemon`, and everything under such a process; the

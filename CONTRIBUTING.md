@@ -75,7 +75,8 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: herdr presence, replica, doorbells. |
-| `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, whose transport stays in `host.rs`, or Orca) and the Orca side, herdr's RPC vocabulary answered through Orca's CLI, with the shared poller for its events. |
+| `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, whose transport stays in `host.rs`, Orca or tmux) and the Orca side, herdr's RPC vocabulary answered through Orca's CLI, with the shared poller (`feed`) for the events of Orca and tmux. |
+| `src/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
 | `src/scan.rs` | Processes and worktrees on this machine. |

@@ -344,13 +344,14 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
 }
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
-/// `HERDR_*` env); an Orca pane has no such env, so it is told its agent id and the instance.
+/// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
+/// instance.
 fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
-    match mux {
-        Mux::Herdr(_) => BTreeMap::new(),
-        Mux::Orca(o) => BTreeMap::from([
+    match mux.told_instance() {
+        None => BTreeMap::new(),
+        Some(instance) => BTreeMap::from([
             ("AGENT_FLEET_AGENT".to_string(), agent.to_string()),
-            ("AGENT_FLEET_INSTANCE".to_string(), o.instance.clone()),
+            ("AGENT_FLEET_INSTANCE".to_string(), instance.to_string()),
         ]),
     }
 }
@@ -3602,10 +3603,10 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
     if let Some(ws) = workspace {
         match herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await {
             // A closed — or already gone — workspace took its panes with it, so even a pane
-            // that refused its own close is gone. Only herdr's does that: Orca's
+            // that refused its own close is gone. herdr's and tmux's do that: Orca's
             // `workspace.close` is a no-op and counts nothing (#700). A real workspace
             // error leaves an empty tab at worst: the pane is what `old_closed` tracks.
-            Ok(_) if matches!(sock, crate::mux::Mux::Herdr(_)) => closed = true,
+            Ok(_) if sock.workspace_close_closes_panes() => closed = true,
             Ok(_) => {}
             Err(e) if crate::host::mux_gone(&e, &["workspace_not_found"]) => closed = true,
             Err(e) => {
@@ -4926,6 +4927,12 @@ mod tests {
                 ("AGENT_FLEET_AGENT".to_string(), "agent:h/s/w-1".to_string()),
                 ("AGENT_FLEET_INSTANCE".to_string(), "inst".to_string()),
             ])
+        );
+        // A tmux pane has no HERDR_* env either.
+        let tmux = crate::mux::for_host(crate::setup::MuxKind::Tmux, None, "inst", "s").unwrap();
+        assert_eq!(
+            pane_identity(&tmux, "agent:h/s/w-1"),
+            pane_identity(&orca, "agent:h/s/w-1")
         );
     }
 

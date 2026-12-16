@@ -1,9 +1,10 @@
 //! The multiplexer port. The host and the CLI speak herdr's RPC vocabulary (`agent.list`,
 //! `pane.send_input`, `events.subscribe` …) to a `Mux`: herdr answers it over its socket, as it
 //! always has; Orca (orca.dev) answers it here, by translating each method into `orca … --json`
-//! calls and its answer into herdr's reply shape. A method with no Orca equivalent fails with
-//! `unknown_method`, never a guess. Orca has no event push on its CLI, so its subscriptions are
-//! one shared poller's diffs, as the same event lines herdr sends.
+//! calls and its answer into herdr's reply shape; tmux answers it in `tmux.rs`. A method with
+//! no equivalent fails with `unknown_method`, never a guess. Neither Orca nor tmux pushes events
+//! on its CLI, so their subscriptions are one shared poller's diffs (`feed`), as the same event
+//! lines herdr sends.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,21 +17,25 @@ use tokio::sync::watch;
 
 use crate::host::NotTaken;
 
-/// Which multiplexer a host runs its agents in: machine fleet.toml `mux = "herdr" | "orca"`.
+/// Which multiplexer a host runs its agents in: machine fleet.toml
+/// `mux = "herdr" | "orca" | "tmux"`.
 #[derive(Clone, Debug)]
 pub enum Mux {
     /// herdr, at its socket.
     Herdr(PathBuf),
     /// Orca, through its CLI.
     Orca(Arc<Orca>),
+    /// tmux, through its CLI, on the fleet's own server.
+    Tmux(Arc<crate::tmux::Tmux>),
 }
 
-/// The same herdr socket, or the very same Orca.
+/// The same herdr socket, or the very same Orca or tmux.
 impl PartialEq for Mux {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Mux::Herdr(a), Mux::Herdr(b)) => a == b,
             (Mux::Orca(a), Mux::Orca(b)) => Arc::ptr_eq(a, b),
+            (Mux::Tmux(a), Mux::Tmux(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -49,12 +54,40 @@ impl Mux {
         Mux::Orca(Arc::new(o))
     }
 
-    /// For the host's start line: `herdr=<socket>`, as it always read, or `orca=<cli>`.
+    /// For the host's start line: `herdr=<socket>`, as it always read, `orca=<cli>`, or
+    /// `tmux=<server>/<session>`.
     pub fn describe(&self) -> String {
         match self {
             Mux::Herdr(s) => format!("herdr={}", s.display()),
             Mux::Orca(o) => format!("orca={}", o.bin.display()),
+            Mux::Tmux(t) => format!("tmux={}", t.describe()),
         }
+    }
+
+    /// The fleet instance a pane's `agent-fleet` must be told (`spawn::pane_identity`): a
+    /// herdr pane's CLI finds it from its `HERDR_*` env; an Orca or tmux pane has none.
+    pub fn told_instance(&self) -> Option<&str> {
+        match self {
+            Mux::Herdr(_) => None,
+            Mux::Orca(o) => Some(&o.instance),
+            Mux::Tmux(t) => Some(&t.instance),
+        }
+    }
+
+    /// The names of the process this multiplexer's panes run under, besides herdr (which every
+    /// host counts): a program under one runs in a pane, so it is no unmanaged agent.
+    pub fn pane_hosts(&self) -> &'static [&'static str] {
+        match self {
+            Mux::Herdr(_) => &[],
+            Mux::Orca(_) => &ORCA_TERMINAL_HOST,
+            Mux::Tmux(_) => &crate::tmux::SERVER,
+        }
+    }
+
+    /// Whether a closed workspace took its panes with it: herdr's and tmux's (a window) do;
+    /// Orca's `workspace.close` is a no-op (#700).
+    pub fn workspace_close_closes_panes(&self) -> bool {
+        !matches!(self, Mux::Orca(_))
     }
 }
 
@@ -65,18 +98,23 @@ pub const ORCA_BIN: &str = if cfg!(target_os = "linux") {
     "orca"
 };
 
-/// The host's multiplexer: herdr needs its socket; Orca needs none.
+/// The host's multiplexer: herdr needs its socket; Orca and tmux need none. tmux runs the
+/// fleet `session` as a tmux session on the instance's own server (`tmux::Tmux::new`).
 pub fn for_host(
     kind: crate::setup::MuxKind,
     herdr_socket: Option<PathBuf>,
     instance: &str,
+    session: &str,
 ) -> Result<Mux> {
     match (kind, herdr_socket) {
         (crate::setup::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
+        (crate::setup::MuxKind::Tmux, _) => Ok(Mux::Tmux(Arc::new(crate::tmux::Tmux::new(
+            instance, session,
+        )))),
         (crate::setup::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
         (crate::setup::MuxKind::Herdr, None) => {
             bail!(
-                "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\" in the machine's fleet.toml"
+                "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\" or \"tmux\" in the machine's fleet.toml"
             )
         }
     }
@@ -101,14 +139,14 @@ const REFUSED: [&str; 7] = [
 /// a process under it runs in an Orca terminal, as one under `herdr` runs in a herdr pane.
 pub const ORCA_TERMINAL_HOST: [&str; 2] = ["orca-terminal-host", "orca-terminal-h"];
 
-/// How often the shared poller reads Orca's terminals and agents.
+/// How often the shared poller reads the multiplexer's panes.
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 /// How often a wait re-reads a terminal or an agent's state.
-const WAIT_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 250 });
-/// The most one `orca` call may take.
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const WAIT_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 250 });
+/// The most one `orca` or `tmux` call may take.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One Orca terminal as the poller sees it.
+/// One pane as the poller sees it: an Orca terminal, a tmux pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pane {
     /// The fleet name from its `fleet:` title.
@@ -125,7 +163,7 @@ pub(crate) struct Pane {
 pub(crate) type Panes = BTreeMap<String, Pane>;
 
 /// One poll: the panes, or why they could not be read.
-type Shot = Result<Arc<Panes>, Arc<str>>;
+pub(crate) type Shot = Result<Arc<Panes>, Arc<str>>;
 
 /// Orca's agent state in herdr's words: `waiting` (needs a person) is herdr's `blocked`; Orca
 /// has no `idle`, an agent at its prompt is `done`.
@@ -216,7 +254,7 @@ fn key_bytes(keys: &Value) -> Result<String> {
 
 /// An error after Orca may have acted: no longer `NotTaken`, so no caller takes the request
 /// for one that never happened and repeats it.
-fn acted(e: anyhow::Error) -> anyhow::Error {
+pub(crate) fn acted(e: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!("{e:#}")
 }
 
@@ -292,7 +330,7 @@ fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
     out
 }
 
-/// An Orca subscription: the lines its diffs owe, oldest first. It ends when a poll fails, as
+/// A polled subscription: the lines its diffs owe, oldest first. It ends when a poll fails, as
 /// a herdr subscription ends when herdr hangs up; the host re-subscribes.
 pub struct Feed {
     rx: watch::Receiver<Shot>,
@@ -312,13 +350,49 @@ impl Feed {
             let new = match shot {
                 Ok(new) => new,
                 Err(why) => {
-                    eprintln!("agent-fleet host: orca poll: {why}; the subscription ends");
+                    eprintln!("agent-fleet host: mux poll: {why}; the subscription ends");
                     return None;
                 }
             };
             self.queue.extend(diff(&self.prev, &new, &self.wants));
             self.prev = new;
         }
+    }
+}
+
+/// A subscription to `subs` on the shared poller in `cell`, from the read `first`. The first
+/// subscription starts the poller: `read` every `POLL`, for the life of the process.
+pub(crate) fn feed<F, Fut>(
+    cell: &OnceLock<watch::Sender<Shot>>,
+    first: Panes,
+    subs: &Value,
+    read: F,
+) -> Feed
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Panes>> + Send,
+{
+    let prev = Arc::new(first);
+    let tx = cell.get_or_init(|| {
+        let (tx, _) = watch::channel(Ok(prev.clone()));
+        let txc = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(POLL).await;
+                let shot = read()
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| Arc::<str>::from(format!("{e:#}")));
+                let _ = txc.send_replace(shot);
+            }
+        });
+        tx
+    });
+    Feed {
+        rx: tx.subscribe(),
+        prev,
+        wants: wants_of(subs),
+        queue: VecDeque::new(),
     }
 }
 
@@ -776,35 +850,16 @@ impl Orca {
 
     /// herdr's `events.subscribe`, from the shared poller.
     pub async fn subscribe(self: &Arc<Self>, subs: &Value) -> Result<Feed> {
-        let prev = Arc::new(self.panes().await?);
-        let tx = self.feed.get_or_init(|| {
-            let (tx, _) = watch::channel(Ok(prev.clone()));
-            let me = self.clone();
-            let txc = tx.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(POLL).await;
-                    let shot = me
-                        .panes()
-                        .await
-                        .map(Arc::new)
-                        .map_err(|e| Arc::<str>::from(format!("{e:#}")));
-                    let _ = txc.send_replace(shot);
-                }
-            });
-            tx
-        });
-        Ok(Feed {
-            rx: tx.subscribe(),
-            prev,
-            wants: wants_of(subs),
-            queue: VecDeque::new(),
-        })
+        let me = self.clone();
+        Ok(feed(&self.feed, self.panes().await?, subs, move || {
+            let me = me.clone();
+            async move { me.panes().await }
+        }))
     }
 }
 
 /// The main checkout of the linked worktree `tree`: its common git dir's parent.
-async fn main_checkout(tree: &str) -> Result<String> {
+pub(crate) async fn main_checkout(tree: &str) -> Result<String> {
     let out = tokio::process::Command::new("git")
         .args([
             "-C",
@@ -1603,20 +1658,46 @@ pub(crate) mod tests {
     fn herdr_needs_its_socket_and_orca_none() {
         use crate::setup::MuxKind;
         assert!(matches!(
-            for_host(MuxKind::Orca, None, "i").unwrap(),
+            for_host(MuxKind::Orca, None, "i", "s").unwrap(),
             Mux::Orca(_)
         ));
         // A host started in a herdr pane has a socket in its env: Orca still wins.
         assert!(matches!(
-            for_host(MuxKind::Orca, Some("/s".into()), "i").unwrap(),
+            for_host(MuxKind::Orca, Some("/s".into()), "i", "s").unwrap(),
             Mux::Orca(_)
         ));
         assert_eq!(
-            for_host(MuxKind::Herdr, Some("/s".into()), "i").unwrap(),
+            for_host(MuxKind::Herdr, Some("/s".into()), "i", "s").unwrap(),
             Mux::herdr("/s")
         );
-        let e = for_host(MuxKind::Herdr, None, "i").unwrap_err();
+        let e = for_host(MuxKind::Herdr, None, "i", "s").unwrap_err();
         assert!(format!("{e:#}").contains("mux = \"orca\""), "{e:#}");
+    }
+
+    #[test]
+    fn tmux_needs_no_socket_is_told_its_instance_and_its_window_takes_its_panes() {
+        use crate::setup::MuxKind;
+        let m = for_host(MuxKind::Tmux, Some("/s".into()), "inst", "sess").unwrap();
+        assert!(
+            matches!(m, Mux::Tmux(_)),
+            "a herdr socket in the env does not win"
+        );
+        assert_eq!(m.told_instance(), Some("inst"));
+        assert!(m.pane_hosts().contains(&"tmux"));
+        assert!(m.workspace_close_closes_panes());
+        assert!(
+            m.describe().starts_with("tmux=agent-fleet-inst/"),
+            "{}",
+            m.describe()
+        );
+        let orca = Mux::orca("orca", "i");
+        assert_eq!(orca.told_instance(), Some("i"));
+        assert_eq!(orca.pane_hosts(), ORCA_TERMINAL_HOST);
+        assert!(!orca.workspace_close_closes_panes());
+        let herdr = Mux::herdr("/s");
+        assert_eq!(herdr.told_instance(), None);
+        assert!(herdr.pane_hosts().is_empty());
+        assert!(herdr.workspace_close_closes_panes());
     }
 
     /// Against the Orca runtime on this machine (`orca serve` or the app):

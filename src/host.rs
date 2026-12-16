@@ -32,13 +32,13 @@ pub const HERDR_PROTOCOL: u64 = 22;
 // ---------- herdr socket API: newline-delimited JSON, one request per connection ----------
 
 /// An open subscription. herdr ends it when the client hangs up, so the write half lives here
-/// too; Orca's is the shared poller's diffs (`mux::Feed`).
+/// too; Orca's and tmux's are the shared poller's diffs (`mux::Feed`).
 enum Sub {
     Herdr {
         lines: Lines<BufReader<OwnedReadHalf>>,
         _wr: OwnedWriteHalf,
     },
-    Orca(crate::mux::Feed),
+    Polled(crate::mux::Feed),
 }
 
 impl Sub {
@@ -46,7 +46,7 @@ impl Sub {
     async fn next_line(&mut self) -> Result<Option<String>> {
         match self {
             Sub::Herdr { lines, .. } => Ok(lines.next_line().await?),
-            Sub::Orca(f) => Ok(f.next().await),
+            Sub::Polled(f) => Ok(f.next().await),
         }
     }
 }
@@ -106,6 +106,7 @@ pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value>
     match mux {
         Mux::Herdr(sock) => Ok(send(sock, method, params).await?.0),
         Mux::Orca(o) => o.call(method, params).await,
+        Mux::Tmux(t) => t.call(method, params).await,
     }
 }
 
@@ -118,7 +119,8 @@ async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<Sub> {
         )
         .await?
         .1),
-        Mux::Orca(o) => Ok(Sub::Orca(o.subscribe(&subscriptions).await?)),
+        Mux::Orca(o) => Ok(Sub::Polled(o.subscribe(&subscriptions).await?)),
+        Mux::Tmux(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
     }
 }
 
@@ -4997,10 +4999,12 @@ impl Host {
             if !crate::kill::AGENTS.contains(&p.name.as_str())
                 || own.contains(&pid)
                 || procs.under(pid, "herdr")
-                || (matches!(self.cfg.mux, Mux::Orca(_))
-                    && crate::mux::ORCA_TERMINAL_HOST
-                        .iter()
-                        .any(|n| procs.under(pid, n)))
+                || self
+                    .cfg
+                    .mux
+                    .pane_hosts()
+                    .iter()
+                    .any(|n| procs.under(pid, n))
                 || procs.under_any(pid, &infra)
             {
                 continue;
