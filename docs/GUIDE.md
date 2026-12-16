@@ -379,8 +379,8 @@ show each tell twice.
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
   kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`), a
   `herdr pane send-text|send-keys|run` or `herdr agent prompt|send-keys` into another agent's
-  pane (use `agent-fleet tell`), and — in a pane a fleet agent holds (a person's own pane or
-  shell passes) whose working directory, or the checkout a `cd`/`pushd`/`git -C` in the
+  pane (use `agent-fleet tell`), and — in a pane a running agent holds (a person's own shell
+  passes) whose working directory, or the checkout a `cd`/`pushd`/`git -C` in the
   command aims at, is a repository's own checkout — a command that moves its HEAD:
   `git checkout <ref>` and its switching forms, `git switch`, `gh pr checkout`,
   `git reset <ref>` or `git rebase` (use a worktree or `gh pr diff`; restores and recoveries

@@ -1885,8 +1885,8 @@ async fn main() -> Result<()> {
                 }
                 // A pane in the repository's own checkout — a lead's, by default — shares it
                 // with the deployed binary and every in-place agent: nothing in it moves HEAD.
-                // A person's own pane or shell (`agent_pane`: a pane no agent holds) passes.
-                if let Some(msg) = kill::checkout_guard(&input, kill::agent_pane().await) {
+                // The pane lookup runs only when a move was found, so plain calls pay nothing.
+                if let Some(msg) = kill::checkout_guard(&input).await {
                     eprintln!("{msg}");
                     std::process::exit(2);
                 }
