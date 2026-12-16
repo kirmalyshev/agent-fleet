@@ -183,6 +183,17 @@ fn arg(a: &str) -> String {
     }
 }
 
+/// A renamed agent's window name: `new`, with the ` #<issue>` a spawn gave the window
+/// (`spawn::label_of`) kept.
+fn window_renamed(old: &str, new: &str) -> String {
+    match old.rsplit_once(" #") {
+        Some((_, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{new} #{n}")
+        }
+        _ => new.to_string(),
+    }
+}
+
 /// The variables a tmux command must not carry: the first command starts the server, and the
 /// server's environment is every pane's. A host started in a herdr pane would hand its own
 /// `HERDR_*` pane identity (and a `TMUX` of another server) to every agent.
@@ -289,6 +300,21 @@ impl Tmux {
         self.run_in(args, None).await
     }
 
+    /// `tmux` on the fleet's server with `args`, without the host's pane env. It runs in `/`:
+    /// the first call starts the server, which keeps that cwd for its whole life (it outlives
+    /// its last session). Started inside a tree, it would sit there as a stray the orphan scan
+    /// could offer to kill, and every fleet pane with it. Each window gets its own `-c`.
+    fn command(&self, args: &[&str]) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("tmux");
+        for k in scrubbed(std::env::vars_os().map(|(k, _)| k)) {
+            cmd.env_remove(k);
+        }
+        cmd.args(["-L", &self.socket, "-f", "/dev/null"])
+            .args(args.iter().map(|a| arg(a)))
+            .current_dir("/");
+        cmd
+    }
+
     async fn run_in(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
         use tokio::io::AsyncWriteExt;
         let what = args.first().copied().unwrap_or_default();
@@ -298,20 +324,15 @@ impl Tmux {
             .and_then(|i| args.get(i + 1))
             .copied()
             .unwrap_or_default();
-        let mut cmd = tokio::process::Command::new("tmux");
-        for k in scrubbed(std::env::vars_os().map(|(k, _)| k)) {
-            cmd.env_remove(k);
-        }
-        cmd.args(["-L", &self.socket, "-f", "/dev/null"])
-            .args(args.iter().map(|a| arg(a)))
-            .stdin(if stdin.is_some() {
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
-            })
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+        let mut cmd = self.command(args);
+        cmd.stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
         let out = tokio::time::timeout(CALL_TIMEOUT, async {
             let mut child = cmd.spawn()?;
             if let (Some(text), Some(mut w)) = (stdin, child.stdin.take()) {
@@ -673,7 +694,12 @@ impl Tmux {
                 let (r, _) = self.pane(&s("target")).await?;
                 self.run(&["set-option", "-p", "-t", &r.id, OPT_NAME, &s("name")])
                     .await?;
-                self.run(&["rename-window", "-t", &r.window, &s("name")])
+                let old = self
+                    .run(&["display-message", "-p", "-t", &r.window, "#{window_name}"])
+                    .await
+                    .map_err(acted)?;
+                let window = window_renamed(old.trim(), &s("name"));
+                self.run(&["rename-window", "-t", &r.window, &window])
                     .await
                     .map_err(acted)?;
                 Ok(json!({}))
@@ -1005,6 +1031,22 @@ mod tests {
     }
 
     #[test]
+    fn tmux_runs_in_the_root_so_its_server_never_sits_in_a_tree() {
+        let t = Tmux::new("i", "s").unwrap();
+        let cmd = t.command(&["list-panes"]);
+        assert_eq!(cmd.as_std().get_current_dir(), Some(Path::new("/")));
+    }
+
+    #[test]
+    fn a_renamed_window_keeps_its_issue() {
+        assert_eq!(window_renamed("w-1 #718", "w-9"), "w-9 #718");
+        assert_eq!(window_renamed("w-1", "w-9"), "w-9");
+        // Only a spawn's ` #<number>` tail is the issue.
+        assert_eq!(window_renamed("w-1 #x", "w-9"), "w-9");
+        assert_eq!(window_renamed("w-1 #", "w-9"), "w-9");
+    }
+
+    #[test]
     fn the_screen_says_working_idle_blocked_or_nothing() {
         let boxed = "────────────────────\n❯ \n────────────────────\n";
         assert_eq!(screen_status("claude", boxed), "idle");
@@ -1305,7 +1347,8 @@ mod tests {
             ])
             .await
             .unwrap();
-        assert_eq!(names.trim(), "w-9", "the window a person attaching sees");
+        // The window a person attaching sees: renamed, its spawn's issue kept (M6).
+        assert_eq!(names.trim(), "w-9 #7");
         let e = t
             .call("agent.get", json!({ "target": "nobody" }))
             .await
@@ -1443,6 +1486,12 @@ mod tests {
         assert!(git(&repo, &["worktree", "list"]).contains(&tree));
         let ws = made["workspace"]["workspace_id"].as_str().unwrap();
         let first = made["root_pane"]["pane_id"].clone();
+        // The server this test started from the crate's dir sits in `/`, in no tree (M7).
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{}/cwd", t.server.load(Ordering::Relaxed))).unwrap(),
+            Path::new("/")
+        );
         t.call(
             "worktree.remove",
             json!({ "workspace_id": ws, "force": true }),
