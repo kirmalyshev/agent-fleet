@@ -704,7 +704,11 @@ workspace is a window (`@N`, marked `@fleet`; only a marked window or its panes 
 pane a pane (`%N`), its name the pane option `@fleet_name`, its agent the shallowest agent
 program in its process tree, its `agent_status` the screen's verdict or `unknown`, and the
 events the same 2 s poll's diffs. A target tmux cannot find is `pane_not_found`,
-`workspace_not_found` or `session_not_found` (the server exits with its last pane). On both, a
+`workspace_not_found` or `session_not_found` (the session ends with its last window; no
+server at all is the same). The host sets `exit-empty off` on its server, so the server
+outlives its last session and its pane ids keep counting up. A restarted server starts again at
+`%0`, so the poll takes a pane as the same only under the same server pid, and every pane of
+an old server as closed, before any pane of the new one is detected. On both, a
 terminal or pane gone from the poll is `pane.closed`, and an agent status subscription on it
 ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
 close (the agent's scratch dir goes with a close, #726, #730). A method with no Orca or tmux
@@ -1644,7 +1648,7 @@ agent start`; the read-only and admin forms (`--version`, `--help`, `auth status
 exit (`claude -p`, `codex exec`, `agy -p`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
 the caller's pane tree, so the host counts them as managed. And the host's process scan reports every
 agent-program process it finds outside all of herdr's pane trees as `agent.unmanaged` (a process
-is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, or on a tmux host a tmux server, the host's own process tree is excluded, and so is
+is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, or on a tmux host the fleet's own tmux server (`agent-fleet-<instance>`, never a person's own tmux), the host's own process tree is excluded, and so is
 a program's own infrastructure — an `app-server` or `daemon` in the subcommand slot (the
 first argument; a `daemon` inside a `-p` prompt is no daemon), as in `codex app-server
 daemon` or `claude daemon`, and everything under such a process; the

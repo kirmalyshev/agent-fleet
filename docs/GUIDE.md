@@ -659,7 +659,9 @@ To run a machine's agents in tmux, set `mux = "tmux"` at the top of the machine'
 and start the host without a herdr socket: `agent-fleet host --session <name>`. The host runs
 its own tmux server, `agent-fleet-<instance>` (`tmux -L`, without your tmux config), never your
 default one, and the session there is the fleet session. Watch it with
-`tmux -L agent-fleet-<instance> attach -t <session>`.
+`tmux -L agent-fleet-<instance> attach -t <session>`. The server stays up when its last agent
+goes, so it never hands out a pane id twice; stop it with
+`tmux -L agent-fleet-<instance> kill-server` once the host is stopped.
 
 A spawn opens a window per agent and marks it as the fleet's; the host closes only such a
 window or its panes, never one you opened in the session. A new worktree is made where herdr

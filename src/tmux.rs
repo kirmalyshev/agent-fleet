@@ -207,8 +207,10 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
         "no such window",
         "no such session",
         "no server running",
-        // The server's shutdown reply: it exits with its last session, so every target is gone.
-        // A crash is "lost server", which stays an error.
+        // A server with no session left (`exit-empty off`) resolves no target at all.
+        "no current target",
+        // The server's shutdown reply (killed, or exiting empty before `exit-empty off`), so
+        // every target is gone. A crash is "lost server", which stays an error.
         "server exited unexpectedly",
     ];
     // Only a socket that is not there, or that nobody listens on: a path too long, or a file
@@ -379,6 +381,7 @@ impl Tmux {
                 cwd: r.cwd.clone(),
                 kind: kind.map(str::to_string),
                 status,
+                server: r.server,
             };
             out.push((r, pane));
         }
@@ -459,7 +462,7 @@ impl Tmux {
     /// A fleet window in `cwd`, as `workspace.create` answers: the session's first window
     /// when there is no session yet. A window that cannot be marked the fleet's is closed.
     async fn window_in(&self, cwd: &str, label: &str) -> Result<Value> {
-        let fmt = "#{window_id} #{pane_id}";
+        let fmt = "#{window_id} #{pane_id} #{pid}";
         let fresh = self
             .run(&[
                 "new-session",
@@ -502,9 +505,19 @@ impl Tmux {
             Err(e) => return Err(e),
         };
         let made = made.trim();
-        let Some((win, pane)) = made.split_once(' ') else {
+        let mut f = made.split(' ');
+        let (Some(win), Some(pane), Some(server)) = (f.next(), f.next(), f.next()) else {
             bail!("tmux new-window answered {made:?}");
         };
+        // Known before the next poll, so `holds` counts this agent in a pane at once.
+        if let Ok(pid) = server.parse() {
+            self.server.store(pid, Ordering::Relaxed);
+        }
+        // The server outlives its last session: a new one would start its pane ids at `%0`
+        // again, and the poll would take a new pane for the one that just closed.
+        if let Err(e) = self.run(&["set-option", "-s", "exit-empty", "off"]).await {
+            eprintln!("agent-fleet host: tmux: exit-empty off: {e:#}");
+        }
         // From here a window exists: a failure is no longer `NotTaken`.
         if let Err(e) = self
             .run(&["set-option", "-w", "-t", win, OPT_FLEET, "1"])
@@ -956,10 +969,11 @@ mod tests {
             format!("{e:#}")
         };
         assert!(gone("%3", "can't find pane: %3").contains("pane_not_found"));
-        // The last pane closed takes the session and then the server with it.
+        // No server: killed, or never started.
         assert!(gone("%3", "no server running on /tmp/tmux-1/x").contains("pane_not_found"));
         // A call that races that exit (seen on CI, list-panes right after the last window closed).
         assert!(gone("=s", "server exited unexpectedly").contains("session_not_found"));
+        assert!(gone("=s", "no current target").contains("session_not_found"));
         assert!(gone("@2", "can't find window: @2").contains("workspace_not_found"));
         assert!(gone("=s", "can't find session: s").contains("session_not_found"));
         // tmux's other wording, on set-option at a gone target.
@@ -1013,7 +1027,6 @@ mod tests {
     /// panic too — so no run leaves a server behind (#550's review).
     struct Server {
         tmux: std::sync::Arc<Tmux>,
-        _dir: tempfile::TempDir,
     }
 
     impl Server {
@@ -1023,14 +1036,17 @@ mod tests {
                 .output()
                 .is_err()
             {
+                // CI installs tmux: there a missing one is a failure, never a silent skip.
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "tmux is missing under CI: the live tmux tests would not run"
+                );
                 eprintln!("tmux unavailable: skipped");
                 return None;
             }
-            let dir = tempfile::tempdir().unwrap();
             let inst = format!("t{}-{}", std::process::id(), rand_suffix());
             Some(Server {
                 tmux: std::sync::Arc::new(Tmux::new(&inst, "fleet").unwrap()),
-                _dir: dir,
             })
         }
 
@@ -1406,6 +1422,7 @@ mod tests {
         );
         assert!(git(&repo, &["worktree", "list"]).contains(&tree));
         let ws = made["workspace"]["workspace_id"].as_str().unwrap();
+        let first = made["root_pane"]["pane_id"].clone();
         t.call(
             "worktree.remove",
             json!({ "workspace_id": ws, "force": true }),
@@ -1424,6 +1441,19 @@ mod tests {
             .is_err()
         );
         assert!(t.rows().await.unwrap().is_empty(), "no window left");
+        // The server outlived its last session (`exit-empty off`): the next pane is no `%0`
+        // again, which the poll would take for the closed one.
+        let again = t
+            .worktree_create_in(
+                &root,
+                &json!({ "cwd": repo, "branch": "w/3", "base": "main", "label": "w-3" }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            again["root_pane"]["pane_id"], first,
+            "a pane id handed out twice"
+        );
         // A window that cannot open takes back the tree and the branch git made: here no
         // server can start, its socket path too long for tmux.
         let broken = Tmux::new(&"x".repeat(120), "fleet").unwrap();

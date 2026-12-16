@@ -76,3 +76,15 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
         );
     }
 }
+
+#[test]
+fn both_jobs_install_tmux_so_the_live_tmux_tests_run() {
+    let text = workflow();
+    // Under CI a missing tmux fails the live tmux tests (`src/tmux.rs`, `Server::start`).
+    assert_eq!(
+        text.matches("    - name: Install tmux\n").count(),
+        2,
+        "the Linux and the macOS job each install tmux"
+    );
+    assert!(step(macos_job(&text), "Install tmux").contains("brew install tmux"));
+}

@@ -168,6 +168,16 @@ pub(crate) struct Pane {
     pub kind: Option<String>,
     /// herdr's word for the agent's state.
     pub status: &'static str,
+    /// The tmux server's pid; 0 on Orca. A restarted server hands out its pane ids again from
+    /// `%0`, so the same id under another server is another pane.
+    pub server: u32,
+}
+
+impl Pane {
+    /// The same pane in two polls: the same id (the map's key) under the same server.
+    fn same(&self, other: &Pane) -> bool {
+        self.server == other.server
+    }
 }
 
 /// Orca terminal handle, or tmux pane id (`%N`) → pane.
@@ -219,6 +229,7 @@ pub(crate) fn join(terminals: &Value, agents: &Value) -> Panes {
                 status: agent.map_or("unknown", |a| {
                     status_of(a["state"].as_str().unwrap_or_default())
                 }),
+                server: 0,
             },
         );
     }
@@ -302,11 +313,18 @@ fn wants_of(subs: &Value) -> Vec<Want> {
 /// the global events underscored, the per-pane one dotted.
 fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
     let mut out = Vec::new();
-    for w in wants {
+    // The pane `h` of `old`, still there in `new`.
+    let kept = |h: &String| old.get(h).filter(|o| new.get(h).is_some_and(|n| n.same(o)));
+    // Closes first: an id a restarted server gave again must be down before it is detected.
+    let closes_first = wants
+        .iter()
+        .filter(|w| matches!(w, Want::Closed))
+        .chain(wants.iter().filter(|w| !matches!(w, Want::Closed)));
+    for w in closes_first {
         match w {
             Want::Detected => {
                 for (h, p) in new {
-                    let before = old.get(h).and_then(|o| o.kind.as_ref());
+                    let before = kept(h).and_then(|o| o.kind.as_ref());
                     if p.kind.is_some() && before.is_none() {
                         out.push(
                             json!({ "event": "pane_agent_detected", "data": { "pane_id": h } })
@@ -316,7 +334,7 @@ fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
                 }
             }
             Want::Closed => {
-                for h in old.keys().filter(|h| !new.contains_key(*h)) {
+                for h in old.keys().filter(|h| kept(h).is_none()) {
                     out.push(
                         json!({ "event": "pane_closed", "data": { "pane_id": h } }).to_string(),
                     );
@@ -325,7 +343,9 @@ fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
             Want::Status(h) => {
                 // A pane gone is `pane_closed`'s news, not its agent leaving it: its feed ends
                 // (`Feed::next`), as herdr's does (#730).
-                let Some(p) = new.get(h) else { continue };
+                let Some(p) = new.get(h).filter(|p| old.get(h).is_none_or(|o| o.same(p))) else {
+                    continue;
+                };
                 let was = old.get(h).map(|p| (&p.kind, p.status));
                 if was != Some((&p.kind, p.status)) {
                     let (agent, status) = match &p.kind {
@@ -375,10 +395,14 @@ impl Feed {
                 }
             };
             self.queue.extend(diff(&self.prev, &new, &self.wants));
+            let gone = |h: &String| {
+                new.get(h)
+                    .is_none_or(|n| self.prev.get(h).is_some_and(|o| !n.same(o)))
+            };
             self.ended = self
                 .wants
                 .iter()
-                .any(|w| matches!(w, Want::Status(h) if !new.contains_key(h)));
+                .any(|w| matches!(w, Want::Status(h) if gone(h)));
             self.prev = new;
         }
     }
@@ -1357,8 +1381,9 @@ pub(crate) mod tests {
         assert_eq!(
             ev,
             [
-                json!({ "event": "pane_agent_detected", "data": { "pane_id": "term_idle" } }),
+                // Closes first, whatever the subscription's order (an id given again, I2).
                 json!({ "event": "pane_closed", "data": { "pane_id": "term_own" } }),
+                json!({ "event": "pane_agent_detected", "data": { "pane_id": "term_idle" } }),
             ]
         );
         let s: Value = serde_json::from_str(
@@ -1458,6 +1483,58 @@ pub(crate) mod tests {
                 .is_err(),
             "no second pane_closed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_restarted_tmux_servers_percent_zero_is_another_pane() {
+        // The last pane closed, the server exited, and a quick spawn got `%0` from a new one
+        // within one poll (#724's review, I2).
+        let at = |name: &str, status: &'static str, server: u32| {
+            Panes::from([(
+                "%0".to_string(),
+                Pane {
+                    name: Some(name.into()),
+                    cwd: "/trees/x".into(),
+                    kind: Some("claude".into()),
+                    status,
+                    server,
+                },
+            )])
+        };
+        let old = at("w-1", "idle", 100);
+        let new = at("w-2", "working", 200);
+        let lines = |wants: Vec<Want>| diff(&old, &new, &wants);
+        // Asked in this order, told closes first: the old agent goes down before the new one
+        // is detected in the same id.
+        assert_eq!(
+            lines(vec![Want::Detected, Want::Closed]),
+            [
+                json!({ "event": "pane_closed", "data": { "pane_id": "%0" } }).to_string(),
+                json!({ "event": "pane_agent_detected", "data": { "pane_id": "%0" } }).to_string(),
+            ]
+        );
+        assert!(
+            lines(vec![Want::Status("%0".into())]).is_empty(),
+            "no status of the new pane on the old pane's feed"
+        );
+        // Same server: one pane, its state moved; nothing closed.
+        let moved = at("w-1", "working", 100);
+        assert_eq!(
+            diff(&old, &moved, &[Want::Closed, Want::Detected]),
+            Vec::<String>::new()
+        );
+        // The old pane's status feed ends.
+        let (tx, rx) = watch::channel::<Shot>(Ok(Arc::new(old.clone())));
+        let mut feed = Feed {
+            rx,
+            prev: Arc::new(old.clone()),
+            wants: vec![Want::Status("%0".into())],
+            queue: VecDeque::new(),
+            ended: false,
+        };
+        tx.send(Ok(Arc::new(new.clone()))).unwrap();
+        let wait = Duration::from_secs(5);
+        assert_eq!(tokio::time::timeout(wait, feed.next()).await.unwrap(), None);
     }
 
     #[tokio::test]

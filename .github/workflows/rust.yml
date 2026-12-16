@@ -20,6 +20,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+    - name: Install tmux
+      run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
     - name: Format
       run: cargo fmt --check
     - name: Clippy
@@ -36,6 +38,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+    - name: Install tmux
+      timeout-minutes: 5
+      run: command -v tmux || brew install tmux
     - name: Clippy
       timeout-minutes: 15
       run: cargo clippy --all-targets -- -D warnings
