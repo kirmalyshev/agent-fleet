@@ -5813,6 +5813,78 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
+    // #458: a domain-lead past `rotate_at_tokens` is asked to hand itself over; idle at twice
+    // that, or idle 4 h past it, its host hands it over.
+    let threshold = host
+        .cfg
+        .config_dir
+        .as_deref()
+        .and_then(|d| crate::setup::coordinator_rotate_at_tokens(d).ok().flatten());
+    if let Some(threshold) = threshold {
+        let now = chrono::Utc::now();
+        let sizes = crate::rotate::context_sizes(state, &host.cfg.host, &host.cfg.data_dir, now);
+        let due = crate::rotate::lead_rotations(
+            state,
+            events,
+            &sizes,
+            &host.cfg.host,
+            &prefix,
+            threshold,
+            now,
+        );
+        for r in due {
+            match r {
+                crate::rotate::LeadRotation::HandOff { agent, why, .. } if host.cfg.stuck_act => {
+                    let Some((old_spawn, sp)) = state.spawn_entry_of(&agent) else {
+                        continue;
+                    };
+                    let note = format!("{why}; a fresh session continues from its handover");
+                    if let Err(err) = hand_off(
+                        host,
+                        state,
+                        old_spawn,
+                        sp,
+                        &sp.request.profile,
+                        &note,
+                        crate::handoff::Why::Worn,
+                    )
+                    .await
+                    {
+                        eprintln!("agent-fleet host: {agent}: lead handoff: {err:#}");
+                        let why = format!("{why}; the host's own handoff failed: {err:#}");
+                        let m = crate::stuck::handoff_suggestion(state, &agent, None, &why);
+                        host.publish(host.presence(Known::MsgSent(m))).await;
+                    }
+                }
+                crate::rotate::LeadRotation::HandOff { agent, why, .. } => {
+                    let why = format!("{why}; this host does not act, no --stuck-act");
+                    let m = crate::stuck::handoff_suggestion(state, &agent, None, &why);
+                    host.publish(host.presence(Known::MsgSent(m))).await;
+                }
+                crate::rotate::LeadRotation::Nudge {
+                    agent,
+                    tokens,
+                    session,
+                } => {
+                    let name = state
+                        .spawn_of(&agent)
+                        .map_or(agent.clone(), |sp| sp.request.name.clone());
+                    let m = MsgSent {
+                        to: agent,
+                        kind: "ROTATE".into(),
+                        reference: crate::rotate::lead_rotate_ref(&session),
+                        text: format!(
+                            "your context is at {tokens} tokens, past rotate_at_tokens {threshold}. At your next turn boundary write your handover (open work, decisions, who waits on you) and run `agent-fleet handoff {name} --note '<handover>'`. Idle at {}, or idle 4 h past {threshold}, your host hands you over itself",
+                            2 * threshold
+                        ),
+                        closes: Vec::new(),
+                        group: None,
+                    };
+                    host.publish(host.presence(Known::MsgSent(m))).await;
+                }
+            }
+        }
+    }
     for (id, a) in &state.agents {
         if !id.starts_with(&prefix) {
             continue;

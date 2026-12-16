@@ -3,6 +3,7 @@
 //! over; what the old session knew travels in the handover file.
 
 use crate::mux::Mux;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -1604,27 +1605,140 @@ pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
     })
 }
 
-/// #458: until `agent.usage` carries `context_tokens`, the fresh local statusline snapshots of
-/// this host's agents stand in for it, so `ps` and `doctor` show a context size today. A size
-/// the wire already has is kept.
-pub fn fill_context(state: &mut State, host: &str, data_dir: &Path, now: DateTime<Utc>) {
-    let local: Vec<(String, ContextSnapshot)> = state
-        .agents
-        .iter()
-        .filter(|(id, a)| a.host == host && !state.context.contains_key(*id))
-        .filter_map(|(id, _)| Some((id.clone(), read_context(data_dir, id)?)))
-        .filter(|(_, c)| now - c.read_at <= SNAPSHOT_FRESH)
-        .collect();
-    for (id, c) in local {
-        state.context.insert(
-            id,
-            crate::state::ContextSize {
-                tokens: c.tokens,
-                session: Some(c.session),
-                at: c.read_at,
-            },
-        );
+/// #458: every known context size: the wire's (`State.context`), and until `agent.usage`
+/// carries `context_tokens` the fresh local statusline snapshot of an agent of this host the
+/// wire has none for, so `ps`, `doctor` and the lead rotation see a size today.
+pub fn context_sizes(
+    state: &State,
+    host: &str,
+    data_dir: &Path,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, crate::state::ContextSize> {
+    let mut sizes = state.context.clone();
+    for (id, a) in &state.agents {
+        if a.host != host || sizes.contains_key(id) {
+            continue;
+        }
+        if let Some(c) = read_context(data_dir, id).filter(|c| now - c.read_at <= SNAPSHOT_FRESH) {
+            sizes.insert(
+                id.clone(),
+                crate::state::ContextSize {
+                    tokens: c.tokens,
+                    session: Some(c.session),
+                    at: c.read_at,
+                },
+            );
+        }
     }
+    sizes
+}
+
+/// #458: a domain-lead idle this long and past `rotate_at_tokens` is handed over by its host.
+pub const LEAD_IDLE: chrono::Duration = chrono::Duration::hours(4);
+
+/// What the host does about a domain-lead whose context reached `rotate_at_tokens`.
+#[derive(Debug, PartialEq)]
+pub enum LeadRotation {
+    /// Ask it to write its handover and hand itself to a fresh session.
+    Nudge {
+        agent: String,
+        tokens: u64,
+        session: String,
+    },
+    /// Hand it over without asking: it is idle and at twice the threshold, or idle `LEAD_IDLE`.
+    HandOff {
+        agent: String,
+        tokens: u64,
+        why: String,
+    },
+}
+
+/// The `ref` of a lead's `ROTATE` tell: one per program session, so a fresh session that grows
+/// past the threshold is asked again.
+pub fn lead_rotate_ref(session: &str) -> String {
+    format!("rotate:{session}")
+}
+
+/// #458, the operator's decision of 12 Dec: a domain-lead on `host` (agent ids under `prefix`)
+/// rotates at `threshold` tokens. Below twice that, and idle less than `LEAD_IDLE`, it is asked
+/// once per program session (`ROTATE`, again after `RENUDGE`); idle at twice the threshold, or
+/// idle `LEAD_IDLE` past it, the host hands it over itself. A lead whose handoff is open,
+/// replaced or failed within `RENUDGE`, or that is held by a rate limit, is left alone.
+pub fn lead_rotations(
+    state: &State,
+    events: &[crate::event::Event],
+    sizes: &BTreeMap<String, crate::state::ContextSize>,
+    host: &str,
+    prefix: &str,
+    threshold: u64,
+    now: DateTime<Utc>,
+) -> Vec<LeadRotation> {
+    use crate::handoff::{Handoff, Why};
+    let mut out = Vec::new();
+    for (id, a) in &state.agents {
+        let Some(c) = sizes.get(id) else { continue };
+        let lead = state
+            .roles
+            .get(id)
+            .is_some_and(|r| r.level == crate::event::Level::DomainLead);
+        if !lead
+            || a.host != host
+            || !id.starts_with(prefix)
+            || c.tokens < threshold
+            || state.coordinator() == Some(id.as_str())
+            || crate::stuck::rate_limited(state, id, now)
+        {
+            continue;
+        }
+        let Some(sp) = state.spawn_of(id) else {
+            continue;
+        };
+        if !crate::handoff::may_request(&sp.handoff, Why::Worn)
+            || matches!(sp.handoff, Handoff::Failed { at, .. } if now - at < RENUDGE)
+        {
+            continue;
+        }
+        let idle = matches!(
+            a.state,
+            crate::event::AgentState::Idle | crate::event::AgentState::Done
+        );
+        let idle_for = now - a.since;
+        if idle && (c.tokens >= 2 * threshold || idle_for >= LEAD_IDLE) {
+            let why = if c.tokens >= 2 * threshold {
+                format!(
+                    "its context is at {} tokens, twice rotate_at_tokens {threshold}",
+                    c.tokens
+                )
+            } else {
+                format!(
+                    "its context is at {} tokens, past rotate_at_tokens {threshold}, and it has been idle {} h",
+                    c.tokens,
+                    idle_for.num_hours()
+                )
+            };
+            out.push(LeadRotation::HandOff {
+                agent: id.clone(),
+                tokens: c.tokens,
+                why,
+            });
+            continue;
+        }
+        let session = c.session.clone().unwrap_or_default();
+        let reference = lead_rotate_ref(&session);
+        let asked = events.iter().rev().any(|e| {
+            now - e.ts < RENUDGE
+                && matches!(&e.body, crate::event::Body::Known(crate::event::Known::MsgSent(m))
+                    if &m.to == id && m.kind == "ROTATE" && m.reference == reference)
+        });
+        if !asked {
+            out.push(LeadRotation::Nudge {
+                agent: id.clone(),
+                tokens: c.tokens,
+                session,
+            });
+        }
+    }
+    out
 }
 
 /// A rotation the host should nudge: which coordinator, and why.
@@ -3396,6 +3510,161 @@ mod tests {
         );
     }
 
+    /// #458, the operator's decision of 12 Dec: a domain-lead at `rotate_at_tokens` is asked
+    /// once per program session; idle at twice the threshold, or idle 4 h past it, it is handed
+    /// over without asking; a working lead at twice the threshold is only asked; an open
+    /// handoff, another level, or a size under the threshold changes nothing.
+    #[test]
+    fn a_lead_past_the_threshold_is_asked_once_and_handed_over_when_idle() {
+        use crate::event::{Event, Known};
+        let lead = "agent:h/s/lead";
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let up = |state: AgentState, level: Level| {
+            let mut s = coordinator_state("h", Some("claude"));
+            s.apply(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Host,
+                        id: "host:h".into(),
+                    },
+                    "p",
+                    Known::AgentUp(AgentUp {
+                        agent: lead.into(),
+                        host: "h".into(),
+                        kind: Some("claude".into()),
+                        state,
+                        pane: Some("w:2".into()),
+                    }),
+                )
+                .into_event(),
+            );
+            s.apply(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: "agent:h/s/coordinator".into(),
+                    },
+                    "p",
+                    Known::AgentRole(AgentRole {
+                        agent: lead.into(),
+                        level: Some(level),
+                        lead: Some("agent:h/s/coordinator".into()),
+                        domain: Some("payments".into()),
+                    }),
+                )
+                .into_event(),
+            );
+            let req: crate::event::SpawnRequested = serde_json::from_value(json!({
+                "name": "lead", "agent": lead, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            s.spawns.insert(
+                "sp1".into(),
+                crate::state::Spawn::requested(req, "agent:h/s/coordinator".into(), "p".into(), t0),
+            );
+            s.agents.get_mut(lead).unwrap().since = t0;
+            s
+        };
+        let sizes = |tokens| {
+            BTreeMap::from([(
+                lead.to_string(),
+                crate::state::ContextSize {
+                    tokens,
+                    session: Some("cs1".into()),
+                    at: t0,
+                },
+            )])
+        };
+        let run = |s: &State, events: &[Event], tokens, mins: i64| {
+            lead_rotations(
+                s,
+                events,
+                &sizes(tokens),
+                "h",
+                "agent:h/s/",
+                150_000,
+                t0 + chrono::Duration::minutes(mins),
+            )
+        };
+        let idle = up(AgentState::Idle, Level::DomainLead);
+        assert!(
+            run(&idle, &[], 149_999, 1).is_empty(),
+            "under the threshold"
+        );
+        let asked = run(&idle, &[], 150_000, 1);
+        assert!(
+            matches!(&asked[..], [LeadRotation::Nudge { session, .. }] if session == "cs1"),
+            "{asked:?}"
+        );
+        let mut tell = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "ROTATE".into(),
+                reference: lead_rotate_ref("cs1"),
+                text: "x".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        tell.ts = t0 + chrono::Duration::minutes(1);
+        let log = vec![tell];
+        assert!(
+            run(&idle, &log, 150_000, 2).is_empty(),
+            "asked once per session"
+        );
+        let busy = up(AgentState::Working, Level::DomainLead);
+        assert!(
+            run(&busy, &log, 150_000, 2).is_empty(),
+            "a working lead is asked once too"
+        );
+        assert!(
+            matches!(
+                &run(&busy, &log, 150_000, 7 * 60 + 2)[..],
+                [LeadRotation::Nudge { .. }]
+            ),
+            "asked again after RENUDGE"
+        );
+        assert!(
+            matches!(&run(&idle, &log, 150_000, 4 * 60)[..], [LeadRotation::HandOff { why, .. }] if why.contains("idle 4 h")),
+            "idle 4 h past the threshold"
+        );
+        assert!(
+            matches!(&run(&idle, &log, 300_000, 2)[..], [LeadRotation::HandOff { why, .. }] if why.contains("twice")),
+            "idle at twice the threshold"
+        );
+        let working = up(AgentState::Working, Level::DomainLead);
+        assert!(
+            matches!(
+                &run(&working, &[], 300_000, 5 * 60)[..],
+                [LeadRotation::Nudge { .. }]
+            ),
+            "a working lead is only asked"
+        );
+        let implementer = up(AgentState::Idle, Level::Implementer);
+        assert!(
+            run(&implementer, &[], 300_000, 2).is_empty(),
+            "implementers rotate by compactions"
+        );
+        let mut open = up(AgentState::Idle, Level::DomainLead);
+        open.spawns.get_mut("sp1").unwrap().handoff = crate::handoff::Handoff::Requested {
+            spawn: "sp2".into(),
+            to: "p".into(),
+            why: crate::handoff::Why::Worn,
+            at: t0,
+        };
+        assert!(
+            run(&open, &[], 300_000, 2).is_empty(),
+            "a handoff already open"
+        );
+    }
+
     /// #458: `ps` and `doctor` take a fresh local snapshot of this host's agent when the wire
     /// has no size; a stale one, another host's agent, and a wire size are left alone.
     #[test]
@@ -3405,16 +3674,25 @@ mod tests {
         snapshot(d.path(), c, "cs1", 80.0);
         let now = Utc::now();
         let mut s = coordinator_state("h", Some("claude"));
-        fill_context(&mut s, "other", d.path(), now);
-        assert!(s.context.is_empty(), "another host's agent");
-        fill_context(&mut s, "h", d.path(), now + chrono::Duration::hours(1));
-        assert!(s.context.is_empty(), "a stale snapshot");
-        fill_context(&mut s, "h", d.path(), now);
-        assert_eq!(s.context[c].tokens, 160_000);
-        assert_eq!(s.context[c].session.as_deref(), Some("cs1"));
+        assert!(
+            context_sizes(&s, "other", d.path(), now).is_empty(),
+            "another host's agent"
+        );
+        let later = now + chrono::Duration::hours(1);
+        assert!(
+            context_sizes(&s, "h", d.path(), later).is_empty(),
+            "a stale snapshot"
+        );
+        let got = context_sizes(&s, "h", d.path(), now);
+        assert_eq!(got[c].tokens, 160_000);
+        assert_eq!(got[c].session.as_deref(), Some("cs1"));
+        s.context = got;
         s.context.get_mut(c).unwrap().tokens = 5;
-        fill_context(&mut s, "h", d.path(), now);
-        assert_eq!(s.context[c].tokens, 5, "the wire's size is kept");
+        assert_eq!(
+            context_sizes(&s, "h", d.path(), now)[c].tokens,
+            5,
+            "the wire's size is kept"
+        );
     }
 
     /// #458: Claude Code 2.1.346's statusline input for an Opus session with a 1M window, one

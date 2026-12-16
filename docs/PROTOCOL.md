@@ -1194,8 +1194,9 @@ after the check, and a down written by another process reaches the replica only 
 sync. A ring is skipped while an earlier one of the
 same kind and `ref` to the same lead is still queued or unread (a `HELD` with new text still
 goes), so a lead that cannot read gets one copy, not one per gap. "Its lead" is the agent's
-`role` lead. When that lead is down, gone or retired, the lead's own lead is used, and so on up
-the chain; then the newest up root coordinator. Notices from the watch use the same lookup. A lead
+`role` lead. When that lead is down, gone or retired, its replacement is used when a handoff
+replaced it (#458), else the lead's own lead, and so on up the chain; then the newest up root
+coordinator. Notices from the watch use the same lookup. A lead
 is down or gone when it is not up and its latest incarnation ended: its `agent.down`, a failed
 spawn, or a spawn nobody answered or that never booted for an hour. A lead with a spawn
 requested or booting, or one the log knows nothing of, is still addressed. With `auto_retire`, an agent that reported
@@ -1573,6 +1574,17 @@ with the pane at its shell leaves no coordinator to ask: its standing leads are 
 the `BLOCKED` tell to `coordinator` carries the start command and waits for the role's next
 holder. The fresh session a rotation starts counts anew. The projection is evidence for
 `doctor` and the other machines; it is not the host's gate.
+
+The same `rotate_at_tokens` applies to domain-leads (#458, the operator's decision of 12 Dec). A
+lead's size is its `agent.usage` `context_tokens`, else its host's fresh statusline snapshot. A
+`domain-lead` with a spawn record at or over the threshold gets one `ROTATE` tell per program
+session (`ref` `rotate:<session>`, again after 6 h) telling it to write its handover and run
+`agent-fleet handoff <name> --note '<handover>'`. Its host hands it over itself (`Why::Worn`, the
+handoff an implementer worn out by compactions gets) once it is `idle` or `done` and either at twice
+the threshold or idle 4 h past it; without `--stuck-act` its lead gets the `HANDOFF?` suggestion
+instead. A lead whose handoff is open or replaced, failed less than 6 h ago, or that a rate limit
+holds is left alone. A lead's sub-agents are repointed by the handoff; one still naming the old id
+reaches the replacement through `escalate`.
 
 The machine's own authority is `coordinator-rotation.json` in its config dir, written whole and
 renamed: `Idle`, `Nudged`, `Rotating` (with the rotating agent id, its finish process pid

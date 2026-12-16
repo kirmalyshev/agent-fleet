@@ -2059,7 +2059,7 @@ pub fn worn_out<'a>(
 
 /// Whether a rate limit that has not reset yet holds `id`: its own signal or stuck record, or
 /// (`quota_block_reason`) its account's, which for devin any agent of the host may have shown.
-fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+pub(crate) fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     s.episodes.get(id).is_some_and(|e| {
         matches!(e.cause, crate::state::EpisodeCause::RateLimit { until } if until.is_none_or(|u| u > now))
             || e.program.as_ref().is_some_and(|p| {
