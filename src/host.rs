@@ -13034,8 +13034,8 @@ profile = "work"
         }
         let served_repo = scan::real(&tmp.path().join("served").to_string_lossy());
         let repos = vec![served_repo];
-        let ground = herdr_orphan_ground(&root, &repos).await;
-        let all: Vec<(String, bool)> = ground.iter().cloned().map(|p| (p, true)).collect();
+        let orphan_ground = herdr_orphan_ground(&root, &repos).await;
+        let all: Vec<(String, bool)> = orphan_ground.iter().cloned().map(|p| (p, true)).collect();
         let now = Utc::now();
         let stray = scan::Proc {
             ppid: 1,
@@ -13082,7 +13082,7 @@ profile = "work"
             scan::unheld_strays(&procs, &before, &unheld, &HashSet::new(), now).is_empty(),
             "a tree of a repository this host does not serve is another instance's ground"
         );
-        assert_eq!(ground, vec![trees["served"].clone()]);
+        assert_eq!(orphan_ground, vec![trees["served"].clone()]);
     }
 
     /// #721: an Orca host makes no herdr worktrees, so herdr's directory is none of its ground.
