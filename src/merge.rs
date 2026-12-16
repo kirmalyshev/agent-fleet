@@ -2885,9 +2885,26 @@ esac
             },
             "r",
             crate::event::Known::SpawnRequested(Box::new(replacement)),
+        );
+        let spawn_id = spawn.id.clone();
+        state.apply(&spawn.into_event());
+        let result = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            crate::event::Known::SpawnResult(crate::event::SpawnResult {
+                agent: next.into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
         )
+        .re(&spawn_id)
         .into_event();
-        state.apply(&spawn);
+        state.apply(&result);
         let assignment = crate::event::Envelope::new(
             crate::event::Actor {
                 kind: crate::event::ActorKind::Host,

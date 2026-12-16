@@ -2130,7 +2130,7 @@ fn handed_to(state: &crate::state::State, agent: &str, host: &str, tree: &str) -
     else {
         return false;
     };
-    mine.request.replaces.is_some()
+    state.handoff_target(mine).is_some()
         && !mine.request.in_place
         // A handed-on reviewer works in its author's tree (#569): never its own.
         && !crate::review::borrowed(state, mine)
@@ -3546,6 +3546,17 @@ mod tests {
             }),
             None,
         );
+        let mut replaced = sp.clone();
+        replaced.request.name = "t-3".into();
+        replaced.request.agent = "agent:h/s/t-3".into();
+        replaced.request.replaces = None;
+        replaced.handoff = crate::handoff::Handoff::Replaced {
+            by: id.into(),
+            old_closed: true,
+        };
+        s.spawns.insert("target".into(), replaced);
+        s.agents
+            .insert_away("agent:h/s/t-3".into(), chrono::Utc::now());
         s.spawns.insert("e1".into(), sp);
         let u = unrecorded(&s, id, "h")
             .unwrap()
