@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use axum::extract::{Extension, Query, Request, State as AxState};
+use axum::extract::{Extension, FromRequest, Query, Request, State as AxState};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -918,10 +918,29 @@ async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<A
     h.submit_as(&raw, scope)
 }
 
+/// The event body, with extraction failures answered in the hub's own error shape. Without
+/// this wrapper axum answers a body-limit 413 as plain text, which a client cannot tell from a
+/// proxy that never showed the event to the hub.
+struct EventJson(Value);
+
+impl<S> FromRequest<S> for EventJson
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Json::<Value>::from_request(req, state)
+            .await
+            .map(|Json(raw)| Self(raw))
+            .map_err(|rejection| error(rejection.status(), &rejection.body_text()))
+    }
+}
+
 async fn post_event(
     AxState(hub): AxState<Shared>,
     Extension(scope): Extension<Scope>,
-    Json(raw): Json<Value>,
+    EventJson(raw): EventJson,
 ) -> Response {
     let started = Instant::now();
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
@@ -1610,6 +1629,29 @@ mod tests {
             .bearer_auth(&host_a)
             .json(&json!({ "ask": "x", "answer": "y" }));
         assert_eq!(answer.send().await.unwrap().status(), 403);
+    }
+
+    #[tokio::test]
+    async fn the_hubs_own_413_has_the_hubs_error_shape() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let huge = format!("\"{}\"", "x".repeat(3 * 1024 * 1024));
+        let res = reqwest::Client::new()
+            .post(format!("{base}/events"))
+            .bearer_auth("tok")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(huge)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body: Value = res.json().await.unwrap();
+        assert!(
+            body["error"].is_string(),
+            "the hub's own refusal must be distinguishable from a proxy's bare 413: {body}"
+        );
     }
 
     fn assign(agent: &str) -> Value {
