@@ -180,6 +180,11 @@ pub fn due(
         // A wait that does not change is not news: the same HELD text backs off, 2x, 4x, 8x the
         // base gap, up to `HELD_CAP`. New text, or the agent working, starts over.
         let ring = s.idle.get(id).map(|e| e.ring());
+        // One IDLE per idle episode (#456): the ring stands until the agent works or changes
+        // state. A declared wait (HELD) keeps its backed-off reminder.
+        if held.is_none() && matches!(ring, Some(Ring::Idle { .. })) {
+            continue;
+        }
         let gap = match (&held, ring) {
             (Some(h), Some(Ring::Held { text, n, .. })) if *text == format!("{name}: {h}") => {
                 (stale * 2 * 2i32.saturating_pow(n.saturating_sub(1).min(16)))
@@ -307,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_idle_past_stale_min_rings_its_lead_then_every_twice_that() {
+    fn an_agent_idle_past_stale_min_rings_its_lead_once_per_episode() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         assert!(acts(&s, 19, Config::default()).is_empty());
@@ -317,10 +322,16 @@ mod tests {
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
         assert!(text.contains("retire?") && text.starts_with("a "), "{text}");
-        // rung at +20: not again until +60
+        // Rung at +20: never again in this idle episode (#456), however long it lasts.
         rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
-        assert!(acts(&s, 59, Config::default()).is_empty());
-        assert_eq!(acts(&s, 60, Config::default()).len(), 1);
+        assert!(acts(&s, 60, Config::default()).is_empty());
+        assert!(acts(&s, 12 * 60, Config::default()).is_empty());
+        // It works (or changes state): a new episode, rung once more.
+        s.idle
+            .get_mut("agent:h/s/a")
+            .unwrap()
+            .apply(RingEvent::Reset, false);
+        assert_eq!(acts(&s, 12 * 60, Config::default()).len(), 1);
     }
 
     /// #460: an agent stopped by a login or billing problem is not finished: no "retire?"
@@ -350,7 +361,6 @@ mod tests {
     fn an_idle_still_queued_is_not_rung_again() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         s.mail.insert(
             "m1".into(),
             crate::tell::Mail::sent(crate::state::Msg {
@@ -1105,13 +1115,12 @@ mod tests {
     fn stale_min_zero_is_one_minute_not_a_ring_per_tick() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(5));
         let zero = Config {
             stale_min: 0,
             ..Config::default()
         };
-        assert!(acts(&s, 5, zero.clone()).is_empty());
-        assert_eq!(acts(&s, 7, zero).len(), 1);
+        assert!(acts(&s, 0, zero.clone()).is_empty());
+        assert_eq!(acts(&s, 1, zero).len(), 1);
     }
 
     #[test]

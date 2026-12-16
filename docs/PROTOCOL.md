@@ -1174,9 +1174,11 @@ host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` 
 A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` (default false).
 An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
-`HELD <agent>: <reason>` when its open task is held. The ring repeats every `2 x stale_min` while
-the agent stays idle, except that a `HELD` with unchanged text backs off (2x, 4x, 8x, ... the base
-gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state, or an `IDLE` ring starts over.
+`HELD <agent>: <reason>` when its open task is held. `IDLE` rings once per idle episode (#456):
+not again until the agent works or changes state. A `HELD` repeats while the wait stands, every
+`2 x stale_min`, and with unchanged text it backs off (2x, 4x, 8x, ... the base gap, capped at
+8 h, or at `2 x stale_min` when that is longer); new text, the agent working or changing state,
+or an `IDLE` ring starts over.
 `ref` is the agent's full id and the host's ring is what the reducer
 remembers (one ring per agent: quiet, idle, or held with its repeat count; on the wire still
 `idle_rung`, `lead_idled`, `held_streak`), so a restart
