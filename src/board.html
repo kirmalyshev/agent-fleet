@@ -299,7 +299,7 @@ async function refresh() {
     err = null; loadedAt = Date.now();
   } catch (e) { err = e.message || "The hub is unreachable."; }
   render();
-  if (!firstRender) { firstRender = true; performance.mark("af-first-render"); }
+  if (!firstRender && data) { firstRender = true; performance.mark("af-first-render"); }
   // The window fold behind /stats reads the whole log — seconds on a long-lived hub. It is
   // never awaited on the paint path; the stats tab fills in when it lands.
   if (token && Date.now() - statsAt > 30000) {
