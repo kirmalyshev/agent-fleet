@@ -101,7 +101,12 @@ agent-fleet init
 sonnet, haiku, codex, agy and opus profiles chained by fallback, a `label:<profile>` rule pinning
 each program, research and review routed to opus, and implementation to the least-loaded of the
 implementers — reduced to the programs found on `PATH` (a mention of a missing one resolves down
-the fallback chain), and a comment on every key. It never overwrites a file. It also
+the fallback chain), and a comment on every key. If `omp` (Oh My Pi) is on `PATH`, `init` adds a
+separate `omp` profile. It is the default only when no other supported program is found.
+Otherwise use `agent-fleet spawn owner/repo#123 --profile omp`; installing OMP does not change
+the other profiles' routing or fallbacks. The target host's herdr must support `agent.start`
+with kind `omp` for that spawn to work; tmux starts only claude and codex, so on a tmux host omp
+is not a working default, and whether Orca detects it is untested. It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
 into each other's panes. Edit the two files, then start the hub and the host as in the quick
@@ -417,12 +422,15 @@ with that prompt:
 
 ```sh
 agent-fleet coordinator claude              # in this terminal
+agent-fleet coordinator omp                 # Oh My Pi, in this terminal
 agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 ```
 
 Its first message has it run `agent-fleet role me root-coordinator`. With no connected repository
-it still starts and tells you to `agent-fleet repo add`. Only `claude` takes a system prompt for now.
-The session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
+it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
+`--append-system-prompt` and uses its own model settings. The prompt is visible in the process
+arguments, so keep secrets out of it. Only Claude supports `--pane` and `coordinator rotate`.
+Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.
 
 To have the hub run it for you, spawn it: `agent-fleet spawn owner/repo --title coordinator
@@ -506,8 +514,9 @@ coordinator that does not rotate, or whose rotation failed and left it in place,
 after its next compaction or 6 h; the fresh session a rotation starts counts anew. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to
 `coordinator-handover.md` in the config dir; rotate refuses one that is missing, empty or over 30
-minutes old, any caller that does not hold the role, and a coordinator with no herdr name
-(`agent-fleet adopt <pane> coordinator` names it). Then the coordinator ends its turn. Once
+minutes old, any caller that does not hold the role, a holder whose reported kind is not `claude`
+(an omp or unidentified coordinator is never replaced with Claude), and a coordinator with no
+herdr name (`agent-fleet adopt <pane> coordinator` names it). Then the coordinator ends its turn. Once
 it is idle it gets `/exit`, and a new session starts in the pane with the coordinator prompt plus
 the handover. If claude answers `/exit` with its "Background work is running" dialog (a scheduled
 task or a background job is alive; its footer's case varies by claude version), rotate picks
@@ -516,7 +525,7 @@ schedule to rebuild. An old session still in the pane an hour after `/exit` with
 reported at once (a `BLOCKED` tell to the standing leads; the rotation is still in flight, so no
 `rotate.failed`), and the swap waits up to 24 h more: when that session leaves, the new one
 starts, as rotate exists to make sure a coordinator runs. `[coordinator] model` in the machine's
-fleet.toml is the model every coordinator session starts on (`--model`, by hand or by a rotation);
+fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
 unset, claude's own default, which the operator's settings may point elsewhere. The role and the
 unread tells belong to the name, so both carry over; the swap's progress goes to
 `coordinator-rotate.log` in the config dir. `coordinator-rotation.json` beside it is the rotation
@@ -591,8 +600,10 @@ the command line from the selected row, for you to finish and run.
 
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question, its
-context, the options with the recommended one marked, and any pictures the asker attached
-(`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick. The
+context with its links, the options (each its own button, `label — detail` with the detail under
+the label, the recommended one highlighted), and any pictures the asker attached
+(`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick.
+`Approve…` signs off on the exact question text, never an option. The
 hub prints the Inbox address for each new ask, and with `[hub] open_asks = true` in its machine's
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
@@ -860,7 +871,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
-| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. Start the one coordinator with it, e.g. `claude --append-system-prompt "$(agent-fleet coordinator)"`, then `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first message has it take the root-coordinator role. `tick` snapshots host pressure, quota, PRs and probes and wakes it only on change; `rotate` hands the role to a fresh session |
+| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
 | `tui` | The fleet on one screen, live: agents, hosts, worktrees, tasks, findings, resources, asks; `:` runs any command from it. `--all`: every instance on this machine |
@@ -868,7 +879,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
 | `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle. A refusal kills nothing and is logged |
-| `keep` | Declare a process on this host intentional: it — and a descendant inside the declared working tree that started at or after it — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. `proc`, `ps` and `doctor` show it kept, with `--why` |
+| `keep` | Declare a process on this host intentional: it — and each descendant of it, whatever the descendant's working directory — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. The keeper may be an agent of another host (a job it started here over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it kept, with `--why` |
 | `run` | Run a command detached, in its own process group, recorded as this agent's job: the `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the group id; its start time pins the record against pid reuse) attribute it and its whole subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers it, and your retire stops the group. For long jobs — dev stacks, release gates — that must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log |
 | `hook` | Hooks for agent harnesses |
 | `resource` | Capacity rules for the resources hosts report |

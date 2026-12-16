@@ -5444,18 +5444,11 @@ impl Host {
         // leaked into a deleted worktree — is nobody's to signal (#449).
         let group_now = chrono::Utc::now();
         // A keep's cover is kill evidence too: in a deleted-worktree group, a descendant
-        // inside its tree never joins the kill line merely because the keep was written
-        // after the group's scan proof. An unreadable cwd cannot disprove that cover.
+        // never joins the kill line merely because the keep was written after the group's
+        // scan proof, whatever cwd that descendant moved to.
         for g in groups.values_mut().filter(|g| g.orphaned) {
             g.pids.retain(|pid| {
                 !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, group_now)
-                    && !scan::keep_cover_unknown_for_automation(
-                        state,
-                        &procs,
-                        &self.cfg.host,
-                        *pid,
-                        group_now,
-                    )
             });
         }
         scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
@@ -5561,39 +5554,12 @@ impl Host {
         ) {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
-        scan::descendants(&procs, &mut proved);
-        scan::spare_detached(&procs, &mut proved);
-        scan::spare_fleet_waits(&procs, &mut proved);
-        // A service manager's own process is intentional however it reparents: it
-        // carries no orphan proof, and `proc.service` names its unit for the views.
-        let serviced = scan::spare_services(&procs, &mut proved);
-        // A zombie has exited: nothing to prove orphaned or to kill. No live start, no
-        // proof: the scan cannot name the process attempt a later kill would have to match.
-        proved.retain(|p, _| {
-            procs
-                .0
-                .get(p)
-                .is_some_and(|x| !x.zombie && x.started.is_some())
-        });
         let now = chrono::Utc::now();
-        // What a live keep covers — or may cover while its cwd is unreadable — is no orphan:
-        // the kept pid, or a descendant inside its declared cwd tree that started at or
-        // after it. It carries no proof, so the
-        // reports skip it, no hot-group stop can prove it killable, and a stale record
-        // clears below.
-        proved.retain(|pid, _| {
-            // A standing keep record refuses any proof of its pid; publishing one each scan
-            // would only be refused again.
-            state.keep(&self.cfg.host, *pid).is_none()
-                && !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, now)
-                && !scan::keep_cover_unknown_for_automation(
-                    state,
-                    &procs,
-                    &self.cfg.host,
-                    *pid,
-                    now,
-                )
-        });
+        // Proof descends before the keep cover is applied: a kept process can carry proof
+        // down to a descendant its own cover does not prove. What a live keep covers is no
+        // orphan, whatever its cwd; a stale record clears below.
+        let serviced =
+            scan::finalize_orphan_proofs(state, &procs, &self.cfg.host, &mut proved, now);
         // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
         // tree, its own or any attributed ancestor's — is never an orphan, whatever the
         // scans above proved (#449).
@@ -5767,7 +5733,6 @@ impl Host {
             let protect = |table: &scan::Procs, pid: u32| {
                 let at = Utc::now();
                 scan::keep_covers_for_automation(state, table, &host, pid, at)
-                    || scan::keep_cover_unknown_for_automation(state, table, &host, pid, at)
             };
             match scan::stop_identified_guarded(&targets, scan::GRACE, &protect).await {
                 Ok(how) => {

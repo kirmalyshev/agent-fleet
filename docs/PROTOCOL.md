@@ -128,7 +128,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.unmanaged` | host, pid, program?, cwd?, since?, started? — no `program` clears the report; a clear naming `started` touches only the record of that process attempt (no `started`, or a matching one) and a report older than the record folds nothing; only `host:<host>` may write or clear it | | host |
 | | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — one proof state keyed `<host>:<pid>`, with `started` the process-attempt id and `since` that attempt's first proof. A positive proof without `started` folds nothing; `stray in a live worktree` is the report-only state, every other proof the killable `Orphan` state. No `why` is the scan's clear: it touches no keep, nor the service state of its own attempt, and, for this or a newer attempt, leaves an `Unproved` tombstone even with no record yet, so a proof it superseded, folded late, is refused. While a keep stands, a proof of any attempt of that pid is refused. Only `host:<host>` may write or clear it. A write of an older process attempt, or a stale write of the same attempt, is refused. `kill` accepts the proof only from the `Orphan` state and only while the live process's start time is the recorded `started` exactly | | host |
 | | `proc.service` | host, pid, unit?, started? — a process a service manager runs, reported only for pids an orphan proof would otherwise hold: a systemd `*.service` cgroup member (a `*.scope` — a login session, a pane — a slice or the root is never one, and whatever the scan's own unit is exempts nothing), or a `launchctl list` job (not `application.*`, not `agent-fleet.*`); service-managed is intentional, never an orphan. It is another state of the same `<host>:<pid>` proof record; a positive report without `started` folds nothing. No `unit` clears the service state; folded only from the host actor it names (`host:<host>`) | | host |
-| | `proc.kept` | host, pid, agent, why, until?, started, cwd? — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional, another state of the same `<host>:<pid>` proof record; `cwd` is where it ran, so a descendant inside that tree started after it is covered too. For a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Wherever the writer's pane is, the fold accepts it only while writer and owner are agents the hub knows up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing. A keep is never refused as stale against a scan written on the host's clock | | agent |
+| | `proc.kept` | host, pid, agent, why, until?, started, cwd? — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional, another state of the same `<host>:<pid>` proof record; `cwd` is where it ran; a descendant of the kept process that started at or after it is covered too, whatever the descendant's cwd. For a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Wherever the writer's pane is, the fold accepts it only while writer and owner are agents the hub knows up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing. A keep is never refused as stale against a scan written on the host's clock | | agent |
 | | `proc.unkept` | host, pid, started — the host's scan ends the keep of that process attempt because the process is gone or a zombie. Another start on the kept pid is no end (a stepped wall clock moves a Linux start): a reused pid stays kept, failing closed, until its process exits too. Only `host:<host>` may write it, and a start that does not name the standing keep's attempt folds nothing | | host |
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked?, notice? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report. `notice` is `{state: untold}`, `owner_told` or `escalated` (with `at`) and only moves forward; no `notice` keeps the stored one (no writer sets it yet; a binary without the field drops a record that carries it, so every reader upgrades before the first writer does). A report naming a newer `started` starts a new episode and one naming none keeps it; a report or clear naming an older `started` than the stored one is a late event of the earlier process and is refused; a clear with no `started` clears whatever stands; folded only from the host actor it names (`host:<host>`) | | host |
@@ -159,8 +159,13 @@ from a token that may post as the asker, only as PNG, JPEG, GIF or WebP by its f
 SVG or HTML), at most 5 MiB each, 8 per ask and 512 MiB for all asks together; it keeps them after
 the ask closes. Only the canonical (upper-case) spelling of an ask id names a directory. The hub
 decides under its lock and writes and reads the files outside it. The board shows an open ask's
-pictures on its card, fetched with the token. A note typed with an option goes out in the one
-`answer` as `<option> — <note>`.
+pictures on its card, fetched with the token. On the card the http(s) URLs in `question`,
+`context` and `options` are links titled with their host (a `Label: <url>` line one
+"Open <label>" link; an option's sit under its button, stripped from the text the button
+shows), an option `label — detail` shows the detail under its label, the
+recommended option is the primary button, and `Approve…` is the secondary act that asks for
+the exact question text before writing `approve: true`. A note
+typed with an option goes out in the one `answer` as `<option> — <note>`.
 
 The hub prints the Inbox address (`/#tab=inbox` on every address it listens on) for each ask
 that lands there. With `[hub] open_asks = true` in the hub machine's fleet.toml (off by default),
@@ -263,7 +268,7 @@ going down and coming back, and only an `agent.role` without `level` removes it.
 reports (`agent-fleet role`, and what keeps a lead from being idle) are only those that are up.
 
 `agent.quota` is the usage quota of one agent program account on one host — each machine is
-logged in to its own accounts, so `kind` (`claude`, `codex`, `devin`, `agy`, or anything new) is
+logged in to its own accounts, so `kind` (`claude`, `codex`, `devin`, `agy`, `omp`, or anything new) is
 scoped per host. A claude profile that exports `CLAUDE_CONFIG_DIR` is a separate account: its
 quota kind is `claude@<the configured value, with non-path characters percent-encoded>` rather than plain `claude`, so routing and `ps`
 never confuse it with the stock account. The raw configured value is the account key, so different
@@ -968,8 +973,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   agent's tree, are grouped per worktree (`worktree.procs`). A process still running in a
   *deleted* directory beside the worktrees is an orphan: nothing that could stop it knows it is
   there. A deleted-directory group also drops any pid a live keep covers (the live parentage
-  walk proves the cover), or may cover while the pid's own cwd is unreadable, so the record's
-  kill line never contradicts the keep. An empty process table, or one with no working
+  walk proves the cover, whatever the descendant's cwd), so the record's kill line never
+  contradicts the keep. An empty process table, or one with no working
   directories at all, is no evidence: the scan stops rather than clearing proofs, keeps,
   detached-job records or sessions from it. An ssh
   ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
@@ -1515,6 +1520,17 @@ also drops the session's live context size (the last request's input,
 `total_input_tokens` is the session's cumulative input, so neither is read, #458) into `claude-context/<agent>.json` in the instance's data
 dir, keyed by the pane's agent id so a rotation under the same name replaces its own snapshot.
 
+`agent-fleet coordinator` prints the machine's coordinator prompt with its connected repositories
+and the paths of their project rules. With `claude` or `omp` it starts that program in the current
+terminal; `claude --pane <id>` types the start command into that herdr pane's shell prompt instead.
+Both receive the same first message: take the root-coordinator role, list repositories,
+then start the first tick. Claude reads the prompt from `coordinator-prompt.md` and takes the
+machine's `[coordinator] model` when set. Oh My Pi receives the full text as one
+`--append-system-prompt` argument — refused past Linux's 128 KiB cap on one argument — then the
+first message as a positional argument, with no Claude settings; `--pane` is refused for it.
+`coordinator rotate` requires the up role holder's reported kind to be `claude`: it never
+replaces a different program with Claude.
+
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (off
 unless set) and its snapshot is fresh (written in the last 10 minutes) and at or over the
@@ -1611,8 +1627,7 @@ a process started after it may be a reuse, not the process the scan grouped; whe
 that record's state wins: report-only, a keep that still holds, service or unproved refuses,
 and an orphan proof must also match the live process start. A live keep covering the pid in the process
 table `kill` just read refuses either proof, even in the scan-latency window before the host
-clears it; while a cwd-declared keep stands, an unreadable process table or target cwd refuses
-too, because the missing cwd cannot disprove the cover. The identity the checks read is bound
+clears it. The identity the checks read is bound
 by pid and exact start time: a process that is gone, a zombie or whose pid was reused takes
 neither TERM nor the later KILL. It kills an orphan (parent pid 1,
 `systemd` or `launchd`) whose working directory is inside the caller's worktree, and every
@@ -1914,9 +1929,8 @@ one record keyed `<host>:<pid>`; `started` is the attempt id. A scan proof witho
 nothing, a live claim wins over a scan proof of the same attempt, a proof of a newer attempt
 is a new process rather than a write against the old one, and an older attempt's late event
 is refused. A scan clear ends only a scan-proof state, a keep's end only the keep state, and
-a service clear only the service state. A descendant of the kept process, inside its declared
-`cwd` tree and started at or after it, is covered the same — only the scan, walking real
-parentage, clears its record; where only the records are read — `doctor`'s findings,
+a service clear only the service state. A descendant of the kept process, started at or after it,
+is covered the same whatever its cwd, across worktree and agent-tree boundaries — only the scan, walking real parentage, clears its record; where only the records are read — `doctor`'s findings,
 `proc`'s verdict — a keep answers for the pid it names alone, so a reparented stray that
 shares the tree but not the parentage keeps proving. Nor does a process with a live
 `agent-fleet` process at or under it, or anything under such a process: a shell backgrounded
@@ -2102,7 +2116,9 @@ swept), an ssh ControlMaster or its ProxyCommand (a `git push` in the tree can l
 there), a live browser's crashpad handler, under a live parent the fleet cannot name (an ssh shell, an editor), in another
 agent's tree or the caller's own is never stopped, and a descendant that left the leftover's
 group — a setsid'd daemon — is a tree of its own. Nor is a process another agent's keep
-covers under the automatic-stop rule, proved or undecidable from an unreadable cwd; because a
+covers stopped under the automatic-stop rule: its cover crosses agent trees, so a descendant
+of one agent's kept process stays covered in the retiring agent's tree, and the other agent's
+retire or tree cleanup leaves it alone; because a
 detached job's group signal is indivisible, one covered member refuses the whole group. Only
 the retire of the owning agent itself exempts that agent's keeps, which the successful retire
 ends; a tree cleanup retires no agent and honors them. With no `retire` hook to judge it a tree
@@ -2229,10 +2245,14 @@ The machine's rules are `fleet.toml` and its brief in the instance's config dire
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
 under it for the others; `AGENT_FLEET_CONFIG_DIR` names the directory outright. `agent-fleet init`
 writes both from `docs/fleet.example.toml` and `docs/brief.example.md`, reduced to the agent
-programs on `PATH` (`claude`, `codex`, `devin`, `agy`; the template verbatim when none is found):
+programs on `PATH` (`claude`, `codex`, `devin`, `agy`, `omp`; the template verbatim when none is found):
 a profile whose program is missing is dropped, and every mention of it — a `fallback`, a rule's
 `profile` — resolves down the fallback chain to the first program that is there, a mention with
-none dropping its rule; it never overwrites a file. It also lists the user-level skills
+none dropping its rule. The standalone `omp` profile is outside the fallback chain. When that
+chain has no installed program and `omp` is present, the default rule targets `omp`; otherwise
+select it with `--profile omp`. The host passes kind `omp` to the mux's `agent.start` unchanged;
+tmux's accepts only claude and codex, and Orca's detection of it is untested.
+`init` never overwrites a file. It also lists the user-level skills
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)
 that name herdr, tmux or cmux, and warns that in a fleet agents message each other with `tell`
 and start agents with `spawn`; it changes nothing about them. A checkout with its own

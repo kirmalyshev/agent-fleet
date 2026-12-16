@@ -1,7 +1,7 @@
 # agent-fleet
 
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
-Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
+Codex, OMP, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
 few. agent-fleet starts each agent on a GitHub issue in its own worktree, shows what every agent
 is doing, gives each task one owner, delivers messages, and finds stuck agents, stray processes
 and forgotten worktrees. One Rust binary, no runtime. Linux and macOS.
@@ -88,3 +88,5 @@ the disk floor a host takes no new agents.
 - [SECURITY.md](SECURITY.md): the trust model and how to report a vulnerability.
 
 MIT licensed. See [LICENSE](LICENSE).
+
+If agent-fleet is useful to you, [sponsor its development](https://github.com/sponsors/kirmalyshev).

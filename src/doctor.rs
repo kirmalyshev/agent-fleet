@@ -3461,9 +3461,8 @@ mod tests {
             "agent:h/s/gate".into(),
             agent(AgentState::Working, t0, "/repo", 0, 0),
         );
-        // proofs folded before the keep covered them: the kept pid itself, a descendant
-        // inside its declared cwd tree, a stray that started before it, and one started
-        // after it but not under the kept pid
+        // proofs folded before the keep covered them: the kept pid itself, a descendant,
+        // a stray that started before it, and one started after it but not under the kept pid
         for (pid, cwd, started) in [
             (60, "/repo", t0),
             (61, "/repo/backend", t0 + Duration::minutes(1)),
