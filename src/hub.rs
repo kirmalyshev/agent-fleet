@@ -51,16 +51,16 @@ pub struct Hub {
     /// `state` as `/board` serves it, dropped the moment an event lands: a poll can never be
     /// served a fold older than the state at its own arrival.
     board_state: Option<Arc<Vec<u8>>>,
-    /// One `/stats` fold at a time: the in-flight flag and the result every waiter shares.
-    stats_gate: Arc<StatsGate>,
+    /// One `/stats` fold at a time; the vitals are computed fresh each answer.
+    stats_gate: StatsGate,
+    /// Whole-log folds this hub has run: the dedup tests count them.
+    stats_folds: u64,
 }
 
-/// `GET /stats` dedup: the lock is held for one whole fold, so a second caller waits — never
-/// doubles the whole-log read — and takes the cached result on the way in (#774).
-pub struct StatsGate {
-    /// `Some` once a fold has landed: when it did, the window it used, and what it found.
-    last: tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>,
-}
+/// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
+/// fold holds the gate even if the request that started it goes away; queued callers then
+/// take the cached `log` instead of folding again (#774). `Some((when, window seconds, log))`.
+type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
 
 /// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
 /// answer is never older than one poll.
@@ -271,9 +271,8 @@ impl Hub {
             images: None,
             db,
             board_state: None,
-            stats_gate: Arc::new(StatsGate {
-                last: tokio::sync::Mutex::new(None),
-            }),
+            stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            stats_folds: 0,
         })
     }
 
@@ -390,16 +389,13 @@ impl Hub {
         })
     }
 
-    /// The hub's own vitals plus `stats::compute` over the last `window`, all off `store` —
-    /// this hub's own log, or a read-only twin of it.
-    fn stats_on(&self, store: &Store, window: chrono::Duration) -> anyhow::Result<Value> {
-        let mut hub = self.vitals();
-        hub["events"] = json!(store.len()?);
-        hub["db_bytes"] = json!(store.bytes()?);
-        Ok(json!({
-            "hub": hub,
-            "log": stats::compute(&store.all_with_arrival()?, chrono::Utc::now(), window),
-        }))
+    /// The `hub` object of `GET /stats`: the vitals plus the log's size, all cheap, all fresh
+    /// per answer — only the `log` fold is shared from `stats_gate` (#774).
+    fn stats_hub(&self) -> anyhow::Result<Value> {
+        let mut vitals = self.vitals();
+        vitals["events"] = json!(self.store.len()?);
+        vitals["db_bytes"] = json!(self.store.bytes()?);
+        Ok(vitals)
     }
 
     /// `state` as `/board` serves it; rebuilt lazily after an append cleared it.
@@ -1463,53 +1459,69 @@ struct Window {
 
 async fn get_stats(AxState(hub): AxState<Shared>, Query(q): Query<Window>) -> Response {
     let window = chrono::Duration::seconds(q.since.unwrap_or(86_400));
+    let secs = window.num_seconds();
     let gate = hub.lock().unwrap().stats_gate.clone();
     // One fold at a time: callers that arrive while it runs queue here and all take the
-    // fresh result the first one produced, instead of each loading the whole log (#774).
-    let mut last = gate.last.lock().await;
-    if let Some((at, w, v)) = &*last
+    // fresh `log` the first one produced, instead of each loading the whole log (#774).
+    let last = gate.lock_owned().await;
+    if let Some((at, w, log)) = &*last
         && at.elapsed() < STATS_FRESH
-        && *w == window.num_seconds()
+        && *w == secs
     {
-        return Json((**v).clone()).into_response();
+        return stats_response(&hub, (**log).clone());
     }
     // The window fold deserializes every row of the log — seconds on a fleet's log. It runs on
-    // a blocking thread and, for a file-backed hub, on a read-only twin of the log, so it
-    // holds neither a worker nor the hub lock: a write or a board poll never waits on it.
+    // a blocking thread with the gate's guard riding in the closure, so a caller going away
+    // never lets a second fold stack on; for a file-backed hub it reads a read-only twin of
+    // the log, so it holds neither a worker nor the hub lock.
     let hub2 = hub.clone();
-    match tokio::task::spawn_blocking(move || stats_report(&hub2, window)).await {
-        Ok(Ok(v)) => {
-            let v = Arc::new(v);
-            *last = Some((Instant::now(), window.num_seconds(), v.clone()));
-            Json((*v).clone()).into_response()
-        }
+    let r = tokio::task::spawn_blocking(move || {
+        let mut last = last;
+        let log = log_fold(&hub2, window)?;
+        *last = Some((Instant::now(), secs, Arc::new(log)));
+        Ok::<Arc<Value>, anyhow::Error>(last.as_ref().unwrap().2.clone())
+    })
+    .await;
+    match r {
+        Ok(Ok(log)) => stats_response(&hub, (*log).clone()),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 
-/// `GET /stats`: the vitals under the lock (microseconds), then the log fold where the log
-/// is — on a read-only twin of a file-backed store, so it never sits inside the lock; a
-/// store with no file (tests) reads the live one under it.
-fn stats_report(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
-    let (mut vitals, db) = {
-        let h = hub.lock().unwrap();
-        (h.vitals(), h.db.clone())
+/// `{hub, log}` with the vitals read fresh; `log` comes from the fold or `stats_gate`'s cache.
+fn stats_response(hub: &Shared, log: Value) -> Response {
+    match hub.lock().unwrap().stats_hub() {
+        Ok(hub) => Json(json!({ "hub": hub, "log": log })).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// The log's share of `GET /stats` — the window fold where the log is: on a read-only twin of
+/// a file-backed store, so it never sits inside the lock; a store with no file (tests) reads
+/// the live one under it.
+fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
+    let db = {
+        let mut h = hub.lock().unwrap();
+        h.stats_folds += 1;
+        h.db.clone()
     };
     match db {
         Some(db) => {
             let store = Store::open_readonly(&db)?;
-            vitals["events"] = json!(store.len()?);
-            vitals["db_bytes"] = json!(store.bytes()?);
-            let rows = store.all_with_arrival()?;
-            Ok(json!({
-                "hub": vitals,
-                "log": stats::compute(&rows, chrono::Utc::now(), window),
-            }))
+            Ok(json!(stats::compute(
+                &store.all_with_arrival()?,
+                chrono::Utc::now(),
+                window,
+            )))
         }
         None => {
             let h = hub.lock().unwrap();
-            h.stats_on(&h.store, window)
+            Ok(json!(stats::compute(
+                &h.store.all_with_arrival()?,
+                chrono::Utc::now(),
+                window,
+            )))
         }
     }
 }
@@ -2817,7 +2829,7 @@ mod tests {
         // The poll fires only once the fold is really running: the gate is held for the fold's
         // whole run, so the first moment it cannot be taken is the fold's start signal.
         let t = Instant::now();
-        while gate.last.try_lock().is_ok() {
+        while gate.try_lock().is_ok() {
             assert!(
                 t.elapsed() < Duration::from_secs(10),
                 "the stats fold never started"
@@ -2846,6 +2858,54 @@ mod tests {
         assert!(
             lead > Duration::from_millis(300),
             "the board waited on the stats fold: board {board:?} answered, stats still {stats_took:?} (lead {lead:?})"
+        );
+    }
+
+    /// #774: two `/stats` calls in flight share one fold; a whole-log read each was the waste
+    /// the gate exists to stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_stats_calls_in_flight_run_one_fold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        store
+            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let gate = shared.lock().unwrap().stats_gate.clone();
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let get = |base: &str| {
+            let (http, base) = (http.clone(), base.to_string());
+            async move {
+                http.get(format!("{base}/stats?since=86400"))
+                    .bearer_auth("tok")
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let a = tokio::spawn(get(&base));
+        // B goes out only once A's fold holds the gate: it queues there and takes the result.
+        let t = Instant::now();
+        while gate.try_lock().is_ok() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the stats fold never started"
+            );
+            std::thread::yield_now();
+        }
+        let b = get(&base);
+        let (a, b) = tokio::join!(a, b);
+        for r in [a.unwrap(), b] {
+            assert!(r.status().is_success());
+        }
+        assert_eq!(
+            shared.lock().unwrap().stats_folds,
+            1,
+            "two callers in flight must run one fold"
         );
     }
 
