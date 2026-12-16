@@ -481,7 +481,7 @@ function inboxCard(i) {
     const key = i.id + "/" + n, src = pics[key];
     return typeof src === "string"
       ? `<a href="${esc(src)}" target="_blank" rel="noopener"><img src="${esc(src)}" alt="${esc(n)}"></a>`
-      : `<span class="pic-wait" data-pic="${esc(key)}" title="${esc(n)}"></span>`;
+      : `<span class="pic-wait kc-meta" data-pic="${esc(key)}" title="${esc(n)}">${src?.failed ? `${esc(n)} did not load; retrying` : ""}</span>`;
   }).join("");
   const approve = confirming[i.id]
     ? `<span class="kc-meta">Approve exactly: “${esc(a.question)}”</span><button class="approve go" data-approve-go="${id}"${busy}>Confirm approval</button><button class="linkbtn" data-approve-no="${id}">Cancel</button>`
@@ -521,13 +521,14 @@ function bindInbox(app) {
   app.querySelectorAll("textarea[data-draft]").forEach(t => t.oninput = () => { drafts[t.dataset.draft] = t.value; });
   app.querySelectorAll("[data-pic]").forEach(el => {
     const key = el.dataset.pic;
-    if (key in pics) return;
+    if (key in pics) return;  // loading, loaded, or failed and waiting to retry
     pics[key] = null;
     const [ask, name] = key.split("/");
     fetch(`/asks/${encodeURIComponent(ask)}/images/${encodeURIComponent(name)}`, { headers: { Authorization: "Bearer " + token } })
       .then(r => r.ok ? r.blob() : Promise.reject(new Error(`The hub answered ${r.status} for ${name}.`)))
       .then(b => { pics[key] = URL.createObjectURL(b); render(); })
-      .catch(e => { inboxErr = e.message; render(); });
+      // Shown in its box, and tried again on a later redraw: a hub restart is not the end of it.
+      .catch(() => { pics[key] = { failed: true }; render(); setTimeout(() => { delete pics[key]; }, 10000); });
   });
 }
 

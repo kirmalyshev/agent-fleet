@@ -393,10 +393,15 @@ impl Client {
             .await
             .context("hub unreachable")?;
         let status = res.status();
-        let body: Value = res.json().await.unwrap_or_default();
-        match body["name"].as_str() {
-            Some(name) if status.is_success() => Ok(name.to_string()),
-            _ => bail!("{status} {}", body["error"].as_str().unwrap_or("")),
+        let text = res.text().await.unwrap_or_default();
+        let body: Value = serde_json::from_str(&text).unwrap_or_default();
+        match (body["name"].as_str(), body["error"].as_str()) {
+            (Some(name), _) if status.is_success() => Ok(name.to_string()),
+            (_, Some(why)) => bail!("{status}: {why}"),
+            _ if status == StatusCode::NOT_FOUND => {
+                bail!("{status}: this hub takes no pictures (it is older than this client)")
+            }
+            _ => bail!("{status}: {}", text.chars().take(200).collect::<String>()),
         }
     }
 

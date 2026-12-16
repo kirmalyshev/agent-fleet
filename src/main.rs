@@ -3797,11 +3797,23 @@ async fn main() -> Result<()> {
                 let (client, id) = (ctx.client()?, e.id.clone());
                 client.write_unspooled(&e).await?;
                 println!("ask.raised {id}");
+                // Every picture is tried; the ask stands either way, so raising it again would
+                // only make a second one.
+                let mut failed = Vec::new();
                 for (p, b) in pictures {
-                    let name = client.attach_image(&id, b).await.with_context(|| {
-                        format!("ask {id} is raised; attaching {} failed", p.display())
-                    })?;
-                    println!("attached {} as {name}", p.display());
+                    match client.attach_image(&id, b).await {
+                        Ok(name) => println!("attached {} as {name}", p.display()),
+                        Err(e) => {
+                            eprintln!("{}: not attached: {e:#}", p.display());
+                            failed.push(p.display().to_string());
+                        }
+                    }
+                }
+                if !failed.is_empty() {
+                    bail!(
+                        "ask {id} is raised and stays open without {}; do not raise it again (to re-raise with every picture, `agent-fleet ask withdraw {id} --reason <why>` first)",
+                        failed.join(", ")
+                    );
                 }
             }
         },

@@ -67,6 +67,12 @@ pub fn image_kind(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Whether `id` is a ULID in its one canonical spelling (upper case), the only form that names a
+/// picture directory.
+fn canonical(id: &str) -> bool {
+    ulid::Ulid::from_string(id).is_ok_and(|u| u.to_string() == id)
+}
+
 fn image_type(name: &str) -> &'static str {
     match name.rsplit('.').next() {
         Some("png") => "image/png",
@@ -142,8 +148,7 @@ impl Hub {
     /// The directory of the ask `ask`'s pictures, for an ask in the log. The id is checked
     /// before it becomes a path.
     fn ask_dir(&self, ask: &str) -> Option<PathBuf> {
-        let plain = !ask.is_empty() && ask.chars().all(|c| c.is_ascii_alphanumeric());
-        (plain && self.state.asks.contains_key(ask))
+        (canonical(ask) && self.state.asks.contains_key(ask))
             .then(|| self.images.as_ref().map(|d| d.join(ask)))?
     }
 
@@ -152,9 +157,15 @@ impl Hub {
         let Some(dir) = self.ask_dir(ask) else {
             return Vec::new();
         };
-        let mut names: Vec<(u32, String)> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => {
+                eprintln!("agent-fleet hub: read {}: {e}", dir.display());
+                return Vec::new();
+            }
+        };
+        let mut names: Vec<(u32, String)> = entries
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
@@ -188,6 +199,9 @@ impl Hub {
         bytes: &[u8],
         scope: &Scope,
     ) -> Result<String, Reject> {
+        if !canonical(ask) {
+            return Err(Reject::BadRequest(format!("{ask:?} is not an ask id")));
+        }
         let open = match self.state.asks.get(ask) {
             Some(crate::state::AskState::Open(a)) => a,
             Some(_) => return Err(Reject::Conflict(format!("{ask} is answered or withdrawn"))),
@@ -221,19 +235,28 @@ impl Hub {
         let Some(dir) = self.ask_dir(ask) else {
             return Err(Reject::Internal("this hub keeps no pictures".into()));
         };
-        let n = self.images_of(ask).len();
-        if n >= MAX_ASK_IMAGES {
+        let have = self.images_of(ask);
+        if have.len() >= MAX_ASK_IMAGES {
             return Err(Reject::Conflict(format!(
                 "{ask} already has {MAX_ASK_IMAGES} pictures"
             )));
         }
-        let name = format!("{}.{ext}", n + 1);
+        // After the highest number, not the count: a picture removed by hand frees no number.
+        let last = have
+            .iter()
+            .filter_map(|n| n.split_once('.')?.0.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0);
+        let name = format!("{}.{ext}", last + 1);
         let internal = |e: std::io::Error| Reject::Internal(e.to_string());
         std::fs::create_dir_all(&dir).map_err(internal)?;
-        // Written aside and renamed, so a listing never names half a picture.
+        // Written aside and linked in, so a listing never names half a picture and nothing that
+        // is there already is replaced; the part file goes either way.
         let part = dir.join(format!(".{name}.part"));
-        std::fs::write(&part, bytes).map_err(internal)?;
-        std::fs::rename(&part, dir.join(&name)).map_err(internal)?;
+        let stored =
+            std::fs::write(&part, bytes).and_then(|()| std::fs::hard_link(&part, dir.join(&name)));
+        let _ = std::fs::remove_file(&part);
+        stored.map_err(internal)?;
         Ok(name)
     }
 
@@ -901,26 +924,49 @@ pub async fn serve(
 /// opens it in this machine's browser (`open`: the signed-in loopback URL).
 async fn announce_asks(hub: Shared, urls: Vec<String>, open: Option<String>) {
     let mut rx = hub.lock().unwrap().tx.subscribe();
+    // ponytail: every id announced since start is kept; a hub restart is the reset.
+    let mut announced = BTreeSet::new();
     loop {
-        let (id, json) = match rx.recv().await {
-            Ok(e) => e,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+        let due: Vec<String> = match rx.recv().await {
+            Ok((id, json)) => {
+                let state = &hub.lock().unwrap().state;
+                if board_ask(state, &id, &json) {
+                    vec![id]
+                } else {
+                    Vec::new()
+                }
+            }
+            // Events went by unseen: whatever open Inbox ask was among them is announced now.
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                eprintln!("agent-fleet hub: missed {n} events; announcing the open Inbox again");
+                let state = &hub.lock().unwrap().state;
+                state
+                    .inbox()
+                    .into_iter()
+                    .filter(|i| i.answer.is_none())
+                    .map(|i| i.id)
+                    .collect()
+            }
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        if !board_ask(&hub.lock().unwrap().state, &id, &json) {
-            continue;
-        }
-        let at: Vec<String> = urls.iter().map(|u| format!("{u}/#tab=inbox")).collect();
-        eprintln!(
-            "agent-fleet hub: ask {id} waits on the board: {}",
-            at.join(" ")
-        );
-        if let Some(url) = open.clone() {
-            // The opener runs outside the runtime: `xdg-open` may take its time.
-            let opened =
-                tokio::task::spawn_blocking(move || crate::ui::open_in_browser(&url)).await;
-            if let Ok(Err(e)) = opened {
-                eprintln!("agent-fleet hub: could not open the board for ask {id}: {e}");
+        for id in due {
+            if !announced.insert(id.clone()) {
+                continue;
+            }
+            let at: Vec<String> = urls.iter().map(|u| format!("{u}/#tab=inbox")).collect();
+            eprintln!(
+                "agent-fleet hub: ask {id} waits on the board: {}",
+                at.join(" ")
+            );
+            if let Some(url) = open.clone() {
+                // Not awaited: a browser binary as `$BROWSER` may not exit until it closes.
+                tokio::task::spawn_blocking(move || {
+                    if let Err(opener) = crate::ui::open_in_browser(&url) {
+                        eprintln!(
+                            "agent-fleet hub: could not run {opener} to open the board for ask {id}"
+                        );
+                    }
+                });
             }
         }
     }
@@ -2952,6 +2998,55 @@ mod tests {
             Err(Reject::Conflict(_))
         ));
         assert_eq!(h.images_of(&answered), ["1.png"]);
+
+        // An id that differs only in case is another ask in the log but the same directory on a
+        // case-insensitive disk: only the canonical ULID spelling gets a directory.
+        let mut twin: Value = serde_json::from_str(
+            &serde_json::to_string(
+                &h.store
+                    .after(None, 100)
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.id == ask)
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        twin["id"] = ask.to_lowercase().into();
+        h.submit(&twin).unwrap();
+        let lower = ask.to_lowercase();
+        assert!(h.state.asks.contains_key(&lower));
+        assert!(matches!(
+            h.attach_image(&lower, PNG, &own),
+            Err(Reject::BadRequest(_))
+        ));
+        assert!(h.images_of(&lower).is_empty() && h.image(&lower, "1.png").is_err());
+
+        // A host's escalation: the asker is a host, so the host's own token attaches and the
+        // shared token, which may no longer post as that host, does not.
+        let raised = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AskRaised(AskRaised {
+                question: "disk full?".into(),
+                options: vec![],
+                recommendation: None,
+                context: None,
+                cause: Some("disk@h".into()),
+            }),
+        );
+        let by_host = raised.id.clone();
+        h.submit(&serde_json::to_value(raised).unwrap()).unwrap();
+        let shared_without_h = Scope::Shared(Arc::new(["h".to_string()].into()));
+        assert!(matches!(
+            h.attach_image(&by_host, PNG, &shared_without_h),
+            Err(Reject::Forbidden(_))
+        ));
+        assert_eq!(h.attach_image(&by_host, PNG, &own).unwrap(), "1.png");
 
         // A hub with nowhere to keep pictures says so.
         let mut bare = hub();
