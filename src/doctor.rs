@@ -1242,11 +1242,12 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         // Newest first: a request too young to judge does not hide an older failure.
         for u in &by_since {
             // A request already stale when the host started was ignored by it, not left
-            // unanswered.
+            // unanswered — unless its `target` is the commit the host runs: that one is
+            // answered `current` however old.
             // A minute of slack: the host first looks a few seconds after it starts.
             let ignored = h.started.is_some_and(|st| {
                 st - u.since >= crate::update::REQUEST_MAX_AGE + Duration::minutes(1)
-            });
+            }) && !(u.target.is_some() && u.target.as_deref() == h.commit.as_deref());
             let concerns = u.results.contains_key(host)
                 || (up
                     && !ignored
@@ -2281,6 +2282,7 @@ mod tests {
                 by: "host:ops".into(),
                 since: now - Duration::minutes(mins),
                 host: host.map(String::from),
+                target: None,
                 results: results.into_iter().collect(),
             }
         };
@@ -2355,6 +2357,7 @@ mod tests {
             by: "host:ops".into(),
             since: now - Duration::minutes(mins),
             host: None,
+            target: None,
             results: results.into_iter().collect(),
         };
         let failed = HostUpdate::Failed {
@@ -2429,6 +2432,7 @@ mod tests {
             by: "host:ops".into(),
             since: now - Duration::hours(5),
             host: None,
+            target: None,
             results: [("mac".to_string(), failed.clone())].into(),
         };
         s.updates.insert("a".into(), up.clone());
@@ -2494,6 +2498,7 @@ mod tests {
             by: "host:ops".into(),
             since: now - Duration::minutes(mins),
             host: None,
+            target: None,
             results: results.into_iter().collect(),
         };
         s.updates
@@ -2554,6 +2559,7 @@ mod tests {
                 by: "host:ops".into(),
                 since: now - Duration::hours(30),
                 host: None,
+                target: None,
                 results: [(
                     "mac".to_string(),
                     HostUpdate::Failed {
@@ -2607,6 +2613,7 @@ mod tests {
                 by: "host:ops".into(),
                 since: now - Duration::minutes(90),
                 host: None,
+                target: None,
                 results: Default::default(),
             },
         );

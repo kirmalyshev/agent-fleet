@@ -1337,7 +1337,9 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
                 continue;
             };
             let params = serde_json::json!({ "target": w.target });
-            let Ok(got) = crate::host::herdr_call(&sock, "agent.get", params).await else {
+            let Ok(got) =
+                crate::host::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
+            else {
                 continue;
             };
             if let Some((agent, pane)) = pane_holder(me, &w, &got) {

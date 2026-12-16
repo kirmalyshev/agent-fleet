@@ -428,7 +428,7 @@
               ]
             },
             "session": {
-              "description": "The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).\nRead only: hosts write it once every hub they may roll back to reads it.",
+              "description": "The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).\nAbsent from older writers: then whichever session is up takes it.",
               "type": [
                 "string",
                 "null"
@@ -2523,6 +2523,97 @@
             }
           ]
         },
+        "UpdateOutcome": {
+          "description": "What a host's update did, as the `update.result` `outcome`.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The binary already runs `commit`: the pull found it at head, or the request's `target`\nis the commit it runs (answered however old the request is).",
+              "properties": {
+                "commit": {
+                  "type": "string"
+                },
+                "status": {
+                  "const": "current",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "commit"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "`target` changed nothing the binary is built from; it still runs `running`.",
+              "properties": {
+                "running": {
+                  "type": "string"
+                },
+                "status": {
+                  "const": "skipped",
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "running",
+                "target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Built and installed; the host restarts onto `commit`. Absent only when a legacy `ok`\nanswer named none.",
+              "properties": {
+                "commit": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "const": "replaced",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "It did not get there: `running` is the commit it still runs (absent when the binary\ncannot say it) and `error` what stopped it (absent only in a legacy answer).",
+              "properties": {
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "running": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "const": "failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "UpdateRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and\nrestart when the pulled commits change the binary; a host's own timer asks only itself, with\n`host`.",
@@ -2535,7 +2626,7 @@
               ]
             },
             "target": {
-              "description": "The `origin/main` commit the requester saw. Read only: no release writes it yet, as an\nolder hub refuses the unknown field.",
+              "description": "The `origin/main` commit the requester saw. A host's timer writes it for its own ask;\n`agent-fleet self-update` and older releases write none.",
               "type": [
                 "string",
                 "null"
@@ -2546,31 +2637,19 @@
         },
         "UpdateResult": {
           "additionalProperties": false,
-          "description": "One host's answer to the `update.requested` named by `re`.\n\nWritten in the shape every running binary reads (`deny_unknown_fields`, required `ok`). Also\nread in the `{host, outcome}` shape a later release will write (two-phase wire change).\nA legacy answer with no commit or no error still folds.",
+          "description": "One host's answer to the `update.requested` named by `re`.\n\nWritten as `{host, outcome}` since every hub and host reads it; a legacy\n`{host, ok, commit?, error?}` answer is still read (two-phase wire change). A legacy answer\nwith no commit or no error still folds.",
           "properties": {
-            "commit": {
-              "description": "The commit the host runs once restarted (the one it runs now when nothing changed); on\nfailure, the one it still runs.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "error": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "host": {
               "type": "string"
             },
-            "ok": {
-              "type": "boolean"
+            "outcome": {
+              "$ref": "#/$defs/UpdateOutcome",
+              "description": "What its update did."
             }
           },
           "required": [
             "host",
-            "ok"
+            "outcome"
           ],
           "type": "object"
         },
@@ -8492,6 +8571,13 @@
               "description": "The request's `ts`; the update is pruned `UPDATE_KEPT` after it, unless a host still runs\nthe commit its failed answer reports.",
               "format": "date-time",
               "type": "string"
+            },
+            "target": {
+              "description": "The `origin/main` commit the request named, when it named one.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

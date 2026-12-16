@@ -2,6 +2,7 @@
 //! under the same name. The hub keys the role and the unread tells by that name, so both carry
 //! over; what the old session knew travels in the handover file.
 
+use crate::mux::Mux;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -995,7 +996,7 @@ const REST_TRIES: usize = 5;
 /// `late` while the swap waits on.
 #[cfg(test)]
 pub async fn finish(
-    sock: &Path,
+    sock: &Mux,
     pane: &str,
     name: &str,
     start: &[String],
@@ -1033,7 +1034,7 @@ pub type StepWrite = (
 /// `finish`, plus the swap's step moves for the rotation state file. The ordinary moves are
 /// best effort; `OldGone` is acknowledged before the replacement may start.
 pub async fn finish_watched(
-    sock: &Path,
+    sock: &Mux,
     pane: &str,
     name: &str,
     start: &[String],
@@ -1111,7 +1112,7 @@ async fn tell_step_proved(
 /// schedule from its brief and handover. Past `w.exit` with no dialog up, the stall is said once
 /// on `late` and the wait goes on for `w.gone`: the session may still leave (13 Dec).
 async fn leave(
-    sock: &Path,
+    sock: &Mux,
     pane: &str,
     w: &Waits,
     late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
@@ -1241,7 +1242,7 @@ pub fn failure_recipients(s: &State, at_shell: bool) -> Vec<String> {
 }
 
 async fn swap(
-    sock: &Path,
+    sock: &Mux,
     pane: &str,
     name: &str,
     start: &[String],
@@ -1382,7 +1383,7 @@ async fn swap(
 /// Wait up to `wait` for `pane`'s shell to be its foreground process group, as herdr requires
 /// of a pane it starts an agent in. Past the wait, or when herdr cannot say, the start is tried
 /// anyway and reports what herdr answers.
-async fn shell_back(sock: &Path, pane: &str, wait: Duration) {
+async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         match herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await {
@@ -1412,7 +1413,7 @@ async fn shell_back(sock: &Path, pane: &str, wait: Duration) {
 
 /// Whether herdr describes an agent in `pane`; a pane at its shell is `agent_not_found` or, when
 /// named, described with no agent in it.
-pub(crate) async fn holds_agent(sock: &Path, pane: &str) -> Result<bool> {
+pub(crate) async fn holds_agent(sock: &Mux, pane: &str) -> Result<bool> {
     match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
         Ok(got) if got.get("agent").is_none() => {
             bail!("herdr described {pane} without its agent: {got}")
@@ -1425,7 +1426,7 @@ pub(crate) async fn holds_agent(sock: &Path, pane: &str) -> Result<bool> {
 
 /// Whether the pane is proved empty enough to call the failure at-shell. An unread pane is not:
 /// the safe assumption is that the old coordinator may still be there.
-pub async fn pane_at_shell(sock: &Path, pane: &str) -> bool {
+pub async fn pane_at_shell(sock: &Mux, pane: &str) -> bool {
     matches!(holds_agent(sock, pane).await, Ok(false))
 }
 
@@ -1439,7 +1440,7 @@ fn unread(probe: &Result<bool>) -> String {
 
 /// herdr starts the agent unnamed in a pane at its shell (#402): name it, or its tells are
 /// signed by the pane id.
-async fn named(sock: &Path, pane: &str, name: &str) -> Result<()> {
+async fn named(sock: &Mux, pane: &str, name: &str) -> Result<()> {
     let named = json!({ "target": pane, "name": name });
     if let Err(e) = herdr_call(sock, "agent.rename", named).await {
         eprintln!(
@@ -1492,7 +1493,7 @@ fn exit_chosen(screen: &str) -> bool {
     })
 }
 
-async fn screen(sock: &Path, pane: &str) -> Result<String> {
+async fn screen(sock: &Mux, pane: &str) -> Result<String> {
     let got = read_visible(sock, pane).await?;
     match got["read"]["text"].as_str() {
         Some(t) => Ok(t.to_string()),
@@ -1500,7 +1501,7 @@ async fn screen(sock: &Path, pane: &str) -> Result<String> {
     }
 }
 
-async fn keys(sock: &Path, pane: &str, ks: &[&str]) -> Result<serde_json::Value> {
+async fn keys(sock: &Mux, pane: &str, ks: &[&str]) -> Result<serde_json::Value> {
     herdr_call(
         sock,
         "agent.send_keys",
@@ -2894,7 +2895,7 @@ mod tests {
 
     /// A fake pane, a taken handover, and a start command that appends a line to `started` and
     /// exits `code`.
-    async fn rig(fake: Pane, code: i32) -> (tempfile::TempDir, Arc<Pane>, PathBuf, Vec<String>) {
+    async fn rig(fake: Pane, code: i32) -> (tempfile::TempDir, Arc<Pane>, Mux, Vec<String>) {
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("herdr.sock");
         let fake = Arc::new(fake);
@@ -2907,12 +2908,12 @@ mod tests {
             "-c".into(),
             format!("echo up >> '{}'; exit {code}", started.display()),
         ];
-        (d, fake, sock, start)
+        (d, fake, Mux::herdr(sock), start)
     }
 
     /// herdr's CLI replies (stdout, exit 1) to `herdr agent start` for a session that does
     /// start: the first try times out waiting for its startup, a retry finds the pane busy.
-    async fn rig_slow_start(fake: Pane) -> (tempfile::TempDir, Arc<Pane>, PathBuf, Vec<String>) {
+    async fn rig_slow_start(fake: Pane) -> (tempfile::TempDir, Arc<Pane>, Mux, Vec<String>) {
         let (d, fake, sock, _) = rig(fake, 1).await;
         let started = d.path().join("started");
         *fake.started.lock().unwrap() = Some(started.clone());

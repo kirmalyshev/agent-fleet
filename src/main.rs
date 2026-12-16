@@ -15,6 +15,7 @@ mod idle;
 mod idle_state;
 mod kill;
 mod merge;
+mod mux;
 mod orphanpr;
 mod pane;
 mod pr_lifecycle;
@@ -132,8 +133,9 @@ enum Cmd {
     /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
     /// doorbell delivery, and spawn requests for this host.
     Host {
+        /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"`.
         #[arg(long, env = "HERDR_SOCKET_PATH")]
-        herdr_socket: PathBuf,
+        herdr_socket: Option<PathBuf>,
         #[arg(long, env = "HERDR_SESSION")]
         session: String,
         /// A repository whose worktrees to watch even when no agent works in it, as
@@ -1058,7 +1060,7 @@ impl Ctx {
         ) {
             // The pane id stands in only for an agent herdr knows to be unnamed, as `agent-fleet host`
             // does; a failed lookup must not quietly give this agent a second identity.
-            let got = host::herdr_call(sock.as_ref(), "agent.get", json!({ "target": pane }))
+            let got = host::herdr_call(&mux::Mux::herdr(sock), "agent.get", json!({ "target": pane }))
                 .await
                 .map_err(|err| {
                     anyhow::anyhow!(
@@ -1582,7 +1584,7 @@ async fn complete_replacement_incarnation(dir: &std::path::Path, session: &str) 
 /// Record that success unless another writer already moved the file.
 async fn complete_pane_incarnation(
     dir: &std::path::Path,
-    sock: &std::path::Path,
+    sock: &mux::Mux,
     rotation: &rotate::Rotation,
 ) -> Result<bool> {
     let rotate::Rotation::Rotating {
@@ -1716,7 +1718,7 @@ async fn rotation_start(
     me: &Actor,
     dir: &std::path::Path,
     pane: &str,
-    sock: &std::path::Path,
+    sock: &mux::Mux,
 ) -> Result<RotationStart> {
     let state = ctx.state().await?;
     rotate::refuse_unless_coordinator(&state, &me.id)?;
@@ -1812,7 +1814,7 @@ async fn rotation_start_or_report(
     me: &Actor,
     dir: &std::path::Path,
     pane: &str,
-    sock: &std::path::Path,
+    sock: &mux::Mux,
 ) -> Result<RotationStart> {
     let started = rotation_start(ctx, me, dir, pane, sock).await;
     if let Err(e) = &started {
@@ -2010,7 +2012,7 @@ async fn main() -> Result<()> {
                 .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
             let (Ok(pane), Some(sock)) = (
                 std::env::var("HERDR_PANE_ID"),
-                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
+                std::env::var_os("HERDR_SOCKET_PATH").map(mux::Mux::herdr),
             ) else {
                 bail!(
                     "run rotate in the coordinator's herdr pane: HERDR_PANE_ID and HERDR_SOCKET_PATH are unset"
@@ -2532,10 +2534,15 @@ async fn main() -> Result<()> {
             waiting_min,
             stuck_act,
         } => {
+            let config_dir = spawn::machine_dir(&ctx.cli.instance);
+            let kind = match &config_dir {
+                Some(d) => setup::mux_kind(d)?,
+                None => setup::MuxKind::Herdr,
+            };
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                herdr_socket: herdr_socket.clone(),
+                mux: mux::for_host(kind, herdr_socket.clone(), &ctx.cli.instance)?,
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos
@@ -2550,7 +2557,7 @@ async fn main() -> Result<()> {
                             .map(|s| (s, d.clone()))
                     })
                     .collect(),
-                config_dir: spawn::machine_dir(&ctx.cli.instance),
+                config_dir,
                 locks: locks.clone(),
                 stall_min: *stall_min,
                 waiting_min: *waiting_min,
@@ -2783,7 +2790,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Adopt { pane, name } => {
             let (Some(sock), Ok(session)) = (
-                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
+                std::env::var_os("HERDR_SOCKET_PATH").map(mux::Mux::herdr),
                 std::env::var("HERDR_SESSION"),
             ) else {
                 bail!("run adopt in a herdr pane: HERDR_SOCKET_PATH and HERDR_SESSION are unset");
@@ -2860,7 +2867,8 @@ async fn main() -> Result<()> {
             if let (Some(sock), Ok(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
                 std::env::var("HERDR_SESSION"),
-            ) && let Ok(list) = host::herdr_call(&sock, "agent.list", json!({})).await
+            ) && let Ok(list) =
+                host::herdr_call(&mux::Mux::herdr(sock), "agent.list", json!({})).await
             {
                 let panes: Vec<(String, Option<String>)> = list["agents"]
                     .as_array()
@@ -3538,7 +3546,7 @@ async fn main() -> Result<()> {
             // Its own session, so its own process group too (pid == pgid == sid): the session
             // is the job's subtree alone, never the caller's terminal or pane (#470). No
             // stdin, output to the log. The job mark is `AGENT_FLEET_JOB` —
-            // `AGENT_FLEET_AGENT` is the human's CLI identity and attributes nobody.
+            // `AGENT_FLEET_AGENT` is a CLI identity and attributes nobody.
             // SAFETY: setsid is async-signal-safe and touches no memory of this process.
             unsafe {
                 c.pre_exec(|| {
@@ -5157,7 +5165,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+        let started = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing"))
             .await
             .unwrap();
         assert_eq!(started.attempt, 2, "the retry starts after the recovery");
@@ -5209,7 +5217,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+        let err = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing"))
             .await
             .unwrap_err();
         assert!(
@@ -5260,7 +5268,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+        let started = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing"))
             .await
             .unwrap();
         assert_eq!(started.attempt, 2);
@@ -5329,7 +5337,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+        let started = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing"))
             .await
             .unwrap();
         assert_eq!(started.attempt, 2, "the caller asked for another rotation");
@@ -5428,7 +5436,7 @@ mod tests {
                 });
             }
         });
-        let err = rotation_start(&ctx, &me, &cfg, "w:1", &sock)
+        let err = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr(&sock))
             .await
             .unwrap_err();
         assert!(
@@ -5504,7 +5512,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
+        let started = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing"))
             .await
             .unwrap();
         assert_eq!(started.session, session);
@@ -5575,10 +5583,9 @@ mod tests {
         };
         let cfg = dir.path().join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
-        let err =
-            rotation_start_or_report(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
-                .await
-                .unwrap_err();
+        let err = rotation_start_or_report(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing"))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("root-coordinator"), "{err:#}");
         let s = seed.state().await.unwrap();
         assert!(
