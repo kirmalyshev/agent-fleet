@@ -4216,11 +4216,8 @@ impl State {
         if a.pane.as_deref() != Some(r.pane.as_str()) {
             return Some(format!("{from} is not in pane {}", r.pane));
         }
-        if !self.hosts.get(&a.host).is_some_and(|h| h.renames) {
-            return Some(format!(
-                "{from}'s host {} does not follow renames yet: upgrade it first",
-                a.host
-            ));
+        if let Some(why) = self.renames_unfollowed(e, Some(&a.host)) {
+            return Some(why);
         }
         let by = e.actor.id.as_str();
         let domain = |id: &str| self.roles.get(id).and_then(|r| r.domain.as_deref());
@@ -4250,6 +4247,9 @@ impl State {
         let Some(id) = e.task.as_deref() else {
             return Some("a task rename names its task".into());
         };
+        if let Some(why) = self.renames_unfollowed(e, None) {
+            return Some(why);
+        }
         let Some(t) = self.tasks.get(id) else {
             return Some(format!("no task {id}"));
         };
@@ -4373,6 +4373,34 @@ impl State {
             return None;
         }
         self.renamed.get(id)
+    }
+
+    /// Why a rename `e` would split the replicas: a host that reported in the week before it
+    /// has not said it follows renames, so it would fold the rename the old way (`must`: a host
+    /// that has to have said so, whenever it last reported), or no host has said so at all. The
+    /// event's own time keeps the fold pure; a host silent longer does not hold renames back.
+    fn renames_unfollowed(&self, e: &Event, must: Option<&str>) -> Option<String> {
+        let recent = e.ts - chrono::Duration::days(7);
+        let old: Vec<&str> = self
+            .hosts
+            .iter()
+            .filter(|(name, h)| !h.renames && (h.ts >= recent || Some(name.as_str()) == must))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if let Some(host) = must.filter(|m| !self.hosts.contains_key(*m)) {
+            return Some(format!(
+                "host {host} has not reported: it does not follow renames yet"
+            ));
+        }
+        if old.is_empty() {
+            // No host at all has said so: nothing proves a replica would follow.
+            return (!self.hosts.values().any(|h| h.renames))
+                .then(|| "no host follows renames yet: upgrade the hosts first".into());
+        }
+        Some(format!(
+            "host {} does not follow renames yet: upgrade it first",
+            old.join(", ")
+        ))
     }
 
     /// Test fixture: `host` reports that it follows renames, as its `host.health` would.
@@ -19543,6 +19571,15 @@ mod tests {
             .unwrap();
         assert!(old_host.contains("does not follow renames"), "{old_host}");
         s.follows_renames("h");
+        // Every host folds the rename, so another one on an older binary holds it back too.
+        let mut h2 = s.hosts["h"].clone();
+        h2.renames = false;
+        s.hosts.insert("h2".into(), h2);
+        let why = s
+            .refuses_rename(&rename_by(lead, old, new, "w1:p1"))
+            .unwrap();
+        assert!(why.contains("host h2 does not follow renames"), "{why}");
+        s.follows_renames("h2");
         // A stranger, a name already up and a name herdr refuses are refused and change nothing.
         let stranger = rename_by(other, old, new, "w1:p1");
         let why = s.refuses_rename(&stranger).unwrap();
@@ -19909,6 +19946,20 @@ mod tests {
             .task("task:p/7")
             .into_event()
         };
+        // No host has said it follows renames: a replica on an older binary would keep the
+        // task under its old slug, so even the owner's rename is refused.
+        let why = s.refuses_task_rename(&rename(owner, "task:p/x")).unwrap();
+        assert!(why.contains("no host follows renames"), "{why}");
+        s.follows_renames("h");
+        // Another host that reported lately and has not said so holds it back too.
+        let mut older = s.hosts["h"].clone();
+        older.renames = false;
+        s.hosts.insert("h2".into(), older);
+        let why = s.refuses_task_rename(&rename(owner, "task:p/x")).unwrap();
+        assert!(why.contains("host h2 does not follow renames"), "{why}");
+        // Silent for over a week, it does not.
+        s.hosts.get_mut("h2").unwrap().ts = Utc::now() - chrono::Duration::days(8);
+        assert_eq!(s.refuses_task_rename(&rename(owner, "task:p/x")), None);
         let why = s
             .refuses_task_rename(&rename(stranger, "task:p/x"))
             .unwrap();
