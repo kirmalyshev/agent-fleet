@@ -1747,6 +1747,16 @@ impl Host {
                 .or(kept.as_ref().map(|(n, _)| n.as_str()))
                 .unwrap_or(pane),
         );
+        // herdr may still say the name a rename replaced: this pane's agent keeps the new id.
+        let view = hub.is_none().then(|| self.view().ok()).flatten();
+        let agent = hub
+            .or(view.as_deref().map(|v| &v.state))
+            .and_then(|s| {
+                s.renamed_to(&agent)
+                    .filter(|new| s.agents.get(new).and_then(|a| a.pane.as_deref()) == Some(pane))
+            })
+            .cloned()
+            .unwrap_or(agent);
         if let Some((name, rule)) = &kept {
             if *rule == "session" {
                 eprintln!(
@@ -2154,6 +2164,61 @@ impl Host {
         }
         drop(write);
         self.watch_pane(pane.to_string(), epoch);
+    }
+
+    /// `agent-fleet rename` renamed an agent of this host (#711): its herdr pane takes the new
+    /// name and its pane record the new id, in place, so its session and counters go on. Tried
+    /// once per rename while this host runs; a herdr rename that failed shows in `doctor`.
+    pub(crate) async fn renamed(&self, state: &State, seen: &mut HashSet<String>) {
+        let prefix = self.agent_id("");
+        for (old, new) in &state.renamed {
+            let Some(pane) = state
+                .agents
+                .get(new)
+                .filter(|_| new.starts_with(&prefix))
+                .and_then(|a| a.pane.clone())
+            else {
+                continue;
+            };
+            let report = self.next_report.fetch_add(1, Ordering::Relaxed);
+            let mut write = self.panes.write().await;
+            let Some(mut l) = write
+                .running(&pane)
+                .filter(|l| l.agent == *old || l.agent == *new)
+            else {
+                continue;
+            };
+            if !seen.insert(format!("{old} {new}")) {
+                continue;
+            }
+            let name = crate::spawn::short(new);
+            if l.name.as_deref() != Some(name) {
+                let params = json!({ "target": pane, "name": name });
+                // Timed: this runs under the one pane write permit.
+                let call = herdr_call(&self.cfg.mux, "agent.rename", params);
+                match tokio::time::timeout(Duration::from_secs(10), call)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
+                {
+                    Ok(_) => l.name = Some(name.to_string()),
+                    Err(e) => {
+                        bump(&self.n.herdr_errors);
+                        eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
+                    }
+                }
+            }
+            l.agent = new.clone();
+            l.seen = report;
+            write.apply(&pane, PaneMove::Detected(l));
+            drop(write);
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(v) = sessions.remove(old) {
+                sessions.insert(new.clone(), v);
+                if let Err(e) = save_sessions(&self.cfg.data_dir, &sessions) {
+                    eprintln!("agent-fleet host: save the session of {new}: {e:#}");
+                }
+            }
+        }
     }
 
     /// Forgets `pane`. `agent.down` is published only if that agent is not alive in another pane
@@ -10442,6 +10507,62 @@ pub(crate) mod tests {
     }
 
     /// A rename in one pane takes down that pane's incarnation of the old name, not a newer one.
+    /// #711: `agent-fleet rename` renames the herdr pane, and the host's record of the pane
+    /// takes the new id in place: the same session, no new `agent.up`.
+    #[tokio::test]
+    async fn a_rename_renames_the_herdr_pane_and_keeps_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        let running = |host: &Host| match host.panes.lock().unwrap().get("w:1") {
+            Some(Pane::Agent(l)) => (l.agent.clone(), l.session.clone()),
+            other => panic!("{other:?}"),
+        };
+        let (_, session) = running(&host);
+        let ev = |actor: &str, kind, body| {
+            Envelope::new(
+                Actor {
+                    kind,
+                    id: actor.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        let mut state = State::default();
+        state.apply(&ev(
+            "host:h",
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        ));
+        state.apply(&ev(
+            "agent:h/s/a",
+            ActorKind::Agent,
+            Known::AgentRenamed(AgentRenamed {
+                agent: "agent:h/s/lbpa".into(),
+                pane: "w:1".into(),
+                from: Some("agent:h/s/a".into()),
+                rule: crate::state::RENAME.into(),
+            }),
+        ));
+        let mut seen = HashSet::new();
+        host.renamed(&state, &mut seen).await;
+        host.renamed(&state, &mut seen).await;
+        assert_eq!(
+            *fake.renames.lock().unwrap(),
+            [("w:1".to_string(), "lbpa".to_string())],
+            "once"
+        );
+        assert_eq!(running(&host), ("agent:h/s/lbpa".to_string(), session));
+        assert!(!types(&host).contains(&"agent.down".to_string()));
+    }
+
     #[tokio::test]
     async fn a_rename_does_not_down_a_newer_incarnation_of_the_old_name() {
         let dir = tempfile::tempdir().unwrap();

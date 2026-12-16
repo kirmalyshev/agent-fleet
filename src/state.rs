@@ -20,6 +20,9 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 
+/// `agent.renamed`'s rule for `agent-fleet rename` (#711).
+pub const RENAME: &str = "rename";
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
     /// Id of the last event folded in.
@@ -200,6 +203,11 @@ pub struct State {
     /// session or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.
     #[serde(default)]
     pub rotations: BTreeMap<String, Rotation>,
+    /// Ids a rename replaced (`agent.renamed` rule `rename`, `task.renamed`), old id -> the id
+    /// it has now (#711). The hub writes a later event that names an old id that nothing holds
+    /// now under the current one, so a queued tell or a late task write still lands.
+    #[serde(default)]
+    pub renamed: BTreeMap<String, String>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -4169,6 +4177,138 @@ impl State {
         self.checked_task_move_mode(e, true)?.err()
     }
 
+    /// Why the hub refuses an `agent.renamed` of rule `rename` (#711): only a live agent, to a
+    /// name herdr takes that no live agent holds, on its own host and session, in its own pane;
+    /// written by the agent itself, its lead chain, a domain lead, the root coordinator or a
+    /// person.
+    pub fn refuses_rename(&self, e: &Event) -> Option<String> {
+        let Body::Known(Known::AgentRenamed(r)) = &e.body else {
+            return None;
+        };
+        if r.rule != RENAME {
+            return None;
+        }
+        let Some(from) = r.from.as_deref() else {
+            return Some("a rename names the agent it renames (`from`)".into());
+        };
+        let Some(a) = self.agents.get(from) else {
+            return Some(format!("{from} is not up"));
+        };
+        let base = |id: &str| id.rsplit_once('/').map(|(b, _)| b.to_string());
+        let (old_base, name) = (base(from), crate::spawn::short(&r.agent));
+        if base(&r.agent) != old_base {
+            return Some(format!("{} is not on {from}'s host and session", r.agent));
+        }
+        if let Some(why) = crate::spawn::name_problem(name) {
+            return Some(why);
+        }
+        if self.agents.contains_key(&r.agent) {
+            return Some(format!("{name} is already up"));
+        }
+        if a.pane.as_deref() != Some(r.pane.as_str()) {
+            return Some(format!("{from} is not in pane {}", r.pane));
+        }
+        let by = e.actor.id.as_str();
+        let may = e.actor.kind == ActorKind::Human
+            || by == from
+            || self.chain(from).contains(&by)
+            || matches!(
+                self.roles.get(by).map(|r| r.level),
+                Some(Level::DomainLead | Level::RootCoordinator)
+            );
+        (!may).then(|| {
+            format!(
+                "{by} may not rename {from}: the agent, its lead chain, a domain lead or the root coordinator may"
+            )
+        })
+    }
+
+    /// Why the hub refuses a `task.renamed` (#711): the task must exist, the new id be free and
+    /// in the same project, and an owned task is its owner's, its lead chain's or the root
+    /// coordinator's to rename.
+    pub fn refuses_task_rename(&self, e: &Event) -> Option<String> {
+        let Body::Known(Known::TaskRenamed(r)) = &e.body else {
+            return None;
+        };
+        let Some(id) = e.task.as_deref() else {
+            return Some("a task rename names its task".into());
+        };
+        let Some(t) = self.tasks.get(id) else {
+            return Some(format!("no task {id}"));
+        };
+        if r.to.is_none() && r.title.is_none() {
+            return Some("nothing to rename: give a new slug, a title or both".into());
+        }
+        if r.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return Some("the title is empty".into());
+        }
+        if let Some(to) = r.to.as_deref().filter(|to| *to != id) {
+            let project = |t: &str| t.rsplit_once('/').map(|(p, _)| p.to_string());
+            let slug = to.rsplit_once('/').map_or("", |(_, s)| s);
+            if !to.starts_with("task:") || project(to) != project(id) {
+                return Some(format!("{to} is not in {id}'s project"));
+            }
+            if slug.is_empty() || slug.contains(char::is_whitespace) {
+                return Some(format!("{slug:?} is not a task slug"));
+            }
+            if self.tasks.contains_key(to) {
+                return Some(format!("{to} already exists"));
+            }
+        }
+        let by = e.actor.id.as_str();
+        match t.owner() {
+            Some(owner) if e.actor.kind != ActorKind::Human && !self.may_write_task(by, owner) => {
+                Some(format!(
+                    "{by} may not rename {id}: its owner {owner}, the owner's lead chain or the root coordinator may"
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// The id `id` has now, when a rename replaced it and nothing holds it again (#711).
+    pub fn renamed_to(&self, id: &str) -> Option<&String> {
+        if self.agents.contains_key(id) || self.tasks.contains_key(id) {
+            return None;
+        }
+        self.renamed.get(id)
+    }
+
+    /// Every record that names `from` names `to` instead (#711). It goes through the `/state`
+    /// wire shape, which every reader already round-trips (`Client::state`), so a record added
+    /// later moves too. Ids are matched whole, never inside text.
+    fn rename(&mut self, from: &str, to: &str) {
+        fn swap(v: &mut serde_json::Value, from: &str, to: &str) {
+            use serde_json::Value;
+            match v {
+                Value::String(s) if s == from => *s = to.to_string(),
+                Value::Array(a) => a.iter_mut().for_each(|v| swap(v, from, to)),
+                Value::Object(m) => {
+                    if let Some(x) = m.remove(from) {
+                        m.insert(to.to_string(), x);
+                    }
+                    m.values_mut().for_each(|v| swap(v, from, to));
+                }
+                _ => {}
+            }
+        }
+        // ponytail: a whole-state round trip per rename; renames are rare. A state that would
+        // not round-trip is left as it was (the rename tests prove it does).
+        let Ok(mut v) = serde_json::to_value(&*self) else {
+            return;
+        };
+        swap(&mut v, from, to);
+        let Ok(mut s) = serde_json::from_value::<State>(v) else {
+            return;
+        };
+        s.read_starts();
+        // `to` is in use now: no older alias of it stands (the swap also pointed every alias of
+        // `from` at `to`).
+        s.renamed.remove(to);
+        s.renamed.insert(from.to_string(), to.to_string());
+        *self = s;
+    }
+
     /// The leads above `id`, nearest first, following declared roles; a cycle ends the walk.
     pub fn chain(&self, id: &str) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
@@ -5976,6 +6116,15 @@ impl State {
             Known::AgentSeen(d) => {
                 self.agent_state(&d.agent, Some(&d.session), d.state, ts);
             }
+            // `agent-fleet rename`: the live agent and everything that names it move to the new
+            // id, in its incarnation (#711).
+            Known::AgentRenamed(d) if d.rule == RENAME => {
+                if self.refuses_rename(e).is_none()
+                    && let Some(from) = &d.from
+                {
+                    self.rename(from, &d.agent);
+                }
+            }
             // The `agent.up` after a rename carries the new id; the role, and every role that
             // names the old id as its lead, move with it (#268).
             Known::AgentRenamed(d) => {
@@ -6193,6 +6342,20 @@ impl State {
                             .map(|s| ts - chrono::Duration::seconds(s.uptime_s as i64)),
                     },
                 );
+            }
+            Known::TaskRenamed(d) => {
+                if let Some(id) = &e.task
+                    && self.refuses_task_rename(e).is_none()
+                {
+                    if let Some(title) = &d.title
+                        && let Some(t) = self.tasks.get_mut(id)
+                    {
+                        t.title = title.clone();
+                    }
+                    if let Some(to) = d.to.as_deref().filter(|to| to != id) {
+                        self.rename(id, to);
+                    }
+                }
             }
             Known::TaskCreated(d) => {
                 // A task still titled with its id takes the title from the next `task.created`;
@@ -19127,6 +19290,198 @@ mod tests {
             .into_event(),
         );
         assert_eq!(s.roles["agent:h/s/x"].level, Level::DomainLead);
+    }
+
+    /// `agent-fleet rename` as `by` writes it.
+    fn rename_by(by: &str, old: &str, new: &str, pane: &str) -> Event {
+        from(
+            by,
+            Known::AgentRenamed(AgentRenamed {
+                agent: new.into(),
+                pane: pane.into(),
+                from: Some(old.into()),
+                rule: RENAME.into(),
+            }),
+        )
+        .into_event()
+    }
+
+    fn known(v: serde_json::Value) -> Known {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn up_in(agent: &str, pane: &str) -> Event {
+        from(
+            "host:h",
+            known(serde_json::json!({ "type": "agent.up", "data": {
+                "agent": agent, "host": "h", "state": "idle", "pane": pane } })),
+        )
+        .into_event()
+    }
+
+    #[test]
+    fn a_rename_moves_the_live_agent_and_every_record_that_names_it() {
+        let (old, new, lead) = ("agent:h/s/p-670", "agent:h/s/lbpa-vp", "agent:h/s/lead");
+        let other = "agent:h/s/other";
+        let mut s = State::default();
+        for (a, pane) in [(old, "w1:p1"), (lead, "w2:p1"), (other, "w3:p1")] {
+            s.apply(&up_in(a, pane));
+        }
+        s.apply(
+            &from(
+                lead,
+                Known::AgentRole(AgentRole {
+                    agent: old.into(),
+                    level: Some(Level::Implementer),
+                    lead: Some(lead.into()),
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let assign =
+            known(serde_json::json!({ "type": "task.assigned", "data": { "agent": old } }));
+        s.apply(&from(lead, assign).task("task:p/670").into_event());
+        let tell = known(serde_json::json!({ "type": "msg.sent", "data": {
+            "to": old, "kind": "NOTE", "ref": "r", "text": "queued before the rename" } }));
+        s.apply(&from(lead, tell).into_event());
+        s.apply(
+            &from(
+                old,
+                Known::ProcessKept(ProcessKept {
+                    host: "h".into(),
+                    pid: 42,
+                    agent: old.into(),
+                    why: "dev server".into(),
+                    until: None,
+                    started: Utc::now(),
+                    cwd: None,
+                }),
+            )
+            .into_event(),
+        );
+        let session = s.agents.get(old).unwrap().session.clone();
+
+        // A stranger, a name already up and a name herdr refuses are refused and change nothing.
+        let stranger = rename_by(other, old, new, "w1:p1");
+        let why = s.refuses_rename(&stranger).unwrap();
+        assert!(why.contains("may not rename"), "{why}");
+        let taken = s
+            .refuses_rename(&rename_by(lead, old, other, "w1:p1"))
+            .unwrap();
+        assert!(taken.contains("already up"), "{taken}");
+        assert!(
+            s.refuses_rename(&rename_by(lead, old, "agent:h/s/Bad", "w1:p1"))
+                .is_some()
+        );
+        assert!(
+            s.refuses_rename(&rename_by(lead, old, "agent:h2/s/x", "w1:p1"))
+                .is_some()
+        );
+        let mut before = s.clone();
+        s.apply(&stranger);
+        before.last = s.last.clone();
+        assert_eq!(s, before, "a refused rename folds to nothing");
+
+        s.apply(&rename_by(lead, old, new, "w1:p1"));
+        assert!(!s.agents.contains_key(old));
+        let a = s.agents.get(new).unwrap();
+        assert_eq!(
+            (a.session.as_str(), a.pane.as_deref()),
+            (session.as_str(), Some("w1:p1")),
+            "the same incarnation, under the new id"
+        );
+        assert_eq!(s.roles[new].lead.as_deref(), Some(lead));
+        assert_eq!(s.owner_of("task:p/670"), Some(new));
+        assert!(s.mail.values().all(|m| m.msg.to == new), "the queued tell");
+        assert_eq!(s.keep("h", 42).map(|k| k.agent.as_str()), Some(new));
+        assert_eq!(s.renamed_to(old).map(String::as_str), Some(new));
+        // Renamed back: the alias turns around, it never points at a live id.
+        s.apply(&rename_by(new, new, old, "w1:p1"));
+        assert_eq!(s.renamed_to(new).map(String::as_str), Some(old));
+        assert_eq!(s.renamed_to(old), None, "{:?}", s.renamed);
+    }
+
+    #[test]
+    fn a_rename_of_an_id_nothing_names_round_trips_the_whole_state() {
+        let mut s = State::default();
+        s.apply(&up_in("agent:h/s/a", "w1:p1"));
+        let assign = known(
+            serde_json::json!({ "type": "task.assigned", "data": { "agent": "agent:h/s/a" } }),
+        );
+        s.apply(&from("agent:h/s/a", assign).task("task:p/1").into_event());
+        let mut t = s.clone();
+        t.rename("agent:h/s/nobody", "agent:h/s/x");
+        t.renamed.clear();
+        assert_eq!(t, s);
+    }
+
+    #[test]
+    fn a_task_rename_keeps_its_owner_history_and_blockers_and_the_old_slug_resolves() {
+        let (owner, stranger) = ("agent:h/s/a", "agent:h/s/b");
+        let mut s = State::default();
+        s.apply(&up_in(owner, "w1:p1"));
+        s.apply(&up_in(stranger, "w2:p1"));
+        let created =
+            known(serde_json::json!({ "type": "task.created", "data": { "title": "p-670" } }));
+        s.apply(&from(owner, created).task("task:p/670").into_event());
+        let assign =
+            known(serde_json::json!({ "type": "task.assigned", "data": { "agent": owner } }));
+        s.apply(&from(owner, assign).task("task:p/670").into_event());
+        let block =
+            known(serde_json::json!({ "type": "blocker.raised", "data": { "what": "creds" } }));
+        s.apply(&from(owner, block).task("task:p/670").into_event());
+        let other = known(serde_json::json!({ "type": "task.created", "data": { "title": "o" } }));
+        s.apply(&from(stranger, other).task("task:p/other").into_event());
+        let dep =
+            known(serde_json::json!({ "type": "task.dep.added", "data": { "on": "task:p/670" } }));
+        s.apply(&from(stranger, dep).task("task:p/other").into_event());
+        let rename = |by: &str, to: &str| {
+            from(
+                by,
+                Known::TaskRenamed(crate::event::TaskRenamed {
+                    to: Some(to.into()),
+                    title: Some("LBPA missing projects".into()),
+                }),
+            )
+            .task("task:p/670")
+            .into_event()
+        };
+        let why = s
+            .refuses_task_rename(&rename(stranger, "task:p/x"))
+            .unwrap();
+        assert!(why.contains("may not rename"), "{why}");
+        let taken = s
+            .refuses_task_rename(&rename(owner, "task:p/other"))
+            .unwrap();
+        assert!(taken.contains("already exists"), "{taken}");
+        assert!(s.refuses_task_rename(&rename(owner, "task:q/x")).is_some());
+
+        let was = s.tasks["task:p/670"].clone();
+        s.apply(&rename(owner, "task:p/lbpa-vp"));
+        assert!(!s.tasks.contains_key("task:p/670"));
+        let t = &s.tasks["task:p/lbpa-vp"];
+        assert_eq!(t.title, "LBPA missing projects");
+        assert_eq!(
+            (t.phase.clone(), t.since),
+            (was.phase, was.since),
+            "its history"
+        );
+        assert_eq!(s.owner_of("task:p/lbpa-vp"), Some(owner));
+        assert!(
+            s.blockers
+                .values()
+                .all(|b| b.task.as_deref() == Some("task:p/lbpa-vp"))
+        );
+        assert!(
+            s.tasks["task:p/other"]
+                .blocked_by
+                .contains("task:p/lbpa-vp")
+        );
+        assert_eq!(
+            s.renamed_to("task:p/670").map(String::as_str),
+            Some("task:p/lbpa-vp")
+        );
     }
 
     /// A `READY` tell naming the PR, as an implementer reports it.

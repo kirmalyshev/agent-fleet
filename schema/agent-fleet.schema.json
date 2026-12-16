@@ -113,7 +113,7 @@
         },
         "AgentRenamed": {
           "additionalProperties": false,
-          "description": "An agent's name was set by the fleet, not by herdr: the host restored the name herdr dropped\nwhen the agent restarted in its pane. Written just before the\n`agent.up` that carries the name; `rule` says which.",
+          "description": "An agent's name was set by the fleet, not by herdr: the host restored the name herdr dropped\nwhen the agent restarted in its pane, `adopt` named a pane, or `rename` (#711) renamed a live\nagent. Written just before the `agent.up` that carries the name (`rename`: none follows,\nthe incarnation goes on under the new id); `rule` says which.",
           "properties": {
             "agent": {
               "description": "The agent's full id after the rename.",
@@ -2415,6 +2415,27 @@
           ],
           "type": "object"
         },
+        "TaskRenamed": {
+          "additionalProperties": false,
+          "description": "`task rename` (#711): the task's slug, its title, or both change. The envelope's `task` is\nthe id it has until now; its state, history, blockers, asks and owner move to `to`.",
+          "properties": {
+            "title": {
+              "description": "The new title; absent keeps the title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "to": {
+              "description": "The task's new id, `task:<project>/<slug>` in the same project; absent keeps the id.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "TaskState": {
           "description": "Task lifecycle, aligned with the A2A task states.",
           "enum": [
@@ -3293,6 +3314,22 @@
             },
             "type": {
               "const": "task.state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskRenamed"
+            },
+            "type": {
+              "const": "task.renamed",
               "type": "string"
             }
           },
@@ -9311,6 +9348,14 @@
             "$ref": "#/$defs/RefusedPane"
           },
           "type": "array"
+        },
+        "renamed": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Ids a rename replaced (`agent.renamed` rule `rename`, `task.renamed`), old id -> the id\nit has now (#711). The hub writes a later event that names an old id that nothing holds\nnow under the current one, so a queued tell or a late task write still lands.",
+          "type": "object"
         },
         "reports": {
           "additionalProperties": {

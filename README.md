@@ -62,6 +62,9 @@ never the implementer) and a green gate; `retire` then closes the pane and remov
 
 `agent-fleet tell` is a doorbell. The host types the message into the agent's prompt and records
 `msg.delivered` when the agent starts working; a message without it is visibly lost and retried.
+`agent-fleet rename <agent> <new-name>` renames a live agent in the hub and in herdr; its task,
+roles and queued tells move with it, and its old name still reaches it. `agent-fleet task rename`
+changes a task's slug or title.
 
 ![Agent states: working, idle or blocked, agent.stuck with its cause, back to working when the lead answers; done once the PR is merged, then retired](docs/images/agent-states.gif)
 
