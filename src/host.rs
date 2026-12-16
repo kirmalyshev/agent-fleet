@@ -1434,6 +1434,16 @@ struct Candidacy {
     floor: bool,
 }
 
+/// How one publish ended, beyond the boolean most writers need.
+pub(crate) enum PublishOutcome {
+    /// Accepted by the hub or safe in the spool, and appended to the replica.
+    Written,
+    /// The hub gave a verdict: retrying the same fact cannot help.
+    Refused(String),
+    /// Not written for a reason that may repair itself.
+    Unwritten,
+}
+
 impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
@@ -1613,6 +1623,11 @@ impl Host {
     /// Returns whether the event was written. One that was not stays out of the replica.
     /// `task.assigned` is exclusive: it goes through the sequencer, never the spool.
     pub(crate) async fn publish(&self, e: Envelope<Known>) -> bool {
+        matches!(self.publish_outcome(e).await, PublishOutcome::Written)
+    }
+
+    /// `publish`, with a hub verdict told apart from a failure a retry may repair.
+    pub(crate) async fn publish_outcome(&self, e: Envelope<Known>) -> PublishOutcome {
         let ty = e.body.type_name();
         let sent = match &e.body {
             Known::TaskAssigned(_) => self
@@ -1638,8 +1653,14 @@ impl Host {
             Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
                 bump(&self.n.write_failures);
-                eprintln!("agent-fleet host: {ty} NOT written: {err:#}");
-                return false;
+                let refused = err.downcast_ref::<Refused>().is_some();
+                let text = format!("{err:#}");
+                eprintln!("agent-fleet host: {ty} NOT written: {text}");
+                return if refused {
+                    PublishOutcome::Refused(text)
+                } else {
+                    PublishOutcome::Unwritten
+                };
             }
         };
         let e = e.into_event();
@@ -1654,7 +1675,7 @@ impl Host {
         if let Err(err) = appended {
             eprintln!("agent-fleet host: replica append: {err}");
         }
-        true
+        PublishOutcome::Written
     }
 
     /// Each herdr pane the fleet knows: its agent and the pane's shell pid. A pane herdr cannot
