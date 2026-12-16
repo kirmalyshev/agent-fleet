@@ -14784,6 +14784,43 @@ profile = "devin"
         assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
     }
 
+    /// #716: the host service has no pane environment; its retry still runs in the host's
+    /// session, so fleet.toml can default `session` from `HERDR_SESSION` as a pane spawn does.
+    #[tokio::test]
+    async fn a_queue_retry_runs_in_the_hosts_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        crate::write_script(
+            &exe,
+            "#!/bin/sh\nprintf %s \"${HERDR_SESSION-}\" > retry-session\nexit 1\n",
+        );
+        let mut s = State::default();
+        s.queued.insert(
+            "Q1".into(),
+            crate::queued::Queued {
+                request: crate::event::SpawnQueued {
+                    target: "o/r#1".into(),
+                    args: vec!["spawn".into(), "o/r#1".into()],
+                    host: host.cfg.host.clone(),
+                    dir: dir.path().display().to_string(),
+                    reason: "load".into(),
+                },
+                by: "agent:h/s/me".into(),
+                project: "p".into(),
+                since: Utc::now(),
+                phase: crate::queued::Phase::default(),
+                tell_sent: false,
+            },
+        );
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("retry-session")).unwrap(),
+            host.cfg.session
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_spawn_rings_the_requester_and_the_lead_once_each() {
         let dir = tempfile::tempdir().unwrap();
