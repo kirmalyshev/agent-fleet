@@ -8911,7 +8911,7 @@ profile = "devin"
 
         let res = result(&host).unwrap();
         assert!(res.ok, "{res:?}");
-        assert_eq!(res.worktree.as_deref(), Some(wt.to_str().unwrap()));
+        assert_eq!(res.worktree, Some(crate::scan::real(&wt.to_string_lossy())));
         let calls = stub.calls.lock().unwrap().clone();
         let create = &calls
             .iter()
