@@ -1283,9 +1283,13 @@ pub struct Seen {
     pub episodes: HashMap<String, Episode>,
 }
 
-/// The agent's visible screen, or `None` when herdr cannot read it.
-pub(crate) async fn screen(host: &Host, id: &str) -> Option<String> {
-    screen_of(host, crate::host::short(id)).await
+/// The agent's visible screen, read in its pane (this host's record of it, else the hub's);
+/// `None` when herdr cannot read it or no pane is known.
+pub(crate) async fn screen(host: &Host, s: &State, id: &str) -> Option<String> {
+    let pane = host
+        .pane_of(id)
+        .or_else(|| s.agents.get(id)?.pane.clone())?;
+    screen_of(host, &pane).await
 }
 
 /// As `screen`, for a herdr target: a pane id names one agent, a short name may be missing or
@@ -1661,7 +1665,7 @@ pub async fn check(
         not_stuck(host, s, eps, id).await;
         return None;
     }
-    let screen = screen(host, id).await.unwrap_or_default();
+    let screen = screen(host, s, id).await.unwrap_or_default();
     // The program's own quota notice on a `done` agent's screen, with the reset it names. A
     // bare clock time is read as of when the agent stopped: read against `now`, a notice left
     // on screen long past its reset would name tomorrow's and start a new episode.

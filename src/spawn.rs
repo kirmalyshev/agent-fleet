@@ -4785,7 +4785,7 @@ async fn idle(host: &Host, state: &State) {
             .agents
             .get(&agent)
             .is_some_and(|a| Utc::now() - a.since < crate::idle::HELD_CAP)
-            && crate::stuck::screen(host, &agent)
+            && crate::stuck::screen(host, state, &agent)
                 .await
                 .is_some_and(|sc| crate::stuck::background_shell(&sc));
         if waiting {
@@ -14363,7 +14363,7 @@ profile = "devin"
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("devin".into()),
-                pane: None,
+                pane: Some("w:1".into()),
                 state: AgentState::Idle,
                 since: Utc::now() - chrono::Duration::minutes(20),
                 worked: Some(Utc::now() - chrono::Duration::minutes(40)),
@@ -17221,6 +17221,7 @@ profile = "devin"
             s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(mins);
             s.agents.get_mut(id).unwrap().host = host.cfg.host.clone();
         }
+        s.agents.get_mut(&a).unwrap().pane = Some("w:1".into());
         s.roles.insert(
             a.clone(),
             crate::state::Role {

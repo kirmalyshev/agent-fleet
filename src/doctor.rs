@@ -132,7 +132,7 @@ pub fn unknown_panes(
 /// `name`: a pane the hub holds under another name than herdr's (#711). The fleet's name is the
 /// one tells, doorbells, lead chains and tasks address, so a herdr-side rename is shown, not
 /// taken over: only `agent-fleet rename` moves those records, after its checks. Left alone, the
-/// host takes herdr's name at its next start as a new agent without the old one's work.
+/// host keeps the fleet's name while the pane runs the same session (#760).
 pub fn name_mismatches(
     s: &State,
     host: &str,
@@ -159,7 +159,7 @@ pub fn name_mismatches(
             } else {
                 format!(
                     "herdr calls {pane} {name}, the fleet {ours}; agent-fleet rename {id} {name} \
-                     moves its task, roles and tells, else its host's next start makes {name} a new agent"
+                     moves its task, roles and tells to {name}; until then the fleet keeps {ours}"
                 )
             };
             Some(finding("name", format!("{host}:{pane}"), detail))
@@ -1749,7 +1749,7 @@ mod tests {
         assert!(
             got[0]
                 .detail
-                .contains("agent-fleet rename agent:h/s/old-1 new-1 moves"),
+                .ends_with("agent-fleet rename agent:h/s/old-1 new-1 moves its task, roles and tells to new-1; until then the fleet keeps old-1"),
             "{}",
             got[0].detail
         );

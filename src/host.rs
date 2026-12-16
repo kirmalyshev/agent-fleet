@@ -1665,6 +1665,14 @@ impl Host {
         }
     }
 
+    /// The herdr pane this host runs `agent` in. herdr is addressed by pane, never by the
+    /// fleet's short name: herdr may call the pane otherwise (#760), or give that name to another.
+    pub(crate) fn pane_of(&self, agent: &str) -> Option<String> {
+        let panes = self.panes.read();
+        let (pane, _) = panes.agents().find(|(_, l)| l.agent == agent)?;
+        Some(pane.clone())
+    }
+
     fn agent_id(&self, name: &str) -> String {
         format!("agent:{}/{}/{}", self.cfg.host, self.cfg.session, name)
     }
@@ -1822,13 +1830,16 @@ impl Host {
         // herdr may still say the name a rename replaced: this pane's agent keeps the new id.
         let herdr_id = agent.clone();
         let view = hub.is_none().then(|| self.view().ok()).flatten();
-        let agent = hub
-            .or(view.as_deref().map(|v| &v.state))
+        let known = hub.or(view.as_deref().map(|v| &v.state));
+        let agent = known
             .and_then(|s| {
                 s.renamed_to(&agent)
                     .filter(|new| s.agents.get(new).and_then(|a| a.pane.as_deref()) == Some(pane))
             })
             .cloned()
+            .unwrap_or(agent);
+        let agent = known
+            .and_then(|s| self.held_by_fleet(s, &agent, pane, info))
             .unwrap_or(agent);
         if let Some((name, rule)) = &kept {
             if *rule == "session" {
@@ -1933,6 +1944,28 @@ impl Host {
         let mut write = self.panes.write().await;
         self.agent_listed_ordered(pane, info, hub, asked, report, &mut write)
             .await
+    }
+
+    /// The fleet's id for the agent in `pane` when herdr names it otherwise (`herdr agent rename`
+    /// alone, #760): the agent of this host the hub has up in `pane`, while the pane runs the
+    /// session this host last saw under that id and it runs in no other pane. A pane that closed
+    /// and opened a new program runs another session, so it is a new agent.
+    fn held_by_fleet(&self, s: &State, agent: &str, pane: &str, info: &Value) -> Option<String> {
+        if s.agents.get(agent).and_then(|a| a.pane.as_deref()) == Some(pane) {
+            return None;
+        }
+        let session = session_of(info)?;
+        let prefix = self.agent_id("");
+        let id = {
+            let sessions = self.sessions.lock().unwrap();
+            let (id, _) = s.agents.iter().find(|(id, a)| {
+                id.starts_with(&prefix)
+                    && a.pane.as_deref() == Some(pane)
+                    && sessions.get(*id).is_some_and(|saved| saved.id == session)
+            })?;
+            id.clone()
+        };
+        (!self.panes.read().runs_elsewhere(&id, pane)).then_some(id)
     }
 
     /// The name of the known agent whose last session the unnamed agent in `pane` runs, unless
@@ -6123,7 +6156,7 @@ impl Host {
                     panes
                         .agents()
                         .find(|(_, l)| l.agent == to)
-                        .map(|(p, l)| (p.clone(), l.state, l.working))
+                        .map(|(p, l)| (p.clone(), l.state, l.working, l.name.clone()))
                 };
                 let key = self.key_of(to);
                 let ring = rings.entry(id.clone()).or_default();
@@ -6133,13 +6166,18 @@ impl Host {
                 // is taken back and rung as usual.
                 let mailbox = target
                     .as_ref()
-                    .filter(|(_, state, _)| {
+                    .filter(|(_, state, ..)| {
                         *state == AgentState::Working
                             && !crate::state::queues_input(
                                 view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
                             )
                     })
-                    .map(|(pane, ..)| self.paths().mailbox(pane, short(to)).join(id));
+                    // Keyed by herdr's name, as `hook mail` reads it: herdr may call the pane
+                    // otherwise than the fleet does (#760).
+                    .map(|(pane, _, _, name)| {
+                        let name = name.as_deref().unwrap_or(pane);
+                        self.paths().mailbox(pane, name).join(id)
+                    });
                 // A doorbell mailed to an older attempt is withdrawn: whoever took it, it was
                 // not this recipient.
                 if let Delivery::Mailed {
@@ -6246,7 +6284,7 @@ impl Host {
                     }
                     continue;
                 }
-                let Some((pane, state, before)) = target else {
+                let Some((pane, state, before, _)) = target else {
                     continue;
                 };
                 // Never type into a blocked agent, or a busy one that cannot queue input; retry a
@@ -8315,6 +8353,8 @@ pub(crate) mod tests {
         subs: tokio::sync::Mutex<Vec<OwnedWriteHalf>>,
         /// The `(target, name)` of each `agent.rename`.
         renames: Mutex<Vec<(String, String)>>,
+        /// The `(target, keys)` of each `agent.send_keys`.
+        keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
         refuse_rename: Mutex<bool>,
         /// What `agent.list` lists.
@@ -8424,6 +8464,14 @@ pub(crate) mod tests {
                                 reply(json!({ "agent": { "agent_status": "working" } }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();
+                        }
+                        "agent.send_keys" => {
+                            let p = &req["params"];
+                            fake.keys
+                                .lock()
+                                .unwrap()
+                                .push((p["target"].as_str().unwrap().into(), p["keys"].clone()));
+                            wr.write_all(reply(json!({})).as_bytes()).await.unwrap();
                         }
                         "agent.rename" => {
                             let p = &req["params"];
@@ -11180,6 +11228,126 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains(&("w:7".into(), "c".into()))
         );
+    }
+
+    /// #760: `c` is up in `w:5` with a task, a role and a spawn record; herdr alone renames the
+    /// pane `herdr-name` and the host restarts, its pane listed with `session`.
+    async fn herdr_renamed_then_restarted(
+        dir: &Path,
+        session: &str,
+    ) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let c = "agent:h/s/c";
+        {
+            let (host, _fake, _) = host_on_fake(dir, "working").await;
+            let req: SpawnRequested = serde_json::from_value(json!({
+                "name": "c", "agent": c, "host": "h", "session": "s", "repo": "owner/repo",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t", "lead": "agent:h/s/lead"
+            }))
+            .unwrap();
+            let lead = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            let ev = |body| Envelope::new(lead.clone(), "p", body);
+            let task = |body| ev(body).task("task:p/t");
+            for e in [
+                ev(Known::SpawnRequested(Box::new(req))).into_event(),
+                role_of(c, Level::Implementer, Some("agent:h/s/lead")),
+                task(Known::TaskCreated(TaskCreated {
+                    title: "t".into(),
+                    url: None,
+                }))
+                .into_event(),
+                task(Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: c.into(),
+                    lead: None,
+                }))
+                .into_event(),
+            ] {
+                host.replica.lock().unwrap().append(&e).unwrap();
+            }
+            known_up(&host, "c", "w:5").await;
+        }
+        std::fs::remove_file(dir.join("herdr.sock")).unwrap();
+        let (host, fake, _) = host_on_fake(dir, "working").await;
+        let mut listed: Value = serde_json::from_str(RESTORED).unwrap();
+        listed["name"] = json!("herdr-name");
+        listed["pane_id"] = json!("w:5");
+        listed["agent_session"]["value"] = json!(session);
+        *fake.list.lock().unwrap() = vec![a_listed(), listed];
+        host.inventory().await.unwrap();
+        (host, fake)
+    }
+
+    /// #760: a rename in herdr alone does not split the agent at the host's next start.
+    #[tokio::test]
+    async fn a_herdr_only_rename_keeps_the_agent_across_a_host_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        let c = "agent:h/s/c";
+        assert_eq!(host.panes.lock().unwrap()["w:5"].agent(), c);
+        let view = host.view().unwrap();
+        let s = &view.state;
+        assert!(s.agents.get(c).is_some(), "still up");
+        assert!(
+            s.agents.get("agent:h/s/herdr-name").is_none(),
+            "no second agent"
+        );
+        assert_eq!(s.tasks["task:p/t"].owner(), Some(c));
+        assert_eq!(s.roles[c].lead.as_deref(), Some("agent:h/s/lead"));
+        assert!(s.spawns.values().any(|sp| sp.request.agent == c));
+        assert!(!types(&host).contains(&"agent.down".to_string()));
+    }
+
+    /// #760: herdr calls the held agent's pane by another name, so its screen is read and the
+    /// nudger types into its pane, never into the fleet's name herdr may give another pane.
+    #[tokio::test]
+    async fn a_held_agent_is_read_and_nudged_in_its_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        let c = "agent:h/s/c";
+        *fake.echo.lock().unwrap() = false;
+        *fake.screen.lock().unwrap() = "> queued text\nUNSENT".into();
+        fake.reads.lock().unwrap().clear();
+        let state = host.view().unwrap().state.clone();
+        assert!(crate::stuck::screen(&host, &state, c).await.is_some());
+        let cfg = crate::chores::NudgeCfg {
+            kinds: vec!["claude".into()],
+            unsent_hints: vec!["UNSENT".into()],
+        };
+        let mut seen = crate::chores::Seen::default();
+        // The first sighting counts; the second sends Enter.
+        for _ in 0..2 {
+            crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, Utc::now()).await;
+        }
+        let reads = fake.reads.lock().unwrap().clone();
+        assert!(
+            reads.iter().filter(|t| *t != "w:1").all(|t| t == "w:5"),
+            "{reads:?}"
+        );
+        assert!(reads.contains(&"w:5".to_string()), "{reads:?}");
+        assert_eq!(
+            *fake.keys.lock().unwrap(),
+            [("w:5".into(), json!(["enter"]))]
+        );
+    }
+
+    /// #760: a pane that closed and opened a new agent in the same pane id is a new agent.
+    #[tokio::test]
+    async fn a_new_session_in_the_pane_under_another_name_is_a_new_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000760").await;
+        assert_eq!(
+            host.panes.lock().unwrap()["w:5"].agent(),
+            "agent:h/s/herdr-name"
+        );
+        let view = host.view().unwrap();
+        assert!(view.state.agents.get("agent:h/s/c").is_none(), "c is down");
+        assert!(view.state.agents.get("agent:h/s/herdr-name").is_some());
     }
 
     /// With no domain lead up yet, the coordinator's report stays owed; a later inventory with

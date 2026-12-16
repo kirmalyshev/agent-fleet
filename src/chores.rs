@@ -700,27 +700,27 @@ fn expand(p: &str) -> PathBuf {
     }
 }
 
-async fn keys(host: &Host, name: &str, ks: &[&str]) -> bool {
+async fn keys(host: &Host, pane: &str, ks: &[&str]) -> bool {
     herdr_call(
         &host.cfg.mux,
         "agent.send_keys",
-        json!({ "target": name, "keys": ks }),
+        json!({ "target": pane, "keys": ks }),
     )
     .await
     .is_ok()
 }
 
-async fn prompt(host: &Host, name: &str, text: &str) -> bool {
+async fn prompt(host: &Host, pane: &str, text: &str) -> bool {
     herdr_call(
         &host.cfg.mux,
         "agent.prompt",
-        json!({ "target": name, "text": text }),
+        json!({ "target": pane, "text": text }),
     )
     .await
     .is_ok()
 }
 
-async fn nudge(
+pub(crate) async fn nudge(
     host: &Arc<Host>,
     s: &State,
     repo: &str,
@@ -745,7 +745,10 @@ async fn nudge(
         {
             continue;
         }
-        let Some(screen) = crate::stuck::screen(host, id).await else {
+        let Some(pane) = host.pane_of(id) else {
+            continue;
+        };
+        let Some(screen) = crate::stuck::screen_of(host, &pane).await else {
             continue;
         };
         // A selection dialog takes an Enter as an answer: never type into one.
@@ -762,21 +765,22 @@ async fn nudge(
             continue;
         };
         let name = short(id);
+        let p = pane.as_str();
         let ok = match &act {
-            Act::Enter => keys(host, name, &["enter"]).await,
+            Act::Enter => keys(host, p, &["enter"]).await,
             Act::EscResend(t) => {
-                keys(host, name, &["escape"]).await && {
+                keys(host, p, &["escape"]).await && {
                     tokio::time::sleep(Wait::from_secs(1)).await;
-                    prompt(host, name, t).await
+                    prompt(host, p, t).await
                 }
             }
-            Act::Continue => prompt(host, name, CONTINUE).await,
+            Act::Continue => prompt(host, p, CONTINUE).await,
             Act::Unhang => {
-                let k = keys(host, name, &["escape"]).await;
+                let k = keys(host, p, &["escape"]).await;
                 tokio::time::sleep(Wait::from_millis(400)).await;
-                let k = keys(host, name, &["escape"]).await && k;
+                let k = keys(host, p, &["escape"]).await && k;
                 tokio::time::sleep(Wait::from_secs(3)).await;
-                k && prompt(host, name, UNHUNG).await
+                k && prompt(host, p, UNHUNG).await
             }
             Act::Blocked(why) => {
                 if let Some(to) = crate::doctor::escalate(s, id) {
