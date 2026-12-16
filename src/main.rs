@@ -1219,6 +1219,7 @@ impl Ctx {
                 )
             })?;
             let task = self.task_id(task);
+            let task = s.renamed_to(&task).cloned().unwrap_or(task);
             let attempt = s
                 .tasks
                 .get(&task)
@@ -3065,8 +3066,10 @@ async fn main() -> Result<()> {
             }
             TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state().await?, *all, now)),
             TaskCmd::Show { task } => {
+                let state = ctx.state().await?;
                 let id = ctx.task_id(task);
-                match ui::task(&ctx.state().await?, &id, now) {
+                let id = state.renamed_to(&id).cloned().unwrap_or(id);
+                match ui::task(&state, &id, now) {
                     Some(text) => print!("{text}"),
                     None => bail!("no task {id}"),
                 }
@@ -4726,7 +4729,11 @@ fn up_named(s: &State, name: &str) -> Result<String> {
     let found: Vec<&String> = s.agents.keys().filter(|a| short(a) == name).collect();
     match found.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => bail!("no agent named {name} is up (see `agent-fleet ps`)"),
+        // A name a rename replaced still names its agent (#711).
+        [] => match renamed_named(s, name).as_slice() {
+            [one] => Ok((*one).clone()),
+            _ => bail!("no agent named {name} is up (see `agent-fleet ps`)"),
+        },
         many => bail!(
             "{name} is ambiguous: {}",
             many.iter()
@@ -4735,6 +4742,16 @@ fn up_named(s: &State, name: &str) -> Result<String> {
                 .join(", ")
         ),
     }
+}
+
+/// The up agents whose old short name, before a rename, is `name`.
+fn renamed_named<'a>(s: &'a State, name: &str) -> Vec<&'a String> {
+    s.renamed
+        .keys()
+        .filter(|old| old.starts_with("agent:") && short(old) == name)
+        .filter_map(|old| s.renamed_to(old))
+        .filter(|id| s.agents.contains_key(id))
+        .collect()
 }
 
 /// The `msg.sent.to` of `tell <agent>`: `coordinator` while an up agent holds the role, else an
@@ -4750,6 +4767,9 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
     }
     if !agent.starts_with("agent:") {
         return up_named(s, agent);
+    }
+    if let Some(now) = s.renamed_to(agent).filter(|id| s.agents.contains_key(id)) {
+        return Ok(now.clone());
     }
     if !s.agents.contains_key(agent) {
         bail!("{agent} is not up; nothing would deliver the message (see `agent-fleet ps`)");
@@ -5832,6 +5852,31 @@ mod tests {
         );
         // The role name stays in the message, so delivery follows the role to its holder.
         assert_eq!(tell_to(&s, COORDINATOR).unwrap(), COORDINATOR);
+    }
+
+    #[test]
+    fn a_tell_to_a_name_a_rename_replaced_goes_to_the_agent_under_its_new_name() {
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/lbpa-vp".into(),
+            state::Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: Some("w1:p1".into()),
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.renamed
+            .insert("agent:h/s/p-670".into(), "agent:h/s/lbpa-vp".into());
+        for old in ["p-670", "agent:h/s/p-670", "lbpa-vp"] {
+            assert_eq!(tell_to(&s, old).unwrap(), "agent:h/s/lbpa-vp", "{old}");
+        }
     }
 
     #[test]

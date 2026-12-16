@@ -262,6 +262,8 @@ pub enum Known {
     TaskUnassigned(TaskUnassigned),
     #[serde(rename = "task.state")]
     TaskState(TaskStateChanged),
+    #[serde(rename = "task.renamed")]
+    TaskRenamed(TaskRenamed),
     #[serde(rename = "task.dep.added")]
     DepAdded(Dep),
     #[serde(rename = "task.dep.removed")]
@@ -427,8 +429,9 @@ pub struct AgentSeen {
 }
 
 /// An agent's name was set by the fleet, not by herdr: the host restored the name herdr dropped
-/// when the agent restarted in its pane. Written just before the
-/// `agent.up` that carries the name; `rule` says which.
+/// when the agent restarted in its pane, `adopt` named a pane, or `rename` (#711) renamed a live
+/// agent. Written just before the `agent.up` that carries the name (`rename`: none follows,
+/// the incarnation goes on under the new id); `rule` says which.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRenamed {
@@ -803,6 +806,19 @@ pub struct WorktreeRetireEnded {
     /// The `at` of the `worktree.retiring` this ends: the attempt. An end of any other attempt
     /// is refused (#505).
     pub at: DateTime<Utc>,
+}
+
+/// `task rename` (#711): the task's slug, its title, or both change. The envelope's `task` is
+/// the id it has until now; its state, history, blockers, asks and owner move to `to`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRenamed {
+    /// The task's new id, `task:<project>/<slug>` in the same project; absent keeps the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// The new title; absent keeps the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1756,6 +1772,7 @@ impl Known {
             Self::KillRefused(_) => "kill.refused",
             Self::PaneRefused(_) => "pane.refused",
             Self::TaskCreated(_) => "task.created",
+            Self::TaskRenamed(_) => "task.renamed",
             Self::TaskAssigned(_) => "task.assigned",
             Self::TaskUnassigned(_) => "task.unassigned",
             Self::TaskState(_) => "task.state",
@@ -1859,6 +1876,7 @@ impl Known {
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
+            Self::TaskRenamed(_) => &[Agent, Human],
             _ => &[Agent, Host],
         }
     }
@@ -1867,6 +1885,7 @@ impl Known {
         matches!(
             self,
             Self::TaskCreated(_)
+                | Self::TaskRenamed(_)
                 | Self::TaskAssigned(_)
                 | Self::TaskUnassigned(_)
                 | Self::TaskState(_)

@@ -1653,6 +1653,11 @@ pub fn retired_tmp_dirs(s: &State, host: &str) -> Vec<PathBuf> {
         .filter(|sp| sp.request.host == host)
         .map(|sp| sp.request.agent.as_str())
         .filter(|a| retired(s, a))
+        // A renamed agent's scratch dir keeps the name it was spawned with (#711).
+        .flat_map(|a| {
+            let olds = s.renamed.iter().filter(move |(_, now)| *now == a);
+            std::iter::once(a).chain(olds.map(|(old, _)| old.as_str()))
+        })
         .filter_map(crate::tmpdir::dir)
         .collect();
     d.sort();
