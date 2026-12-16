@@ -1027,10 +1027,14 @@ gap, capped at 8 h, or at `2 x stale_min` when that is longer); new text, the ag
 remembers (one ring per agent: quiet, idle, or held with its repeat count; on the wire still
 `idle_rung`, `lead_idled`, `held_streak`), so a restart
 rings once. The ring, and the rule's `retire.requested`, name in `re` the idle stretch they were
-decided in (when the agent was last seen `working`): the reducer drops one about an agent that is not
-up, works, or has worked since, and a second rule ask while one is open. The host decides on a
-snapshot and writes after reading the screen, so it checks its replica again first: an agent it
-has seen go down since (a handoff closing its pane) gets no ring and no retire ask (#723). A ring is skipped while an earlier one of the
+decided in (when the agent was last seen `working`). For an agent that is not up, works, or has
+worked since, the reducer drops the rule ask and keeps no memory of the ring, but the ring itself
+is still queued to the lead; it also drops a second rule ask while one is open. So the host,
+which decides on a snapshot and writes after reading the screen, checks its replica again just
+before it writes: an agent it has seen go down since (a handoff closing its pane) gets no ring
+and no retire ask (#723). That narrows the window, it does not close it: the write is an await
+after the check, and a down written by another process reaches the replica only at its next
+sync. A ring is skipped while an earlier one of the
 same kind and `ref` to the same lead is still queued or unread (a `HELD` with new text still
 goes), so a lead that cannot read gets one copy, not one per gap. "Its lead" is the agent's
 `role` lead. When that lead is down, gone or retired, the lead's own lead is used, and so on up

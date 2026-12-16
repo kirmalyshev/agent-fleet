@@ -4427,8 +4427,9 @@ async fn idle(host: &Host, state: &State) {
             continue;
         };
         // Decided on a snapshot, written after the screen read: an agent this host has seen go
-        // down since (a handoff closing its pane) is no one's to ring or retire (#723). The
-        // host's own events reach its replica as it writes them.
+        // down since (a handoff closing its pane) is no one's to ring or retire (#723). This
+        // narrows the gap, not closes it: the write below is an await, and a down another
+        // process writes reaches the replica only at its next sync. The hub's gate is #742.
         if host
             .view()
             .is_ok_and(|v| v.state.agents.away_since(&agent).is_some())
@@ -14472,6 +14473,33 @@ profile = "devin"
         assert!(got.contains(&"UNMANAGED".to_string()), "{got:?}");
     }
 
+    /// The host's replica sees `agent` go up (`true`) or down (`false`), in order: what the
+    /// host wrote after the idle decision's snapshot.
+    fn replica_moves(host: &Host, agent: &str, moves: &[bool]) {
+        for (i, &up) in moves.iter().enumerate() {
+            let e = if up {
+                host.presence(Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: host.cfg.host.clone(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some(format!("w:{i}")),
+                }))
+            } else {
+                host.presence(Known::AgentDown(crate::event::AgentDown {
+                    session: None,
+                    agent: agent.into(),
+                    reason: Some("pane closed".into()),
+                }))
+            };
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+    }
+
     /// #723: the rings are decided on a snapshot and written after a screen read. An agent
     /// this host saw go down meanwhile (a handoff closing its pane) gets no `IDLE … retire?`.
     #[tokio::test]
@@ -14480,28 +14508,81 @@ profile = "devin"
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
         let (s, a) = idle_for(&host, 30);
-        let up = host.presence(Known::AgentUp(AgentUp {
-            agent: a.clone(),
-            host: host.cfg.host.clone(),
-            kind: Some("claude".into()),
-            state: AgentState::Idle,
-            pane: Some("w:1".into()),
-        }));
-        let down = host.presence(Known::AgentDown(crate::event::AgentDown {
-            session: None,
-            agent: a.clone(),
-            reason: Some("pane closed".into()),
-        }));
-        for e in [up, down] {
-            host.replica
-                .lock()
-                .unwrap()
-                .append(&e.into_event())
-                .unwrap();
-        }
+        replica_moves(&host, &a, &[true, false]);
         idle(&host, &s).await;
         let got = kinds(&host);
         assert!(!got.contains(&"IDLE".to_string()), "{got:?}");
+    }
+
+    /// The re-check is on presence, not on a down ever seen: an agent back up is rung.
+    #[tokio::test]
+    async fn an_agent_down_and_up_again_since_the_decision_is_still_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (s, a) = idle_for(&host, 30);
+        replica_moves(&host, &a, &[true, false, true]);
+        idle(&host, &s).await;
+        let got = kinds(&host);
+        assert!(got.contains(&"IDLE".to_string()), "{got:?}");
+    }
+
+    /// #723, the rule's side: a finished agent seen down since the decision gets no
+    /// `retire.requested`.
+    #[tokio::test]
+    async fn an_agent_down_since_the_decision_is_not_auto_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nstale_min = 5\nauto_retire = true\n"),
+        )
+        .unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let mut s = State::default();
+        let mut r = req(None);
+        r.agent = a.into();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        for id in [a, lead] {
+            s.agents.insert(id.into(), live_agent());
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(11);
+        }
+        s.reports.insert(
+            a.into(),
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(12),
+            },
+        );
+        replica_moves(&host, a, &[true, false]);
+        idle(&host, &s).await;
+        let retires = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(retires, 0);
     }
 
     const SHELL_FOOTER: &str =
