@@ -88,3 +88,5 @@ the disk floor a host takes no new agents.
 - [SECURITY.md](SECURITY.md): the trust model and how to report a vulnerability.
 
 MIT licensed. See [LICENSE](LICENSE).
+
+If agent-fleet is useful to you, [sponsor its development](https://github.com/sponsors/kirmalyshev).
