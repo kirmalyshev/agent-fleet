@@ -126,13 +126,9 @@ pub(crate) fn borrowed_root<'a>(
         if made(at) && at.request.worktree.is_some() {
             return Some(at);
         }
-        // Each step goes to an older spawn, so the walk ends.
-        at = at
-            .request
-            .replaces
-            .as_deref()
-            .and_then(|r| s.replacement_target(r).map(|(_, sp)| sp))
-            .filter(|p| p.since < at.since)?;
+        // Each step goes to an older spawn, so the walk ends. Only a replacement proven by
+        // its target incarnation's handoff inherits what the target borrowed.
+        at = s.handoff_target(at).map(|(_, sp)| sp)?;
     }
 }
 

@@ -8378,6 +8378,12 @@
                 "last_owner": {
                   "type": "string"
                 },
+                "released_at": {
+                  "default": "1970-01-01T00:00:00Z",
+                  "description": "When the owner released it or ended. A handoff may gather the orphan only into the\nincarnation that was already current then, never into a later same-id one.",
+                  "format": "date-time",
+                  "type": "string"
+                },
                 "sub": {
                   "$ref": "#/$defs/OpenTaskState"
                 }

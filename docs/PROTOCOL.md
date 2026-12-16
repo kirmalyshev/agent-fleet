@@ -342,7 +342,12 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   and to a second one while one is open or done. A host asks nothing on its own after
   `HANDOFF?`. A failed or expired spawn allows a retry. Task takeover authority and the
   replacement's work list read this state too: only `replaced` counts, never a bare
-  `spawn.requested` scan. The PR lifecycle's implementer binding moves at that successful
+  `spawn.requested` scan. A legacy agent-id `replaces` is bound to the incarnation whose
+  handoff the request opened, and every takeover read ends when that agent id is spawned
+  again; an orphan counts only when its release is at or after the replaced incarnation's
+  spawn request, with a pre-#545 state document that has no release time read as no proof.
+  The same proven link is the only way a replacement inherits the predecessor's delivered
+  `READY`, worktree home, or borrowed reviewer tree. The PR lifecycle's implementer binding moves at that successful
   spawn too — never at a mere `agent.up` a failed handoff may have reached first — so even the
   replaced worker's late `READY` binds the replacement; the predecessor remains an implementer
   of the same work for verdict independence. If the replacement is still that work's active reviewer, the move is refused for independence
@@ -479,7 +484,7 @@ unproved tombstone; every scan or claim state carries the attempt's mandatory `s
 a tombstone prunes 24 h after its last accepted write so cleared pids do not accumulate forever)
 keyed by `<host>:<pid>`,
 `tasks` (`phase` — queued; owned with owner/assignment/assigned_at/sub-state; orphaned with
-last owner/assignment/sub-state; or finished with outcome/by/terminal plus the assignment and
+last owner/assignment/released_at/sub-state; or finished with outcome/by/terminal plus the assignment and
 last owner it had, when it had them — plus since, lead, expect?, blocked_by, handoffs; each task
 also carries the flat `state`, `owner` and `assigned_at` compatibility view readers before
 `phase` needed), open `blockers` and `asks` (with their context link) keyed by their raising
@@ -2238,9 +2243,10 @@ writes `agent.role` (level, lead from the request) and `task.assigned` for the s
 `task:<repo name>/<issue>`, or `task:<repo name>/<name>` with no issue; none for a handoff with
 no issue. An ordinary spawn's assignment conflict is not a failure: the agent already has its
 brief. A handoff's failed takeover is retried once against the hub's authoritative attempt, and
-when it still does not move the task the `HANDOFF` tell says so and the replaced agent stays up;
-then the host answers `spawn.result` and closes a fully replaced agent's pane and workspace —
-never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
+when it still does not move the task the `HANDOFF` tell says so and the replaced agent stays up.
+Before the close the host re-reads the hub's authoritative state, moves work its lagging replica
+could not see, and leaves the replaced agent up when that read or the handoff proof is missing;
+then it closes a fully replaced agent's pane and workspace — never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
 the agent's lead (the coordinator when neither is an agent). An agent that never reaches `working`
 tracks its lifecycle in `state.never_started` (`waiting` -> `quota_told` | `requester_told` |
 `lead_told` -> `reported`, or terminal `started` once it reaches `working`, keyed by full agent id

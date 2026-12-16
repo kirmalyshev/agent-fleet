@@ -866,6 +866,10 @@ pub enum TaskPhase {
     Orphaned {
         last_owner: String,
         assignment: String,
+        /// When the owner released it or ended. A handoff may gather the orphan only into the
+        /// incarnation that was already current then, never into a later same-id one.
+        #[serde(default)]
+        released_at: DateTime<Utc>,
         sub: OpenTaskState,
     },
     Finished {
@@ -1006,6 +1010,9 @@ fn legacy_task_phase(
                 None => TaskPhase::Orphaned {
                     last_owner: unknown(),
                     assignment: assignment(),
+                    // A pre-phase state document did not know when the owner left. The epoch is
+                    // deliberately conservative: it proves nothing about a later incarnation.
+                    released_at: DateTime::default(),
                     sub,
                 },
             }
@@ -1126,6 +1133,19 @@ impl Task {
         }
     }
 
+    /// Whether this is an orphan `owner` released at or after spawn time `since`: work of
+    /// that incarnation, not of an earlier same-id one.
+    pub(crate) fn orphaned_during(&self, owner: &str, since: DateTime<Utc>) -> bool {
+        matches!(
+            &self.phase,
+            TaskPhase::Orphaned {
+                last_owner,
+                released_at,
+                ..
+            } if last_owner == owner && *released_at >= since
+        )
+    }
+
     /// The assignment attempt a state or release event must name in `re`. A task read from a
     /// pre-attempt `/state` document has a compatibility marker here, not an event id; its
     /// writer sends no `re`, exactly as a writer before attempts did.
@@ -1170,11 +1190,13 @@ pub(crate) fn task_phase_for_test(
         (TaskState::Working, None) => TaskPhase::Orphaned {
             last_owner: "agent:h/s/tester".into(),
             assignment: "test-assignment".into(),
+            released_at: since,
             sub: OpenTaskState::Working,
         },
         (TaskState::InputRequired, None) => TaskPhase::Orphaned {
             last_owner: "agent:h/s/tester".into(),
             assignment: "test-assignment".into(),
+            released_at: since,
             sub: OpenTaskState::InputRequired,
         },
         (TaskState::Completed | TaskState::Failed | TaskState::Canceled, owner) => {
@@ -1220,7 +1242,7 @@ pub(crate) fn task_for_test(
 /// successful retire do not write fields behind its back.
 enum TaskMove<'a> {
     Event(&'a Event),
-    OwnerEnded(&'a str),
+    OwnerEnded(&'a str, DateTime<Utc>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -3813,38 +3835,18 @@ impl State {
         self.replaced_by(agent, by).any(|r| r == old)
     }
 
-    /// The agents a successful handoff to `agent` replaces, when the host of that replacement
-    /// spawn is `by` (#474). The handoff state on the replaced incarnation's own spawn record
-    /// is the authority: a replacement request that failed or expired is no proof (#553).
+    /// The agents a successful handoff to `agent` currently replaces, when the host of that
+    /// replacement spawn is `by` (#474). The current incarnation's own handoff state is the
+    /// authority: a replacement request that failed or expired is no proof (#553), and once
+    /// the replaced agent id is spawned again the old handoff's authority ends with that
+    /// incarnation (#640).
     pub fn replaced_by<'a>(&'a self, agent: &'a str, by: &'a str) -> impl Iterator<Item = &'a str> {
         self.spawns.values().filter_map(move |s| {
-            if s.request.agent != agent
-                || by != format!("host:{}", s.request.host)
-                || !s.result().is_some_and(|answer| answer.ok)
-            {
+            if s.request.agent != agent || by != format!("host:{}", s.request.host) {
                 return None;
             }
-            let replaces = s.request.replaces.as_deref()?;
-            let target = if let Some(target) = self.spawns.get(replaces) {
-                Some(target)
-            } else {
-                // Legacy handoffs name the replaced agent id, not its incarnation's spawn id:
-                // read the incarnation whose handoff this replacement actually closed, even
-                // when a newer incarnation of the same agent has appeared since.
-                self.spawns.values().find(|target| {
-                    target.request.agent == replaces
-                        && matches!(
-                            &target.handoff,
-                            crate::handoff::Handoff::Replaced { by, .. } if by == agent
-                        )
-                })
-            }?;
-            match &target.handoff {
-                crate::handoff::Handoff::Replaced {
-                    by: replacement, ..
-                } if replacement == agent => Some(target.request.agent.as_str()),
-                _ => None,
-            }
+            let (_, target) = self.current_handoff_target(s)?;
+            Some(target.request.agent.as_str())
         })
     }
 
@@ -3859,19 +3861,38 @@ impl State {
         }
     }
 
+    /// A replacement up in the fleet continues the PR its replaced current incarnation first
+    /// delivered. The copy waits for the handoff proof; it never comes from a bare `replaces`
+    /// claim, and an answer that lands after `agent.up` completes the same inheritance then.
+    fn inherit_delivered(&mut self, agent: &str) {
+        if !self.agents.contains_key(agent) || self.delivered.contains_key(agent) {
+            return;
+        }
+        let inherited = self
+            .spawns
+            .values()
+            .filter(|s| s.request.agent == agent)
+            .filter_map(|s| self.current_handoff_target(s).map(|target| (s, target)))
+            .max_by_key(|(s, _)| s.since)
+            .and_then(|(_, (_, target))| {
+                self.delivered.get(target.request.agent.as_str()).cloned()
+            });
+        if let Some(was) = inherited {
+            self.delivered.insert(agent.into(), was);
+        }
+    }
+
     /// The newest agent whose successful spawn replaced `agent`, written by the host it names.
-    /// The spawn result is the handoff point: an `agent.up` its brief reached before the spawn
-    /// then failed moves nothing.
+    /// The replaced incarnation's own handoff state is the proof: an ok answer to a request
+    /// that never opened that handoff moves no implementer.
     fn successful_replacement_spawn_of(&self, agent: &str) -> Option<&Spawn> {
         self.spawns
             .values()
             .filter(|sp| {
-                sp.request
-                    .replaces
-                    .as_deref()
-                    .is_some_and(|r| self.replaced_agent(r) == agent)
-                    && sp.by == format!("host:{}", sp.request.host)
-                    && sp.result().is_some_and(|r| r.ok)
+                sp.by == format!("host:{}", sp.request.host)
+                    && self
+                        .current_handoff_target(sp)
+                        .is_some_and(|(_, target)| target.request.agent == agent)
             })
             .max_by_key(|sp| sp.since)
     }
@@ -3921,7 +3942,7 @@ impl State {
         mv: TaskMove<'_>,
         strict_attempts: bool,
     ) -> Result<TaskPhase, String> {
-        if let TaskMove::OwnerEnded(agent) = mv {
+        if let TaskMove::OwnerEnded(agent, at) = mv {
             return Ok(match current {
                 TaskPhase::Owned {
                     owner,
@@ -3931,6 +3952,7 @@ impl State {
                 } if owner == agent => TaskPhase::Orphaned {
                     last_owner: owner.clone(),
                     assignment: assignment.clone(),
+                    released_at: at,
                     sub: *sub,
                 },
                 _ => current.clone(),
@@ -3995,6 +4017,7 @@ impl State {
                         assignment,
                         sub,
                         last_owner,
+                        ..
                     } => {
                         if strict_attempts
                             && assignment != LEGACY_ASSIGNMENT
@@ -4058,6 +4081,7 @@ impl State {
                         Ok(TaskPhase::Orphaned {
                             last_owner: owner.clone(),
                             assignment: assignment.clone(),
+                            released_at: e.ts,
                             sub: *sub,
                         })
                     }
@@ -4365,6 +4389,69 @@ impl State {
             .iter()
             .filter(|(_, s)| s.request.agent == replaces && s.since <= before)
             .max_by_key(|(_, s)| s.since)
+    }
+
+    /// The replaced incarnation `replacement` verifiably took over, historical or current:
+    /// its own spawn succeeded, and the target's handoff state names this replacement as the
+    /// one that replaced it. A bare `replaces` claim is never enough.
+    ///
+    /// New-style requests name the target spawn id. Legacy requests name the agent id; since
+    /// `Handoff::Replaced` keeps the replacement agent rather than the request id, choose the
+    /// newest matching replaced incarnation deterministically.
+    pub(crate) fn handoff_target<'a>(
+        &'a self,
+        replacement: &Spawn,
+    ) -> Option<(&'a String, &'a Spawn)> {
+        if !replacement.result().is_some_and(|r| r.ok) {
+            return None;
+        }
+        let replaces = replacement.request.replaces.as_deref()?;
+        let target = if let Some(target) = self.spawns.get_key_value(replaces) {
+            Some(target)
+        } else {
+            self.spawns
+                .iter()
+                .filter(|(_, target)| {
+                    target.request.agent == replaces
+                        && matches!(
+                            &target.handoff,
+                            crate::handoff::Handoff::Replaced { by, .. }
+                                if by == &replacement.request.agent
+                        )
+                })
+                .max_by_key(|(_, target)| target.since)
+        }?;
+        match &target.1.handoff {
+            crate::handoff::Handoff::Replaced { by, .. } if by == &replacement.request.agent => {
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same proof, valid only while the replaced spawn is still its agent id's current
+    /// incarnation. Once the id is spawned again, the old replacement must not gather work
+    /// the new incarnation owns.
+    pub(crate) fn current_handoff_target<'a>(
+        &'a self,
+        replacement: &Spawn,
+    ) -> Option<(&'a String, &'a Spawn)> {
+        let (id, target) = self.handoff_target(replacement)?;
+        let (current, _) = self.spawn_entry_of(&target.request.agent)?;
+        (current == id).then_some((id, target))
+    }
+
+    /// The current handoff proof for the newest spawn record shaped like request `r`.
+    pub(crate) fn current_handoff_target_of_request<'a>(
+        &'a self,
+        r: &SpawnRequested,
+    ) -> Option<(&'a String, &'a Spawn)> {
+        let replacement = self
+            .spawns
+            .values()
+            .filter(|s| s.request.agent == r.agent && s.request.replaces == r.replaces)
+            .max_by_key(|s| s.since)?;
+        self.current_handoff_target(replacement)
     }
 
     /// Whether the hub must refuse this `spawn.requested` under the handoff table (#640).
@@ -5704,17 +5791,10 @@ impl State {
                 if !self.agents.apply(&d.agent, up) {
                     break 'up;
                 }
-                // A handoff's replacement continues its predecessor's PR: that `READY` binds it
-                // too (#477).
-                if old.is_none()
-                    && let Some(was) = self
-                        .spawns
-                        .values()
-                        .filter(|s| s.request.agent == d.agent)
-                        .filter_map(|s| s.request.replaces.as_ref())
-                        .find_map(|r| self.delivered.get(self.replaced_agent(r)))
-                {
-                    self.delivered.insert(d.agent.clone(), was.clone());
+                // A handoff's replacement continues its predecessor's PR only once the
+                // current incarnation's handoff proof names it (#477, #553).
+                if old.is_none() {
+                    self.inherit_delivered(&d.agent);
                 }
                 // A new incarnation is the rotation (or a start by hand) that worked. Even a
                 // re-up without a down is a new `agent.up` session for late-event purposes: a
@@ -6054,7 +6134,7 @@ impl State {
                 self.episode_move(&d.agent, EpisodeInput::Gone);
                 self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                 self.never_started_move(&d.agent, None, crate::stall::NeverStartedInput::Gone);
-                self.release_tasks_of_gone(&d.agent);
+                self.release_tasks_of_gone(&d.agent, ts);
                 let left = crate::doctor::workers(self);
                 for (key, ids) in worked {
                     if ids.contains(&d.agent)
@@ -7044,7 +7124,7 @@ impl State {
                             r.answer(&e.actor.id, d, respawned) && r.removed()
                         });
                 if release {
-                    self.release_tasks_of(&d.agent);
+                    self.release_tasks_of(&d.agent, ts);
                     let keys: Vec<String> = self
                         .proofs
                         .iter()
@@ -7347,17 +7427,13 @@ impl State {
             .collect();
         let mut seen: HashSet<&str> = [mine.request.agent.as_str()].into();
         let mut at = mine;
-        while let Some(replaced) = at.request.replaces.as_deref() {
-            let agent = self.replaced_agent(replaced);
-            if !seen.insert(agent) {
-                break;
-            }
-            let Some((_, prev)) = self
-                .replacement_target(replaced)
-                .filter(|(_, s)| s.since < at.since)
-            else {
+        while at.request.replaces.is_some() {
+            let Some((_, prev)) = self.handoff_target(at) else {
                 break;
             };
+            if !seen.insert(prev.request.agent.as_str()) {
+                break;
+            }
             let prev_spellings: HashSet<&str> = [
                 prev.request.worktree.as_deref(),
                 prev.result()
@@ -7513,10 +7589,15 @@ impl State {
             error: d.error.clone(),
             at,
         };
+        let mut replaced = false;
         if let Some(sp) = self.spawns.get_mut(&target)
             && let Some(next) = crate::handoff::next(&sp.handoff, &input)
         {
+            replaced = matches!(next, crate::handoff::Handoff::Replaced { .. });
             sp.handoff = next;
+        }
+        if replaced {
+            self.inherit_delivered(&d.agent);
         }
     }
 
@@ -7726,12 +7807,9 @@ impl State {
             let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
                 continue;
             };
-            let inherited = s
-                .request
-                .replaces
-                .as_deref()
-                .map(|old| self.replaced_agent(old))
-                .and_then(|old| lineage.get(old))
+            let inherited = self
+                .handoff_target(s)
+                .and_then(|(_, target)| lineage.get(target.request.agent.as_str()))
                 .is_some_and(|(old_tree, home)| *home && *old_tree == tree);
             let home = s.request.in_place || inherited;
             home_by_event.insert(event.as_str(), home);
@@ -7831,9 +7909,9 @@ impl State {
 
     /// Release on `agent.down`. Domain-lead and root-coordinator tasks survive it: the role
     /// survives the pane, and the lead comes back under the same id.
-    fn release_tasks_of_gone(&mut self, agent: &str) {
+    fn release_tasks_of_gone(&mut self, agent: &str, at: DateTime<Utc>) {
         if !self.lead_task_owner(agent) {
-            self.release_tasks_of(agent);
+            self.release_tasks_of(agent, at);
         }
     }
 
@@ -7844,13 +7922,13 @@ impl State {
     }
 
     /// Release every open task `agent` owns and resolve the blockers open on those tasks.
-    fn release_tasks_of(&mut self, agent: &str) {
+    fn release_tasks_of(&mut self, agent: &str, at: DateTime<Utc>) {
         let releases: Vec<(String, TaskPhase)> = self
             .tasks
             .iter()
             .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(agent))
             .filter_map(|(id, t)| {
-                self.next_task(&t.phase, TaskMove::OwnerEnded(agent))
+                self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at))
                     .ok()
                     .map(|phase| (id.clone(), phase))
             })
@@ -9025,15 +9103,24 @@ mod tests {
         let mut s = State::default();
         s.agents.insert(c.agent.clone(), live());
         s.agents.insert(moved.agent.clone(), live());
-        s.spawns.insert("e1".into(), spawn(a, now, "/main"));
-        s.spawns.insert(
-            "e2".into(),
-            spawn(b, now + chrono::Duration::minutes(1), "/main"),
-        );
-        s.spawns.insert(
-            "e3".into(),
-            spawn(c, now + chrono::Duration::minutes(2), "/main"),
-        );
+        let mut first = spawn(a, now, "/main");
+        first.handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/b".into(),
+            old_closed: true,
+        };
+        let mut second = spawn(b, now + chrono::Duration::minutes(1), "/main");
+        second.handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/c".into(),
+            old_closed: true,
+        };
+        let mut third = spawn(c, now + chrono::Duration::minutes(2), "/main");
+        third.handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/moved".into(),
+            old_closed: true,
+        };
+        s.spawns.insert("e1".into(), first);
+        s.spawns.insert("e2".into(), second);
+        s.spawns.insert("e3".into(), third);
         s.spawns.insert(
             "e4".into(),
             spawn(moved, now + chrono::Duration::minutes(3), "/other"),
@@ -11973,7 +12060,14 @@ mod tests {
         let mut s = State::default();
         // Even a lead that takes the work over is its implementer first: independence beats rank.
         s.apply(&role(a2, Level::DomainLead));
-        for e in [up(a), ready_by(a, "o/r", 7, sha), spawn, up(a2), spawned] {
+        for e in [
+            up(a),
+            ready_by(a, "o/r", 7, sha),
+            prior_spawn_req_ev(a),
+            spawn,
+            up(a2),
+            spawned,
+        ] {
             s.apply(&e);
         }
         assert_eq!(s.implementer_of("o/r", 7), Some(a2));
@@ -12050,7 +12144,7 @@ mod tests {
             s.verdict_of("o/r", 7),
             Some(crate::pr_lifecycle::VerdictState::Ready { .. })
         ));
-        for e in [spawn, up(a2), spawned] {
+        for e in [prior_spawn_req_ev(a), spawn, up(a2), spawned] {
             s.apply(&e);
         }
         assert_eq!(s.implementer_of("o/r", 7), Some(a2));
@@ -12111,6 +12205,7 @@ mod tests {
         for e in [
             up(a),
             ready_by(a, "o/r", 7, sha),
+            prior_spawn_req_ev(a),
             spawn_req.clone(),
             up(a2),
             result(&spawn_req, false),
@@ -12122,7 +12217,12 @@ mod tests {
         // the same work: the up replacement is still the implementer it binds.
         let spawn_req = spawn(a2);
         let mut late = State::default();
-        for e in [spawn_req.clone(), up(a2), result(&spawn_req, true)] {
+        for e in [
+            prior_spawn_req_ev(a),
+            spawn_req.clone(),
+            up(a2),
+            result(&spawn_req, true),
+        ] {
             late.apply(&e);
         }
         late.apply(&ready_by(a, "o/r", 7, sha));
@@ -12153,7 +12253,12 @@ mod tests {
         .re(&spawn.id)
         .into_event();
         let mut s = State::default();
-        for e in [ready_by(a, "o/r", 7, sha), result, spawn] {
+        for e in [
+            ready_by(a, "o/r", 7, sha),
+            result,
+            prior_spawn_req_ev(a),
+            spawn,
+        ] {
             s.apply(&e);
         }
         assert_eq!(
@@ -12204,7 +12309,14 @@ mod tests {
         .re(&spawn.id)
         .into_event();
         let mut s = State::default();
-        for e in [up(a), first_ready, spawn, up(a2), spawned] {
+        for e in [
+            up(a),
+            first_ready,
+            prior_spawn_req_ev(a),
+            spawn,
+            up(a2),
+            spawned,
+        ] {
             s.apply(&e);
         }
         assert_eq!(s.implementer_of("o/r", 7), Some(a2));
@@ -12252,6 +12364,7 @@ mod tests {
         let mut s = State::default();
         s.apply(&ready_by(a, "o/r", 7, old_sha));
         s.apply(&ready_by(a2, "o/r", 7, new_sha));
+        s.apply(&prior_spawn_req_ev(a));
         s.apply(&spawn);
         s.apply(&result);
         assert_eq!(s.implementer_of("o/r", 7), Some(a2));
@@ -12330,7 +12443,14 @@ mod tests {
         let mut late_old_ready = ready_by(old, "o/r", 7, old_sha);
         late_old_ready.ts = t0 + chrono::Duration::seconds(5);
         let mut s = State::default();
-        for e in [first, spawn, result, replacement_ready, late_old_ready] {
+        for e in [
+            first,
+            prior_spawn_req_ev(old),
+            spawn,
+            result,
+            replacement_ready,
+            late_old_ready,
+        ] {
             s.apply(&e);
         }
         let ready = s
@@ -12442,6 +12562,7 @@ mod tests {
         )
         .re(&spawn.id)
         .into_event();
+        s.apply(&prior_spawn_req_ev(worker));
         s.apply(&spawn);
         s.apply(&result);
         assert_eq!(
@@ -12500,12 +12621,13 @@ mod tests {
         }))
         .unwrap();
         handoff_req.replaces = Some(worker.into());
-        let handoff = ev(
+        let mut handoff = ev(
             ActorKind::Host,
             Known::SpawnRequested(Box::new(handoff_req)),
         )
         .into_event();
-        let result = from(
+        handoff.ts = t0 + chrono::Duration::seconds(4);
+        let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
                 agent: replacement.into(),
@@ -12517,9 +12639,15 @@ mod tests {
         )
         .re(&handoff.id)
         .into_event();
+        result.ts = t0 + chrono::Duration::seconds(5);
+        // The degenerate reviewer spawn is itself an earlier incarnation of the same agent id.
+        // Spawn the worker once more after it; that current incarnation is what the handoff
+        // replaces under incarnation-scoped authority.
+        let mut worker_spawn = spawn_req_ev(worker, None);
+        worker_spawn.ts = t0 + chrono::Duration::seconds(3);
 
         let mut s = State::default();
-        for e in [bad, good, ready, handoff, result] {
+        for e in [bad, good, ready, worker_spawn, handoff, result] {
             s.apply(&e);
         }
         let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = s.prs.get("o/r#7") else {
@@ -15895,6 +16023,14 @@ mod tests {
         spawn_req_ev(agent, Some(replaces))
     }
 
+    /// A target spawn old enough that a legacy agent-id `replaces` resolves to it even when
+    /// the test shaped the replacement request first.
+    fn prior_spawn_req_ev(agent: &str) -> Event {
+        let mut e = spawn_req_ev(agent, None);
+        e.ts -= chrono::Duration::minutes(1);
+        e
+    }
+
     fn spawn_result_ev(re: &Event, agent: &str, ok: bool, error: Option<&str>) -> Event {
         Envelope::new(
             Actor {
@@ -16052,7 +16188,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_handoff_result_closes_the_incarnation_it_requested() {
+    fn a_legacy_handoff_result_closes_its_incarnation_without_lasting_authority() {
         let (a, b) = ("agent:h/s/a", "agent:h/s/b");
         let target = spawn_req_ev(a, None);
         let first = assign_ev(a, a).into_event();
@@ -16075,7 +16211,8 @@ mod tests {
         .re(&first.id)
         .into_event();
         // The later incarnation folds before the replacement's result. The result still belongs
-        // to the incarnation whose handoff names this replacement request.
+        // to the incarnation whose handoff names this replacement request, but authority over
+        // the agent id's work ended when that newer incarnation appeared.
         let s = State::fold([
             &target,
             &first,
@@ -16084,11 +16221,18 @@ mod tests {
             &ok,
             &takeover,
         ]);
-        assert_eq!(s.owner_of("task:p/1"), Some(b));
+        assert!(
+            matches!(
+                &s.spawns[&target.id].handoff,
+                crate::handoff::Handoff::Replaced { by, .. } if by == b
+            ),
+            "the result landed on the incarnation that opened the handoff"
+        );
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
     }
 
     #[test]
-    fn a_legacy_handoff_names_the_incarnation_it_replaced_not_a_later_one() {
+    fn a_legacy_handoff_does_not_outlive_the_replaced_incarnation() {
         let (a, b) = ("agent:h/s/a", "agent:h/s/b");
         let first = assign_ev(a, a).into_event();
         let takeover = Envelope::new(
@@ -16108,12 +16252,256 @@ mod tests {
         .into_event();
         let mut events = vec![first];
         events.extend(handoff_evidence(b, a, Some((true, None))));
-        // A legacy `replaces` names the agent id. A later incarnation of that id must not
-        // make the authority look at its empty handoff instead of the replaced one.
+        // A legacy `replaces` names the agent id. Once that id has a later incarnation, the
+        // older incarnation's successful handoff is history, not authority over its work.
         events.push(spawn_req_ev(a, None));
         events.push(takeover);
         let s = State::fold(&events);
-        assert_eq!(s.owner_of("task:p/1"), Some(b));
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+    }
+
+    #[test]
+    fn a_spawn_that_never_opened_the_handoff_does_not_move_the_implementer() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let replacement = handoff_req_ev(b, a);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        // No spawn of `a` ever folded, so the request could not open any incarnation's
+        // handoff. Its ok answer alone is not replacement evidence for the PR lifecycle.
+        let s = State::fold([&replacement, &ok]);
+        assert!(s.successful_replacement_of(a).is_none());
+    }
+
+    #[test]
+    fn a_successful_handoffs_authority_ends_when_the_replaced_agent_reincarnates() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let reincarnation = spawn_req_ev(a, None);
+        let before = State::fold([&target, &replacement, &ok]);
+        assert!(
+            before.takes_over(b, a, "host:h"),
+            "the current replaced incarnation proves the takeover"
+        );
+        let after = State::fold([&target, &replacement, &ok, &reincarnation]);
+        assert!(
+            !after.takes_over(b, a, "host:h"),
+            "once the id is a new incarnation, the old handoff is no authority over its work"
+        );
+    }
+
+    #[test]
+    fn a_spawn_id_handoff_is_incarnation_scoped_too() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, &target.id);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let before = State::fold([&target, &replacement, &ok]);
+        assert!(before.takes_over(b, a, "host:h"));
+        let reincarnation = spawn_req_ev(a, None);
+        let after = State::fold([&target, &replacement, &ok, &reincarnation]);
+        assert!(
+            !after.takes_over(b, a, "host:h"),
+            "even when `replaces` names the old spawn id, authority does not reach the new incarnation"
+        );
+    }
+
+    #[test]
+    fn only_the_replacement_the_handoff_names_has_authority() {
+        let (a, b, c) = ("agent:h/s/a", "agent:h/s/b", "agent:h/s/c");
+        let target = spawn_req_ev(a, None);
+        let named = handoff_req_ev(c, a);
+        let named_ok = spawn_result_ev(&named, c, true, None);
+        let other = handoff_req_ev(b, a);
+        let other_ok = spawn_result_ev(&other, b, true, None);
+        let s = State::fold([&target, &named, &named_ok, &other, &other_ok]);
+        assert!(s.takes_over(c, a, "host:h"));
+        assert!(
+            !s.takes_over(b, a, "host:h"),
+            "an ok spawn of another agent does not borrow the handoff's proof"
+        );
+    }
+
+    #[test]
+    fn a_failed_replacement_corrected_to_up_has_takeover_authority() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let failed = spawn_result_ev(&replacement, b, false, Some("brief did not start"));
+        let corrected = spawn_result_ev(&replacement, b, true, None);
+        let s = State::fold([&target, &replacement, &failed, &corrected]);
+        assert!(
+            s.takes_over(b, a, "host:h"),
+            "the same attempt's later up correction is the successful replacement"
+        );
+    }
+
+    #[test]
+    fn a_replaced_earlier_incarnation_does_not_move_the_current_implementer() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, b) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |agent: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{agent}")),
+                }),
+            )
+            .into_event()
+        };
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let reincarnation = spawn_req_ev(a, None);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let s = State::fold([
+            &target,
+            &up(a),
+            &ready_by(a, "o/r", 7, sha),
+            &replacement,
+            &reincarnation,
+            &ok,
+            &up(b),
+        ]);
+        assert_eq!(
+            s.implementer_of("o/r", 7),
+            Some(a),
+            "the replacement's proof is of an earlier incarnation, not of the current implementer id"
+        );
+    }
+
+    #[test]
+    fn a_failed_handoff_does_not_copy_what_the_replaced_agent_delivered() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, b) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |agent: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{agent}")),
+                }),
+            )
+            .into_event()
+        };
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let failed = spawn_result_ev(&replacement, b, false, Some("brief did not start"));
+        let s = State::fold([
+            &target,
+            &up(a),
+            &ready_by(a, "o/r", 7, sha),
+            &replacement,
+            &failed,
+            &up(b),
+        ]);
+        assert!(
+            !s.delivered.contains_key(b),
+            "a failed replacement is not the implementer who delivered"
+        );
+    }
+
+    #[test]
+    fn a_handoff_proven_after_the_replacement_is_up_still_copies_what_it_delivered() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, b) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |agent: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{agent}")),
+                }),
+            )
+            .into_event()
+        };
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let s = State::fold([
+            &target,
+            &up(a),
+            &ready_by(a, "o/r", 7, sha),
+            &replacement,
+            &up(b),
+            &ok,
+        ]);
+        assert_eq!(
+            s.delivered.get(b).map(|d| d.what.as_str()),
+            Some("READY o/r#7"),
+            "the proof can fold after agent.up: the replacement still continues the delivery"
+        );
+    }
+
+    #[test]
+    fn a_handoff_home_is_inherited_only_through_the_proven_handoff() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "x", "agent": "agent:h/s/x", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let spawn = |request: SpawnRequested, since, tree: &str| {
+            let agent = request.agent.clone();
+            crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
+                .with_answer_for_test(
+                    Some(SpawnResult {
+                        agent,
+                        ok: true,
+                        pane: None,
+                        worktree: Some(tree.into()),
+                        error: None,
+                    }),
+                    None,
+                )
+        };
+        let mut a = req.clone();
+        a.name = "a".into();
+        a.agent = "agent:h/s/a".into();
+        a.in_place = true;
+        let mut b = req.clone();
+        b.name = "b".into();
+        b.agent = "agent:h/s/b".into();
+        b.worktree = Some("/main".into());
+        b.replaces = Some(a.agent.clone());
+        let mut s = State::default();
+        s.agents.insert(
+            b.agent.clone(),
+            Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: now,
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.spawns.insert("e1".into(), spawn(a, now, "/main"));
+        s.spawns.insert(
+            "e2".into(),
+            spawn(b, now + chrono::Duration::minutes(1), "/main"),
+        );
+        assert!(
+            !s.assigned_worktree_details("h")
+                .iter()
+                .find(|a| a.agent == "agent:h/s/b")
+                .unwrap()
+                .in_place,
+            "a bare successful spawn that claims `replaces` never opened the handoff"
+        );
     }
 
     #[test]
@@ -16233,6 +16621,34 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_orphan_without_released_at_proves_no_incarnation() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "project": "p",
+            "title": "t",
+            "url": null,
+            "phase": {
+                "kind": "orphaned",
+                "last_owner": "agent:h/s/a",
+                "assignment": "legacy-assignment",
+                "sub": "working"
+            },
+            "since": Utc::now(),
+            "owner": null,
+            "lead": null,
+            "assigned_at": null,
+            "blocked_by": [],
+            "handoffs": [],
+            "state": "working"
+        }))
+        .unwrap();
+        assert_eq!(task.owner_or_last_owner(), Some("agent:h/s/a"));
+        assert!(
+            !task.orphaned_during("agent:h/s/a", Utc::now() - chrono::Duration::minutes(1)),
+            "the missing time defaults to the epoch: compatibility, never handoff proof"
+        );
+    }
+
+    #[test]
     fn the_task_transition_table_lists_every_state_event_pair() {
         let owner = "agent:h/s/a";
         let attempt = "attempt-1";
@@ -16253,6 +16669,7 @@ mod tests {
                 TaskPhase::Orphaned {
                     last_owner: owner.into(),
                     assignment: attempt.into(),
+                    released_at: at,
                     sub: OpenTaskState::InputRequired,
                 },
             ),
@@ -16349,7 +16766,11 @@ mod tests {
                     "owner-ended" => {
                         for strict in [false, true] {
                             assert_eq!(
-                                shape(s.next_task_mode(phase, TaskMove::OwnerEnded(owner), strict)),
+                                shape(s.next_task_mode(
+                                    phase,
+                                    TaskMove::OwnerEnded(owner, at),
+                                    strict
+                                )),
                                 table[row][col],
                                 "{phase_name} + {mv}"
                             );
