@@ -330,7 +330,8 @@ enum Cmd {
         question: Option<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
-        /// question. "label — one-line detail" puts the detail under the label on the card.
+        /// question. "label — one-line detail" puts the detail under the label on the card,
+        /// and a URL in the text links under the button.
         #[arg(long = "option")]
         options: Vec<String>,
         /// The recommended option: its text, or its label before " — ". It is the card's

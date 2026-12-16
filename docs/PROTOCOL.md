@@ -160,8 +160,9 @@ SVG or HTML), at most 5 MiB each, 8 per ask and 512 MiB for all asks together; i
 the ask closes. Only the canonical (upper-case) spelling of an ask id names a directory. The hub
 decides under its lock and writes and reads the files outside it. The board shows an open ask's
 pictures on its card, fetched with the token. On the card the http(s) URLs in `question`,
-`context` and `options` are links (a `Label: <url>` line one "Open <label>" link, an option's
-under its button), an option `label — detail` shows the detail under its label, the
+`context` and `options` are links titled with their host (a `Label: <url>` line one
+"Open <label>" link; an option's sit under its button, stripped from the text the button
+shows), an option `label — detail` shows the detail under its label, the
 recommended option is the primary button, and `Approve…` is the secondary act that asks for
 the exact question text before writing `approve: true`. A note
 typed with an option goes out in the one `answer` as `<option> — <note>`.

@@ -55,7 +55,7 @@ button { font: inherit; color: inherit; }
 .linkbtn { border: 0; background: none; color: var(--text-3); cursor: pointer; padding: 2px 4px; font-size: var(--fs-meta); }
 .linkbtn:hover { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
 .bar-tabs { display: flex; align-items: flex-end; gap: 16px; padding: 0 20px; }
-nav { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; }
+nav { display: flex; gap: 4px; flex-wrap: wrap; scrollbar-width: none; flex: 1; min-width: 0; }
 nav::-webkit-scrollbar { display: none; }
 nav button { border: 0; background: none; padding: 9px 10px 10px; color: var(--text-2); cursor: pointer; white-space: nowrap; font-size: var(--fs-ui); border-bottom: 2px solid transparent; margin-bottom: -1px; display: flex; gap: 6px; align-items: baseline; }
 nav button:hover { color: var(--text); }
@@ -153,6 +153,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .ic-q { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-ui); font-weight: 600; }
 .ic-ctx { white-space: pre-wrap; }
 .ic-opts, .ic-reply { display: flex; gap: 6px; flex-wrap: wrap; align-items: flex-start; }
+.ic-opts { flex-direction: column; align-items: stretch; }
 .ic-opts button, .ic-reply .send { padding: 0 12px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--surface-2); cursor: pointer; }
 .ic-reply .send { height: 30px; }
 .ic-opts button { min-height: 30px; padding-top: 4px; padding-bottom: 4px; display: inline-flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; text-align: left; }
@@ -172,6 +173,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .ic-approve { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 8px; }
 .ic-approve .approve { height: 30px; padding: 0 12px; border: 1px solid var(--ok); border-radius: var(--r); background: var(--ok-soft); color: var(--ok); font-weight: 600; cursor: pointer; }
 .ic-approve .approve.go { background: var(--ok); color: #fff; }
+.ic-approve-note { display: inline-flex; align-items: baseline; gap: 8px; }
 .ic-approve-hint { color: var(--text-3); font-size: var(--fs-meta); }
 .ic-err { color: var(--bad); font-size: var(--fs-meta); }
 .kempty { color: var(--line-2); padding: 0 4px 6px; text-align: center; }
@@ -483,14 +485,15 @@ const optParts = o => {
   return i < 0 ? { label: o, detail: "" } : { label: o.slice(0, i), detail: o.slice(i + 3) };
 };
 // The asker's free text (question, context) is escaped like everything else: each http(s)
-// URL becomes a link and a `Label: <url>` line becomes one "Open <label>" link. Anything
-// else — a javascript: or data: "URL" too — stays text.
-const TRAIL = /[.,;:!?\)\]}]+$/;
-const URLS = /https?:\/\/[^\s<>"'()]+/g;
+// URL becomes a link titled with its host, and a `Label: <url>` line becomes one
+// "Open <label>" link. Anything else — a javascript: or data: "URL" too — stays text.
+const TRAIL = /[.,;:!?\]}]+$/;
+const URLS = /https?:\/\/(?:[^\s<>"'()]|\([^\s<>"'()]*\))+/g;
+const hostOf = u => { try { return new URL(u).host; } catch { return u; } };
+const link = (url, label, cls) => `<a${cls ? ` class="${cls}"` : ""} href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(hostOf(url))}">${esc(label || url)}</a>`;
 const openLabel = l => /^[A-Z][a-z]/.test(l) ? l[0].toLowerCase() + l.slice(1) : l;
 const linkify = text => String(text ?? "").split("\n").map(line => {
-  const m = line.trim().match(/^([^:\n]{1,60}?):\s*(https?:\/\/\S+)$/);
-  const link = (url, label) => `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label || url)}</a>`;
+  const m = line.trim().match(/^([^:\n]{1,60}?):\s*(https?:\/\/(?:[^\s<>"'()]|\([^\s<>"'()]*\))+)$/);
   if (m) {
     const url = m[2].replace(TRAIL, "");
     return link(url, "Open " + openLabel(m[1].trim())) + esc(m[2].slice(url.length));
@@ -503,6 +506,16 @@ const linkify = text => String(text ?? "").split("\n").map(line => {
   }
   return out + esc(line.slice(last));
 }).join("\n");
+// An option's URLs render once: as links under its button (a button cannot hold a link),
+// stripped out of the text the button shows.
+const deurl = s => {
+  const t = s.replace(URLS, "")
+    .replace(/\s+([.,;:!?])/g, "$1")
+    .replace(/\(\s*\)|\[\s*\]/g, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/^[\s)\].,;:]+|[\s,;:(\[–—-]+$/g, "").trim();
+  return t || s;
+};
 function inboxItems() {
   const items = (data.inbox || []).filter(i => match(i.ask.by, i.ask.question, i.ask.task));
   const live = items.filter(i => !i.answer);
@@ -518,18 +531,15 @@ function inboxCard(i) {
     return `<article class="icard sent">${head}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")}</div></article>`;
   }
   const busy = sending[i.id] ? " disabled" : "";
-  const isRec = o => o === a.recommendation || optParts(o).label === a.recommendation;
-  const opts = (a.options || []).map(o => {
-    const p = optParts(o), r = isRec(o);
-    // A button cannot hold a link, so an option's URLs go under it; the button text is the
-    // option's text as the asker wrote it.
-    const links = (String(o).match(URLS) || []).map(u => {
-      const url = u.replace(TRAIL, "");
-      return `<a class="opt-url" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`;
-    }).join("");
-    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="recommended"' : ""}><span>${esc(p.label)}</span>${r ? ` <span class="rec-tag">recommended</span>` : ""}${p.detail ? `<span class="opt-detail">${esc(p.detail)}</span>` : ""}</button>${links}</div>`;
+  const optsArr = a.options || [];
+  const recIdx = a.recommendation ? optsArr.findIndex(o => o === a.recommendation || optParts(o).label === a.recommendation) : -1;
+  const opts = optsArr.map((o, i) => {
+    const p = optParts(o), r = i === recIdx;
+    const label = deurl(p.label), detail = p.detail ? deurl(p.detail) : "";
+    const links = (String(o).match(URLS) || []).map(u => link(u.replace(TRAIL, ""), null, "opt-url")).join("");
+    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="recommended"' : ""}><span>${esc(label)}</span>${r ? ` <span class="rec-tag">recommended</span>` : ""}${detail ? `<span class="opt-detail">${esc(detail)}</span>` : ""}</button>${links}</div>`;
   }).join("");
-  const rec = a.recommendation && !(a.options || []).some(isRec) ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
+  const rec = a.recommendation && recIdx < 0 ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
   const shots = (data.images?.[i.id] || []).map(n => {
     const key = i.id + "/" + n, src = pics[key];
     return typeof src === "string"
@@ -538,11 +548,11 @@ function inboxCard(i) {
   }).join("");
   const approve = confirming[i.id]
     ? `<span class="kc-meta">Approve exactly: “${esc(a.question)}”</span><button class="approve go" data-approve-go="${id}"${busy}>Confirm approval</button><button class="linkbtn" data-approve-no="${id}">Cancel</button>`
-    : `<button class="linkbtn" data-approve="${id}"${busy}>Approve…</button><span class="ic-approve-hint">signs off on the exact question text, not an option</span>`;
+    : `<span class="ic-approve-note"><button class="linkbtn" data-approve="${id}"${busy}>Approve…</button><span class="ic-approve-hint">signs off on the exact question text, not an option</span></span>`;
   return `<article class="icard">${head}
     ${shots ? `<div class="ic-pics">${shots}</div>` : ""}
     ${opts ? `<div class="ic-opts">${opts}</div>` : ""}${rec}
-    <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note sent with the option you pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${busy}>Send</button></div>
+    <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note with your pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${busy}>Send</button></div>
     <div class="ic-approve">${approve}</div></article>`;
 }
 function inboxTab() {
