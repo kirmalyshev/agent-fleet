@@ -238,7 +238,7 @@ const TABS = ["inbox", "kanban", "tree", "agents", "worktrees", "tasks", "resour
 const LABEL = { inbox: "Inbox", kanban: "Kanban", tree: "Tree", agents: "Agents", worktrees: "Worktrees", tasks: "Tasks", resources: "Resources", findings: "Findings", doorbells: "Doorbells", hosts: "Hosts" };
 const TERMINAL = ["completed", "failed", "canceled"];
 const openState = {};
-let token = null, data = null, stats = null, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0;
+let token = null, data = null, stats = null, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0, statsBusy = false, firstRender = false;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
 // `agent-fleet ui` opens /#token=…, the hub's new-ask link /#tab=inbox&token=…: the fragment never
 // reaches a server; keep it here, drop it from the address bar.
@@ -307,10 +307,20 @@ async function refresh() {
       if (typeof pics[key] === "string") URL.revokeObjectURL(pics[key]);
       delete pics[key];
     }
-    if (Date.now() - statsAt > 30000) { stats = await get("/stats?since=86400"); statsAt = Date.now(); }
+    // The window fold behind /stats reads the whole log — seconds on a long-lived hub. It is
+    // never awaited on the paint path, and never asked again while one is in flight; the
+    // stats tab fills in when it lands.
+    if (!statsBusy && Date.now() - statsAt > 30000) {
+      statsBusy = true; statsAt = Date.now();
+      get("/stats?since=86400")
+        .then(v => { stats = v; render(); })
+        .catch(() => { statsAt = 0; })
+        .finally(() => { statsBusy = false; });
+    }
     err = null; loadedAt = Date.now();
   } catch (e) { err = e.message || "The hub is unreachable."; }
   render();
+  if (!firstRender && data) { firstRender = true; performance.mark("af-first-render"); }
 }
 
 /* ---------- shared indexes ---------- */
