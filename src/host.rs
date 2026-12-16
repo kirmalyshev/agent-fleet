@@ -547,7 +547,7 @@ fn unmanaged_wire(
 }
 
 /// How often the host samples agents' processes and the worktrees.
-const SCAN_EVERY: Duration = Duration::from_secs(300);
+pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
 
 /// A failed ring is retried at most this often.
 const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });

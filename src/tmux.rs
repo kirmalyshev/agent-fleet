@@ -575,7 +575,11 @@ impl Tmux {
         let repo = checkout
             .file_name()
             .map_or("repo".into(), |r| r.to_string_lossy().into_owned());
-        let path = root.join(repo).join(branch.replace('/', "-"));
+        // A handoff names its own path (#779), as herdr's `path` does.
+        let path = p["path"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join(repo).join(branch.replace('/', "-")));
         let tree = path.to_string_lossy().into_owned();
         std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
         let base = Some(s("base")).filter(|b| !b.is_empty()).unwrap_or("HEAD");
@@ -1522,6 +1526,19 @@ mod tests {
         assert_ne!(
             again["root_pane"]["pane_id"], first,
             "a pane id handed out twice"
+        );
+        // A `path` is taken as given (#779: a handoff's tree beside the gone one).
+        let own = root.join("own-path");
+        let at = t
+            .worktree_create_in(
+                &root,
+                &json!({ "cwd": repo, "branch": "w/4", "base": "main", "label": "w-4", "path": own }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            at["worktree"]["path"],
+            crate::scan::real(&own.to_string_lossy())
         );
         // A window that cannot open takes back the tree and the branch git made: here no
         // server can start, its socket path too long for tmux.

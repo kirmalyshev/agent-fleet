@@ -2377,7 +2377,25 @@ holds no work — no commit the remotes lack, a clean tree. A new worktree also 
 marker (`agent-fleet`, naming the agent) in its git admin dir — `…/.git/worktrees/<name>/`,
 where `git status` never looks: the durable proof the fleet made the tree, which outlives the
 spawn record's day and even an `rm -rf` of the tree itself. With `worktree` set on the request (a
-handoff), it opens a `workspace.create` there instead and never removes the worktree. With
+handoff), it opens a `workspace.create` there instead and never removes the worktree. A
+handoff checks its tree before `spawn.requested` (#779): on the agent's host the disk says
+whether the recorded tree is live, elsewhere the host's scan in the fold does (once two scans ran
+since the spawn landed). A gone tree is refused, naming `--worktree <path>` (and the pane's own
+tree when it may go) and `--fresh`; both flags are refused while the recorded tree is live.
+`--worktree` takes only a live tree, by absolute path, that a fleet spawn of the repo made (so
+the replacement can retire it), that no other agent works in or a newer spawn holds, and that is
+clean unless the agent works in it; the host checks it again and also that it is a linked
+worktree of its own checkout of the repo. `--fresh` leaves `worktree` unset: the host prunes
+git's entries for gone trees, makes a branch only origin has local, refuses a branch checked out
+in a live tree, and never reclaims for a handoff, so the agent's branch is never rebuilt from the
+base. It creates the tree at an explicit `path` beside the gone one, named for the replacement:
+herdr answers a create at its default path for the branch (the gone tree's own) with the
+workspace still open there, the replaced agent's. The path must be free, on disk and in the
+host's scan, and `name` passes the same check as at the CLI, so it cannot place the tree
+elsewhere. tmux takes `path` as given; Orca ignores it and names the tree itself, so there only
+the pane guard below applies. The host refuses either flag while the replaced
+agent's own tree is on disk. A create that answers with a pane another up agent holds, or the
+replaced agent's recorded pane, fails the spawn and leaves that pane alone. With
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
 refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the

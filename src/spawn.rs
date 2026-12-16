@@ -1827,6 +1827,240 @@ pub fn handoff_request(
     })
 }
 
+/// The tree a handoff gives its replacement (#779).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tree {
+    /// The agent's recorded worktree.
+    Recorded,
+    /// Another tree of the agent's repo (`handoff --worktree`).
+    At(String),
+    /// A new worktree on the agent's branch, as `spawn` makes one (`handoff --fresh`).
+    Fresh,
+}
+
+/// Whether two spellings name one tree: the scan publishes git's spelling, a spawn answers the
+/// canonical one. Elsewhere than the tree's host `real` keeps a path as it is.
+fn same_tree(a: &str, b: &str) -> bool {
+    a == b || crate::scan::real(a) == crate::scan::real(b)
+}
+
+/// The scanned tree `tree` on `host`, in whichever spelling the scan has it.
+fn scanned_tree<'a>(
+    state: &'a State,
+    host: &str,
+    tree: &str,
+) -> Option<&'a crate::state::Worktree> {
+    state
+        .worktrees
+        .get(&crate::state::worktree_key(host, tree))
+        .or_else(|| {
+            state
+                .worktrees
+                .values()
+                .find(|w| w.state.host == host && same_tree(&w.state.path, tree))
+        })
+}
+
+/// Whether `dir`, in either spelling, is `tree` or inside it.
+fn within(dir: &str, tree: &str) -> bool {
+    let dir = dir.trim_end_matches(" (deleted)");
+    crate::scan::inside(dir, tree) || crate::scan::inside(dir, &crate::scan::real(tree))
+}
+
+/// Whether `tree` on `host` is live: on the host itself the disk says; elsewhere the host's
+/// scan does, once two scans ran since `landed` (before that it cannot tell: `None`).
+fn tree_live(
+    state: &State,
+    host: &str,
+    tree: &str,
+    local: bool,
+    landed: DateTime<Utc>,
+) -> Option<bool> {
+    if local {
+        return Some(Path::new(tree).is_dir());
+    }
+    if scanned_tree(state, host, tree).is_some() {
+        return Some(true);
+    }
+    let scanned = chrono::Duration::from_std(2 * crate::host::SCAN_EVERY)
+        .is_ok_and(|d| Utc::now() - landed > d);
+    (scanned && state.worktrees.values().any(|w| w.state.host == host)).then_some(false)
+}
+
+/// The scanned tree on `old`'s host its pane's cwd is in, if any.
+fn pane_tree(state: &State, old: &SpawnRequested) -> Option<String> {
+    let cwd = state.agents.get(&old.agent)?.usage.as_ref()?.cwd.clone()?;
+    state
+        .worktrees
+        .values()
+        .filter(|w| {
+            w.state.host == old.host && !cwd.ends_with(" (deleted)") && within(&cwd, &w.state.path)
+        })
+        .map(|w| w.state.path.clone())
+        .max_by_key(String::len)
+}
+
+/// Why the fold says `tree` cannot go to the replacement of `old` (#779). Only a live tree on
+/// `old`'s host that a fleet spawn of its repo made (so the replacement can retire it), that no
+/// other agent works in and no newer spawn holds, and that is clean unless `old` works in it.
+/// `me` is the replacement, whose own pending request names the tree on the host.
+pub fn handed_tree_problem(
+    state: &State,
+    old: &SpawnRequested,
+    me: &str,
+    tree: &str,
+) -> Option<String> {
+    let host = &old.host;
+    if !Path::new(tree).is_absolute() {
+        return Some(format!("{tree} is no absolute path"));
+    }
+    let Some(w) = scanned_tree(state, host, tree) else {
+        return Some(format!("{tree} is no live worktree on {host}"));
+    };
+    let Some(maker) = state
+        .spawns
+        .values()
+        .filter(|s| {
+            s.request.host == *host
+                && s.request.repo == old.repo
+                && s.request.worktree.is_none()
+                && !s.request.in_place
+                && s.result().is_some_and(|r| {
+                    r.ok && r.worktree.as_deref().is_some_and(|t| same_tree(t, tree))
+                })
+        })
+        .max_by_key(|s| s.since)
+    else {
+        return Some(format!(
+            "no fleet spawn of {} made {tree}, so its replacement could not retire it",
+            old.repo
+        ));
+    };
+    let works_in = |id: &str| {
+        state
+            .agents
+            .get(id)
+            .and_then(|a| a.usage.as_ref()?.cwd.as_deref())
+            .is_some_and(|c| within(c, tree))
+    };
+    if let Some(other) = state
+        .agents
+        .iter()
+        .find(|(id, a)| *id != &old.agent && a.host == *host && works_in(id))
+    {
+        return Some(format!("{} works in {tree}", short(other.0)));
+    }
+    // `held_by_another`'s rule, less the replacement: the maker while up, or a newer spawn
+    // answered ok or not answered yet.
+    let holder = state.spawns.values().find(|s| {
+        let a = s.request.agent.as_str();
+        let names = [
+            s.request.worktree.as_deref(),
+            s.result().and_then(|r| r.worktree.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|t| same_tree(t, tree));
+        let up = state.agents.contains_key(a) && state.superseded(a).is_none();
+        a != old.agent
+            && a != me
+            && names
+            && s.result().is_none_or(|r| r.ok)
+            && (s.since > maker.since || up)
+    });
+    if let Some(h) = holder {
+        return Some(format!("{}'s spawn holds {tree}", h.request.name));
+    }
+    if w.state.dirty > 0 && !works_in(&old.agent) {
+        return Some(format!(
+            "{tree} has {} uncommitted files and {} does not work in it",
+            w.state.dirty, old.name
+        ));
+    }
+    None
+}
+
+/// The main checkout of `repo` on `host`, as the scan names it for a tree a spawn of `repo`
+/// landed in; `None` when the fold has none.
+fn checkout_of(state: &State, host: &str, repo: &str) -> Option<String> {
+    state
+        .spawns
+        .values()
+        .filter(|s| s.request.host == host && s.request.repo == repo)
+        .filter_map(|s| s.result().filter(|r| r.ok)?.worktree.as_deref())
+        .find_map(|t| scanned_tree(state, host, t))
+        .map(|w| w.state.repo.clone())
+}
+
+/// Points the handoff `req` that `handoff_request` built from `sp` at `tree`, or refuses before
+/// any `spawn.requested` (#779). `local`: this runs on the agent's host, so the disk answers
+/// for the recorded tree; elsewhere the host's last scan in the fold does. A gone recorded tree
+/// is refused naming `--worktree` (with the pane's own tree when it may go) and `--fresh`; the
+/// flags are refused while the recorded tree is live, so no tree is left without an owner.
+pub fn handoff_tree(
+    state: &State,
+    sp: &Spawn,
+    req: &mut SpawnRequested,
+    tree: &Tree,
+    local: bool,
+) -> Result<()> {
+    let old = &sp.request;
+    let recorded = req.worktree.clone().unwrap_or_default();
+    let landed = sp.answered().unwrap_or(sp.since);
+    let live = tree_live(state, &old.host, &recorded, local, landed);
+    match tree {
+        Tree::Recorded if live == Some(false) => {
+            let pane = pane_tree(state, old)
+                .filter(|t| handed_tree_problem(state, old, &req.agent, t).is_none())
+                .map(|t| format!(" (its pane works in {t}: `--worktree {t}`)"))
+                .unwrap_or_default();
+            bail!(
+                "{}'s worktree {recorded} is gone, so nothing was requested: pass `--worktree <path>` for another live tree of {}{pane}, or `--fresh` for a new worktree on {}",
+                old.name,
+                old.repo,
+                old.branch
+            );
+        }
+        Tree::Recorded => return Ok(()),
+        _ if live == Some(true) => bail!(
+            "{}'s worktree {recorded} is live: hand it over without `--worktree` or `--fresh`",
+            old.name
+        ),
+        Tree::At(p) => {
+            if let Some(why) = handed_tree_problem(state, old, &req.agent, p) {
+                bail!("--worktree: {why}");
+            }
+            req.worktree = Some(p.clone());
+        }
+        Tree::Fresh => {
+            if let Some(p) = fresh_path(&recorded, &req.name)
+                .filter(|p| scanned_tree(state, &old.host, p).is_some())
+            {
+                bail!(
+                    "--fresh: {p}, where the new tree goes, is a live tree on {}",
+                    old.host
+                );
+            }
+            let checkout = checkout_of(state, &old.host, &old.repo);
+            if let Some(w) = state.worktrees.values().find(|w| {
+                w.state.host == old.host
+                    && w.state.branch.as_deref() == Some(&old.branch)
+                    && checkout.as_deref().is_none_or(|c| w.state.repo == c)
+            }) {
+                bail!(
+                    "--fresh: {} is checked out in {}; hand that tree over with `--worktree {}` instead",
+                    old.branch,
+                    w.state.path,
+                    w.state.path
+                );
+            }
+            req.worktree = None;
+        }
+    }
+    req.in_place = false;
+    Ok(())
+}
+
 pub(crate) fn short(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
@@ -2016,20 +2250,37 @@ async fn worktree_create(
     checkout: &Path,
     r: &SpawnRequested,
     base: &str,
+    path: Option<&str>,
 ) -> Result<Value> {
-    herdr_call(
-        &host.cfg.mux,
-        "worktree.create",
-        json!({
-            "cwd": checkout,
-            "branch": r.branch,
-            "base": base,
-            "label": label_of(r),
-            "focus": false,
-            "trust_repository": true,
-        }),
-    )
-    .await
+    let mut p = json!({
+        "cwd": checkout,
+        "branch": r.branch,
+        "base": base,
+        "label": label_of(r),
+        "focus": false,
+        "trust_repository": true,
+    });
+    if let Some(path) = path {
+        p["path"] = json!(path);
+    }
+    herdr_call(&host.cfg.mux, "worktree.create", p).await
+}
+
+/// Where a fresh handoff's tree goes (#779): beside the replaced agent's gone tree, named for
+/// the replacement. herdr's default path for the branch is the gone tree's own, and herdr
+/// answers a create there with the workspace still open on it: the replaced agent's.
+fn fresh_handoff_path(target: &Spawn, r: &SpawnRequested) -> Option<String> {
+    let gone = target
+        .result()
+        .and_then(|x| x.worktree.as_deref())
+        .or(target.request.worktree.as_deref())?;
+    fresh_path(gone, &r.name)
+}
+
+/// `name`'s tree beside the gone tree `gone`.
+fn fresh_path(gone: &str, name: &str) -> Option<String> {
+    let path = Path::new(gone).parent()?.join(name);
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// A branch left by an earlier failed spawn is removed ONLY while it holds no work: no commit
@@ -3160,6 +3411,10 @@ async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
             bail!("{what} must not start with '-': {v:?}");
         }
     }
+    // A fresh handoff's tree is named for it (#779): a `/` or `..` would put it elsewhere.
+    if let Some(why) = name_problem(&r.name) {
+        bail!("name {:?}: {why}", r.name);
+    }
     git(checkout, &["check-ref-format", "--branch", &r.branch])
         .await
         .with_context(|| format!("branch {:?} is not a valid ref", r.branch))?;
@@ -3192,6 +3447,77 @@ fn host_profile(
 /// No checkout of `repo` on this host: how to connect one.
 pub fn no_checkout(repo: &str) -> anyhow::Error {
     anyhow!("no checkout for {repo} on this host: run `agent-fleet repo add {repo} <dir>` there")
+}
+
+/// A handoff gives the replacement another tree only once the replaced agent's own is gone:
+/// else that tree would be left with no owner (#779). On the host the disk says.
+fn replaced_tree_gone(target: &Spawn) -> Result<()> {
+    let own = target
+        .result()
+        .and_then(|x| x.worktree.as_deref())
+        .or(target.request.worktree.as_deref());
+    if let Some(t) = own.filter(|t| Path::new(t).is_dir()) {
+        bail!(
+            "{}'s worktree {t} is live: hand it over without `--worktree` or `--fresh`",
+            target.request.name
+        );
+    }
+    Ok(())
+}
+
+/// The host's own check of a tree a handoff hands on in place of the replaced agent's own
+/// (`handoff --worktree`, #779): an absolute path to a linked worktree of this host's checkout
+/// of the repo, that the fold lets go (`handed_tree_problem`).
+async fn check_handed_tree(state: &State, checkout: &Path, r: &SpawnRequested) -> Result<()> {
+    let (Some(wt), Some(replaces), false) =
+        (r.worktree.as_deref(), r.replaces.as_deref(), r.in_place)
+    else {
+        return Ok(());
+    };
+    // No target: the hub refuses such a handoff; nothing here to compare with.
+    let Some((_, target)) = state.replacement_target(replaces) else {
+        return Ok(());
+    };
+    let own = [
+        target.result().and_then(|x| x.worktree.as_deref()),
+        target.request.worktree.as_deref(),
+    ];
+    let real = crate::scan::real;
+    // A target with no recorded tree has nothing a `--worktree` replaced (`handoff_request`
+    // refuses one); the request's own tree is the replaced agent's.
+    let mut own = own.into_iter().flatten().peekable();
+    if own.peek().is_none() || own.any(|t| real(t) == real(wt)) {
+        return Ok(());
+    }
+    replaced_tree_gone(target)?;
+    if !Path::new(wt).is_absolute() {
+        bail!("{wt} is no absolute path");
+    }
+    let common = |d: &Path| {
+        let d = d.to_path_buf();
+        async move {
+            git(
+                &d,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .await
+            .map(|c| real(c.trim()))
+        }
+    };
+    let ours = common(checkout).await?;
+    if common(Path::new(wt)).await.ok().as_ref() != Some(&ours)
+        || real(wt) == real(&checkout.to_string_lossy())
+    {
+        bail!(
+            "{wt} is no linked worktree of {}'s checkout {}",
+            r.repo,
+            checkout.display()
+        );
+    }
+    if let Some(why) = handed_tree_problem(state, &target.request, &r.agent, wt) {
+        bail!("{why}");
+    }
+    Ok(())
 }
 
 /// The whole request: worktree or workspace, ready, env scrub, agent start, brief. `made`
@@ -3238,6 +3564,7 @@ async fn run_spawn(
             if !Path::new(wt).is_dir() {
                 bail!("no such worktree: {wt}");
             }
+            check_handed_tree(state, &checkout, r).await?;
             herdr_call(
                 &host.cfg.mux,
                 "workspace.create",
@@ -3247,6 +3574,26 @@ async fn run_spawn(
             .context("workspace.create")?
         }
         None => {
+            // A handoff `--fresh` (#779): git still holds the branch for a gone tree until
+            // its admin entry is pruned.
+            let handoff = r.replaces.is_some();
+            let target = r
+                .replaces
+                .as_deref()
+                .and_then(|x| state.replacement_target(x))
+                .map(|(_, t)| t);
+            if let Some(t) = target {
+                replaced_tree_gone(t)?;
+            }
+            let path = target.and_then(|t| fresh_handoff_path(t, r));
+            if let Some(p) = &path
+                && (Path::new(p).exists() || scanned_tree(state, &host.cfg.host, p).is_some())
+            {
+                bail!("{p}, where a fresh handoff makes its tree, is taken");
+            }
+            if handoff {
+                let _ = git(&checkout, &["worktree", "prune"]).await;
+            }
             // A stale base still exists when fetch has no network; create fails clearly without it.
             if let Err(e) = git(&checkout, &["fetch", "origin"]).await {
                 eprintln!(
@@ -3254,32 +3601,53 @@ async fn run_spawn(
                     r.name
                 );
             }
-            let existed = git(
-                &checkout,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "-q",
-                    &format!("refs/heads/{}", r.branch),
-                ],
-            )
-            .await
-            .is_ok();
-            let (res, ours) = match worktree_create(host, &checkout, r, &cfg.base).await {
-                Ok(res) => (res, !existed),
-                Err(err) => {
-                    if reclaim(host, &checkout, &r.branch, state).await {
-                        (
-                            worktree_create(host, &checkout, r, &cfg.base)
-                                .await
-                                .context("worktree.create (after clearing leftovers)")?,
-                            true,
-                        )
-                    } else {
-                        return Err(err.context("worktree.create"));
-                    }
-                }
+            let has = |rf: String| {
+                let c = checkout.clone();
+                async move { git(&c, &["rev-parse", "--verify", "-q", &rf]).await.is_ok() }
             };
+            let remote = format!("refs/remotes/origin/{}", r.branch);
+            // The agent's branch that only origin has becomes local first, so the new tree
+            // continues it and does not start at the base.
+            if handoff
+                && !has(format!("refs/heads/{}", r.branch)).await
+                && has(remote.clone()).await
+            {
+                let _ = git(&checkout, &["branch", &r.branch, &remote]).await;
+            }
+            let existed = has(format!("refs/heads/{}", r.branch)).await;
+            if handoff {
+                let list = git(&checkout, &["worktree", "list", "--porcelain"])
+                    .await
+                    .unwrap_or_default();
+                if let Some((p, ..)) = crate::scan::parse_worktrees(&list)
+                    .into_iter()
+                    .find(|(_, _, b)| b.as_deref() == Some(r.branch.as_str()))
+                {
+                    bail!(
+                        "{} is checked out in {p}; a handoff makes no second tree of it",
+                        r.branch
+                    );
+                }
+            }
+            let (res, ours) =
+                match worktree_create(host, &checkout, r, &cfg.base, path.as_deref()).await {
+                    Ok(res) => (res, !existed),
+                    // `reclaim` force-removes a tree and rebuilds the branch from the base: never
+                    // for a handoff, whose branch is the agent's work.
+                    Err(err) if handoff => return Err(err.context("worktree.create")),
+                    Err(err) => {
+                        if reclaim(host, &checkout, &r.branch, state).await {
+                            (
+                                worktree_create(host, &checkout, r, &cfg.base, None)
+                                    .await
+                                    .context("worktree.create (after clearing leftovers)")?,
+                                true,
+                            )
+                        } else {
+                            return Err(err.context("worktree.create"));
+                        }
+                    }
+                };
             made.fresh = true;
             // The branch is handed back on failure only when this spawn created it.
             if ours {
@@ -3296,6 +3664,29 @@ async fn run_spawn(
         .as_str()
         .context("worktree/workspace create: no workspace.workspace_id")?
         .to_string();
+    // herdr may answer with a workspace already open on the path (the replaced agent's, when
+    // its gone tree had the path a fresh one takes): never drive or close another's pane (#779).
+    // The replaced agent's recorded pane too: down or returning, herdr may still hold it.
+    let replaced = r
+        .replaces
+        .as_deref()
+        .and_then(|x| state.replacement_target(x))
+        .filter(|(_, t)| t.result().and_then(|x| x.pane.as_deref()) == Some(pane.as_str()))
+        .map(|(_, t)| t.request.agent.as_str());
+    if let Some(id) = state
+        .agents
+        .iter()
+        .find(|(_, a)| a.host == host.cfg.host && a.pane.as_deref() == Some(pane.as_str()))
+        .map(|(id, _)| id.as_str())
+        .or(replaced)
+    {
+        made.fresh = false;
+        made.branch.clear();
+        bail!(
+            "herdr answered with {pane}, the pane of {}: left untouched",
+            short(id)
+        );
+    }
     let wt = existing
         .or_else(|| res["worktree"]["path"].as_str().map(str::to_string))
         .or_else(|| {
@@ -4524,6 +4915,9 @@ pub async fn host_handoff_request(
         host.cfg.config_dir.as_deref(),
     )?;
     canonicalize_worktree_at_writer(&mut req, &host.cfg.host);
+    // This host holds the tree: a gone one fails here, so the HANDOFF? ring names the way
+    // through instead of a plain `handoff` that would fail (#779).
+    handoff_tree(state, sp, &mut req, &Tree::Recorded, true)?;
     if state.agents.contains_key(&req.agent) {
         bail!("{} is already up", req.agent);
     }
@@ -4645,20 +5039,22 @@ async fn handoffs(host: &Arc<Host>, state: &State, events: &[Event], warned: &mu
                     )
                     .await
                     {
-                        Ok(()) => {}
+                        Ok(()) => continue,
+                        // The lead hears why and the way through, once, as the QUOTA tell.
                         Err(e) => {
                             if warned.insert(id.clone()) {
                                 eprintln!("agent-fleet host: handoff for {id}: {e:#}");
                             }
+                            text = format!("{text}; its handoff to {to} failed: {e:#}");
                         }
                     }
-                    continue;
+                } else {
+                    // --stuck-act off: the handoff becomes a would-be tell, deduped in the log
+                    // like every tell.
+                    text = format!(
+                        "{name} would be handed to {to} ({why}) — stuck actions are off (--stuck-act)"
+                    );
                 }
-                // --stuck-act off: the handoff becomes a would-be tell, deduped in the log
-                // like every tell.
-                text = format!(
-                    "{name} would be handed to {to} ({why}) — stuck actions are off (--stuck-act)"
-                );
             }
         }
         // Everything else is a tell: deduped through the folded `State.never_started` state
@@ -8714,6 +9110,605 @@ profile = "devin"
             .flatten()
             .unwrap();
         assert_eq!(got, crate::scan::real(&link.to_string_lossy()));
+    }
+
+    /// A tree on host `h` as its scan reports it.
+    fn scanned(s: &mut State, co: &Path, tree: &Path, branch: &str, dirty: u32) {
+        let path = tree.to_string_lossy().into_owned();
+        s.worktrees.insert(
+            crate::state::worktree_key("h", &path),
+            crate::state::Worktree {
+                state: crate::event::WorktreeState {
+                    host: "h".into(),
+                    path,
+                    repo: co.to_string_lossy().into_owned(),
+                    branch: Some(branch.into()),
+                    head: "x".into(),
+                    unpushed: 0,
+                    dirty,
+                    dirty_submodules: 0,
+                    files: Vec::new(),
+                    last_commit: Utc::now(),
+                    in_main: false,
+                    herdr: true,
+                },
+                since: Utc::now(),
+                orphaned: None,
+            },
+        );
+    }
+
+    /// An agent up on `h` whose pane's cwd is `cwd`.
+    fn up_in(s: &mut State, id: &str, pane: &str, cwd: &Path) {
+        s.agents.insert(
+            id.into(),
+            crate::state::Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                pane: Some(pane.into()),
+                state: AgentState::Working,
+                since: Utc::now(),
+                worked: Some(Utc::now()),
+                finished: None,
+                session: String::new(),
+                usage: Some(crate::state::Usage {
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    ts: Utc::now(),
+                }),
+            },
+        );
+    }
+
+    /// #779: a checkout `co` with a live linked tree `live` (branch `other`) that a fleet spawn
+    /// of `dv-8` (now down) made, and agent `dv-7`, its pane in `live`, whose recorded tree
+    /// `gone` (branch `dv-7`) was removed half an hour after it landed. The fold has the host's
+    /// scan, both spawns, and the agent up.
+    fn gone_tree(dir: &Path) -> (PathBuf, PathBuf, PathBuf, Spawn, State) {
+        let co = checkout(dir);
+        std::fs::write(co.join(".agent-fleet/b.md"), "do @@NAME@@").unwrap();
+        let real = |p: PathBuf| PathBuf::from(crate::scan::real(&p.to_string_lossy()));
+        let (live, gone) = (
+            real(dir.to_path_buf()).join("live"),
+            real(dir.to_path_buf()).join("gone"),
+        );
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            live.to_str().unwrap(),
+        ]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "dv-7",
+            gone.to_str().unwrap(),
+        ]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let at = |old: SpawnRequested, wt: &Path| {
+            let mut sp = spawn_of(old.clone());
+            sp.since = Utc::now() - chrono::Duration::minutes(40);
+            sp.set_result_for_test(Some(SpawnResult {
+                agent: old.agent.clone(),
+                ok: true,
+                pane: Some("w:7".into()),
+                worktree: Some(wt.to_string_lossy().into_owned()),
+                error: None,
+            }));
+            sp.set_answered_for_test(Some(sp.since));
+            sp
+        };
+        let mut maker = req(None);
+        maker.name = "dv-8".into();
+        maker.agent = "agent:h/s/dv-8".into();
+        maker.branch = "other".into();
+        let mut s = State::default();
+        s.spawns.insert("01MAKER".into(), at(maker, &live));
+        let sp = at(req(Some(gone.to_string_lossy().into_owned())), &gone);
+        s.spawns.insert(OLD_SPAWN.into(), sp.clone());
+        scanned(&mut s, &co, &co, "main", 0);
+        scanned(&mut s, &co, &live, "other", 0);
+        up_in(&mut s, "agent:h/s/dv-7", "w:9", &live);
+        (co, live, gone, sp, s)
+    }
+
+    /// The handoff request `handoff_request` builds for the fixture's `dv-7`.
+    fn handed(s: &State, sp: &Spawn) -> SpawnRequested {
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(b.path().join("b.md"), "do @@NAME@@").unwrap();
+        handoff_request(s, &cfg(CFG).unwrap(), b.path(), sp, "sonnet", "", "", None).unwrap()
+    }
+
+    /// #779: the holding host refuses a handoff to a gone tree before any `spawn.requested`,
+    /// naming `--worktree` (with the pane's live tree) and `--fresh`.
+    #[tokio::test]
+    async fn a_handoff_whose_tree_is_gone_is_refused_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, live, _gone, sp, s) = gone_tree(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+
+        let e = hand_off(
+            &host,
+            &s,
+            OLD_SPAWN,
+            &sp,
+            "sonnet",
+            "",
+            crate::handoff::Why::Manual,
+        )
+        .await
+        .unwrap_err();
+
+        let e = format!("{e:#}");
+        assert!(e.contains("is gone, so nothing was requested"), "{e}");
+        assert!(e.contains("`--fresh`"), "{e}");
+        assert!(
+            e.contains(&format!("`--worktree {}`", live.display())),
+            "{e}"
+        );
+        let requested = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.body, Body::Known(Known::SpawnRequested(_))));
+        assert!(!requested, "no spawn.requested was written");
+    }
+
+    /// #779 C1: away from the agent's host the fold's scan proves the tree gone, once the host
+    /// has scanned since the spawn landed; before that it cannot tell and the host decides.
+    #[test]
+    fn a_handoff_from_another_host_reads_the_gone_tree_from_the_hosts_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, _live, _gone, sp, s) = gone_tree(dir.path());
+        let mut r = handed(&s, &sp);
+        let e = handoff_tree(&s, &sp, &mut r, &Tree::Recorded, false).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("is gone, so nothing was requested"),
+            "{e:#}"
+        );
+
+        let mut young = sp.clone();
+        young.set_answered_for_test(Some(Utc::now()));
+        handoff_tree(&s, &young, &mut r, &Tree::Recorded, false).unwrap();
+    }
+
+    /// #779 I2/I3: `--worktree` takes only a live tree a fleet spawn of the repo made, that no
+    /// other agent works in or a newer spawn holds, and that is clean unless the agent works in
+    /// it; the pane suggestion obeys the same rule. Any host can tell: the fold answers.
+    #[test]
+    fn handoff_worktree_takes_only_a_fleet_tree_nobody_else_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, live, _gone, sp, s) = gone_tree(dir.path());
+        let at = |s: &State, p: &Path| {
+            let mut r = handed(s, &sp);
+            handoff_tree(s, &sp, &mut r, &Tree::At(p.to_string_lossy().into()), false)
+                .map(|()| r.worktree.clone())
+                .map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(at(&s, &live), Ok(Some(live.to_string_lossy().into())));
+        // Another spelling of the same tree (a symlink) is the same tree on its host.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&live, &link).unwrap();
+        assert!(at(&s, &link).is_ok(), "{:?}", at(&s, &link));
+        // `live` dirty is still the agent's own; elsewhere it would not be.
+        let mut dirty = s.clone();
+        scanned(&mut dirty, &co, &live, "other", 3);
+        assert!(at(&dirty, &live).is_ok());
+        up_in(&mut dirty, "agent:h/s/dv-7", "w:9", &co);
+        let e = at(&dirty, &live).unwrap_err();
+        assert!(
+            e.contains("3 uncommitted files and dv-7 does not work in it"),
+            "{e}"
+        );
+
+        let refused = |s: &State, p: &Path, why: &str| {
+            let e = at(s, p).unwrap_err();
+            assert!(e.contains(why), "{p:?}: {e}");
+        };
+        refused(&s, Path::new("live"), "is no absolute path");
+        refused(&s, &dir.path().join("nowhere"), "is no live worktree on h");
+        // The main checkout, a hand-made tree, another clone: no fleet spawn made them.
+        refused(&s, &co, "no fleet spawn of o/r made");
+        let mut other = s.clone();
+        up_in(&mut other, "agent:h/s/x", "w:5", &live.join("src"));
+        refused(&other, &live, "x works in");
+        let mut newer = s.clone();
+        let mut n = req(Some(live.to_string_lossy().into()));
+        n.name = "s-9".into();
+        n.agent = "agent:h/s/s-9".into();
+        newer.spawns.insert("01NEWER".into(), spawn_of(n));
+        refused(&newer, &live, "s-9's spawn holds");
+        // The pane suggestion drops a tree `--worktree` would refuse.
+        let mut r = handed(&other, &sp);
+        let e = handoff_tree(&other, &sp, &mut r, &Tree::Recorded, true).unwrap_err();
+        assert!(!format!("{e:#}").contains("its pane works in"), "{e:#}");
+    }
+
+    /// #779 minor: the flags are refused while the recorded tree is live, so neither leaves it
+    /// without an owner.
+    #[test]
+    fn handoff_flags_are_refused_while_the_recorded_tree_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, live, gone, sp, mut s) = gone_tree(dir.path());
+        scanned(&mut s, &co, &gone, "dv-7", 0);
+        for tree in [Tree::Fresh, Tree::At(live.to_string_lossy().into())] {
+            let mut r = handed(&s, &sp);
+            let e = handoff_tree(&s, &sp, &mut r, &tree, false).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("is live: hand it over without"),
+                "{e:#}"
+            );
+        }
+    }
+
+    /// #779 I4: `--fresh` is refused while the agent's branch is checked out in a live tree.
+    #[test]
+    fn handoff_fresh_is_refused_while_the_branch_is_checked_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, live, _gone, sp, mut s) = gone_tree(dir.path());
+        // The same branch name in another repo's tree on the host is no hold.
+        let other = dir.path().join("other-repo");
+        scanned(&mut s, &other, &other.join("dv-7"), "dv-7", 0);
+        let mut r = handed(&s, &sp);
+        handoff_tree(&s, &sp, &mut r, &Tree::Fresh, false).unwrap();
+        assert_eq!((r.worktree, r.in_place), (None, false));
+        scanned(&mut s, &co, &live, "dv-7", 0);
+        let mut r = handed(&s, &sp);
+        let e = handoff_tree(&s, &sp, &mut r, &Tree::Fresh, false).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("--fresh: dv-7 is checked out in"),
+            "{e:#}"
+        );
+    }
+
+    /// The replacement's request for the fixture, as the host executes it.
+    fn replacement(s: &State, sp: &Spawn, tree: Tree) -> SpawnRequested {
+        let mut r = handed(s, sp);
+        handoff_tree(s, sp, &mut r, &tree, false).unwrap();
+        r.replaces = Some(sp.request.agent.clone());
+        r
+    }
+
+    /// #779 I5: the host checks a handed-over tree itself: a linked worktree of its checkout
+    /// of the repo, by absolute path, that the fold lets go.
+    #[tokio::test]
+    async fn the_host_checks_a_handed_tree_itself() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let cases: [(&str, &str); 4] = [
+            ("live", ""),
+            ("co", "is no linked worktree"),
+            ("elsewhere", "is no linked worktree"),
+            ("relative", "no such worktree"),
+        ];
+        for (case, why) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (co, live, _gone, sp, s) = gone_tree(dir.path());
+            let mut r = replacement(&s, &sp, Tree::At(live.to_string_lossy().into()));
+            r.worktree = Some(match case {
+                "live" => live.to_string_lossy().into_owned(),
+                "co" => co.to_string_lossy().into_owned(),
+                "elsewhere" => elsewhere.path().to_string_lossy().into_owned(),
+                _ => "live".to_string(),
+            });
+            let (host, _stub) = run(
+                dir.path(),
+                &[("workspace.create", vec![created(live.to_str().unwrap())])],
+            )
+            .await;
+            execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+            let res = result(&host).unwrap();
+            if why.is_empty() {
+                assert!(res.ok, "{case}: {res:?}");
+            } else {
+                let e = res.error.clone().unwrap_or_default();
+                assert!(!res.ok && e.contains(why), "{case}: {res:?}");
+            }
+        }
+    }
+
+    /// #779: `handoff --fresh` asks for no tree, and the host makes a new one on the agent's
+    /// branch, which git first frees from the gone tree.
+    #[tokio::test]
+    async fn a_fresh_handoff_gets_a_new_worktree_on_the_agents_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, _live, gone, sp, s) = gone_tree(dir.path());
+        let r = replacement(&s, &sp, Tree::Fresh);
+        assert_eq!(r.worktree, None);
+
+        let wt = dir.path().join("new");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+
+        let res = result(&host).unwrap();
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.worktree, Some(crate::scan::real(&wt.to_string_lossy())));
+        let calls = stub.calls.lock().unwrap().clone();
+        let create = &calls
+            .iter()
+            .find(|(m, _)| m == "worktree.create")
+            .unwrap()
+            .1;
+        assert_eq!(create["branch"], "dv-7", "{create}");
+        // Not herdr's default path for the branch, the gone tree's own: there herdr answers
+        // with the workspace still open on it (seen live, #779).
+        assert_eq!(
+            create["path"],
+            gone.parent()
+                .unwrap()
+                .join("s-7")
+                .to_string_lossy()
+                .as_ref(),
+            "{create}"
+        );
+        let list = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&co)
+            .args(["worktree", "list"])
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&list.stdout);
+        assert!(!list.contains(gone.to_str().unwrap()), "pruned: {list}");
+    }
+
+    /// #779 I4 and minor: on the host a fresh handoff never reaches `reclaim`, refuses a branch
+    /// checked out in a live tree, and continues a branch only origin has.
+    #[tokio::test]
+    async fn a_fresh_handoff_keeps_the_agents_branch() {
+        let git = |co: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(co)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // A create that fails leaves the branch and its tree as they were: no reclaim.
+        let dir = tempfile::tempdir().unwrap();
+        let (co, _live, _gone, sp, s) = gone_tree(dir.path());
+        let tip = git(&co, &["rev-parse", "dv-7"]);
+        let r = replacement(&s, &sp, Tree::Fresh);
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![err("already exists")])],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(r.clone()), &s, busy(&host)).await;
+        assert!(!result(&host).unwrap().ok);
+        assert_eq!(git(&co, &["rev-parse", "dv-7"]), tip, "the branch is kept");
+
+        // Checked out in a live tree: refused before any create.
+        let dir = tempfile::tempdir().unwrap();
+        let (co, _live, _gone, sp, s) = gone_tree(dir.path());
+        let r = replacement(&s, &sp, Tree::Fresh);
+        let held = dir.path().join("held");
+        git(&co, &["worktree", "prune"]);
+        git(
+            &co,
+            &["worktree", "add", "-q", held.to_str().unwrap(), "dv-7"],
+        );
+        let (host, stub) = run(dir.path(), &[]).await;
+        execute(&host, "req1", &spawn_of(r.clone()), &s, busy(&host)).await;
+        let res = result(&host).unwrap();
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("dv-7 is checked out in"),
+            "{res:?}"
+        );
+        assert!(
+            !stub
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "worktree.create")
+        );
+
+        // Only origin has it: the new tree continues origin's branch.
+        let dir = tempfile::tempdir().unwrap();
+        let (co, _live, _gone, sp, s) = gone_tree(dir.path());
+        git(&co, &["worktree", "prune"]);
+        git(
+            &co,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "work",
+            ],
+        );
+        let work = git(&co, &["rev-parse", "HEAD"]);
+        git(&co, &["update-ref", "refs/remotes/origin/dv-7", &work]);
+        git(&co, &["reset", "-q", "--hard", "HEAD~1"]);
+        git(&co, &["branch", "-D", "dv-7"]);
+        let wt = dir.path().join("new");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(replacement(&s, &sp, Tree::Fresh)),
+            &s,
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        assert_eq!(
+            git(&co, &["rev-parse", "dv-7"]),
+            work,
+            "local dv-7 starts at origin's"
+        );
+    }
+
+    /// #779, seen live: herdr answered a fresh handoff's `worktree.create` with the replaced
+    /// agent's own workspace (its gone tree had the path). The spawn fails and neither drives
+    /// nor closes that pane.
+    #[tokio::test]
+    async fn a_create_that_answers_another_agents_pane_leaves_it_alone() {
+        // An up agent's pane, and the replaced agent's recorded pane while it is down.
+        for (down, pane) in [(false, "w:9"), (true, "w:7")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_co, _live, gone, sp, mut s) = gone_tree(dir.path());
+            if down {
+                s.agents.remove("agent:h/s/dv-7");
+            }
+            let mut taken = created(gone.to_str().unwrap());
+            taken["result"]["root_pane"]["pane_id"] = json!(pane);
+            let (host, stub) = run(dir.path(), &[("worktree.create", vec![taken])]).await;
+            let r = replacement(&s, &sp, Tree::Fresh);
+            execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+            let res = result(&host).unwrap();
+            let e = res.error.clone().unwrap_or_default();
+            assert!(e.contains("the pane of dv-7"), "down {down}: {res:?}");
+            let calls: Vec<String> = stub
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(m, _)| m.clone())
+                .collect();
+            for m in [
+                "pane.close",
+                "worktree.remove",
+                "workspace.close",
+                "pane.send_text",
+                "pane.wait_for_output",
+            ] {
+                assert!(
+                    !calls.contains(&m.to_string()),
+                    "down {down}, {m}: {calls:?}"
+                );
+            }
+        }
+    }
+
+    /// #779: a fresh handoff's path beside the gone tree must be free: a kept earlier
+    /// replacement's tree there is refused from the fold before the request, and on the host
+    /// before any create.
+    #[tokio::test]
+    async fn a_fresh_handoff_refuses_a_taken_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, _live, gone, sp, mut s) = gone_tree(dir.path());
+        let kept = gone.parent().unwrap().join("s-7");
+        let r = replacement(&s, &sp, Tree::Fresh);
+        // The fold: the scan lists a tree at that path.
+        let mut scanned_there = s.clone();
+        scanned(&mut scanned_there, &co, &kept, "s-7-old", 0);
+        let mut q = handed(&scanned_there, &sp);
+        let e = handoff_tree(&scanned_there, &sp, &mut q, &Tree::Fresh, false).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("where the new tree goes, is a live tree"),
+            "{e:#}"
+        );
+        // The host: the path is on disk, though the fold does not know it yet.
+        std::fs::create_dir(&kept).unwrap();
+        s.worktrees
+            .retain(|_, w| w.state.path != kept.to_string_lossy());
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(kept.to_str().unwrap())])],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+        let res = result(&host).unwrap();
+        let e = res.error.clone().unwrap_or_default();
+        assert!(
+            e.contains("where a fresh handoff makes its tree, is taken"),
+            "{res:?}"
+        );
+        assert!(stub.calls.lock().unwrap().is_empty(), "no create");
+    }
+
+    /// #779: the host refuses a name herdr would, so a `/` or `..` cannot place a handoff's tree.
+    #[tokio::test]
+    async fn the_host_refuses_a_name_that_would_place_a_tree_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path());
+        let (host, stub) = run(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.name = "../s-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let res = result(&host).unwrap();
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("name \"../s-7\""),
+            "{res:?}"
+        );
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    /// #779 minor: the host refuses `--worktree` and `--fresh` while the replaced agent's own
+    /// tree is on disk (the fold may not know yet), so it is never left without an owner.
+    #[tokio::test]
+    async fn the_host_refuses_another_tree_while_the_replaced_agents_own_is_live() {
+        for fresh in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_co, live, gone, sp, s) = gone_tree(dir.path());
+            let tree = if fresh {
+                Tree::Fresh
+            } else {
+                Tree::At(live.to_string_lossy().into())
+            };
+            let r = replacement(&s, &sp, tree);
+            std::fs::create_dir(&gone).unwrap();
+            let (host, stub) = run(
+                dir.path(),
+                &[
+                    ("workspace.create", vec![created(live.to_str().unwrap())]),
+                    ("worktree.create", vec![created(live.to_str().unwrap())]),
+                ],
+            )
+            .await;
+            execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+            let res = result(&host).unwrap();
+            let e = res.error.clone().unwrap_or_default();
+            assert!(
+                e.contains("is live: hand it over without"),
+                "fresh {fresh}: {res:?}"
+            );
+            assert!(
+                stub.calls.lock().unwrap().is_empty(),
+                "fresh {fresh}: nothing opened"
+            );
+        }
     }
 
     #[test]
@@ -14634,7 +15629,7 @@ profile = "devin"
             r.name = "cl-a".into();
             r.profile = "cl".into();
             r.issue = None;
-            r.worktree = Some("/w/a".into());
+            r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
             s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
             s.compactions.insert(
                 "agent:h/s/a".into(),
@@ -14665,7 +15660,10 @@ profile = "devin"
                 // The old wire shape: an old peer refuses a new field or a spawn id (#640).
                 assert_eq!(handed[0].replaces.as_deref(), Some("agent:h/s/a"));
                 assert_eq!(handed[0].handoff, None);
-                assert_eq!(handed[0].worktree.as_deref(), Some("/w/a"));
+                assert_eq!(
+                    handed[0].worktree,
+                    Some(crate::scan::real(&co.to_string_lossy()))
+                );
                 assert!(
                     handed[0].why.contains("compacted 3 times"),
                     "{}",
@@ -15005,7 +16003,7 @@ profile = "devin"
         r.name = "a".into();
         r.profile = "cx".into();
         r.issue = None;
-        r.worktree = Some("/w/a".into());
+        r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
         if let Some(d) = at.quota_signal {
             s.apply(
@@ -15379,7 +16377,7 @@ profile = "devin"
         r.name = "a".into();
         r.profile = "ag".into();
         r.issue = None;
-        r.worktree = Some("/w/a".into());
+        r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let handoffs = host
@@ -16665,7 +17663,7 @@ profile = "devin"
             std::fs::write(co.join(".agent-fleet/fleet.toml"), cfg).unwrap();
             std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
         };
-        let quota_state = || {
+        let quota_state = |dir: &Path| {
             let mut s = stalled_state(Some("agent:h/s/lead"));
             s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("claude".into());
             // The spent window's far reset is what makes the quota cause a handoff.
@@ -16689,7 +17687,8 @@ profile = "devin"
             r.name = "a".into();
             r.profile = "sonnet".into();
             r.issue = None;
-            r.worktree = Some("/w/a".into());
+            // The handoff hands over a live tree (#779).
+            r.worktree = Some(dir.join("co").to_string_lossy().into_owned());
             s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
             s
         };
@@ -16707,7 +17706,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &cfg("haiku", "claude"));
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(reqs(&host), 0, "no handoff onto the same account");
@@ -16721,7 +17720,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &cfg("dv", "devin"));
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(reqs(&host), 1, "the handoff went to the other account");
@@ -16730,7 +17729,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &pinned);
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(
@@ -16742,7 +17741,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &cfg("ag", "agy"));
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(
@@ -16754,7 +17753,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &cfg("ag", "agy"));
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         s.quotas.insert("h:agy".into(), agy_valid("h"));
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
@@ -16816,7 +17815,7 @@ profile = "devin"
         r.agent = "agent:h/s/a".into();
         r.name = "a".into();
         r.issue = None;
-        r.worktree = Some("/w/a".into());
+        r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
         let mut stop = crate::state::recorded(
             crate::event::StuckCause::Quota,
@@ -16852,77 +17851,95 @@ profile = "devin"
 
     #[tokio::test]
     async fn a_just_handed_agent_is_busy_in_the_same_pass() {
-        let dir = tempfile::tempdir().unwrap();
-        let co = checkout(dir.path());
-        std::fs::write(
+        // #779: with its tree gone the handoff is refused and the QUOTA tell says why.
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let tree = if gone {
+                dir.path().join("gone")
+            } else {
+                co.clone()
+            };
+            std::fs::write(
             co.join(".agent-fleet/fleet.toml"),
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\non_quota = \"sonnet\"\nprefix = \"dv-\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
-        std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
-        // a: up 20m, never worked, spawn answered 10m ago, devin quota out with a far
-        // reset — handoffs() hands it to on_quota. It also carries a quota signal — check
-        // would hand it off AGAIN without the just-handed set.
-        let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = State::default();
-        s.quotas.insert(
-            "h:devin".into(),
-            crate::state::Quota {
-                windows: vec![QuotaWindow {
-                    name: "day".into(),
-                    used_pct: 100.0,
-                    resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
-                }],
-                plan: None,
-                exhausted: true,
-                read_at: Utc::now(),
-                ts: Utc::now(),
-                exhausted_since: Some(Utc::now() - chrono::Duration::minutes(30)),
-            },
-        );
-        s.agents.insert(
-            "agent:h/s/a".into(),
-            crate::state::Agent {
-                life: String::new(),
-                host: "h".into(),
-                kind: Some("devin".into()),
-                pane: None,
-                state: AgentState::Idle,
-                since: Utc::now() - chrono::Duration::minutes(20),
-                worked: None,
-                finished: None,
-                session: String::new(),
-                usage: None,
-            },
-        );
-        let mut r = req(None);
-        r.agent = "agent:h/s/a".into();
-        r.name = "a".into();
-        r.issue = None;
-        r.worktree = Some("/w/a".into());
-        let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
-        let mut res_ev = Envelope::new(
-            host_actor(),
-            "p",
-            Known::SpawnResult(SpawnResult {
-                agent: "agent:h/s/a".into(),
-                ok: true,
-                pane: Some("w:1".into()),
-                worktree: Some("/w/a".into()),
-                error: None,
-            }),
-        )
-        .re(&req_ev.id)
-        .into_event();
-        res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
-        let events = [req_ev, res_ev];
-        for e in &events {
-            s.apply(e);
-            host.replica.lock().unwrap().append(e).unwrap();
-        }
-        signal(&mut s, "agent:h/s/a", "quota", None);
-        let count = |host: &Host| {
-            host.replica
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            // a: up 20m, never worked, spawn answered 10m ago, devin quota out with a far
+            // reset — handoffs() hands it to on_quota. It also carries a quota signal — check
+            // would hand it off AGAIN without the just-handed set.
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = State::default();
+            s.roles.insert(
+                "agent:h/s/a".into(),
+                crate::state::Role {
+                    level: Level::Implementer,
+                    lead: Some(crate::event::COORDINATOR.into()),
+                    domain: None,
+                    by: "agent:h/s/x".into(),
+                    since: Utc::now(),
+                },
+            );
+            s.quotas.insert(
+                "h:devin".into(),
+                crate::state::Quota {
+                    windows: vec![QuotaWindow {
+                        name: "day".into(),
+                        used_pct: 100.0,
+                        resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+                    }],
+                    plan: None,
+                    exhausted: true,
+                    read_at: Utc::now(),
+                    ts: Utc::now(),
+                    exhausted_since: Some(Utc::now() - chrono::Duration::minutes(30)),
+                },
+            );
+            s.agents.insert(
+                "agent:h/s/a".into(),
+                crate::state::Agent {
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    pane: None,
+                    state: AgentState::Idle,
+                    since: Utc::now() - chrono::Duration::minutes(20),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.issue = None;
+            r.worktree = Some(tree.to_string_lossy().into_owned());
+            let req_ev =
+                Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+            let mut res_ev = Envelope::new(
+                host_actor(),
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    agent: "agent:h/s/a".into(),
+                    ok: true,
+                    pane: Some("w:1".into()),
+                    worktree: Some(tree.to_string_lossy().into_owned()),
+                    error: None,
+                }),
+            )
+            .re(&req_ev.id)
+            .into_event();
+            res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+            let events = [req_ev, res_ev];
+            for e in &events {
+                s.apply(e);
+                host.replica.lock().unwrap().append(e).unwrap();
+            }
+            signal(&mut s, "agent:h/s/a", "quota", None);
+            let count = |host: &Host| {
+                host.replica
                 .lock()
                 .unwrap()
                 .all()
@@ -16932,11 +17949,23 @@ profile = "devin"
                     matches!(&e.body, Body::Known(Known::SpawnRequested(r)) if r.replaces.is_some())
                 })
                 .count()
-        };
-        handoffs(&host, &s, &events, &mut HashSet::new()).await;
-        assert_eq!(count(&host), 1);
-        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
-        assert_eq!(count(&host), 1, "no second handoff in the same pass");
+            };
+            handoffs(&host, &s, &events, &mut HashSet::new()).await;
+            if gone {
+                assert_eq!(count(&host), 0, "no request for a gone tree");
+                let got = msgs(&host);
+                assert!(
+                    got.iter().any(|m| m.kind == "QUOTA"
+                        && m.text.contains("its handoff to sonnet failed")
+                        && m.text.contains("`--fresh`")),
+                    "{got:?}"
+                );
+                continue;
+            }
+            assert_eq!(count(&host), 1);
+            stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+            assert_eq!(count(&host), 1, "no second handoff in the same pass");
+        }
     }
 
     #[tokio::test]
