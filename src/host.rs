@@ -1198,25 +1198,39 @@ fn worktree_ground(w: &WorktreeState) -> (String, bool) {
 /// under herdr's root this instance's spawn marked, less every tree another instance's spawn
 /// marked. Instances on one machine share herdr's worktree dir; a host knows only its own
 /// agents, so another instance's live tree would read as unheld and its processes as strays.
-/// A spawn's mark is its agent id, and `own` (`agent:<host>/<session>/`) is this instance's
-/// prefix. A tree this host recorded stays whatever its mark says. An unmarked tree of an
-/// unserved repo is nobody's proof.
+/// A spawn's mark is its agent id; `ours` says whether it is this instance's
+/// (`instance_agent`). A tree this host recorded stays whatever its mark says. An unmarked
+/// tree of a served repo stays; an unmarked tree of an unserved repo is nobody's proof.
 fn instance_ground(
     mut all: Vec<(String, bool)>,
     under_root: &[String],
     mark: &dyn Fn(&str) -> Option<String>,
-    own: &str,
+    ours: &dyn Fn(&str) -> bool,
     recorded: &HashSet<String>,
 ) -> Vec<(String, bool)> {
     for path in under_root {
-        if !all.iter().any(|(p, _)| p == path) && mark(path).is_some_and(|a| a.starts_with(own)) {
+        if !all.iter().any(|(p, _)| p == path) && mark(path).is_some_and(|a| ours(&a)) {
             all.push((path.clone(), true));
         }
     }
-    all.retain(|(path, _)| {
-        recorded.contains(path) || mark(path).is_none_or(|a| a.starts_with(own))
-    });
+    all.retain(|(path, _)| recorded.contains(path) || mark(path).is_none_or(|a| ours(&a)));
     all
+}
+
+/// Whether a spawn marker's agent is this instance's (#721): it has this host and session's
+/// prefix (`own`, `agent:<host>/<session>/`) and this instance's log still holds it, as a spawn
+/// record or a presence. Two instances on one machine may use the same session name, so the
+/// prefix alone proves nothing. An agent the log has forgotten is out: at worst a missed
+/// orphan, never another instance's live tree.
+fn instance_agent(state: &State, own: &str, agent: &str) -> bool {
+    agent.starts_with(own)
+        && (state.agents.remembers(agent)
+            || state.spawns.values().any(|s| s.request.agent == agent))
+}
+
+/// herdr's worktree dir, when it is this host's ground at all (`Mux::reads_herdr_ground`).
+fn herdr_ground(mux: &Mux) -> Option<PathBuf> {
+    scan::herdr_worktrees().filter(|_| mux.reads_herdr_ground())
 }
 
 /// The linked worktrees under herdr's worktree directory that no live agent holds and no
@@ -4963,7 +4977,7 @@ impl Host {
         // Every linked worktree of a scanned repo, for the name-claiming attribution (#442).
         let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut unanswered: HashSet<String> = HashSet::new();
-        let herdr = scan::herdr_worktrees();
+        let herdr = herdr_ground(&self.cfg.mux);
         for repo in repos {
             let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
             let ours = known
@@ -5069,11 +5083,12 @@ impl Host {
             .filter(mine)
             .map(|k| crate::scan::real(&k.state.path))
             .collect();
+        let prefix = format!("agent:{}/{}/", self.cfg.host, self.cfg.session);
         let all = instance_ground(
             all,
             &under_root,
             &scan::marked_agent,
-            &format!("agent:{}/{}/", self.cfg.host, self.cfg.session),
+            &|a| instance_agent(state, &prefix, a),
             &recorded_here,
         );
         // Orphans only this host can prove: a reparented device/test tool whose group
@@ -13072,7 +13087,8 @@ profile = "work"
         ]
         .map(String::from);
         let recorded = HashSet::from(["/herdr/served/kept".to_string()]);
-        let got = instance_ground(all, &under_root, &marks, "agent:h/s/", &recorded);
+        let ours = |a: &str| a.starts_with("agent:h/s/");
+        let got = instance_ground(all, &under_root, &marks, &ours, &recorded);
         let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             paths,
@@ -13089,6 +13105,77 @@ profile = "work"
             got.iter()
                 .all(|(p, linked)| *linked == (p != "/herdr/served"))
         );
+    }
+
+    #[test]
+    fn a_tree_another_instance_with_the_same_session_name_marked_is_not_ground() {
+        // #731 review: two instances on one machine, both on herdr session `s`. Their markers
+        // share `agent:h/s/`; only the agent this instance's log holds makes a tree its own.
+        let marks = |p: &str| match p {
+            "/herdr/app/mine" | "/herdr/served/mine" => Some("agent:h/s/dv-1".to_string()),
+            "/herdr/app/twin" | "/herdr/served/twin" => Some("agent:h/s/dv-2".to_string()),
+            _ => None,
+        };
+        let all = vec![
+            ("/herdr/served".to_string(), false),
+            ("/herdr/served/mine".to_string(), true),
+            ("/herdr/served/twin".to_string(), true),
+            ("/herdr/served/by-hand".to_string(), true),
+        ];
+        let under_root =
+            ["/herdr/app/mine", "/herdr/app/twin", "/herdr/app/by-hand"].map(String::from);
+        let ours = |a: &str| a == "agent:h/s/dv-1";
+        let got = instance_ground(all, &under_root, &marks, &ours, &HashSet::new());
+        let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/herdr/served",
+                "/herdr/served/mine",
+                "/herdr/served/by-hand",
+                "/herdr/app/mine"
+            ],
+            "the twin's trees are out, served or not; an unmarked tree of a served repo stays"
+        );
+    }
+
+    #[test]
+    fn a_marker_agent_is_this_instances_only_if_its_log_holds_it() {
+        let mut s = State::default();
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/dv-1".into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        );
+        s.apply(&up.into_event());
+        assert!(instance_agent(&s, "agent:h/s/", "agent:h/s/dv-1"));
+        assert!(
+            !instance_agent(&s, "agent:h/s/", "agent:h/s/dv-2"),
+            "same prefix, another instance's agent"
+        );
+        assert!(!instance_agent(&s, "agent:h/x/", "agent:h/s/dv-1"));
+    }
+
+    #[test]
+    fn only_a_herdr_host_reads_herdrs_worktree_dir_as_ground() {
+        assert!(Mux::herdr("/tmp/herdr.sock").reads_herdr_ground());
+        let orca = Mux::orca("orca-ide", "i");
+        assert!(!orca.reads_herdr_ground());
+        assert_eq!(
+            herdr_ground(&orca),
+            None,
+            "an Orca host scans no herdr root"
+        );
+        assert!(herdr_ground(&Mux::herdr("/tmp/herdr.sock")).is_some());
     }
 
     #[test]

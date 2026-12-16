@@ -368,6 +368,11 @@ impl Agents {
         }
     }
 
+    /// Whether the log still holds `id` at all: up, away or left.
+    pub fn remembers(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
     pub fn away_ids(&self) -> impl Iterator<Item = &String> {
         self.0
             .iter()
