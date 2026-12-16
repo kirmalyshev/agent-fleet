@@ -20,6 +20,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+    # Registry and dependency builds; only main saves, so PRs cannot evict its cache (#770).
+    - uses: Swatinem/rust-cache@v2
+      with:
+        save-if: true
     - name: Install tmux
       run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
     - name: Format
@@ -40,6 +44,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+    # Registry and dependency builds; only main saves, so PRs cannot evict its cache (#770).
+    - uses: Swatinem/rust-cache@v2
+      with:
+        save-if: true
     - name: Clippy
       timeout-minutes: 15
       run: cargo clippy --all-targets -- -D warnings

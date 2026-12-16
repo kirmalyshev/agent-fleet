@@ -805,11 +805,9 @@ mod tests {
         let t = std::time::Instant::now();
         let out = unread_with(&c, &b, "p").await.expect("the tell");
         assert!(out.contains("gate: DECIDE"));
-        assert!(
-            t.elapsed() < Duration::from_millis(200),
-            "{:?}",
-            t.elapsed()
-        );
+        // Under one budget: neither the read nor the ack flush waited theirs out. A tighter
+        // bound fails on a loaded CI runner (330-430 ms seen, #770).
+        assert!(t.elapsed() < HOOK_BUDGET, "{:?}", t.elapsed());
         assert!(
             unread_with(&c, &b, "p").await.is_none(),
             "acked: shown once"

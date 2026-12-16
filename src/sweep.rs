@@ -4226,6 +4226,25 @@ mod tests {
             .current_dir(&held)
             .spawn()
             .unwrap();
+        // The probe answers from the two sleeps' dirs, not the machine-wide open-file table:
+        // that one can outlast its 30 s budget on a loaded CI runner (#770). `scan` tests it.
+        static HOLDS: std::sync::Mutex<Vec<(PathBuf, u32)>> = std::sync::Mutex::new(Vec::new());
+        fn probe(p: &Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
+            let holders = HOLDS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(d, _)| d.starts_with(p))
+                .map(|h| h.1)
+                .collect();
+            Box::pin(async move {
+                Ok(Probe {
+                    holders,
+                    unseen: vec![],
+                })
+            })
+        }
+        *HOLDS.lock().unwrap() = vec![(dead.clone(), leaked.id()), (held.clone(), holder.id())];
         let used = |r: &Path| crate::tmpdir::size(r);
         // 9 MB on disk: the floor is met only once every regenerable MB but the live
         // agent's own 1 MB and the held target's is gone.
@@ -4246,12 +4265,13 @@ mod tests {
             cands,
             floor,
             free,
-            real_probe,
+            probe,
             |pids: Vec<u32>| {
                 for p in &pids {
                     // SAFETY: only pids the probe found in the retired agent's dir: our own sleep.
                     unsafe { libc::kill(*p as i32, libc::SIGKILL) };
                 }
+                HOLDS.lock().unwrap().retain(|h| !pids.contains(&h.1));
                 stopped.lock().unwrap().extend(pids);
             },
             |p: &Path| p == dead,
