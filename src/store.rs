@@ -12,6 +12,8 @@ pub struct Store {
     /// The tail query. A read-only open migrates nothing, so it cannot name `standing`: it
     /// reads a hub log, which holds no refused rows.
     tail_sql: &'static str,
+    /// Where the log lives, so a reader can open its own twin of it (`None` for `memory`).
+    path: Option<std::path::PathBuf>,
 }
 
 /// The cursor names an event this log does not have (e.g. the hub's log was replaced).
@@ -85,7 +87,9 @@ impl Store {
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        Self::init(conn)
+        let mut s = Self::init(conn)?;
+        s.path = Some(path.to_path_buf());
+        Ok(s)
     }
 
     /// Opens an existing log for reading only: no file is created, no table touched.
@@ -95,12 +99,18 @@ impl Store {
         Ok(Self {
             conn,
             tail_sql: Self::HUB_TAIL_SQL,
+            path: Some(path.to_path_buf()),
         })
     }
 
     #[cfg(test)]
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
+    }
+
+    /// The file this store is open on, if it has one.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -128,12 +138,24 @@ impl Store {
         Ok(Self {
             conn,
             tail_sql: Self::TAIL_SQL,
+            path: None,
         })
     }
 
     /// Appends `e` unless an event with its id is already in the log. Returns whether it was new.
     pub fn append(&self, e: &Event) -> Result<bool> {
         self.insert(e, Standing::Accepted)
+    }
+
+    /// `append` for a batch, in one transaction: seeding a log is not a per-row commit.
+    #[cfg(test)]
+    pub fn bulk(&self, events: &[Event]) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        for e in events {
+            self.append(e)?;
+        }
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
     }
 
     /// `append` for a write that only reached the spool.
