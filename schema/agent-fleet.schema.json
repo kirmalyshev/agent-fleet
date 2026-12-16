@@ -791,7 +791,7 @@
               ]
             },
             "claude_untrusted": {
-              "description": "Of those, the ones whose checkout Claude Code would ask to trust (\"Is this a project you\ntrust?\") for one of the repository's claude profiles: the fleet never answers it, so no\nclaude reviewer of that repository is placed on this host (#487). Sent by every host that\ncan read its config, empty or not: absent (an older host) proves nothing, so no reviewer\nis moved there.",
+              "description": "Of those, the ones whose checkout Claude Code would ask to trust (\"Is this a project you\ntrust?\") for one of the repository's claude review profiles, or whose fleet.toml does not\nload: the fleet never answers it, so no claude reviewer of that repository is placed on\nthis host (#487, #489). Sent, empty or not, by every host that can read its home and its\nconnected repositories: absent (an older host, or one that could not read them) proves\nnothing, so no reviewer is moved there.",
               "items": {
                 "type": "string"
               },

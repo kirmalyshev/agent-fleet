@@ -485,10 +485,11 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
     /// Of those, the ones whose checkout Claude Code would ask to trust ("Is this a project you
-    /// trust?") for one of the repository's claude profiles: the fleet never answers it, so no
-    /// claude reviewer of that repository is placed on this host (#487). Sent by every host that
-    /// can read its config, empty or not: absent (an older host) proves nothing, so no reviewer
-    /// is moved there.
+    /// trust?") for one of the repository's claude review profiles, or whose fleet.toml does not
+    /// load: the fleet never answers it, so no claude reviewer of that repository is placed on
+    /// this host (#487, #489). Sent, empty or not, by every host that can read its home and its
+    /// connected repositories: absent (an older host, or one that could not read them) proves
+    /// nothing, so no reviewer is moved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

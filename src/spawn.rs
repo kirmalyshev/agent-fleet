@@ -3144,8 +3144,11 @@ pub(crate) fn claude_trusts(config: &Path, dir: &Path) -> bool {
 }
 
 /// The repositories of `checkouts` (slug → checkout) that Claude Code would ask to trust for one
-/// of the repository's claude profiles, each read with the config its pane sees
-/// (`agent_config`). `host.health` reports them so no claude agent is placed there (#487).
+/// of the repository's claude review profiles (a profile some profile names as its `review`),
+/// each read with the config its pane sees (`agent_config`). `host.health` reports them so no
+/// claude reviewer is placed there (#487). Another claude profile's trust does not refuse a
+/// reviewer it would not concern, and a fleet.toml that does not load is listed: nothing proves
+/// Claude would not ask there (#489).
 pub(crate) fn claude_untrusted(
     checkouts: &BTreeMap<String, PathBuf>,
     machine: Option<&Path>,
@@ -3155,15 +3158,21 @@ pub(crate) fn claude_untrusted(
     checkouts
         .iter()
         .filter(|(_, dir)| {
-            load_in(dir, machine).is_ok_and(|(cfg, _)| {
-                cfg.profiles
-                    .values()
-                    .filter(|p| p.kind == "claude")
-                    .any(|p| {
-                        agent_config("claude", &p.unset_env, &p.env, home, &env)
-                            .is_some_and(|c| !claude_trusts(&c, dir))
-                    })
-            })
+            let Ok((cfg, _)) = load_in(dir, machine) else {
+                return true;
+            };
+            let reviewers: BTreeSet<&str> = cfg
+                .profiles
+                .values()
+                .filter_map(|p| p.review.as_deref())
+                .collect();
+            cfg.profiles
+                .iter()
+                .filter(|(name, p)| p.kind == "claude" && reviewers.contains(name.as_str()))
+                .any(|(_, p)| {
+                    agent_config("claude", &p.unset_env, &p.env, home, &env)
+                        .is_some_and(|c| !claude_trusts(&c, dir))
+                })
         })
         .map(|(slug, _)| slug.clone())
         .collect()
@@ -11014,7 +11023,9 @@ profile = "devin"
             std::fs::create_dir_all(dir.join(".agent-fleet")).unwrap();
             std::fs::write(
                 dir.join(".agent-fleet/fleet.toml"),
-                format!("session = \"s\"\nbrief = \"b.md\"\n{profile}[[rules]]\nprofile = \"p\"\n"),
+                format!(
+                    "session = \"s\"\nbrief = \"b.md\"\n[profiles.w]\nkind = \"devin\"\nreview = \"p\"\n{profile}[[rules]]\nprofile = \"w\"\n"
+                ),
             )
             .unwrap();
             dir.to_path_buf()
@@ -11048,6 +11059,21 @@ profile = "devin"
                 "o/cfgdir".to_string(),
                 fleet(&co("cfgdir"), "[profiles.p]\nkind = \"claude\"\n"),
             ),
+            // An untrusted claude profile no profile reviews with: no reviewer it concerns.
+            (
+                "o/notreview".to_string(),
+                fleet(
+                    &t.path().join("else/notreview"),
+                    "[profiles.p]\nkind = \"devin\"\n[profiles.c]\nkind = \"claude\"\n",
+                ),
+            ),
+            // A fleet.toml that does not load proves nothing: listed.
+            ("o/broken".to_string(), {
+                let d = t.path().join("else/broken/.agent-fleet");
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("fleet.toml"), "not = [toml").unwrap();
+                t.path().join("else/broken")
+            }),
         ]);
         let trust = |cfg: &Path, dirs: &[(PathBuf, bool)]| {
             let projects: serde_json::Map<String, Value> = dirs
@@ -11080,13 +11106,14 @@ profile = "devin"
         let env = |v: &str| (v == "CLAUDE_CONFIG_DIR").then(|| other.clone().into_os_string());
         assert_eq!(
             claude_untrusted(&checkouts, None, &home, env),
-            ["o/asks", "o/cfgdir", "o/declined", "o/parent"],
+            ["o/asks", "o/broken", "o/cfgdir", "o/declined", "o/parent"],
             "exact, real: trusted under their own key; parent: only a folder above it is; devin: \
-             no claude profile; cfgdir: its pane reads $CLAUDE_CONFIG_DIR, which trusts nothing"
+             no claude profile; cfgdir: its pane reads $CLAUDE_CONFIG_DIR, which trusts nothing; \
+             notreview: its claude profile reviews nothing; broken: its fleet.toml does not load"
         );
-        // A home with no config at all: claude asks everywhere.
+        // A home with no config at all: claude asks wherever a claude reviewer would run.
         let bare = t.path().join("bare");
-        assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 6);
+        assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 7);
     }
 
     /// Claude Code 2.1's input box at rest, as a fresh pane shows it.

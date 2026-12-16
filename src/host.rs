@@ -4550,15 +4550,21 @@ impl Host {
             let cached = breakdown.lock().unwrap().clone();
             let agents = self.panes.read().agents().count() as u32;
             let behind_since = self.behind_since();
-            let checkouts = self.cfg.checkouts_now().unwrap_or_default();
-            let repos = checkouts.keys().cloned().collect();
-            let claude_untrusted = directories::BaseDirs::new().map(|b| {
-                crate::spawn::claude_untrusted(
-                    &checkouts,
-                    self.cfg.config_dir.as_deref(),
-                    b.home_dir(),
-                    |v| std::env::var_os(v),
-                )
+            let checkouts = self.cfg.checkouts_now().ok();
+            let repos = checkouts
+                .iter()
+                .flat_map(|c| c.keys().cloned())
+                .collect();
+            // Unread repositories prove nothing either way: the field stays absent (#489).
+            let claude_untrusted = checkouts.as_ref().and_then(|checkouts| {
+                directories::BaseDirs::new().map(|b| {
+                    crate::spawn::claude_untrusted(
+                        checkouts,
+                        self.cfg.config_dir.as_deref(),
+                        b.home_dir(),
+                        |v| std::env::var_os(v),
+                    )
+                })
             });
             self.publish(self.presence(Known::HostHealth(Box::new(HostHealth {
                 host: self.cfg.host.clone(),
