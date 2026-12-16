@@ -15639,6 +15639,63 @@ mod tests {
         assert_eq!(r.waiting[0].since, at(60));
     }
 
+    /// A pid takes the lock while its own older queue entry still stands. The take wipes
+    /// the pid's waiting seats on the fold, and the entry cannot be announced again —
+    /// a pid's seats are one attempt on the wire, so the newer seat's narrative wins
+    /// (`started` on the wire is what will tell them apart). The queue entry resurfaces
+    /// only if the pid's hold releases without it.
+    #[test]
+    fn a_take_drops_the_pids_older_queue_entry_on_the_wire() {
+        let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
+        let seat = |pid: u32, waiting: bool, since: i64| {
+            if waiting {
+                crate::scan::Seat::Waiting {
+                    pid,
+                    started: None,
+                    cwd: None,
+                    scope: None,
+                    since: at(since),
+                }
+            } else {
+                crate::scan::Seat::Holding {
+                    pid,
+                    started: None,
+                    cwd: None,
+                    scope: None,
+                    since: at(since),
+                }
+            }
+        };
+        let prev = crate::scan::Lock {
+            holder: Some(seat(7, false, 10)),
+            waiting: vec![seat(5, true, 15)],
+        };
+        let now = crate::scan::Lock {
+            holder: Some(seat(5, false, 20)),
+            waiting: vec![seat(5, true, 15)],
+        };
+        let bodies: Vec<Known> = crate::scan::lock_changes(None, &prev)
+            .iter()
+            .chain(crate::scan::lock_changes(Some(&prev), &now).iter())
+            .map(|c| crate::host::lock_change_event("h", "sim", c))
+            .collect();
+        let events: Vec<Event> = bodies
+            .into_iter()
+            .map(|b| ev(ActorKind::Host, b).into_event())
+            .collect();
+        let s = State::fold(&events);
+        let r = &s.resources["h:sim"];
+        assert_eq!(
+            r.holder.as_ref().map(|h| (h.pid, h.since)),
+            Some((5, at(20))),
+            "the fresh take lands"
+        );
+        assert!(
+            r.waiting.is_empty(),
+            "the older queue entry of the holder's pid cannot re-land on this wire"
+        );
+    }
+
     #[test]
     fn refused_kills_keep_the_latest() {
         let events: Vec<Event> = (0..MAX_REFUSED as u32 + 3)

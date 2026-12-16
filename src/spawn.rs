@@ -2461,24 +2461,32 @@ enum Brief {
 }
 
 /// The composer line of `kind`'s input box on `screen`: the only place a brief can land.
-/// codex opens it with `›`, devin with `❭`, agy with `>`, claude with `❯` — it may hold
-/// our text, or none of it. A screen without one — a dialog, a spinner, the agent
-/// mid-work — is no place to re-send. An unknown kind answers to the usual `›`/`❯` pair.
+/// codex opens it with `›`, devin with `❭`, agy with `>` (claude is answered by
+/// `claude_ready`, never this) — it may hold our text, or none of it. A screen without
+/// one — a dialog, a spinner, the agent mid-work — is no place to re-send: agy's box is
+/// a bare `>` row — a `> text` line reads as its own submitted echo — that stays drawn
+/// while it works, so the `esc to cancel` footer refuses it; devin's `❭` stays drawn
+/// too, then holding "Guide Devin while it works" under an `(esc` spinner. An unknown
+/// kind answers to the usual `›`/`❯` pair.
 fn input_box_shows(kind: &str, screen: &str) -> bool {
-    let glyphs: &[char] = match kind {
-        "devin" => &['❭'],
-        "agy" => &['>'],
-        _ => &['›', '❯'],
-    };
-    screen
+    let tail: Vec<&str> = screen
         .lines()
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(5)
-        .any(|l| {
-            let t = l.trim_start();
-            glyphs.iter().any(|g| t.starts_with(*g))
-        })
+        .collect();
+    match kind {
+        "agy" => !screen.contains("esc to cancel") && tail.iter().any(|l| l.trim() == ">"),
+        "devin" => {
+            !tail.iter().any(|l| l.contains("(esc"))
+                && tail.iter().any(|l| {
+                    l.trim_start()
+                        .strip_prefix('❭')
+                        .is_some_and(|r| !r.trim_start().starts_with("Guide Devin"))
+                })
+        }
+        _ => tail.iter().any(|l| l.trim_start().starts_with(['›', '❯'])),
+    }
 }
 
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
@@ -9235,6 +9243,42 @@ profile = "devin"
                 calls.iter().filter(|(n, _)| n == "agent.prompt").count(),
                 2,
                 "{kind}: {calls:?}"
+            );
+        }
+    }
+
+    /// Their boxes stay drawn while they work — devin's `❭` then holding "Guide Devin
+    /// while it works" under an `(esc` spinner, agy's bare `>` under an `esc to cancel`
+    /// footer — so a busy screen is no place to re-send: the brief never lands twice.
+    #[tokio::test]
+    async fn a_busy_devin_or_agy_screen_refuses_the_re_send() {
+        let devin = format!(
+            " ✓ Edited ./a.rs +1\n\n⠈⠃ Thinking · 2m 45s (esc twice to interrupt)\n{0}\n❭ Guide Devin while it works\n{0}\nSWE-2.1 Medium · bypass   Context: 10%\n",
+            "─".repeat(60)
+        );
+        let agy = format!(
+            "{0}\n> Count from 1 to 40\n⣽  Generating...\n{0}\n>\n{0}\nesc to cancel            Gemini 3.8 Flash · high\n",
+            "─".repeat(60)
+        );
+        for (kind, screen) in [("devin", devin), ("agy", agy)] {
+            let (calls, res) = program_spawn(
+                kind,
+                &[
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                    ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                    ("pane.read", vec![pane_read(&screen)]),
+                ],
+            )
+            .await;
+            assert!(!res.ok, "{kind}: {res:?}");
+            assert_eq!(
+                calls.iter().filter(|(n, _)| n == "agent.prompt").count(),
+                1,
+                "{kind}: a working screen is no place to re-send: {calls:?}"
+            );
+            assert!(
+                res.error.unwrap().contains("never took"),
+                "{kind}: the NeverTook state names itself"
             );
         }
     }

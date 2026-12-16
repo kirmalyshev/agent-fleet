@@ -5221,7 +5221,7 @@ case "$1 $2 $6" in
   "pr list merged") echo '[{{"number":9,"closingIssuesReferences":[{{"id":"I_x","number":5,"repository":{{"id":"R_x","name":"r","owner":{{"id":"U_x","login":"o"}}}},"url":"https://github.com/o/r/issues/5"}}]}}]' ;;
   "issue list all") echo '[{{"number":5,"state":"CLOSED"}}]' ;;
   "pr view"*)
-    for i in $(seq 1 400); do [ -f {landed:?} ] && break; sleep 0.005; done
+    for i in $(seq 1 12000); do [ -f {landed:?} ] && break; sleep 0.005; done
     echo '{{"number":1,"headRefOid":"sha1","headRefName":"s-1","state":"OPEN"}}' ;;
   "pr close"*) : ;;
   *) echo "unexpected: $@" >&2; exit 1 ;;

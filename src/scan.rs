@@ -1259,7 +1259,11 @@ pub fn lock_changes<'a>(before: Option<&'a Lock>, now: &'a Lock) -> Vec<LockChan
     // kept a seat gets that seat announced again right behind the release — before the
     // waiters, because a take folded behind a newer queue entry of the same pid reads as
     // a late event of an earlier seat (`Hold::newer_seat_of` refuses it) and the hold is
-    // lost. A re-announce of a standing seat is no grant (`key` is unchanged).
+    // lost. A re-announce of a standing seat is no grant (`key` is unchanged). Only
+    // released pids earn one: a take or a queue clears the pid's waiting seats on the
+    // fold too, but a standing seat behind it re-lands only where the fold still has it
+    // or is refused as the older seat of the same attempt, so announcing it again would
+    // fold nothing — a pid's seats are one attempt on the wire until `started` ships.
     let holder_key = before.and_then(|b| b.holder.as_ref().map(|s| s.key()));
     let queued: BTreeSet<_> = before
         .map(|b| b.waiting.iter().map(|s| s.key()).collect())
