@@ -4417,6 +4417,15 @@ async fn idle(host: &Host, state: &State) {
         let Some(stretch) = state.agents.get(&agent).map(|a| a.stretch().to_rfc3339()) else {
             continue;
         };
+        // Decided on a snapshot, written after the screen read: an agent this host has seen go
+        // down since (a handoff closing its pane) is no one's to ring or retire (#723). The
+        // host's own events reach its replica as it writes them.
+        if host
+            .view()
+            .is_ok_and(|v| v.state.agents.away_since(&agent).is_some())
+        {
+            continue;
+        }
         match act {
             crate::idle::Act::Ring { to, kind, text } => {
                 let ring = host.presence(Known::MsgSent(MsgSent {
@@ -14413,6 +14422,38 @@ profile = "devin"
         let got: Vec<_> = msgs(&host).into_iter().map(|m| m.kind).collect();
         assert!(got.contains(&"IDLE".to_string()), "{got:?}");
         assert!(got.contains(&"UNMANAGED".to_string()), "{got:?}");
+    }
+
+    /// #723: the rings are decided on a snapshot and written after a screen read. An agent
+    /// this host saw go down meanwhile (a handoff closing its pane) gets no `IDLE … retire?`.
+    #[tokio::test]
+    async fn an_agent_down_since_the_decision_is_not_rung_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (s, a) = idle_for(&host, 30);
+        let up = host.presence(Known::AgentUp(AgentUp {
+            agent: a.clone(),
+            host: host.cfg.host.clone(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w:1".into()),
+        }));
+        let down = host.presence(Known::AgentDown(crate::event::AgentDown {
+            session: None,
+            agent: a.clone(),
+            reason: Some("pane closed".into()),
+        }));
+        for e in [up, down] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        idle(&host, &s).await;
+        let got = kinds(&host);
+        assert!(!got.contains(&"IDLE".to_string()), "{got:?}");
     }
 
     const SHELL_FOOTER: &str =
