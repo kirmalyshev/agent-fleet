@@ -829,7 +829,12 @@ otherwise is the agent the hub has up in that pane, of this host and session, wh
 the herdr session (`agent_session.value`) the host last saved under that id in `sessions.json`
 and that agent runs in no other pane. It is re-listed under that id, at every host start too: no
 `agent.down` of the old id, no `agent.up` of herdr's name. A pane that closed and opened another
-program runs another session, or none herdr reports, and is a new agent under herdr's name. The
+program runs another session, or none herdr reports, and is a new agent under herdr's name. With
+no saved session to match, a name changed outside the fleet still splits the agent at the host's
+next start: under Orca, whose listing carries no session; when `sessions.json` is missing or was
+moved aside as unreadable; and when the pane's session changed (a rotation, `/clear`) after the
+host last saved it. While held, herdr is addressed by the pane, never by the fleet's name: screen
+reads, nudges, rings, and the mailbox, which is keyed by herdr's name as `hook mail` reads it. The
 host holds the id rather than writing `agent.renamed` itself: it writes nothing new (no wire
 change, so any mix of hub and host versions agrees), and a name herdr chose skips the checks
 `rename` makes (a live name, a name a record still names, who may rename).

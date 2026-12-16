@@ -1749,7 +1749,7 @@ mod tests {
         assert!(
             got[0]
                 .detail
-                .contains("agent-fleet rename agent:h/s/old-1 new-1 moves"),
+                .ends_with("agent-fleet rename agent:h/s/old-1 new-1 moves its task, roles and tells to new-1; until then the fleet keeps old-1"),
             "{}",
             got[0].detail
         );
