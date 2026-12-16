@@ -162,7 +162,7 @@ fn notice_text(line: &str) -> &str {
 /// output — a hard-wrapped line resumes at column 0 — and so is every indented line
 /// (a reply paragraph, printed file contents). The exception is a line opening with an
 /// alert icon: the program's notice keeps its shape wherever it sits.
-fn chrome_lines(program: Option<&str>, screen: &str) -> Vec<bool> {
+pub(crate) fn chrome_lines(program: Option<&str>, screen: &str) -> Vec<bool> {
     let lines: Vec<&str> = screen.lines().collect();
     let rule = |l: &str| l.starts_with(&"─".repeat(10));
     let prompt = |l: &str| {

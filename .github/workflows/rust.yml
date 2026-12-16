@@ -20,6 +20,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+    - name: Install tmux
+      run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
     - name: Format
       run: cargo fmt --check
     - name: Clippy
@@ -27,6 +29,8 @@ jobs:
     - name: Build
       run: cargo build --verbose
     - name: Run tests
+      env:
+        AGENT_FLEET_REQUIRE_TMUX: "1"
       run: cargo test --verbose
 
   build-macos:

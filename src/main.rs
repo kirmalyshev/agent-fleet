@@ -44,6 +44,7 @@ mod sweep;
 mod tell;
 mod tick;
 mod tmpdir;
+mod tmux;
 mod transcripts;
 mod tree;
 mod tui;
@@ -133,7 +134,7 @@ enum Cmd {
     /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
     /// doorbell delivery, and spawn requests for this host.
     Host {
-        /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"`.
+        /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"` or `"tmux"`.
         #[arg(long, env = "HERDR_SOCKET_PATH")]
         herdr_socket: Option<PathBuf>,
         #[arg(long, env = "HERDR_SESSION")]
@@ -2615,7 +2616,7 @@ async fn main() -> Result<()> {
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                mux: mux::for_host(kind, herdr_socket.clone(), &ctx.cli.instance)?,
+                mux: mux::for_host(kind, herdr_socket.clone(), &ctx.cli.instance, session)?,
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos

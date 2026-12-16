@@ -74,7 +74,8 @@ protocol can still change without notice.
 
 - **Rust** (stable, with `cargo`) to build. A host that runs `self-update` needs `cargo` too.
 - **[herdr](https://herdr.dev)**: the agents run in its panes, and the host reads presence from it.
-  Or **[Orca](https://orca.dev)** instead, per machine: see [Run on Orca](#run-on-orca).
+  Or **[Orca](https://orca.dev)** or **tmux** instead, per machine: see [Run on Orca](#run-on-orca)
+  and [Run on tmux](#run-on-tmux).
 - **git**: worktrees for spawned agents, `self-update`.
 - **[gh](https://cli.github.com)**, signed in: `agent-fleet spawn` reads issues with it, and
   `doctor` uses it to find open PRs no agent owns.
@@ -651,6 +652,30 @@ queues typed input, but a busy agent of another program waits until it is at its
 pid, so the host knows one only for terminals it made since it started: after a host restart,
 the watch cannot attribute an older Orca pane's processes. The issue,
 [#626](https://github.com/kirmalyshev/agent-fleet/issues/626), has the full mapping and its gaps.
+
+### Run on tmux
+
+To run a machine's agents in tmux, set `mux = "tmux"` at the top of the machine's `fleet.toml`
+and start the host without a herdr socket: `agent-fleet host --session <name>`. The host runs
+its own tmux server, `agent-fleet-<instance>` (`tmux -L`, without your tmux config), never your
+default one, and the session there is the fleet session. Watch it with
+`tmux -L agent-fleet-<instance> attach -t <session>`. The server stays up when its last agent
+goes, so it never hands out a pane id twice; stop it with
+`tmux -L agent-fleet-<instance> kill-server` once the host is stopped.
+
+A spawn opens a window per agent and marks it as the fleet's; the host closes only such a
+window or its panes, never one you opened in the session. A new worktree is made where herdr
+makes its trees (`[worktrees] directory` in herdr's config, else `~/.herdr/worktrees`). tmux
+knows no agents: the agent is the agent program in the pane's process tree, its name a pane
+option the host sets, and its state what the screen shows (claude's input box is idle, its
+interrupt line working, a dialog blocked; another program's own screen reader where it has one;
+else unknown). tmux pushes no events, so the host polls it every 2 s, as on Orca, and a spawned
+agent's pane gets `AGENT_FLEET_AGENT` and `AGENT_FLEET_INSTANCE`.
+
+Spawn, presence and `ps`, tells, screen reads and retire work on tmux. Still herdr only, as on
+Orca: `hook` commands, `adopt`, `coordinator rotate`, `tui` focus, and the sweep's worktree
+labels; tmux has no agent session ids, so an agent is never resumed. The issue,
+[#537](https://github.com/kirmalyshev/agent-fleet/issues/537), has the mapping.
 
 **Check presets.** The host knows nothing about any one toolchain until a project asks. It
 measures only the caches every toolchain fills (`~/.cache`, `~/.npm`, `~/.bun/install/cache`,

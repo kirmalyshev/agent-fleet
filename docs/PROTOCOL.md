@@ -331,7 +331,7 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). Only
   the call's own gone codes count — `pane_not_found`/`terminal_not_found` on a pane close,
   `workspace_not_found` on a workspace close; another refusal is a real failure. A workspace's
-  close counts its panes only on herdr, where it takes them with it — Orca's is a no-op that
+  close counts its panes on herdr and tmux, where it takes them with it — Orca's is a no-op that
   proves nothing about the pane. When the pane verifiably stays open the tell names the fleet
   way to close it: `agent-fleet retire <old> --pane-only`, which only an agent a handoff
   replaced may take — its host closes the pane and nothing else; a downed agent's recorded
@@ -699,11 +699,25 @@ spool, so a tell spooled for days arrives expired and goes to the coordinator, n
 ## Presence (herdr)
 
 The host runs its agents in one multiplexer, the machine fleet.toml's `mux`: `herdr` (the
-default) or `orca`. Everything below speaks herdr's vocabulary. On Orca (`src/mux.rs`) the host
+default), `orca` or `tmux`. Everything below speaks herdr's vocabulary. On Orca (`src/mux.rs`) the host
 answers each method through the `orca` CLI instead, in herdr's reply shape: a pane is an Orca
 terminal (its handle), its name the `fleet:<name>` title the host gave it, and the subscribed
 events are the diffs of one poll of Orca's terminals and agents every 2 s, since Orca pushes
-none. A method with no Orca equivalent fails as `unknown_method`.
+none. On tmux (`src/tmux.rs`) the host answers through the `tmux` CLI on its own server
+(`tmux -L agent-fleet-<instance> -f /dev/null`), in the session named after the fleet session: a
+workspace is a window (`@N`, marked `@fleet`; only a marked window or its panes is closed), a
+pane a pane (`%N`), its name the pane option `@fleet_name`, its agent the shallowest agent
+program in its process tree, its `agent_status` the screen's verdict or `unknown`, and the
+events the same 2 s poll's diffs. A target tmux cannot find is `pane_not_found`,
+`workspace_not_found` or `session_not_found` (the session ends with its last window; no
+server at all is the same). The host sets `exit-empty off` on its server, so the server
+outlives its last session and its pane ids keep counting up. A restarted server starts again at
+`%0`, so the poll takes a pane as the same only under the same server pid, and every pane of
+an old server as closed, before any pane of the new one is detected. On both, a
+terminal or pane gone from the poll is `pane.closed`, and an agent status subscription on it
+ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
+close (the agent's scratch dir goes with a close, #726, #730). A method with no Orca or tmux
+equivalent fails as `unknown_method`.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence
@@ -803,8 +817,9 @@ agent's last session), are moved directly. Ids are matched whole, never inside t
 [<new-slug>] [--title <text>]` writes it.
 
 The agent's host moves its own record of the pane, its saved session, its incarnation counters
-and the tells it is ringing to the new id in place, then renames the herdr pane; a herdr rename
-that fails is tried again 5 minutes later. A re-listing of a pane the hub holds under the new id
+and the tells it is ringing to the new id in place, then renames the herdr pane (on Orca the
+terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the pane id kept); a
+herdr rename that fails is tried again 5 minutes later. A re-listing of a pane the hub holds under the new id
 keeps it (and its counters), even while herdr still says the old name. An inventory that read the
 hub before a rename does not take the old id down while the pane holds its session under the new
 id. The worktree, the branch and the scratch dir keep their names; the disk sweep takes the
@@ -1696,7 +1711,7 @@ agent start`; the read-only and admin forms (`--version`, `--help`, `auth status
 exit (`claude -p`, `codex exec`, `agy -p`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
 the caller's pane tree, so the host counts them as managed. And the host's process scan reports every
 agent-program process it finds outside all of herdr's pane trees as `agent.unmanaged` (a process
-is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, the host's own process tree is excluded, and so is
+is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, or on a tmux host the fleet's own tmux server (`agent-fleet-<instance>`, never a person's own tmux), the host's own process tree is excluded, and so is
 a program's own infrastructure — an `app-server` or `daemon` in the subcommand slot (the
 first argument; a `daemon` inside a `-p` prompt is no daemon), as in `codex app-server
 daemon` or `claude daemon`, and everything under such a process; the
@@ -1812,8 +1827,9 @@ one machine share herdr's worktree directory, and a host knows only its own inst
 a tree another instance's spawn marked is never this host's orphan ground, served or not,
 unless this host recorded it (#721). A marker is this instance's when its agent id has this
 host and session's prefix and this instance's log still holds that agent (a spawn record or a
-presence): two instances may use the same session name. Only a herdr host reads herdr's
-worktree directory at all; an Orca host's ground is its served repos' trees. A repository's
+presence): two instances may use the same session name. Only a herdr or a tmux host reads
+herdr's worktree directory at all (tmux makes its trees there); an Orca host's ground is its
+served repos' trees. A repository's
 main checkout, a live agent's own worktree, a linked worktree outside herdr's directory (the
 operator's own, or one a tool makes inside a checkout), a tree a spawn in flight claims, a
 tree a live agent on this host made for itself (its directory named `<name>`, `<name>-…` or

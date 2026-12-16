@@ -3364,7 +3364,7 @@ pub fn bytes(b: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// #455 follow-up: four emptied trees of a repo that never answered stayed in the state and
     /// were asked about as orphans.
     #[test]
@@ -3459,7 +3459,8 @@ mod tests {
         );
     }
 
-    fn procs(list: &[(u32, u32, u32, &str)]) -> Procs {
+    /// A process table of `(pid, ppid, pgid, name)`.
+    pub(crate) fn procs(list: &[(u32, u32, u32, &str)]) -> Procs {
         Procs(
             list.iter()
                 .map(|&(pid, ppid, pgid, name)| {

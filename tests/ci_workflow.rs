@@ -76,3 +76,20 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
         );
     }
 }
+
+#[test]
+fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
+    let text = workflow();
+    let linux = &text[..text.find("\n  build-macos:\n").expect("build-macos job")];
+    // A missing tmux fails the live tmux tests there (`src/tmux.rs`, `Server::start`).
+    assert!(
+        linux.contains("    - name: Install tmux\n"),
+        "the Linux job installs tmux"
+    );
+    assert!(
+        linux.contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""),
+        "the Linux tests fail without tmux instead of skipping"
+    );
+    // Homebrew builds tmux from source on Intel macOS: too slow for the scarce runner.
+    assert!(!macos_job(&text).contains("tmux"));
+}

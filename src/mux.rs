@@ -1,9 +1,10 @@
 //! The multiplexer port. The host and the CLI speak herdr's RPC vocabulary (`agent.list`,
 //! `pane.send_input`, `events.subscribe` …) to a `Mux`: herdr answers it over its socket, as it
 //! always has; Orca (orca.dev) answers it here, by translating each method into `orca … --json`
-//! calls and its answer into herdr's reply shape. A method with no Orca equivalent fails with
-//! `unknown_method`, never a guess. Orca has no event push on its CLI, so its subscriptions are
-//! one shared poller's diffs, as the same event lines herdr sends.
+//! calls and its answer into herdr's reply shape; tmux answers it in `tmux.rs`. A method with
+//! no equivalent fails with `unknown_method`, never a guess. Neither Orca nor tmux pushes events
+//! on its CLI, so their subscriptions are one shared poller's diffs (`feed`), as the same event
+//! lines herdr sends.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,21 +17,25 @@ use tokio::sync::watch;
 
 use crate::host::NotTaken;
 
-/// Which multiplexer a host runs its agents in: machine fleet.toml `mux = "herdr" | "orca"`.
+/// Which multiplexer a host runs its agents in: machine fleet.toml
+/// `mux = "herdr" | "orca" | "tmux"`.
 #[derive(Clone, Debug)]
 pub enum Mux {
     /// herdr, at its socket.
     Herdr(PathBuf),
     /// Orca, through its CLI.
     Orca(Arc<Orca>),
+    /// tmux, through its CLI, on the fleet's own server.
+    Tmux(Arc<crate::tmux::Tmux>),
 }
 
-/// The same herdr socket, or the very same Orca.
+/// The same herdr socket, or the very same Orca or tmux.
 impl PartialEq for Mux {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Mux::Herdr(a), Mux::Herdr(b)) => a == b,
             (Mux::Orca(a), Mux::Orca(b)) => Arc::ptr_eq(a, b),
+            (Mux::Tmux(a), Mux::Tmux(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -49,18 +54,51 @@ impl Mux {
         Mux::Orca(Arc::new(o))
     }
 
-    /// For the host's start line: `herdr=<socket>`, as it always read, or `orca=<cli>`.
+    /// For the host's start line: `herdr=<socket>`, as it always read, `orca=<cli>`, or
+    /// `tmux=<server>/<session>`.
     pub fn describe(&self) -> String {
         match self {
             Mux::Herdr(s) => format!("herdr={}", s.display()),
             Mux::Orca(o) => format!("orca={}", o.bin.display()),
+            Mux::Tmux(t) => format!("tmux={}", t.describe()),
         }
     }
 
-    /// Whether herdr's worktree dir is this host's orphan ground (#721): only a herdr host's.
-    /// Another mux's agents never live there, and other instances' herdr agents may.
+    /// The fleet instance a pane's `agent-fleet` must be told (`spawn::pane_identity`): a
+    /// herdr pane's CLI finds it from its `HERDR_*` env; an Orca or tmux pane has none.
+    pub fn told_instance(&self) -> Option<&str> {
+        match self {
+            Mux::Herdr(_) => None,
+            Mux::Orca(o) => Some(&o.instance),
+            Mux::Tmux(t) => Some(&t.instance),
+        }
+    }
+
+    /// Whether process `pid` runs in one of this multiplexer's panes, besides herdr's (which
+    /// every host counts), so it is no unmanaged agent: under Orca's terminal host, or under
+    /// the fleet's own tmux server (never a person's own tmux).
+    pub fn holds(&self, procs: &crate::scan::Procs, pid: u32) -> bool {
+        match self {
+            Mux::Herdr(_) => false,
+            Mux::Orca(_) => ORCA_TERMINAL_HOST.iter().any(|n| procs.under(pid, n)),
+            Mux::Tmux(t) => t.holds(procs, pid),
+        }
+    }
+
+    /// Whether a closed workspace took its panes with it: herdr's and tmux's (a window) do;
+    /// Orca's `workspace.close` is a no-op (#700).
+    pub fn workspace_close_closes_panes(&self) -> bool {
+        !matches!(self, Mux::Orca(_))
+    }
+
+    /// Whether herdr's worktree dir is this host's orphan ground (#721): a herdr host's, and a
+    /// tmux host's, which makes its trees there too (`Tmux::worktree_create_in`). Orca's agents
+    /// never live there. Other instances' trees there are kept out by their instance log.
     pub fn reads_herdr_ground(&self) -> bool {
-        matches!(self, Mux::Herdr(_))
+        match self {
+            Mux::Herdr(_) | Mux::Tmux(_) => true,
+            Mux::Orca(_) => false,
+        }
     }
 }
 
@@ -71,18 +109,23 @@ pub const ORCA_BIN: &str = if cfg!(target_os = "linux") {
     "orca"
 };
 
-/// The host's multiplexer: herdr needs its socket; Orca needs none.
+/// The host's multiplexer: herdr needs its socket; Orca and tmux need none. tmux runs the
+/// fleet `session` as a tmux session on the instance's own server (`tmux::Tmux::new`).
 pub fn for_host(
     kind: crate::setup::MuxKind,
     herdr_socket: Option<PathBuf>,
     instance: &str,
+    session: &str,
 ) -> Result<Mux> {
     match (kind, herdr_socket) {
         (crate::setup::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
+        (crate::setup::MuxKind::Tmux, _) => Ok(Mux::Tmux(Arc::new(crate::tmux::Tmux::new(
+            instance, session,
+        )?))),
         (crate::setup::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
         (crate::setup::MuxKind::Herdr, None) => {
             bail!(
-                "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\" in the machine's fleet.toml"
+                "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\" or \"tmux\" in the machine's fleet.toml"
             )
         }
     }
@@ -107,31 +150,41 @@ const REFUSED: [&str; 7] = [
 /// a process under it runs in an Orca terminal, as one under `herdr` runs in a herdr pane.
 pub const ORCA_TERMINAL_HOST: [&str; 2] = ["orca-terminal-host", "orca-terminal-h"];
 
-/// How often the shared poller reads Orca's terminals and agents.
+/// How often the shared poller reads the multiplexer's panes.
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 /// How often a wait re-reads a terminal or an agent's state.
-const WAIT_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 250 });
-/// The most one `orca` call may take.
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const WAIT_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 250 });
+/// The most one `orca` or `tmux` call may take.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One Orca terminal as the poller sees it.
+/// One pane as the poller sees it: an Orca terminal, a tmux pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pane {
-    /// The fleet name from its `fleet:` title.
+    /// The fleet name: an Orca terminal's `fleet:` title, a tmux pane's `@fleet_name`.
     pub name: Option<String>,
-    /// Its worktree.
+    /// Orca's worktree of the terminal; tmux's current directory of the pane.
     pub cwd: String,
-    /// The agent program Orca detected in it.
+    /// The agent program in it: the one Orca detected, or the one under a tmux pane's process.
     pub kind: Option<String>,
     /// herdr's word for the agent's state.
     pub status: &'static str,
+    /// The tmux server's pid; 0 on Orca. A restarted server hands out its pane ids again from
+    /// `%0`, so the same id under another server is another pane.
+    pub server: u32,
 }
 
-/// Terminal handle → pane.
+impl Pane {
+    /// The same pane in two polls: the same id (the map's key) under the same server.
+    fn same(&self, other: &Pane) -> bool {
+        self.server == other.server
+    }
+}
+
+/// Orca terminal handle, or tmux pane id (`%N`) → pane.
 pub(crate) type Panes = BTreeMap<String, Pane>;
 
 /// One poll: the panes, or why they could not be read.
-type Shot = Result<Arc<Panes>, Arc<str>>;
+pub(crate) type Shot = Result<Arc<Panes>, Arc<str>>;
 
 /// Orca's agent state in herdr's words: `waiting` (needs a person) is herdr's `blocked`; Orca
 /// has no `idle`, an agent at its prompt is `done`.
@@ -176,6 +229,7 @@ pub(crate) fn join(terminals: &Value, agents: &Value) -> Panes {
                 status: agent.map_or("unknown", |a| {
                     status_of(a["state"].as_str().unwrap_or_default())
                 }),
+                server: 0,
             },
         );
     }
@@ -222,7 +276,7 @@ fn key_bytes(keys: &Value) -> Result<String> {
 
 /// An error after Orca may have acted: no longer `NotTaken`, so no caller takes the request
 /// for one that never happened and repeats it.
-fn acted(e: anyhow::Error) -> anyhow::Error {
+pub(crate) fn acted(e: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!("{e:#}")
 }
 
@@ -242,10 +296,11 @@ fn wants_of(subs: &Value) -> Vec<Want> {
             "pane.agent_detected" => Some(Want::Detected),
             "pane.closed" | "pane.exited" => Some(Want::Closed),
             "pane.agent_status_changed" => Some(Want::Status(s["pane_id"].as_str()?.to_string())),
-            // workspace.closed: an Orca workspace is its tree's terminals, each closed on its own.
+            // workspace.closed: an Orca workspace is its tree's terminals, a tmux one its window's
+            // panes, each told closed on its own.
             _ => None,
         })
-        // `pane.closed` and `pane.exited` are one Orca event: a closed pane is told once.
+        // `pane.closed` and `pane.exited` are one polled event: a closed pane is told once.
         .fold(Vec::new(), |mut out, w| {
             if !out.contains(&w) {
                 out.push(w);
@@ -258,11 +313,18 @@ fn wants_of(subs: &Value) -> Vec<Want> {
 /// the global events underscored, the per-pane one dotted.
 fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
     let mut out = Vec::new();
-    for w in wants {
+    // The pane `h` of `old`, still there in `new`.
+    let kept = |h: &String| old.get(h).filter(|o| new.get(h).is_some_and(|n| n.same(o)));
+    // Closes first: an id a restarted server gave again must be down before it is detected.
+    let closes_first = wants
+        .iter()
+        .filter(|w| matches!(w, Want::Closed))
+        .chain(wants.iter().filter(|w| !matches!(w, Want::Closed)));
+    for w in closes_first {
         match w {
             Want::Detected => {
                 for (h, p) in new {
-                    let before = old.get(h).and_then(|o| o.kind.as_ref());
+                    let before = kept(h).and_then(|o| o.kind.as_ref());
                     if p.kind.is_some() && before.is_none() {
                         out.push(
                             json!({ "event": "pane_agent_detected", "data": { "pane_id": h } })
@@ -272,19 +334,23 @@ fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
                 }
             }
             Want::Closed => {
-                for h in old.keys().filter(|h| !new.contains_key(*h)) {
+                for h in old.keys().filter(|h| kept(h).is_none()) {
                     out.push(
                         json!({ "event": "pane_closed", "data": { "pane_id": h } }).to_string(),
                     );
                 }
             }
             Want::Status(h) => {
+                // A pane gone is `pane_closed`'s news, not its agent leaving it: its feed ends
+                // (`Feed::next`), as herdr's does (#730).
+                let Some(p) = new.get(h).filter(|p| old.get(h).is_none_or(|o| o.same(p))) else {
+                    continue;
+                };
                 let was = old.get(h).map(|p| (&p.kind, p.status));
-                let now = new.get(h).map(|p| (&p.kind, p.status));
-                if was != now {
-                    let (agent, status) = match new.get(h) {
-                        Some(p) if p.kind.is_some() => (json!(p.kind), p.status),
-                        _ => (Value::Null, "unknown"),
+                if was != Some((&p.kind, p.status)) {
+                    let (agent, status) = match &p.kind {
+                        Some(k) => (json!(k), p.status),
+                        None => (Value::Null, "unknown"),
                     };
                     out.push(
                         json!({ "event": "pane.agent_status_changed", "data": {
@@ -298,13 +364,16 @@ fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
     out
 }
 
-/// An Orca subscription: the lines its diffs owe, oldest first. It ends when a poll fails, as
-/// a herdr subscription ends when herdr hangs up; the host re-subscribes.
+/// A polled subscription: the lines its diffs owe, oldest first. It ends when a poll fails, as
+/// a herdr subscription ends when herdr hangs up (the host re-subscribes), and a per-pane one
+/// when its pane is gone (#730).
 pub struct Feed {
     rx: watch::Receiver<Shot>,
     prev: Arc<Panes>,
     wants: Vec<Want>,
     queue: VecDeque<String>,
+    /// The pane a per-pane subscription watches is gone: it ends once its queue is told.
+    ended: bool,
 }
 
 impl Feed {
@@ -313,18 +382,66 @@ impl Feed {
             if let Some(l) = self.queue.pop_front() {
                 return Some(l);
             }
+            if self.ended {
+                return None;
+            }
             self.rx.changed().await.ok()?;
             let shot = self.rx.borrow_and_update().clone();
             let new = match shot {
                 Ok(new) => new,
                 Err(why) => {
-                    eprintln!("agent-fleet host: orca poll: {why}; the subscription ends");
+                    eprintln!("agent-fleet host: mux poll: {why}; the subscription ends");
                     return None;
                 }
             };
             self.queue.extend(diff(&self.prev, &new, &self.wants));
+            let gone = |h: &String| {
+                new.get(h)
+                    .is_none_or(|n| self.prev.get(h).is_some_and(|o| !n.same(o)))
+            };
+            self.ended = self
+                .wants
+                .iter()
+                .any(|w| matches!(w, Want::Status(h) if gone(h)));
             self.prev = new;
         }
+    }
+}
+
+/// A subscription to `subs` on the shared poller in `cell`, from the read `first`. The first
+/// subscription starts the poller: `read` every `POLL`, for the life of the process.
+pub(crate) fn feed<F, Fut>(
+    cell: &OnceLock<watch::Sender<Shot>>,
+    first: Panes,
+    subs: &Value,
+    read: F,
+) -> Feed
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Panes>> + Send,
+{
+    let prev = Arc::new(first);
+    let tx = cell.get_or_init(|| {
+        let (tx, _) = watch::channel(Ok(prev.clone()));
+        let txc = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(POLL).await;
+                let shot = read()
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| Arc::<str>::from(format!("{e:#}")));
+                let _ = txc.send_replace(shot);
+            }
+        });
+        tx
+    });
+    Feed {
+        rx: tx.subscribe(),
+        prev,
+        wants: wants_of(subs),
+        queue: VecDeque::new(),
+        ended: false,
     }
 }
 
@@ -782,35 +899,16 @@ impl Orca {
 
     /// herdr's `events.subscribe`, from the shared poller.
     pub async fn subscribe(self: &Arc<Self>, subs: &Value) -> Result<Feed> {
-        let prev = Arc::new(self.panes().await?);
-        let tx = self.feed.get_or_init(|| {
-            let (tx, _) = watch::channel(Ok(prev.clone()));
-            let me = self.clone();
-            let txc = tx.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(POLL).await;
-                    let shot = me
-                        .panes()
-                        .await
-                        .map(Arc::new)
-                        .map_err(|e| Arc::<str>::from(format!("{e:#}")));
-                    let _ = txc.send_replace(shot);
-                }
-            });
-            tx
-        });
-        Ok(Feed {
-            rx: tx.subscribe(),
-            prev,
-            wants: wants_of(subs),
-            queue: VecDeque::new(),
-        })
+        let me = self.clone();
+        Ok(feed(&self.feed, self.panes().await?, subs, move || {
+            let me = me.clone();
+            async move { me.panes().await }
+        }))
     }
 }
 
 /// The main checkout of the linked worktree `tree`: its common git dir's parent.
-async fn main_checkout(tree: &str) -> Result<String> {
+pub(crate) async fn main_checkout(tree: &str) -> Result<String> {
     let out = tokio::process::Command::new("git")
         .args([
             "-C",
@@ -1276,15 +1374,19 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let ev: Vec<Value> = [a, b]
+        // The two answers are two files: a poll between their writes splits the move into two
+        // diffs, either way round. One diff's order (closes first) is tested on its own.
+        let mut ev: Vec<String> = [a, b]
             .iter()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap().to_string())
             .collect();
+        ev.sort();
         assert_eq!(
             ev,
             [
-                json!({ "event": "pane_agent_detected", "data": { "pane_id": "term_idle" } }),
-                json!({ "event": "pane_closed", "data": { "pane_id": "term_own" } }),
+                json!({ "event": "pane_agent_detected", "data": { "pane_id": "term_idle" } })
+                    .to_string(),
+                json!({ "event": "pane_closed", "data": { "pane_id": "term_own" } }).to_string(),
             ]
         );
         let s: Value = serde_json::from_str(
@@ -1383,6 +1485,99 @@ pub(crate) mod tests {
                 .await
                 .is_err(),
             "no second pane_closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restarted_tmux_servers_percent_zero_is_another_pane() {
+        // The last pane closed, the server exited, and a quick spawn got `%0` from a new one
+        // within one poll (#724's review, I2).
+        let at = |name: &str, status: &'static str, server: u32| {
+            Panes::from([(
+                "%0".to_string(),
+                Pane {
+                    name: Some(name.into()),
+                    cwd: "/trees/x".into(),
+                    kind: Some("claude".into()),
+                    status,
+                    server,
+                },
+            )])
+        };
+        let old = at("w-1", "idle", 100);
+        let new = at("w-2", "working", 200);
+        let lines = |wants: Vec<Want>| diff(&old, &new, &wants);
+        // Asked in this order, told closes first: the old agent goes down before the new one
+        // is detected in the same id.
+        assert_eq!(
+            lines(vec![Want::Detected, Want::Closed]),
+            [
+                json!({ "event": "pane_closed", "data": { "pane_id": "%0" } }).to_string(),
+                json!({ "event": "pane_agent_detected", "data": { "pane_id": "%0" } }).to_string(),
+            ]
+        );
+        assert!(
+            lines(vec![Want::Status("%0".into())]).is_empty(),
+            "no status of the new pane on the old pane's feed"
+        );
+        // Same server: one pane, its state moved; nothing closed.
+        let moved = at("w-1", "working", 100);
+        assert_eq!(
+            diff(&old, &moved, &[Want::Closed, Want::Detected]),
+            Vec::<String>::new()
+        );
+        // The old pane's status feed ends.
+        let (tx, rx) = watch::channel::<Shot>(Ok(Arc::new(old.clone())));
+        let mut feed = Feed {
+            rx,
+            prev: Arc::new(old.clone()),
+            wants: vec![Want::Status("%0".into())],
+            queue: VecDeque::new(),
+            ended: false,
+        };
+        tx.send(Ok(Arc::new(new.clone()))).unwrap();
+        let wait = Duration::from_secs(5);
+        assert_eq!(tokio::time::timeout(wait, feed.next()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_closed_pane_ends_its_status_feed_and_is_told_only_as_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let o = stub(d.path());
+        three(d.path());
+        let mut one = o
+            .subscribe(&json!([{ "type": "pane.agent_status_changed", "pane_id": "term_busy" }]))
+            .await
+            .unwrap();
+        let mut all = o
+            .subscribe(&json!([{ "type": "pane.closed" }]))
+            .await
+            .unwrap();
+        // w-2's terminal is closed with its agent in it (#730).
+        answer(
+            d.path(),
+            "terminal-list",
+            json!({ "terminals": [
+                terminal("term_own", "~", "/home", "t0"),
+                terminal("term_idle", "fleet:w-1", "/trees/w-1", "t1"),
+            ]}),
+        );
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            tokio::time::timeout(wait, one.next()).await.unwrap(),
+            None,
+            "no `agent: null` (an agent leaving a pane that stays): the feed ends"
+        );
+        let closed: Value = serde_json::from_str(
+            &tokio::time::timeout(wait, all.next())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            closed,
+            json!({ "event": "pane_closed", "data": { "pane_id": "term_busy" } })
         );
     }
 
@@ -1609,20 +1804,51 @@ pub(crate) mod tests {
     fn herdr_needs_its_socket_and_orca_none() {
         use crate::setup::MuxKind;
         assert!(matches!(
-            for_host(MuxKind::Orca, None, "i").unwrap(),
+            for_host(MuxKind::Orca, None, "i", "s").unwrap(),
             Mux::Orca(_)
         ));
         // A host started in a herdr pane has a socket in its env: Orca still wins.
         assert!(matches!(
-            for_host(MuxKind::Orca, Some("/s".into()), "i").unwrap(),
+            for_host(MuxKind::Orca, Some("/s".into()), "i", "s").unwrap(),
             Mux::Orca(_)
         ));
         assert_eq!(
-            for_host(MuxKind::Herdr, Some("/s".into()), "i").unwrap(),
+            for_host(MuxKind::Herdr, Some("/s".into()), "i", "s").unwrap(),
             Mux::herdr("/s")
         );
-        let e = for_host(MuxKind::Herdr, None, "i").unwrap_err();
+        let e = for_host(MuxKind::Herdr, None, "i", "s").unwrap_err();
         assert!(format!("{e:#}").contains("mux = \"orca\""), "{e:#}");
+    }
+
+    #[test]
+    fn tmux_needs_no_socket_is_told_its_instance_and_its_window_takes_its_panes() {
+        use crate::setup::MuxKind;
+        let m = for_host(MuxKind::Tmux, Some("/s".into()), "inst", "sess").unwrap();
+        assert!(
+            matches!(m, Mux::Tmux(_)),
+            "a herdr socket in the env does not win"
+        );
+        assert_eq!(m.told_instance(), Some("inst"));
+        assert!(m.workspace_close_closes_panes());
+        assert!(
+            m.describe().starts_with("tmux=agent-fleet-inst/"),
+            "{}",
+            m.describe()
+        );
+        let orca = Mux::orca("orca", "i");
+        assert_eq!(orca.told_instance(), Some("i"));
+        assert!(!orca.workspace_close_closes_panes());
+        let herdr = Mux::herdr("/s");
+        assert_eq!(herdr.told_instance(), None);
+        // Only the fleet's own tmux server holds a pane: none listed yet, so none.
+        let procs =
+            crate::scan::tests::procs(&[(1, 0, 1, "tmux"), (2, 1, 2, "zsh"), (3, 2, 2, "claude")]);
+        assert!(
+            !m.holds(&procs, 3),
+            "a person's own tmux is not the fleet's"
+        );
+        assert!(!herdr.holds(&procs, 3));
+        assert!(herdr.workspace_close_closes_panes());
     }
 
     /// Against the Orca runtime on this machine (`orca serve` or the app):

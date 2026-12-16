@@ -644,6 +644,7 @@ pub enum MuxKind {
     #[default]
     Herdr,
     Orca,
+    Tmux,
 }
 
 /// `mux` in the machine's `fleet.toml` in `dir`: herdr when there is no file, no key, or a file
@@ -1041,7 +1042,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mux_is_herdr_unless_the_machine_file_says_orca() {
+    fn mux_is_herdr_unless_the_machine_file_says_orca_or_tmux() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "no file");
         let f = d.path().join("fleet.toml");
@@ -1049,6 +1050,8 @@ mod tests {
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "no key");
         std::fs::write(&f, "mux = \"orca\"\n[repos]\n").unwrap();
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Orca);
+        std::fs::write(&f, "mux = \"tmux\"\n").unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Tmux);
         std::fs::write(&f, "mux = \"orca\"\n[sweep]\nno_such_key = 1\n").unwrap();
         assert_eq!(
             mux_kind(d.path()).unwrap(),
@@ -1059,7 +1062,7 @@ mod tests {
         // existed, and the file's other readers report it.
         std::fs::write(&f, "mux = \"orca\"\n[repos\n").unwrap();
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Herdr, "broken file");
-        std::fs::write(&f, "mux = \"tmux\"\n").unwrap();
+        std::fs::write(&f, "mux = \"screen\"\n").unwrap();
         assert!(
             mux_kind(d.path()).is_err(),
             "an unknown multiplexer is refused"
