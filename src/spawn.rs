@@ -3153,6 +3153,22 @@ pub(crate) fn claude_trusts(config: &Path, dir: &Path) -> bool {
         .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
 }
 
+/// Whether Claude Code reading `config` starts in the worktree `wt` of `checkout` without asking
+/// "Is this a project you trust?" (#489): the checkout's own key is trusted, or `wt` or a folder
+/// above it is (raw or real path; Claude Code 2.1.346 walks up from its working directory).
+/// `None` when the config cannot be read: nothing is known, and the screen stays the guard.
+pub(crate) fn claude_trusts_tree(config: &Path, checkout: &Path, wt: &Path) -> Option<bool> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    let trusted = |d: &Path| {
+        let real = std::fs::canonicalize(d).ok();
+        [Some(d), real.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
+    };
+    Some(trusted(checkout) || wt.ancestors().any(trusted))
+}
+
 /// The repositories of `checkouts` (slug → checkout) that Claude Code would ask to trust for one
 /// of the repository's claude review profiles (a profile some profile names as its `review`),
 /// each read with the config its pane sees (`agent_config`). `host.health` reports them so no
@@ -3865,6 +3881,18 @@ async fn run_spawn(
             std::env::var_os(v).filter(|_| !cfg!(test))
         })
     });
+    // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused here when
+    // the config Claude reads would ask to trust the tree; the screen read stays the second guard.
+    if prof.kind == "claude"
+        && let Some(c) = config.as_deref()
+        && claude_trusts_tree(c, &checkout, Path::new(&wt)) == Some(false)
+    {
+        bail!(
+            "Claude Code would ask to trust {wt} on {}, and the fleet never answers: the operator trusts {} once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')",
+            host.cfg.host,
+            r.repo
+        );
+    }
     let note = match (config, crate::tmpdir::dir(&r.agent)) {
         _ if prof.browser || !matches!(prof.kind.as_str(), "claude" | "codex") => None,
         (Some(config), Some(scratch)) => {
@@ -11056,6 +11084,57 @@ profile = "devin"
     /// checkout not trusted under its own key, in the config the repo's claude profile reads. A
     /// trusted folder above the checkout does not count: Claude walks up from the worktree, and
     /// takes the main checkout only by its exact key (checked against Claude Code 2.1.346).
+    /// #489: the executing host's check before a claude starts: the checkout's own key, or the
+    /// worktree or a folder above it; a trusted folder above the checkout only is not enough,
+    /// and an unreadable config decides nothing.
+    #[test]
+    fn a_claude_spawn_is_trusted_by_its_checkout_key_or_a_folder_over_its_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let (co, wt) = (t.path().join("src/repo"), t.path().join("trees/repo-7"));
+        std::fs::create_dir_all(&co).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        let cfg = t.path().join(".claude.json");
+        let trust = |dirs: &[&Path]| {
+            let projects: serde_json::Map<String, Value> = dirs
+                .iter()
+                .map(|d| {
+                    (
+                        d.to_string_lossy().into_owned(),
+                        json!({ "hasTrustDialogAccepted": true }),
+                    )
+                })
+                .collect();
+            std::fs::write(&cfg, json!({ "projects": projects }).to_string()).unwrap();
+        };
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), None, "no config");
+        trust(&[]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(false));
+        trust(&[&t.path().join("src")]);
+        assert_eq!(
+            claude_trusts_tree(&cfg, &co, &wt),
+            Some(false),
+            "a folder above the checkout only"
+        );
+        trust(&[&co]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+        trust(&[&t.path().join("trees")]);
+        assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+    }
+
+    /// #489: the executing host refuses a claude spawn before `agent.start` when the config its
+    /// pane reads trusts neither the checkout nor the worktree.
+    #[tokio::test]
+    async fn an_untrusted_claude_spawn_is_refused_before_it_starts() {
+        let home = crate::tmpdir::base().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".claude.json"), r#"{"projects":{}}"#).unwrap();
+        let (calls, r) = program_spawn("claude", &[]).await;
+        let _ = std::fs::remove_file(home.join(".claude.json"));
+        let e = r.error.unwrap_or_default();
+        assert!(e.contains("Claude Code would ask to trust"), "{e}");
+        assert!(!calls.iter().any(|(m, _)| m == "agent.start"), "{calls:?}");
+    }
+
     #[test]
     fn claude_untrusted_lists_the_checkouts_claude_would_ask_about() {
         let t = tempfile::tempdir().unwrap();

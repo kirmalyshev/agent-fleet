@@ -2243,7 +2243,11 @@ agent idle or done; any other screen, a dialog or not, fails the spawn with the 
 is Claude's trust dialog when that shows (matched by its shape, best effort: an option line
 starting `Yes, `, one starting `No, `, a line naming trust, and its `Accessing workspace:` title
 or a line starting `enter to confirm`), else `claude never showed its input prompt: the operator
-decides what holds it`. The label names the screen; the input box is the guard.
+decides what holds it`. The label names the screen; the input box is the guard. Before it
+starts a claude, for any spawn (a rule, a manual spawn, a reroute, a review), the executing host
+reads the `.claude.json` the profile's pane reads: when it trusts neither the checkout under its
+own key nor the worktree or a folder above it, the spawn fails at once with `Claude Code would ask
+to trust <worktree> …`, before `agent.start` (#489). A config it cannot read decides nothing.
 For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
