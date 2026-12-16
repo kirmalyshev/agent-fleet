@@ -207,6 +207,9 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
         "no such window",
         "no such session",
         "no server running",
+        // The server's shutdown reply: it exits with its last session, so every target is gone.
+        // A crash is "lost server", which stays an error.
+        "server exited unexpectedly",
     ];
     // Only a socket that is not there, or that nobody listens on: a path too long, or a file
     // that is no socket, is a broken setup, not an empty server.
@@ -955,6 +958,8 @@ mod tests {
         assert!(gone("%3", "can't find pane: %3").contains("pane_not_found"));
         // The last pane closed takes the session and then the server with it.
         assert!(gone("%3", "no server running on /tmp/tmux-1/x").contains("pane_not_found"));
+        // A call that races that exit (seen on CI, list-panes right after the last window closed).
+        assert!(gone("=s", "server exited unexpectedly").contains("session_not_found"));
         assert!(gone("@2", "can't find window: @2").contains("workspace_not_found"));
         assert!(gone("=s", "can't find session: s").contains("session_not_found"));
         // tmux's other wording, on set-option at a gone target.
