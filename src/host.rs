@@ -329,6 +329,9 @@ pub(crate) struct View {
 /// reaches weeks back — while a hard cap is what bounds the host's RSS (#228).
 const VIEW_EVENTS_MAX: usize = if cfg!(test) { 64 } else { 32_768 };
 
+/// How long the host waits before it asks herdr again for a rename herdr refused (#711).
+const RENAME_RETRY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 300 });
+
 /// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
 /// hub and the replica follows it.
 const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
@@ -2166,10 +2169,10 @@ impl Host {
         self.watch_pane(pane.to_string(), epoch);
     }
 
-    /// `agent-fleet rename` renamed an agent of this host (#711): its herdr pane takes the new
-    /// name and its pane record the new id, in place, so its session and counters go on. Tried
-    /// once per rename while this host runs; a herdr rename that failed shows in `doctor`.
-    pub(crate) async fn renamed(&self, state: &State, seen: &mut HashSet<String>) {
+    /// `agent-fleet rename` renamed an agent of this host (#711): its pane record takes the new
+    /// id, in place, so its session and counters go on, and its herdr pane the new name. A herdr
+    /// rename that failed is tried again `RENAME_RETRY` later (`failed`: pane -> when).
+    pub(crate) async fn renamed(&self, state: &State, failed: &mut HashMap<String, Instant>) {
         let prefix = self.agent_id("");
         for (old, new) in &state.renamed {
             let Some(pane) = state
@@ -2182,17 +2185,22 @@ impl Host {
             };
             let report = self.next_report.fetch_add(1, Ordering::Relaxed);
             let mut write = self.panes.write().await;
-            let Some(mut l) = write
-                .running(&pane)
-                .filter(|l| l.agent == *old || l.agent == *new)
-            else {
+            let name = crate::spawn::short(new);
+            // Done once the record has the new id and herdr the new name.
+            let Some(mut l) = write.running(&pane).filter(|l| {
+                l.agent == *old || (l.agent == *new && l.name.as_deref() != Some(name))
+            }) else {
                 continue;
             };
-            if !seen.insert(format!("{old} {new}")) {
+            if l.agent == *new
+                && failed
+                    .get(&pane)
+                    .is_some_and(|t| t.elapsed() < RENAME_RETRY)
+            {
                 continue;
             }
-            let name = crate::spawn::short(new);
-            if l.name.as_deref() != Some(name) {
+            failed.remove(&pane);
+            {
                 let params = json!({ "target": pane, "name": name });
                 // Timed: this runs under the one pane write permit.
                 let call = herdr_call(&self.cfg.mux, "agent.rename", params);
@@ -2203,7 +2211,8 @@ impl Host {
                     Ok(_) => l.name = Some(name.to_string()),
                     Err(e) => {
                         bump(&self.n.herdr_errors);
-                        eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
+                        eprintln!("agent-fleet host: rename {pane} to {name} (retried): {e:#}");
+                        failed.insert(pane.clone(), Instant::now());
                     }
                 }
             }
@@ -8184,6 +8193,8 @@ pub(crate) mod tests {
         subs: tokio::sync::Mutex<Vec<OwnedWriteHalf>>,
         /// The `(target, name)` of each `agent.rename`.
         renames: Mutex<Vec<(String, String)>>,
+        /// `agent.rename` answers with an error.
+        refuse_rename: Mutex<bool>,
         /// What `agent.list` lists.
         list: Mutex<Vec<Value>>,
         /// How long `agent.list` takes to answer, in ms; its rows are already chosen.
@@ -8298,9 +8309,15 @@ pub(crate) mod tests {
                                 p["target"].as_str().unwrap().into(),
                                 p["name"].as_str().unwrap().into(),
                             ));
-                            wr.write_all(reply(json!({ "type": "ok" })).as_bytes())
-                                .await
-                                .unwrap();
+                            let answer = if *fake.refuse_rename.lock().unwrap() {
+                                format!(
+                                    "{}\n",
+                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
+                                )
+                            } else {
+                                reply(json!({ "type": "ok" }))
+                            };
+                            wr.write_all(answer.as_bytes()).await.unwrap();
                         }
                         "agent.list" => {
                             *fake.list_calls.lock().unwrap() += 1;
@@ -10551,14 +10568,25 @@ pub(crate) mod tests {
                 rule: crate::state::RENAME.into(),
             }),
         ));
-        let mut seen = HashSet::new();
-        host.renamed(&state, &mut seen).await;
-        host.renamed(&state, &mut seen).await;
+        // herdr refuses first: the record still takes the new id, and the rename is retried.
+        *fake.refuse_rename.lock().unwrap() = true;
+        let mut failed = HashMap::new();
+        host.renamed(&state, &mut failed).await;
+        assert_eq!(
+            running(&host),
+            ("agent:h/s/lbpa".to_string(), session.clone())
+        );
+        assert!(failed.contains_key("w:1"));
+        *fake.refuse_rename.lock().unwrap() = false;
+        host.renamed(&state, &mut failed).await;
+        host.renamed(&state, &mut failed).await;
+        let lbpa = ("w:1".to_string(), "lbpa".to_string());
         assert_eq!(
             *fake.renames.lock().unwrap(),
-            [("w:1".to_string(), "lbpa".to_string())],
-            "once"
+            [lbpa.clone(), lbpa],
+            "retried once, then done"
         );
+        assert!(failed.is_empty());
         assert_eq!(running(&host), ("agent:h/s/lbpa".to_string(), session));
         assert!(!types(&host).contains(&"agent.down".to_string()));
     }

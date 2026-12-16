@@ -130,15 +130,8 @@ impl Hub {
         }
         let mut e = event::parse_strict(raw)?;
         // An old id a rename replaced, that nothing holds again, is written as the current one:
-        // a tell queued before the rename, or a task write, still lands (#711).
-        if let Some(t) = e.task.as_deref().and_then(|t| self.state.renamed_to(t)) {
-            e.task = Some(t.clone());
-        }
-        if let Known::MsgSent(m) = &mut e.body
-            && let Some(to) = self.state.renamed_to(&m.to)
-        {
-            m.to = to.clone();
-        }
+        // a tell queued before the rename, a task write, a host that has not folded it (#711).
+        self.state.canonical(&mut e);
         if !scope.may_post(&e.actor) {
             return Err(Reject::Forbidden(format!(
                 "this token may not post as {}",

@@ -753,36 +753,47 @@ low.
 
 ### Renaming an agent or a task
 
-`agent-fleet rename <agent> <new-name>` (#711) writes `agent.renamed` with rule `rename`: `agent`
-the new id (same host and session), `from` the live agent, `pane` its pane. The hub refuses
-(`409`) an agent that is not up, a name herdr refuses (`[a-z][a-z0-9_-]{0,31}`), a name already up,
-a pane that is not the agent's, and a writer that is not the agent, its lead chain, a domain lead,
-the root coordinator or a person. No `agent.up` follows: the fold moves the live incarnation and
-every record that names the old id (presence and session, roles and the leads that name it,
-task owners, queued tells, keeps, PR lifecycles, spawn records) to the new id, and records
-`renamed[old] = new`. It does so through the `/state` wire shape every reader round-trips, so a
-record added later moves too; ids are matched whole, never inside text.
+`agent.renamed` with rule `rename` (#711) renames a live agent: `agent` the new id (same host
+and session), `from` the live agent, `pane` its pane. `agent-fleet rename <agent> <new-name>`
+writes it. The hub refuses (`409`) an agent that is not up, a name herdr refuses
+(`[a-z][a-z0-9_-]{0,31}`), a name already up, a name any record still names (an earlier agent's
+role, tells or keeps would merge into the renamed one), a pane that is not the agent's, and a
+writer that is not the agent, its lead chain, its own domain's lead (same `domain` on both
+roles), the root coordinator or a person. No `agent.up` follows: the fold moves the live
+incarnation and every record that names the old id (presence and session, roles and the leads
+that name it, task owners, queued tells, keeps, PR lifecycles, spawn records) to the new id, and
+records `renamed[old] = new`. It does so through the `/state` wire shape every reader
+round-trips, so a record added later moves too; ids are matched whole, never inside text.
 
-The agent's host renames the herdr pane and moves its own record of the pane (and its saved
-session) to the new id in place, once per rename while it runs; a re-listing of a pane the hub
-holds under the new id keeps it, even while herdr still says the old name. The worktree, the
-branch and the scratch dir keep their names; the disk sweep takes the scratch dir of the old name
-with the retired agent.
+`task.renamed` (see the table) moves a task the same way; `agent-fleet task rename <task>
+[<new-slug>] [--title <text>]` writes it. A slug any record still names is refused too.
 
-`agent-fleet task rename <task> [<new-slug>] [--title <text>]` writes `task.renamed` (see the
-table); the fold moves the task the same way.
+The agent's host moves its own record of the pane (and its saved session) to the new id in
+place and renames the herdr pane; a herdr rename that fails is tried again 5 minutes later. A
+re-listing of a pane the hub holds under the new id keeps it, even while herdr still says the old
+name. The worktree, the branch and the scratch dir keep their names; the disk sweep takes the
+scratch dir of the old name with the retired agent.
 
 While nothing holds an old id again, the hub writes a later event that names it under the
-current id: the envelope's `task`, and `msg.sent.to`. So a tell queued before the rename, or an
-agent's `task done <old slug>`, still lands. `tell` resolves an old short name or id the same way.
+current id: the writer (`actor.id`), the envelope's `task` (not in a `task.created`), and the
+recipient fields `msg.sent.to`, `handoff.to`, `task.assigned.agent`, `agent.role.agent` and
+`agent.role.lead`. The renamed agent's own host may report it under the old id before it folded
+the rename: an `agent.up` in the renamed agent's host and pane, and an `agent.seen`,
+`agent.state` or `agent.down` of its session, are rewritten too. So a tell queued before the
+rename, an agent's `task done <old slug>`, or a host's late report still land. `tell` resolves an
+old short name or id the same way. An `agent.up` or `spawn.requested` of another agent under the
+old id, or a `task.created` of the old slug, is a new holder of the name: the hub leaves it
+alone, and its fold ends the alias. An alias also ends once its target is gone (not up, not away,
+not a task).
 
 herdr is not followed: a pane herdr names otherwise than the hub (`herdr agent rename` alone) is
 a `doctor` finding (`name`) with the `agent-fleet rename` that makes the fleet follow. The fleet's
 name is the one tells, lead chains and tasks address, and only `rename` checks a new one and
 moves those records. Left alone, the host takes herdr's name at its next start as a new agent.
 
-A host older than this rule ignores rule `rename`: it does not rename herdr, and its replica
-moves only the role (the earlier `agent.renamed` rule). Run `rename` once every host is on it.
+The readers (the fold, the hub's checks and rewrites, the host's side) ship before the writers
+(the `rename` and `task rename` commands, the `doctor` finding): a binary older than the readers
+folds rule `rename` as the earlier rules (the role moves, nothing else) and skips `task.renamed`.
 
 ## Spool and replica
 
