@@ -4422,8 +4422,7 @@ impl Host {
                 stats: Some(self.stats()),
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
-                // Read since #711; written once every hub reads it (the rename writers' PR).
-                renames: None,
+                renames: Some(true),
             }))))
             .await;
         }

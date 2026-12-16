@@ -469,10 +469,11 @@ enum Cmd {
     },
     /// Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the
     /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
-    /// Its worktree and branch keep their names. The agent itself, its lead chain, a domain lead
-    /// or the root coordinator may; a name already up, or one herdr refuses, is refused.
+    /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
+    /// domain's lead or the root coordinator may; a name already up or still named by a record,
+    /// one herdr refuses, or an agent on a host too old to follow renames is refused.
     Rename {
-        /// The agent: its short name or full id.
+        /// The agent: its short name or full id, old or new.
         agent: String,
         /// The new name: a lowercase letter, then lowercase letters, digits, `-` or `_`, 1-32
         /// characters.
@@ -862,10 +863,12 @@ enum TaskCmd {
     /// stay with it, and the old slug still names it. An owned task is its owner's, the owner's
     /// lead chain's or the root coordinator's to rename.
     Rename {
+        /// The task: its slug, `<project>/<slug>` or `task:<project>/<slug>`.
         task: String,
-        /// The new slug, in the same project.
+        /// The new slug, in the same project: no `/`, `:` or spaces.
         #[arg(required_unless_present = "title")]
         new_slug: Option<String>,
+        /// The new title.
         #[arg(long)]
         title: Option<String>,
     },
@@ -2826,7 +2829,10 @@ async fn main() -> Result<()> {
             let client = ctx.client()?;
             let state = client.state().await?;
             let from = if agent.starts_with("agent:") {
-                agent.clone()
+                state
+                    .renamed_to(agent)
+                    .cloned()
+                    .unwrap_or_else(|| agent.clone())
             } else {
                 up_named(&state, agent)?
             };
@@ -3131,6 +3137,14 @@ async fn main() -> Result<()> {
             } => {
                 let id = ctx.task_id(task);
                 let project = id.rsplit_once('/').map_or("", |(p, _)| p);
+                if let Some(slug) = new_slug
+                    && (slug.is_empty()
+                        || slug.contains(|c: char| c == '/' || c == ':' || c.is_whitespace()))
+                {
+                    bail!(
+                        "{slug:?} is not a slug: give the new slug alone, with no `/`, `:` or spaces"
+                    );
+                }
                 let to = new_slug.as_ref().map(|slug| format!("{project}/{slug}"));
                 let body = Known::TaskRenamed(event::TaskRenamed {
                     to: to.clone(),

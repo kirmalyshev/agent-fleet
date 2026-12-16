@@ -76,8 +76,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`, `target`, `rotate`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane` and `path` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -154,11 +154,11 @@ pub fn name_mismatches(
             }
             let detail = if s.renamed_to(&format!("{prefix}{name}")) == Some(id) {
                 format!(
-                    "herdr still calls {pane} {name}, renamed to {ours}; its host renames it in herdr when it restarts"
+                    "herdr still calls {pane} {name}, renamed to {ours}; its host renames it in herdr within a tick, and tries again every 5 minutes"
                 )
             } else {
                 format!(
-                    "herdr calls {pane} {name}, the fleet {ours}; agent-fleet rename {ours} {name} \
+                    "herdr calls {pane} {name}, the fleet {ours}; agent-fleet rename {id} {name} \
                      moves its task, roles and tells, else its host's next start makes {name} a new agent"
                 )
             };
@@ -1728,7 +1728,7 @@ mod tests {
         use crate::event::AgentState;
         let mut s = State::default();
         s.agents.insert(
-            "agent:h/s/p-670".into(),
+            "agent:h/s/old-1".into(),
             crate::state::Agent {
                 life: String::new(),
                 host: "h".into(),
@@ -1743,20 +1743,20 @@ mod tests {
             },
         );
         let panes = |n: &str| [("w1:p1".to_string(), Some(n.to_string()))];
-        assert!(name_mismatches(&s, "h", "s", &panes("p-670")).is_empty());
-        let got = name_mismatches(&s, "h", "s", &panes("lbpa-vp"));
+        assert!(name_mismatches(&s, "h", "s", &panes("old-1")).is_empty());
+        let got = name_mismatches(&s, "h", "s", &panes("new-1"));
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(
             got[0]
                 .detail
-                .contains("agent-fleet rename p-670 lbpa-vp moves"),
+                .contains("agent-fleet rename agent:h/s/old-1 new-1 moves"),
             "{}",
             got[0].detail
         );
         // A rename the fleet made that herdr has not taken yet says so, with no command.
         s.renamed
-            .insert("agent:h/s/lbpa-vp".into(), "agent:h/s/p-670".into());
-        let got = name_mismatches(&s, "h", "s", &panes("lbpa-vp"));
+            .insert("agent:h/s/new-1".into(), "agent:h/s/old-1".into());
+        let got = name_mismatches(&s, "h", "s", &panes("new-1"));
         assert!(
             got[0].detail.contains("herdr still calls"),
             "{}",
