@@ -334,6 +334,10 @@ enum Cmd {
         recommendation: Option<String>,
         #[arg(long)]
         context: Option<String>,
+        /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask
+        /// is then sent, never spooled: its pictures go up right after it.
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
     },
     /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
     /// implementation-lead, implementer), or with no level show its role, its chain of leads
@@ -725,28 +729,12 @@ fn read_token(ctx: &Ctx) -> Result<String> {
 /// Opens the hub's board in the default browser, signed in: the token rides in the URL fragment,
 /// which the browser never sends to a server, and the page drops it from the address bar.
 fn open_board(hub: &str, token: &str) -> Result<()> {
-    // `$BROWSER` (a command, maybe with arguments) wins, as for any Unix tool that opens a page.
-    let default = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let browser = std::env::var("BROWSER").unwrap_or_default();
-    let mut words = browser.split_whitespace();
-    let opener = words.next().unwrap_or(default).to_string();
-    let url = format!("{hub}/#token={token}");
-    let status = std::process::Command::new(&opener)
-        .args(words)
-        .arg(&url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match status {
-        Ok(s) if s.success() => {
+    match ui::open_in_browser(&format!("{hub}/#token={token}")) {
+        Ok(()) => {
             println!("opened {hub}/ in the browser");
             Ok(())
         }
-        _ => bail!(
+        Err(opener) => bail!(
             "could not run {opener}; open {hub}/ yourself and paste the token from the token file"
         ),
     }
@@ -2590,7 +2578,18 @@ async fn main() -> Result<()> {
             let token = client::read_or_create_token(&token_file)?;
             let tokens = hub::Tokens::load(token, &ctx.paths.hub_tokens())?;
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
-            hub::serve(listen, &db, &ctx.paths.hub_file(), tokens).await?;
+            // A broken fleet.toml never keeps the hub down: the switch is off then.
+            let open_asks = match spawn::machine_dir(&ctx.cli.instance)
+                .map(|d| setup::hub_config(&d))
+                .transpose()
+            {
+                Ok(c) => c.is_some_and(|c| c.open_asks),
+                Err(e) => {
+                    eprintln!("agent-fleet hub: [hub]: {e:#}; not opening asks in the browser");
+                    false
+                }
+            };
+            hub::serve(listen, &db, &ctx.paths.hub_file(), tokens, open_asks).await?;
         }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
@@ -3781,6 +3780,7 @@ async fn main() -> Result<()> {
             options,
             recommendation,
             context,
+            images,
         } => match sub {
             Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state().await?, now)),
             Some(AskCmd::Withdraw { ask, reason }) => {
@@ -3798,14 +3798,56 @@ async fn main() -> Result<()> {
                 let (Some(task), Some(question)) = (task, question) else {
                     bail!("raise an ask: agent-fleet ask <task> <question>");
                 };
-                let body = AskRaised {
+                // Every picture is read and checked before anything is raised.
+                let mut pictures = Vec::new();
+                for p in images {
+                    let b = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
+                    if hub::image_kind(&b).is_none() || b.len() > hub::MAX_IMAGE_BYTES {
+                        bail!(
+                            "{}: not a PNG, JPEG, GIF or WebP picture of at most {} MiB",
+                            p.display(),
+                            hub::MAX_IMAGE_BYTES >> 20
+                        );
+                    }
+                    pictures.push((p, b));
+                }
+                if pictures.len() > hub::MAX_ASK_IMAGES {
+                    bail!("an ask carries at most {} pictures", hub::MAX_ASK_IMAGES);
+                }
+                let body = Known::AskRaised(AskRaised {
                     question: question.clone(),
                     options: options.clone(),
                     recommendation: recommendation.clone(),
                     context: context.clone(),
                     cause: None,
-                };
-                ctx.task_event(task, Known::AskRaised(body)).await?;
+                });
+                if pictures.is_empty() {
+                    ctx.task_event(task, body).await?;
+                    return Ok(());
+                }
+                let task = ctx.task_id(task);
+                let e = Envelope::new(ctx.me().await?, ctx.project_of(&task), body).task(&task);
+                let (client, id) = (ctx.client()?, e.id.clone());
+                client.write_unspooled(&e).await?;
+                println!("ask.raised {id}");
+                // Every picture is tried; the ask stands either way, so raising it again would
+                // only make a second one.
+                let mut failed = Vec::new();
+                for (p, b) in pictures {
+                    match client.attach_image(&id, b).await {
+                        Ok(name) => println!("attached {} as {name}", p.display()),
+                        Err(e) => {
+                            eprintln!("{}: not attached: {e:#}", p.display());
+                            failed.push(p.display().to_string());
+                        }
+                    }
+                }
+                if !failed.is_empty() {
+                    bail!(
+                        "ask {id} is raised and stays open without {}; do not raise it again (to re-raise with every picture, `agent-fleet ask withdraw {id} --reason <why>` first)",
+                        failed.join(", ")
+                    );
+                }
             }
         },
         Cmd::Role {

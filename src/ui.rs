@@ -763,6 +763,30 @@ pub fn stats(v: &serde_json::Value) -> anyhow::Result<String> {
     Ok(o)
 }
 
+/// Opens `url` in this machine's browser: `$BROWSER` (a command, maybe with arguments) when
+/// set, as for any Unix tool that opens a page, else `open` on macOS and `xdg-open` elsewhere.
+/// Err: the opener that could not be run.
+pub fn open_in_browser(url: &str) -> Result<(), String> {
+    let default = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let browser = std::env::var("BROWSER").unwrap_or_default();
+    let mut words = browser.split_whitespace();
+    let opener = words.next().unwrap_or(default).to_string();
+    let status = std::process::Command::new(&opener)
+        .args(words)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err(opener),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -155,6 +155,10 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .ic-opts button, .ic-reply .send { height: 30px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--surface-2); cursor: pointer; }
 .ic-opts button:hover, .ic-reply .send:hover { background: var(--hover); }
 .ic-opts button.rec { border-color: var(--accent); }
+.rec-tag { color: var(--accent); font-size: var(--fs-meta); }
+.ic-pics { display: flex; gap: 8px; flex-wrap: wrap; }
+.ic-pics img { max-width: 100%; max-height: 360px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); }
+.ic-pics .pic-wait { width: 120px; height: 80px; border: 1px dashed var(--line-2); border-radius: var(--r); }
 .ic-reply textarea { flex: 1 1 260px; min-height: 34px; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); color: var(--text); font: inherit; resize: vertical; }
 .ic-reply textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .ic-approve { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 8px; }
@@ -225,14 +229,16 @@ const TERMINAL = ["completed", "failed", "canceled"];
 const openState = {};
 let token = null, data = null, stats = null, tab = "tree", filter = "", err = null, loadedAt = 0, statsAt = 0;
 try { token = localStorage.getItem(KEY); tab = localStorage.getItem(KEY + "-tab") || tab; } catch (_) {}
-// `agent-fleet ui` opens /#token=…: the fragment never reaches a server; keep it here, drop it from the address bar.
+// `agent-fleet ui` opens /#token=…, the hub's new-ask link /#tab=inbox&token=…: the fragment never
+// reaches a server; keep it here, drop it from the address bar.
 {
-  const m = location.hash.match(/token=([^&]+)/);
-  if (m) {
-    token = decodeURIComponent(m[1]);
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get("token")) {
+    token = h.get("token");
     try { localStorage.setItem(KEY, token); } catch (_) {}
-    history.replaceState(null, "", location.pathname + location.search);
   }
+  if (h.get("tab")) tab = h.get("tab");
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 }
 if (!TABS.includes(tab)) tab = "tree";
 
@@ -283,6 +289,13 @@ async function refresh() {
   if (!token) return render();
   try {
     data = await get("/board");
+    // A picture whose ask left the Inbox frees its blob.
+    for (const key of Object.keys(pics)) {
+      const [ask, name] = key.split("/");
+      if ((data.images?.[ask] || []).includes(name)) continue;
+      if (typeof pics[key] === "string") URL.revokeObjectURL(pics[key]);
+      delete pics[key];
+    }
     if (Date.now() - statsAt > 30000) { stats = await get("/stats?since=86400"); statsAt = Date.now(); }
     err = null; loadedAt = Date.now();
   } catch (e) { err = e.message || "The hub is unreachable."; }
@@ -450,6 +463,8 @@ function kanbanCard(c) {
 // Inbox: questions from leads and the root coordinator. The hub filters by level; the page only
 // sends the answer. Drafts live outside the DOM because the page redraws every few seconds.
 const drafts = {}, sending = {}, confirming = {};
+// An ask's pictures, fetched with the token (an <img src> cannot send one): `ask/name` → blob URL.
+const pics = {};
 let inboxErr = null;
 const OPEN_ACKED_MS = 10 * 60 * 1000;
 function inboxItems() {
@@ -467,13 +482,21 @@ function inboxCard(i) {
     return `<article class="icard sent">${head}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")}</div></article>`;
   }
   const busy = sending[i.id] ? " disabled" : "";
-  const opts = (a.options || []).map(o => `<button data-opt="${id}" data-ans="${esc(o)}" class="${o === a.recommendation ? "rec" : ""}"${busy}${o === a.recommendation ? ' title="recommended"' : ""}>${esc(o)}</button>`).join("");
+  const opts = (a.options || []).map(o => `<button data-opt="${id}" data-ans="${esc(o)}" class="${o === a.recommendation ? "rec" : ""}"${busy}${o === a.recommendation ? ' title="recommended"' : ""}>${esc(o)}${o === a.recommendation ? ` <span class="rec-tag">recommended</span>` : ""}</button>`).join("");
+  const rec = a.recommendation && !(a.options || []).includes(a.recommendation) ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
+  const shots = (data.images?.[i.id] || []).map(n => {
+    const key = i.id + "/" + n, src = pics[key];
+    return typeof src === "string"
+      ? `<a href="${esc(src)}" target="_blank" rel="noopener"><img src="${esc(src)}" alt="${esc(n)}"></a>`
+      : `<span class="pic-wait kc-meta" data-pic="${esc(key)}" title="${esc(n)}">${src?.failed ? `${esc(n)} did not load; retrying` : ""}</span>`;
+  }).join("");
   const approve = confirming[i.id]
     ? `<span class="kc-meta">Approve exactly: “${esc(a.question)}”</span><button class="approve go" data-approve-go="${id}"${busy}>Confirm approval</button><button class="linkbtn" data-approve-no="${id}">Cancel</button>`
     : `<button class="approve" data-approve="${id}"${busy}>Approve…</button>`;
   return `<article class="icard">${head}
+    ${shots ? `<div class="ic-pics">${shots}</div>` : ""}${rec}
     ${opts ? `<div class="ic-opts">${opts}</div>` : ""}
-    <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="Reply" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${busy}>Send</button></div>
+    <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note sent with the option you pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${busy}>Send</button></div>
     <div class="ic-approve">${approve}</div></article>`;
 }
 function inboxTab() {
@@ -496,12 +519,24 @@ async function sendAnswer(ask, answer, approve) {
 }
 function bindInbox(app) {
   const on = (sel, f) => app.querySelectorAll(sel).forEach(el => el.onclick = () => f(el));
-  on("[data-opt]", b => sendAnswer(b.dataset.opt, b.dataset.ans, false));
+  // A note in the box rides along with the option picked.
+  on("[data-opt]", b => { const note = (drafts[b.dataset.opt] || "").trim(); sendAnswer(b.dataset.opt, note ? `${b.dataset.ans} — ${note}` : b.dataset.ans, false); });
   on("[data-send]", b => { const t = (drafts[b.dataset.send] || "").trim(); if (t) sendAnswer(b.dataset.send, t, false); });
   on("[data-approve]", b => { confirming[b.dataset.approve] = true; render(); });
   on("[data-approve-no]", b => { delete confirming[b.dataset.approveNo]; render(); });
   on("[data-approve-go]", b => sendAnswer(b.dataset.approveGo, (drafts[b.dataset.approveGo] || "").trim() || "approved", true));
   app.querySelectorAll("textarea[data-draft]").forEach(t => t.oninput = () => { drafts[t.dataset.draft] = t.value; });
+  app.querySelectorAll("[data-pic]").forEach(el => {
+    const key = el.dataset.pic;
+    if (key in pics) return;  // loading, loaded, or failed and waiting to retry
+    pics[key] = null;
+    const [ask, name] = key.split("/");
+    fetch(`/asks/${encodeURIComponent(ask)}/images/${encodeURIComponent(name)}`, { headers: { Authorization: "Bearer " + token } })
+      .then(r => r.ok ? r.blob() : Promise.reject(new Error(`The hub answered ${r.status} for ${name}.`)))
+      .then(b => { pics[key] = URL.createObjectURL(b); render(); })
+      // Shown in its box, and tried again on a later redraw: a hub restart is not the end of it.
+      .catch(() => { pics[key] = { failed: true }; render(); setTimeout(() => { delete pics[key]; }, 10000); });
+  });
 }
 
 function kanbanTab(s) {

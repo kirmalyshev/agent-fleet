@@ -381,6 +381,30 @@ impl Client {
         }
     }
 
+    /// Attaches a picture to the open ask `ask` (#761); never spooled. Returns its name on the hub.
+    pub async fn attach_image(&self, ask: &str, bytes: Vec<u8>) -> Result<String> {
+        let res = self
+            .http
+            .post(self.url(&format!("/asks/{ask}/images")))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(60))
+            .body(bytes)
+            .send()
+            .await
+            .context("hub unreachable")?;
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        let body: Value = serde_json::from_str(&text).unwrap_or_default();
+        match (body["name"].as_str(), body["error"].as_str()) {
+            (Some(name), _) if status.is_success() => Ok(name.to_string()),
+            (_, Some(why)) => bail!("{status}: {why}"),
+            _ if status == StatusCode::NOT_FOUND => {
+                bail!("{status}: this hub takes no pictures (it is older than this client)")
+            }
+            _ => bail!("{status}: {}", text.chars().take(200).collect::<String>()),
+        }
+    }
+
     /// A write whose decision depends on the hub's current state: sent or refused, never spooled.
     /// It still waits for earlier spooled writes, so it cannot overtake them.
     pub async fn write_unspooled(&self, e: &Envelope<Known>) -> Result<()> {
