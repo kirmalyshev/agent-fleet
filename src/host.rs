@@ -1194,6 +1194,31 @@ fn worktree_ground(w: &WorktreeState) -> (String, bool) {
     (path, linked)
 }
 
+/// This instance's orphan ground (#721): `all` (the served repos' trees) plus the linked trees
+/// under herdr's root this instance's spawn marked, less every tree another instance's spawn
+/// marked. Instances on one machine share herdr's worktree dir; a host knows only its own
+/// agents, so another instance's live tree would read as unheld and its processes as strays.
+/// A spawn's mark is its agent id, and `own` (`agent:<host>/<session>/`) is this instance's
+/// prefix. A tree this host recorded stays whatever its mark says. An unmarked tree of an
+/// unserved repo is nobody's proof.
+fn instance_ground(
+    mut all: Vec<(String, bool)>,
+    under_root: &[String],
+    mark: &dyn Fn(&str) -> Option<String>,
+    own: &str,
+    recorded: &HashSet<String>,
+) -> Vec<(String, bool)> {
+    for path in under_root {
+        if !all.iter().any(|(p, _)| p == path) && mark(path).is_some_and(|a| a.starts_with(own)) {
+            all.push((path.clone(), true));
+        }
+    }
+    all.retain(|(path, _)| {
+        recorded.contains(path) || mark(path).is_none_or(|a| a.starts_with(own))
+    });
+    all
+}
+
 /// The linked worktrees under herdr's worktree directory that no live agent holds and no
 /// spawn claims. `assigned` containment runs both ways, as it does for a grave: a pane first
 /// seen in a subdirectory still holds its tree, and a held nested tree protects the root
@@ -5031,16 +5056,26 @@ impl Host {
                 .await;
             }
         }
-        // A linked tree under herdr's worktree directory is orphan ground even when its
-        // repository is not served any more. It joins only here, after `worktree.procs`:
+        // A linked tree under herdr's worktree directory that this instance's spawn made is
+        // orphan ground even when its repository is not served any more, and one another
+        // instance's spawn made never is (#721). It joins only here, after `worktree.procs`:
         // an orphan proof must not make an unserved tree a reported worktree.
-        if let Some(root) = &herdr {
-            for path in scan::linked_worktrees_under(root) {
-                if !all.iter().any(|(p, _)| *p == path) {
-                    all.push((path, true));
-                }
-            }
-        }
+        let under_root = herdr
+            .as_deref()
+            .map(scan::linked_worktrees_under)
+            .unwrap_or_default();
+        let recorded_here: HashSet<String> = known
+            .values()
+            .filter(mine)
+            .map(|k| crate::scan::real(&k.state.path))
+            .collect();
+        let all = instance_ground(
+            all,
+            &under_root,
+            &scan::marked_agent,
+            &format!("agent:{}/{}/", self.cfg.host, self.cfg.session),
+            &recorded_here,
+        );
         // Orphans only this host can prove: a reparented device/test tool whose group
         // leader is dead (or, the older proof, whose device is gone), a lock's recorded
         // holder alive under init after its owner died, and every member of the dead
@@ -13007,6 +13042,52 @@ profile = "work"
         assert!(
             unheld_worktrees(&ground, None).is_empty(),
             "without herdr's root there is no unheld ground"
+        );
+    }
+
+    #[test]
+    fn another_instances_tree_under_herdrs_root_is_never_this_hosts_ground() {
+        // #721: two instances share one herdr worktree dir. Each spawn marks its tree with its
+        // agent id, whose session names the instance.
+        let marks = |p: &str| match p {
+            "/herdr/app/mine" => Some("agent:h/s/dv-1".to_string()),
+            "/herdr/app/theirs" | "/herdr/served/theirs" | "/herdr/served/kept" => {
+                Some("agent:h/other/dv-2".to_string())
+            }
+            _ => None,
+        };
+        // The served repo's trees come from its own worktree list; one of them is another
+        // instance's, one this host recorded before that instance's marker could matter.
+        let all = vec![
+            ("/herdr/served".to_string(), false),
+            ("/herdr/served/theirs".to_string(), true),
+            ("/herdr/served/kept".to_string(), true),
+            ("/herdr/served/unmarked".to_string(), true),
+        ];
+        let under_root = [
+            "/herdr/served/theirs",
+            "/herdr/app/mine",
+            "/herdr/app/theirs",
+            "/herdr/app/by-hand",
+        ]
+        .map(String::from);
+        let recorded = HashSet::from(["/herdr/served/kept".to_string()]);
+        let got = instance_ground(all, &under_root, &marks, "agent:h/s/", &recorded);
+        let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/herdr/served",
+                "/herdr/served/kept",
+                "/herdr/served/unmarked",
+                "/herdr/app/mine"
+            ],
+            "another session's tree is out, served or not; an unserved tree joins only on this \
+             session's own mark; a recorded tree stays"
+        );
+        assert!(
+            got.iter()
+                .all(|(p, linked)| *linked == (p != "/herdr/served"))
         );
     }
 
