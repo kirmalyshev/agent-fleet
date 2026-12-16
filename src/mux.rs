@@ -90,6 +90,16 @@ impl Mux {
     pub fn workspace_close_closes_panes(&self) -> bool {
         !matches!(self, Mux::Orca(_))
     }
+
+    /// Whether herdr's worktree dir is this host's orphan ground (#721): a herdr host's, and a
+    /// tmux host's, which makes its trees there too (`Tmux::worktree_create_in`). Orca's agents
+    /// never live there. Other instances' trees there are kept out by their instance log.
+    pub fn reads_herdr_ground(&self) -> bool {
+        match self {
+            Mux::Herdr(_) | Mux::Tmux(_) => true,
+            Mux::Orca(_) => false,
+        }
+    }
 }
 
 /// The Orca CLI: `orca` on macOS, `orca-ide` on Linux (Orca's install docs).

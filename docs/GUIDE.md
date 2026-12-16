@@ -31,7 +31,8 @@ agent-fleet spawn owner/repo#123       # prints: agent:<host>/<session>/<name> i
 
 To run an agent in the repository's own checkout, with a brief you wrote (a release agent, say),
 add `--in-place --brief <file>`: no worktree is made, and `retire` closes the pane and leaves the
-checkout alone.
+checkout alone. A `domain-lead` or `root-coordinator` spawn runs there by default — it writes no
+code — with `--branch` the opt-out.
 
 Start more, then see the fleet:
 
@@ -377,9 +378,14 @@ identical command once, but a differently spelled one (a full path) twice, and t
 show each tell twice.
 
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
-  kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`) and a
+  kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`), a
   `herdr pane send-text|send-keys|run` or `herdr agent prompt|send-keys` into another agent's
-  pane (use `agent-fleet tell`).
+  pane (use `agent-fleet tell`), and — in a pane a running agent holds (a person's own shell
+  passes) whose working directory, or the checkout a `cd`/`pushd`/`git -C` in the
+  command aims at, is a repository's own checkout — a command that moves its HEAD:
+  `git checkout <ref>` and its switching forms, `git switch`, `gh pr checkout`,
+  `git reset <ref>` or `git rebase` (use a worktree or `gh pr diff`; restores and recoveries
+  pass, and so does a target the hook cannot resolve — see `docs/PROTOCOL.md`).
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
 - `hook unread` hands a Claude Code agent its unread tells at its next tool call, whatever the
@@ -640,7 +646,8 @@ pushes no events, so the host polls it. A spawned agent's pane gets `AGENT_FLEET
 `AGENT_FLEET_INSTANCE`, since Orca has no `HERDR_*` env for the CLI to ask.
 
 Spawn, presence and `ps`, tells, screen reads and retire work on Orca. Still herdr only: `hook`
-commands (so no mailbox doorbells: a tell to a busy agent waits until it is at its prompt),
+commands (so no mailbox doorbells: a busy claude agent still gets a tell typed, as claude
+queues typed input, but a busy agent of another program waits until it is at its prompt),
 `adopt`, `coordinator rotate`, `tui` focus, and the sweep's worktree labels. Orca lists no shell
 pid, so the host knows one only for terminals it made since it started: after a host restart,
 the watch cannot attribute an older Orca pane's processes. The issue,

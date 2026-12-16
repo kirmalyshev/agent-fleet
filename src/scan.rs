@@ -1255,15 +1255,15 @@ pub fn lock_changes<'a>(before: Option<&'a Lock>, now: &'a Lock) -> Vec<LockChan
         })
         .collect();
     // One announce pass behind the releases, the holder first and the queue oldest-first.
-    // A release names only its pid on the wire and clears every seat of it, so a pid that
+    // A release of the old wire shape names neither `started` nor `since` and clears
+    // every seat of its pid. While such events can still cross a mixed fleet, a pid that
     // kept a seat gets that seat announced again right behind the release — before the
     // waiters, because a take folded behind a newer queue entry of the same pid reads as
     // a late event of an earlier seat (`Hold::newer_seat_of` refuses it) and the hold is
     // lost. A re-announce of a standing seat is no grant (`key` is unchanged). Only
     // released pids earn one: a take or a queue clears the pid's waiting seats on the
-    // fold too, but a standing seat behind it re-lands only where the fold still has it
-    // or is refused as the older seat of the same attempt, so announcing it again would
-    // fold nothing — a pid's seats are one attempt on the wire until `started` ships.
+    // fold too, but the standing seat's re-announce repairs the old release's wider
+    // clear and otherwise folds as the same seat again.
     let holder_key = before.and_then(|b| b.holder.as_ref().map(|s| s.key()));
     let queued: BTreeSet<_> = before
         .map(|b| b.waiting.iter().map(|s| s.key()).collect())
@@ -2473,9 +2473,10 @@ pub fn live_strays(
 
 /// The fleet's mark in a process's environment, inherited by every child however it
 /// detaches: the job id `AGENT_FLEET_JOB` (`run --detach` sets it on the job it leads),
-/// and the herdr pane pair `HERDR_SESSION` + `HERDR_PANE_ID` every pane's child carries.
-/// `AGENT_FLEET_AGENT` is a CLI identity (the human's, or an Orca pane's, which has no herdr
-/// marker) — anyone may export it, so it attributes nobody. A `None` field means the variable is absent; an environment that
+/// and the herdr pane pair `HERDR_SESSION` + `HERDR_PANE_ID` every pane's child carries, or
+/// on Orca the terminal handle `ORCA_TERMINAL_HANDLE` with the session of the spawn's
+/// `AGENT_FLEET_AGENT`. That id is a CLI identity (the human's, or an Orca pane's) — anyone
+/// may export it, so on its own it attributes nobody. A `None` field means the variable is absent; an environment that
 /// cannot be read at all (`env_mark` gives `None`) is unknown — never "not owned".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Marks {
@@ -2489,6 +2490,7 @@ pub struct Marks {
 /// Linux, the `kern.procargs2` tail on macOS).
 pub fn marks_of_env(blob: &[u8]) -> Marks {
     let (mut agent, mut pane, mut session) = (None, None, None);
+    let (mut handle, mut identity) = (None, None);
     for e in blob.split(|&b| b == 0) {
         let Ok(e) = std::str::from_utf8(e) else {
             continue;
@@ -2500,6 +2502,8 @@ pub fn marks_of_env(blob: &[u8]) -> Marks {
             "AGENT_FLEET_JOB" => agent = Some(v.to_string()),
             "HERDR_PANE_ID" => pane = Some(v.to_string()),
             "HERDR_SESSION" => session = Some(v.to_string()),
+            "ORCA_TERMINAL_HANDLE" => handle = Some(v.to_string()),
+            "AGENT_FLEET_AGENT" => identity = Some(v.to_string()),
             _ => {}
         }
     }
@@ -2512,6 +2516,20 @@ pub fn marks_of_env(blob: &[u8]) -> Marks {
         && !p.is_empty()
     {
         m.pane = Some((s, p));
+    }
+    // An Orca pane (#727): Orca's terminal handle is the fleet's pane id there, and the
+    // session is the one the spawn's `AGENT_FLEET_AGENT` names. That id alone still
+    // attributes nobody: it only says which session's pane the handle is.
+    if m.pane.is_none()
+        && let (Some(h), Some(s)) = (
+            handle.filter(|h| !h.is_empty()),
+            identity
+                .as_deref()
+                .and_then(|a| a.strip_prefix("agent:")?.split('/').nth(1))
+                .filter(|s| !s.is_empty()),
+        )
+    {
+        m.pane = Some((s.to_string(), h));
     }
     m
 }
@@ -3773,8 +3791,8 @@ pub(crate) mod tests {
                 LockChange::Taken(next.holder.as_ref().unwrap()),
             ]
         );
-        // A waiter that re-queued sits on a new seat. The same release would clear the
-        // standing holder on the wire, so it is announced again — ahead of the new
+        // A waiter that re-queued sits on a new seat. An old-shape release would clear
+        // the standing holder on the wire, so it is announced again — ahead of the new
         // waiter: folded after it, the older take would be refused as a late event.
         let prev = Lock {
             holder: Some(holding(30, 50)),
@@ -3794,8 +3812,8 @@ pub(crate) mod tests {
             ],
             "a re-queued waiter left its old seat and joined again"
         );
-        // The holder's own leftover waiter file vanished under a standing holder: the
-        // pid-only release would free the hold, so the surviving seat is announced
+        // The holder's own leftover waiter file vanished under a standing holder: an
+        // old-shape release would free the hold, so the surviving seat is announced
         // again right behind it.
         let prev = Lock {
             holder: Some(holding(30, 50)),
@@ -5081,6 +5099,37 @@ pub(crate) mod tests {
         assert_eq!(
             marks_of_env(b"AGENT_FLEET_AGENT=agent:h/s/a-1\0").agent,
             None
+        );
+    }
+
+    #[test]
+    fn an_orca_panes_terminal_handle_is_its_pane_marker() {
+        // #727: an Orca pane's child carries Orca's terminal handle (the fleet's pane id
+        // there) and the spawn's AGENT_FLEET_AGENT, never HERDR_*.
+        let blob = b"ORCA_TERMINAL_HANDLE=term_1\0AGENT_FLEET_AGENT=agent:h/s/a-1\0";
+        let m = marks_of_env(blob);
+        assert_eq!(m.pane, Some(("s".to_string(), "term_1".to_string())));
+        assert_eq!(m.agent, None, "the CLI identity still names nobody");
+        // The handle needs the session the agent id gives; the id alone is no pane.
+        assert_eq!(marks_of_env(b"ORCA_TERMINAL_HANDLE=term_1\0").pane, None);
+        assert_eq!(
+            marks_of_env(b"AGENT_FLEET_AGENT=agent:h/s/a-1\0").pane,
+            None
+        );
+        // herdr's pair wins where both are set.
+        let both = b"HERDR_SESSION=s\0HERDR_PANE_ID=w:1\0ORCA_TERMINAL_HANDLE=term_1\0AGENT_FLEET_AGENT=agent:h/t/a\0";
+        assert_eq!(
+            marks_of_env(both).pane,
+            Some(("s".to_string(), "w:1".to_string()))
+        );
+        // Resolved like herdr's: the live holder of that pane in that session.
+        let panes: PaneOwners = HashMap::from([(
+            ("s".to_string(), "term_1".to_string()),
+            "agent:h/s/a-1".to_string(),
+        )]);
+        assert_eq!(
+            mark_owner(&m, &panes, &Vec::new(), None).as_deref(),
+            Some("agent:h/s/a-1")
         );
     }
 
