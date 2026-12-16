@@ -316,9 +316,11 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   authoritative attempt if the task is still the replaced agent's open work (or an orphan whose
   last owner is the replaced agent), or is the spawn's own open unowned task. A task that still
   cannot move is named in the lead's `HANDOFF` tell (`ref` the new name):
-  `<old> → <new>, profile <profile> (<why>)`. If the host
-  cannot read the task list or the handoff state proving its success, no task moves and the
-  tell says so. The replaced agent's pane and workspace are
+  `<old> → <new>, profile <profile> (<why>)`. An open orphan whose last owner is the replaced
+  agent but whose release time does not prove this incarnation — writer clock skew, or no
+  release time in an old state document — is unknown work: the tell names it and the replaced
+  agent stays up. If the host cannot read the task list or the handoff state proving its
+  success, no task moves and the tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent. A pane or workspace already gone counts closed — herdr removes a
   workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). Only
@@ -339,6 +341,8 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `handoff::next`. `replaces` is read as that spawn's request id or the agent id, and `handoff`
   as who asked (`quota`, `worn`, `manual`; absent reads as `manual`). Writers still send the
   agent id and no `handoff`, so an older peer takes the event; the new shape ships later.
+  A pre-#640 handoff restored from a state snapshot has no per-incarnation `requested` state
+  its result can complete; its proof is absent, so it fails closed with the replaced agent up.
   A request is never spooled: the hub answers `409` to one whose target has no spawn record,
   and to a second one while one is open or done. A host asks nothing on its own after
   `HANDOFF?`. A failed or expired spawn allows a retry. Task takeover authority and the
@@ -346,7 +350,9 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `spawn.requested` scan. A legacy agent-id `replaces` is bound to the incarnation whose
   handoff the request opened, and every takeover read ends when that agent id is spawned
   again; an orphan counts only when its release is at or after the replaced incarnation's
-  spawn request, with a pre-#545 state document that has no release time read as no proof.
+  spawn request. One outside that window — writer clock skew, or a pre-#545 state document
+  that has no release time — is unknown work, so the handoff does not close the replaced agent
+  and the lead's tell names it.
   The same proven link is the only way a replacement inherits the predecessor's delivered
   `READY`, worktree home, or borrowed reviewer tree. The PR lifecycle's implementer binding moves at that successful
   spawn too — never at a mere `agent.up` a failed handoff may have reached first — so even the
