@@ -976,7 +976,7 @@ impl<'a> Tick<'a> {
 
 /// ponytail: "mcp" in a non-flag argv word marks an MCP server started through a shell
 /// (`npx -y some-mcp`, `docker run … github-mcp-server`); a task naming mcp counts too.
-fn is_mcp(p: &Proc) -> bool {
+pub(crate) fn is_mcp(p: &Proc) -> bool {
     p.args.as_deref().is_some_and(|a| {
         a.split_whitespace()
             .any(|w| !w.starts_with('-') && w.to_lowercase().contains("mcp"))
