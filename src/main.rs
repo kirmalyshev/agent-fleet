@@ -228,7 +228,8 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases.
+    /// Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename`
+    /// changes the slug or title.
     Task {
         #[command(subcommand)]
         cmd: TaskCmd,
@@ -466,6 +467,18 @@ enum Cmd {
         pane: String,
         /// The agent's name.
         name: String,
+    },
+    /// Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the
+    /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
+    /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
+    /// domain's lead or the root coordinator may; a name already up or still named by a record,
+    /// one herdr refuses, or an agent on a host too old to follow renames is refused.
+    Rename {
+        /// The agent: its short name or full id, old or new.
+        agent: String,
+        /// The new name: a lowercase letter, then lowercase letters, digits, `-` or `_`, 1-32
+        /// characters.
+        new_name: String,
     },
     /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
     /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
@@ -846,6 +859,19 @@ enum TaskCmd {
     },
     Show {
         task: String,
+    },
+    /// Change a task's slug, its title, or both. Its state, history, blockers, asks and owner
+    /// stay with it, and the old slug still names it. An owned task is its owner's, the owner's
+    /// lead chain's or the root coordinator's to rename.
+    Rename {
+        /// The task: its slug, `<project>/<slug>` or `task:<project>/<slug>`.
+        task: String,
+        /// The new slug, in the same project: no `/`, `:` or spaces.
+        #[arg(required_unless_present = "title")]
+        new_slug: Option<String>,
+        /// The new title.
+        #[arg(long)]
+        title: Option<String>,
     },
 }
 
@@ -2803,6 +2829,39 @@ async fn main() -> Result<()> {
                 detail.map(|d| format!(": {d}")).unwrap_or_default()
             );
         }
+        Cmd::Rename { agent, new_name } => {
+            if let Some(why) = spawn::name_problem(new_name) {
+                bail!(why);
+            }
+            // Decided against the hub's present and refused there, never spooled.
+            let client = ctx.client()?;
+            let state = client.state().await?;
+            let from = if agent.starts_with("agent:") {
+                state
+                    .renamed_to(agent)
+                    .cloned()
+                    .unwrap_or_else(|| agent.clone())
+            } else {
+                up_named(&state, agent)?
+            };
+            let Some(pane) = state.agents.get(&from).and_then(|a| a.pane.clone()) else {
+                bail!("{from} is not up in a pane (see `agent-fleet ps`)");
+            };
+            let base = from.rsplit_once('/').map_or("", |(b, _)| b);
+            let to = format!("{base}/{new_name}");
+            let body = Known::AgentRenamed(event::AgentRenamed {
+                agent: to.clone(),
+                pane: pane.clone(),
+                from: Some(from.clone()),
+                rule: state::RENAME.into(),
+            });
+            client
+                .write_unspooled(&Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+                .await?;
+            println!(
+                "renamed {from} to {to}; its host renames herdr pane {pane} within a tick. The old name still reaches it. Its worktree and branch keep their names."
+            );
+        }
         Cmd::Adopt { pane, name } => {
             let (Some(sock), Ok(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(mux::Mux::herdr),
@@ -2897,6 +2956,12 @@ async fn main() -> Result<()> {
                     })
                     .collect();
                 f.extend(doctor::unknown_panes(
+                    &state,
+                    &ctx.host_name(),
+                    &session,
+                    &panes,
+                ));
+                f.extend(doctor::name_mismatches(
                     &state,
                     &ctx.host_name(),
                     &session,
@@ -3073,6 +3138,38 @@ async fn main() -> Result<()> {
                     .await?;
             }
             TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state().await?, *all, now)),
+            TaskCmd::Rename {
+                task,
+                new_slug,
+                title,
+            } => {
+                let id = ctx.task_id(task);
+                let project = id.rsplit_once('/').map_or("", |(p, _)| p);
+                if let Some(slug) = new_slug
+                    && (slug.is_empty()
+                        || slug.contains(|c: char| c == '/' || c == ':' || c.is_whitespace()))
+                {
+                    bail!(
+                        "{slug:?} is not a slug: give the new slug alone, with no `/`, `:` or spaces"
+                    );
+                }
+                let to = new_slug.as_ref().map(|slug| format!("{project}/{slug}"));
+                let body = Known::TaskRenamed(event::TaskRenamed {
+                    to: to.clone(),
+                    title: title.clone(),
+                });
+                let e = Envelope::new(ctx.me().await?, ctx.project_of(&id), body).task(&id);
+                // Refused by the hub when the new id is taken; never spooled.
+                ctx.client()?.write_unspooled(&e).await?;
+                println!(
+                    "renamed {id}{}{}; the old slug still names it",
+                    to.map(|t| format!(" to {t}")).unwrap_or_default(),
+                    title
+                        .as_ref()
+                        .map(|t| format!(", titled {t:?}"))
+                        .unwrap_or_default()
+                );
+            }
             TaskCmd::Show { task } => {
                 let state = ctx.state().await?;
                 let id = ctx.task_id(task);
