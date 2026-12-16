@@ -4109,6 +4109,21 @@ impl State {
                 TaskPhase::Finished { .. } => Err("a finished task has no owner to release".into()),
             },
             Known::TaskState(d) => {
+                // #460: a reviewer's task is done only with its REVIEW. The sequencer refuses a
+                // `completed` without it (a reviewer stopped on its account, or one that ends
+                // without posting); a cancel or fail stays the lead's call. An old log replays
+                // as it was written.
+                if strict_attempts
+                    && d.state == TaskState::Completed
+                    && let Some(sha) = e
+                        .task
+                        .as_deref()
+                        .and_then(|t| self.review_task_unposted(t))
+                {
+                    return Err(format!(
+                        "no REVIEW at {sha} yet: post it and run `agent-fleet review-posted` first, or the lead cancels the task"
+                    ));
+                }
                 let outcome = match d.state {
                     TaskState::Completed => Some(TaskOutcome::Completed),
                     TaskState::Failed => Some(TaskOutcome::Failed),
@@ -4796,6 +4811,24 @@ impl State {
 
     /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
     /// `merge.done` ends it.
+    /// The sha an open PR's reviewer still owes a REVIEW at, when `task` is that reviewer's
+    /// task: its attempt is requested or running, and no `review.posted` moved it on (#460).
+    pub fn review_task_unposted(&self, task: &str) -> Option<&str> {
+        use crate::pr_lifecycle::{PrLifecycle, ReviewState};
+        self.prs.values().find_map(|p| match p {
+            PrLifecycle::Open(open) => match &open.review {
+                ReviewState::Requested { sha, task: t, .. }
+                | ReviewState::Running { sha, task: t, .. }
+                    if t == task =>
+                {
+                    Some(sha.as_str())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     pub fn open_pr(&self, repo: &str, pr: u64) -> Option<&crate::pr_lifecycle::OpenPr> {
         match self.prs.get(&Self::verdict_key(repo, pr)) {
             Some(crate::pr_lifecycle::PrLifecycle::Open(open)) => Some(open),
@@ -21833,18 +21866,26 @@ mod tests {
             .task(&task)
             .into_event(),
         );
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::TaskAssigned(TaskAssigned {
-                    expect: None,
-                    agent: reviewer.clone(),
-                    lead: Some("agent:h/s/lead".into()),
-                }),
-            )
-            .task(&task)
-            .into_event(),
-        );
+        let assigned = ev(
+            ActorKind::Host,
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: reviewer.clone(),
+                lead: Some("agent:h/s/lead".into()),
+            }),
+        )
+        .task(&task)
+        .into_event();
+        let assignment = assigned.id.clone();
+        s.apply(&assigned);
+        // #460: the sequencer refuses the reviewer's `completed` until its REVIEW exists; a
+        // cancel stays the lead's call.
+        let state_change = |state| {
+            from(&reviewer, Known::TaskState(TaskStateChanged { state }))
+                .task(&task)
+                .re(&assignment)
+                .into_event()
+        };
         // Another agent's `review.posted` is not the independent reviewer's evidence.
         s.apply(
             &from(
@@ -21880,6 +21921,14 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             ReviewState::Running { .. }
         ));
+        let why = s
+            .refuses_task_event(&state_change(TaskState::Completed))
+            .expect("a completed review task without its REVIEW is refused");
+        assert!(why.contains("no REVIEW at"), "{why}");
+        assert!(
+            s.refuses_task_event(&state_change(TaskState::Canceled))
+                .is_none()
+        );
         // Closing the task before the evidence lands is Gone; in the other ordering the
         // reviewer posts first and the same close changes nothing.
         let mut closed = s.clone();
@@ -21913,6 +21962,11 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             ReviewState::Reviewed { findings: 2, .. }
         ));
+        assert!(
+            s.refuses_task_event(&state_change(TaskState::Completed))
+                .is_none(),
+            "with its REVIEW the reviewer closes its task"
+        );
         s.apply(
             &from(
                 &reviewer,
