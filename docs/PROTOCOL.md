@@ -726,25 +726,34 @@ spool, so a tell spooled for days arrives expired and goes to the coordinator, n
 ## Presence (herdr)
 
 The host runs its agents in one multiplexer, the machine fleet.toml's `mux`: `herdr` (the
-default), `orca` or `tmux`. Everything below speaks herdr's vocabulary. On Orca (`src/mux.rs`) the host
-answers each method through the `orca` CLI instead, in herdr's reply shape: a pane is an Orca
-terminal (its handle), its name the `fleet:<name>` title the host gave it, and the subscribed
-events are the diffs of one poll of Orca's terminals and agents every 2 s, since Orca pushes
-none. On tmux (`src/tmux.rs`) the host answers through the `tmux` CLI on its own server
-(`tmux -L agent-fleet-<instance> -f /dev/null`), in the session named after the fleet session: a
-workspace is a window (`@N`, marked `@fleet`; only a marked window or its panes is closed), a
-pane a pane (`%N`), its name the pane option `@fleet_name`, its agent the shallowest agent
-program in its process tree, its `agent_status` the screen's verdict or `unknown`, and the
-events the same 2 s poll's diffs. A target tmux cannot find is `pane_not_found`,
-`workspace_not_found` or `session_not_found` (the session ends with its last window; no
-server at all is the same). The host sets `exit-empty off` on its server, so the server
-outlives its last session and its pane ids keep counting up. A restarted server starts again at
-`%0`, so the poll takes a pane as the same only under the same server pid, and every pane of
-an old server as closed, before any pane of the new one is detected. On both, a
-terminal or pane gone from the poll is `pane.closed`, and an agent status subscription on it
-ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
-close (the agent's scratch dir goes with a close, #726, #730). A method with no Orca or tmux
-equivalent fails as `unknown_method`.
+default), `orca`, `tmux` or `herdr-app`. Everything below speaks herdr's vocabulary. On Orca
+(`src/mux.rs`) the host answers each method through the `orca` CLI instead, in herdr's reply
+shape: a pane is an Orca terminal (its handle), its name the `fleet:<name>` title the host gave
+it, and the subscribed events are the diffs of one poll of Orca's terminals and agents every
+2 s, since Orca pushes none. On tmux (`src/tmux.rs`) the host answers through the `tmux` CLI on
+its own server (`tmux -L agent-fleet-<instance> -f /dev/null`), in the session named after the
+fleet session: a workspace is a window (`@N`, marked `@fleet`; only a marked window or its panes
+is closed), a pane a pane (`%N`), its name the pane option `@fleet_name`, its agent the
+shallowest agent program in its process tree, its `agent_status` the screen's verdict or
+`unknown`, and the events the same 2 s poll's diffs. A target tmux cannot find is
+`pane_not_found`, `workspace_not_found` or `session_not_found` (the session ends with its last
+window; no server at all is the same). The host sets `exit-empty off` on its server, so the
+server outlives its last session and its pane ids keep counting up. A restarted server starts
+again at `%0`, so the poll takes a pane as the same only under the same server pid, and every
+pane of an old server as closed, before any pane of the new one is detected. On Herdr App
+(`src/herdr_app.rs`) the host answers each method directly through herdr-core's JSON-RPC socket —
+the machine file's `core_socket` — with no Python adapter, adapter host or second hub: a
+workspace and its root pane are the same live local Core terminal, labeled `fleet.instance` for
+this fleet and `herdr.space` for the active local space read through `herdr-app ls`; its name,
+kind and setup-shell fact are further `fleet.*` labels, its agent and status Core's OSC 7501
+report, and the subscribed events Core's push feed filtered to this fleet's label. A mirrored
+`machine/tN` terminal is never this host's. Core knows no worktrees, so a new one is
+`.worktree/<branch>` in the main checkout (already ignored there) and the small inventory lives
+in the host's data directory. On Orca, tmux and Herdr App, a terminal or pane gone — or, under
+Core, finished or lost — is `pane.closed`, and an agent status subscription on it ends, as herdr
+drops a closed pane's: never an agent leaving the pane, which would skip the close (the agent's
+scratch dir goes with a close, #726, #730). A method with no equivalent on the machine's
+multiplexer fails as `unknown_method`.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence

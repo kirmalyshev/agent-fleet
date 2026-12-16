@@ -8,6 +8,7 @@ mod dev;
 mod doctor;
 mod event;
 mod handoff;
+mod herdr_app;
 mod hog;
 mod host;
 mod hub;
@@ -134,7 +135,7 @@ enum Cmd {
     /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
     /// doorbell delivery, and spawn requests for this host.
     Host {
-        /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"` or `"tmux"`.
+        /// herdr's socket. Required unless the machine's fleet.toml sets `mux` to another multiplexer.
         #[arg(long, env = "HERDR_SOCKET_PATH")]
         herdr_socket: Option<PathBuf>,
         #[arg(long, env = "HERDR_SESSION")]
@@ -2635,10 +2636,18 @@ async fn main() -> Result<()> {
                 Some(d) => setup::mux_kind(d)?,
                 None => setup::MuxKind::Herdr,
             };
+            let socket = match kind {
+                setup::MuxKind::HerdrApp => config_dir
+                    .as_deref()
+                    .map(setup::core_socket)
+                    .transpose()?
+                    .flatten(),
+                _ => herdr_socket.clone(),
+            };
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                mux: mux::for_host(kind, herdr_socket.clone(), &ctx.cli.instance, session)?,
+                mux: mux::for_host(kind, socket, &ctx.cli.instance, session, &ctx.paths.dir)?,
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos

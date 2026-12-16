@@ -74,8 +74,9 @@ protocol can still change without notice.
 
 - **Rust** (stable, with `cargo`) to build. A host that runs `self-update` needs `cargo` too.
 - **[herdr](https://herdr.dev)**: the agents run in its panes, and the host reads presence from it.
-  Or **[Orca](https://orca.dev)** or **tmux** instead, per machine: see [Run on Orca](#run-on-orca)
-  and [Run on tmux](#run-on-tmux).
+  Or **[Orca](https://orca.dev)**, **tmux** or **Herdr App** instead, per machine: see
+  [Run on Orca](#run-on-orca), [Run on tmux](#run-on-tmux) and
+  [Run on Herdr App](#run-on-herdr-app).
 - **git**: worktrees for spawned agents, `self-update`.
 - **[gh](https://cli.github.com)**, signed in: `agent-fleet spawn` reads issues with it, and
   `doctor` uses it to find open PRs no agent owns.
@@ -695,6 +696,36 @@ Spawn, presence and `ps`, tells, screen reads and retire work on tmux. Still her
 Orca: `hook` commands, `adopt`, `coordinator rotate`, `tui` focus, and the sweep's worktree
 labels; tmux has no agent session ids, so an agent is never resumed. The issue,
 [#537](https://github.com/kirmalyshev/agent-fleet/issues/537), has the mapping.
+
+### Run on Herdr App
+
+To run a machine's agents in Herdr App's herdr-core, set `mux` and Core's socket at the top of
+the machine's `fleet.toml`:
+
+```toml
+mux = "herdr-app"
+core_socket = "/path/to/herdr-core.sock"
+```
+
+Then start the host without a herdr socket: `agent-fleet host --session <name>`. The host talks
+to that Core directly; it starts no adapter and no second herdr. Herdr App must be open with a
+local space active, and the `herdr-app` CLI on PATH, because Core itself knows no spaces: the
+host reads the active local space through `herdr-app ls` and labels each terminal into it.
+
+A spawn opens one Core terminal, which is both the herdr-shaped workspace and its root pane. The
+host scopes itself with Core labels (`fleet.instance`, `herdr.space`, then `fleet.name` and
+`fleet.kind` when the agent starts), so it never adopts or closes another fleet's terminal or a
+mirrored `machine/tN`. A new worktree is `<main-checkout>/.worktree/<branch>`; `.worktree/` must
+already be ignored there. The host keeps its small worktree inventory in its data directory, so
+`worktree.list` and `worktree.remove` survive a host restart. Core reads agent status from the
+program's OSC 7501 reports and pushes terminal events, so presence is push rather than polling.
+A spawned pane keeps Herdr-shaped attribution markers (`HERDR_SESSION`, `HERDR_PANE_ID`) but no
+Core socket variable; as on Orca and tmux it is told `AGENT_FLEET_AGENT` and
+`AGENT_FLEET_INSTANCE` explicitly.
+
+Spawn, presence and `ps`, tells, screen reads, retire and the sweep's worktree labels work on
+Herdr App. Still herdr only, as on Orca and tmux: `hook` commands, `adopt`, `coordinator rotate`
+and `tui` focus; Core carries no agent session ids, so an agent is never resumed.
 
 **Check presets.** The host knows nothing about any one toolchain until a project asks. It
 measures only the caches every toolchain fills (`~/.cache`, `~/.npm`, `~/.bun/install/cache`,

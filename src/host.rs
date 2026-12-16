@@ -39,6 +39,7 @@ enum Sub {
         _wr: OwnedWriteHalf,
     },
     Polled(crate::mux::Feed),
+    Core(crate::herdr_app::CoreFeed),
 }
 
 impl Sub {
@@ -47,6 +48,7 @@ impl Sub {
         match self {
             Sub::Herdr { lines, .. } => Ok(lines.next_line().await?),
             Sub::Polled(f) => Ok(f.next().await),
+            Sub::Core(f) => Ok(f.next().await),
         }
     }
 }
@@ -119,6 +121,7 @@ pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value>
         Mux::Herdr(sock) => Ok(send(sock, method, params).await?.0),
         Mux::Orca(o) => o.call(method, params).await,
         Mux::Tmux(t) => t.call(method, params).await,
+        Mux::HerdrApp(a) => a.call(method, params).await,
     }
 }
 
@@ -133,6 +136,7 @@ async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<Sub> {
         .1),
         Mux::Orca(o) => Ok(Sub::Polled(o.subscribe(&subscriptions).await?)),
         Mux::Tmux(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
+        Mux::HerdrApp(a) => Ok(Sub::Core(a.subscribe(&subscriptions).await?)),
     }
 }
 

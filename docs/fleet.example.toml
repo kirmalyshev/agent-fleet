@@ -10,6 +10,8 @@
 # machine's file). A commented-out key shows its default or an example: uncomment it to use it.
 
 # session = "work"               # herdr session agents run in; absent = the session the CLI runs in (HERDR_SESSION)
+# mux = "herdr"                     # herdr (default), orca, tmux or herdr-app; only this machine file sets it
+# core_socket = "/path/to/herdr-core.sock"  # required with mux = "herdr-app": the machine's herdr-core socket
 # base = "origin/main"           # branch point for a new worktree
 # max_load_per_core = 2.0        # refuse/reroute a spawn when the target's 5-minute load per core is higher
 # min_disk_free_gb = 5           # and when its last statvfs sample leaves less free on the worktree volume

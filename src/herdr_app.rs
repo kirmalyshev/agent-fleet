@@ -1,0 +1,2219 @@
+//! Herdr App's herdr-core behind the multiplexer port (`mux.rs`): herdr's vocabulary translated
+//! into Core JSON-RPC. One host, no adapter service, no second hub.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+use crate::host::NotTaken;
+use crate::mux::{CALL_TIMEOUT, WAIT_POLL, Want, acted, wants_of};
+
+/// A worktree this backend made, keyed by the terminal (`workspace_id`) opened in it. Unlike
+/// herdr, Core has no worktree inventory of its own, so this small local map is the durable
+/// proof `worktree.remove` needs after the host restarts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Tree {
+    repo: String,
+    path: String,
+    branch: String,
+    #[serde(default)]
+    label: String,
+}
+
+/// Herdr App's herdr-core. It owns only live local terminals carrying this instance's
+/// `fleet.instance` label; every fleet fact herdr tracks natively is a `fleet.*` label or
+/// Core's own status report.
+pub struct HerdrApp {
+    socket: PathBuf,
+    instance: String,
+    session: String,
+    app: PathBuf,
+    trees_file: PathBuf,
+    trees: Mutex<BTreeMap<String, Tree>>,
+}
+
+impl std::fmt::Debug for HerdrApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HerdrApp")
+            .field("socket", &self.socket)
+            .field("instance", &self.instance)
+            .finish()
+    }
+}
+
+/// `t` is one of this fleet's live local terminals. A mirrored terminal (`machine/t7`) is
+/// never this host's to close, rename or count.
+fn owned(t: &Value, instance: &str) -> bool {
+    t["address"].as_str().is_some_and(|a| !a.contains('/'))
+        && t["state"].as_str() == Some("live")
+        && t["labels"]["fleet.instance"].as_str() == Some(instance)
+}
+
+/// Core's effective status: its root 7501 record, else a blocked child record (a startup
+/// trust dialog can precede the agent's own root report).
+fn active_status(t: &Value) -> Option<&Value> {
+    if t["status"].is_object() {
+        return Some(&t["status"]);
+    }
+    t["records"]
+        .as_object()?
+        .values()
+        .find(|s| s["state"].as_str() == Some("blocked"))
+}
+
+fn status_word(t: &Value) -> &str {
+    active_status(t)
+        .and_then(|s| s["state"].as_str())
+        .unwrap_or("unknown")
+}
+
+fn status_app(t: &Value) -> Option<&str> {
+    active_status(t)?["app"]
+        .as_str()
+        .filter(|a| !a.is_empty())
+        .or_else(|| t["labels"]["fleet.kind"].as_str().filter(|k| !k.is_empty()))
+        .or_else(|| t["foreground"]["name"].as_str().filter(|n| !n.is_empty()))
+}
+
+/// The herdr `agent` record of a Core terminal. Core's terminal is both pane and workspace:
+/// there is no second window or adapter object to close.
+fn info(t: &Value) -> Value {
+    let agent = status_app(t).filter(|_| active_status(t).is_some());
+    json!({
+        "pane_id": t["address"],
+        "workspace_id": t["address"],
+        "cwd": t["cwd"],
+        "foreground_cwd": t["foreground"]["cwd"].as_str().unwrap_or_else(|| t["cwd"].as_str().unwrap_or_default()),
+        "name": t["labels"]["fleet.name"].as_str().filter(|n| !n.is_empty()),
+        "agent": agent,
+        "agent_status": status_word(t),
+    })
+}
+
+fn error_text(method: &str, err: &Value) -> String {
+    let kind = err["data"]["kind"].as_str().unwrap_or("error");
+    // Every Core call this backend makes after `terminal.run` is about one terminal: its
+    // `not_found` is herdr's pane vocabulary, not a new kind the host would have to learn.
+    let kind = if kind == "not_found" {
+        "pane_not_found"
+    } else {
+        kind
+    };
+    let message = err["message"]
+        .as_str()
+        .unwrap_or_else(|| err.as_str().unwrap_or_default());
+    format!("core {method}: {kind}: {message}")
+}
+
+fn refusal(method: &str, err: &Value) -> anyhow::Error {
+    match err["data"]["kind"].as_str() {
+        // These can mean Core acted and then lost the answer. Everything else is its explicit
+        // refusal before acting, the `NotTaken` the host may retry.
+        Some("unavailable")
+            if method == "terminal.send"
+                && err["data"]["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.starts_with("nothing was typed")) =>
+        {
+            NotTaken(error_text(method, err)).into()
+        }
+        Some("internal" | "cancelled" | "unavailable") => anyhow::anyhow!(error_text(method, err)),
+        _ => NotTaken(error_text(method, err)).into(),
+    }
+}
+
+/// A local Core terminal address (`t1`, then Core's own no-vowel alphabet), never a mirrored
+/// `machine/t1` and never herdr's `%1`.
+fn core_terminal_address(pane: &str) -> bool {
+    pane.strip_prefix('t').is_some_and(|rest| {
+        rest.starts_with(|c: char| matches!(c, '1'..='9'))
+            && rest
+                .bytes()
+                .all(|b| b"0123456789bcdfghjkmnpqrstvwxyz".contains(&b))
+    })
+}
+
+/// Apply one Core terminal event to a whole terminal record, as Core's own mirror does.
+fn apply_event(record: &mut Value, kind: &str, data: &Value) {
+    let set = |record: &mut Value, keys: &[&str]| {
+        for k in keys {
+            record[*k] = data[*k].clone();
+        }
+    };
+    match kind {
+        "finished" | "lost" => {
+            record["state"] = if kind == "lost" { "live" } else { "finished" }.into();
+            if kind == "lost" {
+                record["pid"] = Value::Null;
+            }
+            set(record, &["reason", "exit_code", "signal", "finished_ms"]);
+            if let Some(r) = record.as_object_mut() {
+                r.remove("foreground");
+            }
+        }
+        "status" => set(record, &["status", "records", "reported", "status_ms"]),
+        "turn" => set(record, &["turn"]),
+        "title" => set(record, &["title"]),
+        "labels" => set(record, &["labels"]),
+        "keep" => set(record, &["keep"]),
+        "size" => set(record, &["cols", "rows"]),
+        "foreground" => record["foreground"] = data.clone(),
+        _ => {}
+    }
+}
+
+/// One direct Core subscription, translated into the event spelling herdr sends. Every host
+/// subscription is small, so each gets its own Core socket; there is no adapter-wide broker.
+pub struct CoreFeed {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    _wr: OwnedWriteHalf,
+    instance: String,
+    terms: BTreeMap<String, Value>,
+    wants: Vec<Want>,
+    queue: VecDeque<String>,
+    floor: u64,
+    ended: bool,
+}
+
+impl CoreFeed {
+    fn new(
+        lines: Lines<BufReader<OwnedReadHalf>>,
+        wr: OwnedWriteHalf,
+        instance: String,
+        snapshot: Value,
+        wants: Vec<Want>,
+    ) -> Self {
+        let mut terms = BTreeMap::new();
+        for t in snapshot["terminals"].as_array().into_iter().flatten() {
+            if owned(t, &instance)
+                && let Some(a) = t["address"].as_str()
+            {
+                terms.insert(a.to_string(), t.clone());
+            }
+        }
+        let ended = wants
+            .iter()
+            .any(|w| matches!(w, Want::Status(pane) if !terms.contains_key(pane)));
+        Self {
+            lines,
+            _wr: wr,
+            instance,
+            terms,
+            wants,
+            queue: VecDeque::new(),
+            floor: snapshot["seq"].as_u64().unwrap_or(0),
+            ended,
+        }
+    }
+
+    fn matches(&self, event: &str, data: &Value) -> bool {
+        self.wants.iter().any(|w| match w {
+            Want::Detected => event == "pane.agent_detected",
+            Want::Closed => event == "pane.closed",
+            Want::Status(pane) => {
+                event == "pane.agent_status_changed" && data["pane_id"].as_str() == Some(pane)
+            }
+        })
+    }
+
+    fn emit(&mut self, event: &str, data: Value) {
+        if self.matches(event, &data) {
+            let wire = if event == "pane.agent_status_changed" {
+                event.to_string()
+            } else {
+                event.replace('.', "_")
+            };
+            self.queue
+                .push_back(json!({ "event": wire, "data": data }).to_string());
+        }
+    }
+
+    /// Replace `key`'s record, emitting the same lifecycle facts the Python prototype's
+    /// bridge did: a new agent is detected, a status or agent change is reported, and a
+    /// terminal leaving scope is closed.
+    fn update(&mut self, key: &str, t: Option<Value>) {
+        let prev = self.terms.remove(key);
+        if !t.as_ref().is_some_and(|t| owned(t, &self.instance)) {
+            if prev.is_some() {
+                self.emit("pane.closed", json!({ "pane_id": key }));
+            }
+            return;
+        }
+        let t = t.unwrap();
+        let before = prev.as_ref().map(info);
+        self.terms.insert(key.to_string(), t.clone());
+        let now = info(&t);
+        if !now["agent"].is_null()
+            && before
+                .as_ref()
+                .map(|b| (b["agent"].clone(), b["name"].clone()))
+                != Some((now["agent"].clone(), now["name"].clone()))
+        {
+            self.emit("pane.agent_detected", now.clone());
+        }
+        if before
+            .as_ref()
+            .map(|b| (b["agent"].clone(), b["agent_status"].clone()))
+            != Some((now["agent"].clone(), now["agent_status"].clone()))
+        {
+            self.emit("pane.agent_status_changed", now);
+        }
+    }
+
+    fn event(&mut self, params: &Value) {
+        let seq = params["seq"].as_u64().unwrap_or(0);
+        if seq <= self.floor {
+            return;
+        }
+        let Some(key) = params["terminal"].as_str().map(str::to_string) else {
+            return;
+        };
+        let kind = params["type"].as_str().unwrap_or_default();
+        let data = &params["data"];
+        match kind {
+            "created" | "restarted" => self.update(&key, Some(data.clone())),
+            "removed" | "finished" | "lost" => self.update(&key, None),
+            "labels" if data["record"].is_object() => {
+                self.update(&key, Some(data["record"].clone()))
+            }
+            "status" | "labels" | "foreground" | "turn" | "title" | "keep" | "size" => {
+                if let Some(t) = self.terms.get(&key).cloned() {
+                    let mut t = t;
+                    apply_event(&mut t, kind, data);
+                    self.update(&key, Some(t));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn missed(&mut self, params: &Value) {
+        self.floor = params["seq"].as_u64().unwrap_or(self.floor);
+        let mut fresh = BTreeMap::new();
+        for t in params["terminals"].as_array().into_iter().flatten() {
+            if owned(t, &self.instance)
+                && let Some(a) = t["address"].as_str()
+            {
+                fresh.insert(a.to_string(), t.clone());
+            }
+        }
+        let keys: Vec<String> = self
+            .terms
+            .keys()
+            .chain(fresh.keys())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for key in keys {
+            self.update(&key, fresh.get(&key).cloned());
+        }
+    }
+
+    /// The next herdr event line; `None` when Core hung up, or once a per-pane watch's pane is
+    /// gone and its close was told (`mux::Feed`'s rule).
+    pub async fn next(&mut self) -> Option<String> {
+        loop {
+            if let Some(line) = self.queue.pop_front() {
+                return Some(line);
+            }
+            if self.ended {
+                return None;
+            }
+            let line = self.lines.next_line().await.ok()??;
+            let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match ev["method"].as_str() {
+                Some("event") => self.event(&ev["params"]),
+                Some("missed") => self.missed(&ev["params"]),
+                _ => continue,
+            }
+            self.ended = self
+                .wants
+                .iter()
+                .any(|w| matches!(w, Want::Status(pane) if !self.terms.contains_key(pane)));
+        }
+    }
+}
+
+impl HerdrApp {
+    /// Core at `socket`; `trees_file` is the instance-local durable worktree map.
+    pub fn new(
+        socket: impl Into<PathBuf>,
+        instance: &str,
+        session: &str,
+        trees_file: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        Self::with_app(
+            socket,
+            instance,
+            session,
+            trees_file,
+            PathBuf::from("herdr-app"),
+        )
+    }
+
+    fn with_app(
+        socket: impl Into<PathBuf>,
+        instance: &str,
+        session: &str,
+        trees_file: impl Into<PathBuf>,
+        app: PathBuf,
+    ) -> Result<Self> {
+        let trees_file = trees_file.into();
+        let trees = match std::fs::read_to_string(&trees_file) {
+            Ok(src) => serde_json::from_str(&src)
+                .with_context(|| format!("read {}", trees_file.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", trees_file.display())),
+        };
+        Ok(Self {
+            socket: socket.into(),
+            instance: instance.to_string(),
+            session: session.to_string(),
+            app,
+            trees_file,
+            trees: Mutex::new(trees),
+        })
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        socket: impl Into<PathBuf>,
+        instance: &str,
+        session: &str,
+        trees_file: impl Into<PathBuf>,
+        app: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self::with_app(socket, instance, session, trees_file, app).unwrap())
+    }
+
+    /// `herdr-app=<socket>`, for the host's start line.
+    pub fn describe(&self) -> String {
+        self.socket.display().to_string()
+    }
+
+    /// The fleet instance a pane's CLI is told explicitly; Core's `HC_TERMINAL_ID` is not
+    /// herdr's pane identity and the agent never keeps Core's socket.
+    pub fn told_instance(&self) -> &str {
+        &self.instance
+    }
+
+    /// Whether `pid` inherited this backend's herdr-shaped pane marker. The shell wrapper sets
+    /// `HERDR_SESSION`/`HERDR_PANE_ID` for attribution but unsets every Core socket variable.
+    pub fn holds(&self, _procs: &crate::scan::Procs, pid: u32) -> bool {
+        crate::scan::env_mark(pid)
+            .and_then(|m| m.pane)
+            .is_some_and(|(session, pane)| session == self.session && core_terminal_address(&pane))
+    }
+
+    async fn connect(&self) -> Result<UnixStream> {
+        Ok(UnixStream::connect(&self.socket).await.map_err(|e| {
+            NotTaken(format!(
+                "connect herdr-core at {}: {e}",
+                self.socket.display()
+            ))
+        })?)
+    }
+
+    /// One Core request on a fresh plain JSON-lines connection. For `events.subscribe` the
+    /// connection stays open and is returned to the caller.
+    async fn rpc_stream(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf)> {
+        let stream = self.connect().await?;
+        let (rd, mut wr) = stream.into_split();
+        let req = json!({ "jsonrpc": "2.0", "id": "fleet", "method": method, "params": params });
+        wr.write_all(format!("{req}\n").as_bytes()).await?;
+        let mut lines = BufReader::new(rd).lines();
+        let line = tokio::time::timeout(CALL_TIMEOUT, lines.next_line())
+            .await
+            .with_context(|| format!("core {method}: no answer in {CALL_TIMEOUT:?}"))?
+            .with_context(|| format!("core {method}: read the answer"))?
+            .with_context(|| format!("core closed the connection on {method}"))?;
+        let mut res: Value = serde_json::from_str(&line)
+            .with_context(|| format!("core {method}: unreadable answer"))?;
+        if let Some(err) = res.get("error") {
+            return Err(refusal(method, err));
+        }
+        Ok((res["result"].take(), lines, wr))
+    }
+
+    async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        Ok(self.rpc_stream(method, params).await?.0)
+    }
+
+    async fn inventory(&self) -> Result<Vec<Value>> {
+        let labels = json!({ "fleet.instance": self.instance });
+        let list = self
+            .rpc("terminal.list", json!({ "labels": labels }))
+            .await?;
+        Ok(list["terminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| owned(t, &self.instance))
+            .cloned()
+            .collect())
+    }
+
+    async fn terminal(&self, target: &str) -> Result<Value> {
+        let found: Vec<Value> = self
+            .inventory()
+            .await?
+            .into_iter()
+            .filter(|t| {
+                t["address"].as_str() == Some(target)
+                    || t["labels"]["fleet.name"].as_str() == Some(target)
+            })
+            .collect();
+        match found.as_slice() {
+            [t] => Ok(t.clone()),
+            [] => Err(NotTaken(format!("pane_not_found: no fleet terminal {target:?}")).into()),
+            _ => Err(NotTaken(format!(
+                "invalid_params: {target:?} names more than one terminal"
+            ))
+            .into()),
+        }
+    }
+
+    fn check_name(&self, terms: &[Value], pane: &str, name: &str) -> Result<()> {
+        let valid = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            && !core_terminal_address(name)
+            && name != "operator";
+        if !valid {
+            return Err(NotTaken(format!(
+                "invalid_params: {name:?} is invalid, `operator`, or a possible Core terminal address"
+            ))
+            .into());
+        }
+        if terms.iter().any(|t| {
+            t["address"].as_str() == Some(name)
+                || (t["address"].as_str() != Some(pane)
+                    && t["labels"]["fleet.name"].as_str() == Some(name))
+        }) {
+            return Err(NotTaken(format!(
+                "invalid_params: a fleet terminal is already named {name:?}"
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The active local Herdr App space. Core intentionally knows no spaces; the app's control
+    /// CLI is the only public way to read the window's active one.
+    async fn app_space(&self) -> Result<String> {
+        let mut cmd = tokio::process::Command::new(&self.app);
+        cmd.arg("ls")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = match tokio::time::timeout(CALL_TIMEOUT, cmd.output()).await {
+            // This still runs before `terminal.run`: its failure proves nothing was launched.
+            Err(_) => {
+                return Err(
+                    NotTaken(format!("herdr-app ls: no answer in {CALL_TIMEOUT:?}")).into(),
+                );
+            }
+            Ok(out) => out.map_err(|e| NotTaken(format!("run {}: {e}", self.app.display())))?,
+        };
+        if !out.status.success() {
+            return Err(NotTaken(format!(
+                "herdr-app ls: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+            .into());
+        }
+        let v: Value =
+            serde_json::from_slice(&out.stdout).context("herdr-app ls: unreadable answer")?;
+        v["spaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["active"] == json!(true) && s["machine"].is_null())
+            .and_then(|s| s["id"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| NotTaken("select a local space in Herdr App first".to_string()).into())
+    }
+
+    /// A setup shell in `cwd`, labeled as this fleet's. The shell shim copies Core's terminal
+    /// id into herdr's pane attribution marker, then removes every Core socket variable before
+    /// the shell — and later the agent — starts. It is not `HERDR_ENV`: with no herdr socket to
+    /// answer `agent.get`, the pane's fleet CLI uses its explicit `AGENT_FLEET_*` identity, as
+    /// Orca's and tmux's do. PATH is inherited unchanged and `GIT_ALLOW_PROTOCOL` is never set
+    /// here (the prototype's M1/M2).
+    async fn launch(&self, cwd: &str, extra: &[(&str, &str)]) -> Result<Value> {
+        let mut labels = json!({
+            "fleet.instance": self.instance,
+            "herdr.space": self.app_space().await?,
+        });
+        for (k, v) in extra {
+            labels[*k] = json!(v);
+        }
+        let script = format!(
+            "export HERDR_PANE_ID=\"$HC_TERMINAL_ID\"\nexport HERDR_SESSION={}\nunset HC_SOCKET HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SESSION HERDR_SOCKET_PATH HERDR_ENV\nexec \"$@\"",
+            crate::rotate::sh_quote(&self.session)
+        );
+        self.rpc(
+            "terminal.run",
+            json!({
+                "argv": ["/bin/sh", "-c", script, "fleet", "/bin/sh", "-i"],
+                "cwd": cwd,
+                "labels": labels,
+                "no_parent": true,
+                "no_notify": true,
+                "rm": true,
+            }),
+        )
+        .await
+    }
+
+    fn save_trees(&self) -> Result<()> {
+        let trees = self.trees.lock().unwrap();
+        let tmp = self.trees_file.with_extension("tmp");
+        if let Some(parent) = self.trees_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&tmp, serde_json::to_string_pretty(&*trees)?)?;
+        std::fs::rename(&tmp, &self.trees_file)?;
+        Ok(())
+    }
+
+    /// `<checkout>/.worktree/<branch>` by plain git, never a Core or app worktree feature. The
+    /// checkout must be the main one and `.worktree/` must already be ignored; this backend does
+    /// not edit the repository's ignore policy for the user.
+    async fn new_tree(&self, repo: &str, branch: &str, base: &str) -> Result<String> {
+        let checkout = Path::new(repo);
+        let root = crate::spawn::git(checkout, &["rev-parse", "--show-toplevel"])
+            .await?
+            .trim()
+            .to_string();
+        if crate::scan::real(&root) != crate::scan::real(repo) {
+            return Err(NotTaken(
+                "invalid_params: worktree creation requires the main checkout".into(),
+            )
+            .into());
+        }
+        let common = crate::spawn::git(
+            checkout,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await?
+        .trim()
+        .to_string();
+        if crate::scan::real(&common) != crate::scan::real(&format!("{root}/.git")) {
+            return Err(NotTaken(
+                "invalid_params: worktree creation requires the main checkout".into(),
+            )
+            .into());
+        }
+        crate::spawn::git(checkout, &["check-ref-format", "--branch", branch]).await?;
+        let base = if base.is_empty() { "HEAD" } else { base };
+        let object = format!("{base}^{{commit}}");
+        let sha = crate::spawn::git(
+            checkout,
+            &["rev-parse", "--verify", "--end-of-options", &object],
+        )
+        .await?
+        .trim()
+        .to_string();
+        if branch.starts_with(['/', '.'])
+            || branch
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(NotTaken(format!("invalid_params: unsafe branch name {branch:?}")).into());
+        }
+        crate::spawn::git(checkout, &["check-ignore", ".worktree/"])
+            .await
+            .map_err(|e| {
+                NotTaken(format!(
+                    "invalid_params: .worktree/ is not ignored in {repo}: {e:#}"
+                ))
+            })?;
+        let parent = Path::new(&root).join(".worktree");
+        let tree_path = parent.join(branch);
+        if tree_path.exists() {
+            return Err(NotTaken(format!("invalid_params: {} exists", tree_path.display())).into());
+        }
+        std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
+        let tree = tree_path.to_string_lossy().into_owned();
+        crate::spawn::git(checkout, &["worktree", "add", "-b", branch, &tree, &sha]).await?;
+        Ok(crate::scan::real(&tree))
+    }
+
+    async fn unmake_tree(&self, repo: &str, tree: &str, branch: &str) {
+        for args in [
+            &["worktree", "remove", "--force", tree][..],
+            &["branch", "-D", branch][..],
+        ] {
+            if let Err(e) = crate::spawn::git(Path::new(repo), args).await {
+                eprintln!("agent-fleet host: herdr-app: undo worktree {tree}: {e:#}");
+            }
+        }
+    }
+
+    async fn wait_terminal(
+        &self,
+        pane: &str,
+        until: &Value,
+        ms: u64,
+        proof: Option<(u64, Option<String>)>,
+    ) -> Result<Value> {
+        let until: Vec<&str> = until
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if until.is_empty() {
+            return Err(NotTaken("invalid_params: wait.until is empty".into()).into());
+        }
+        let (snapshot, mut lines, _wr) = self
+            .rpc_stream("events.subscribe", json!({ "terminal": pane }))
+            .await?;
+        let mut term = snapshot["terminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["address"].as_str() == Some(pane))
+            .cloned();
+        let floor = snapshot["seq"].as_u64().unwrap_or(0);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            if let Some(t) = &term {
+                // A finished terminal still sits in Core's snapshots until its `rm` removal;
+                // waiting on it would only time out. A kept terminal whose holder was lost is
+                // live in Core's vocabulary, but this fleet's pane ended with that program.
+                let lost = t["pid"].is_null()
+                    && t["reason"].as_str().is_some_and(|r| r != "spawn_pending");
+                if t["state"].as_str() != Some("live") || lost {
+                    bail!("pane_not_found: {pane} ended while waiting");
+                }
+                let state = status_word(t);
+                let turn = t["turn"].as_u64().unwrap_or(0);
+                let proved = match proof {
+                    None => until.contains(&state),
+                    Some((after, ref baseline)) => {
+                        until.contains(&state)
+                            && (turn > after || Some(state.to_string()) != *baseline)
+                    }
+                };
+                if proved {
+                    return Ok(json!({ "agent": info(t) }));
+                }
+            } else {
+                bail!("pane_not_found: {pane} is already gone");
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                bail!("timeout: {pane} is not {until:?} after {ms} ms");
+            }
+            let line = match tokio::time::timeout(deadline - now, lines.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => bail!("core ended the events subscription"),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => bail!("timeout: {pane} is not {until:?} after {ms} ms"),
+            };
+            let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match ev["method"].as_str() {
+                Some("event") => {
+                    let p = &ev["params"];
+                    if p["seq"].as_u64().unwrap_or(0) <= floor {
+                        continue;
+                    }
+                    let kind = p["type"].as_str().unwrap_or_default();
+                    if matches!(kind, "removed" | "finished" | "lost") {
+                        bail!("pane_not_found: {pane} ended while waiting");
+                    }
+                    if let Some(t) = &mut term {
+                        apply_event(t, kind, &p["data"]);
+                    } else if matches!(kind, "created" | "restarted") {
+                        term = Some(p["data"].clone());
+                    }
+                }
+                Some("missed") => {
+                    term = ev["params"]["terminals"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|t| t["address"].as_str() == Some(pane))
+                        .cloned();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn close_terminal(&self, key: &str, workspace: bool) -> Result<Value> {
+        match self.terminal(key).await {
+            Ok(t) => {
+                let address = t["address"].as_str().unwrap_or_default();
+                match self
+                    .rpc("terminal.kill", json!({ "terminal": address }))
+                    .await
+                {
+                    Ok(_) => {}
+                    // `rm` can delete the terminal before Core writes kill's answer; the close
+                    // then answers not_found although its action exactly succeeded.
+                    Err(e)
+                        if e.downcast_ref::<NotTaken>()
+                            .is_some_and(|n| n.0.contains("pane_not_found")) => {}
+                    Err(e) => return Err(e),
+                }
+                Ok(json!({}))
+            }
+            Err(e) if workspace && format!("{e:#}").contains("pane_not_found") => {
+                Ok(json!({ "closed": true }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// One herdr method, answered through Core.
+    pub async fn call(self: &Arc<Self>, method: &str, p: Value) -> Result<Value> {
+        let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+        match method {
+            "ping" => {
+                self.rpc("server.status", json!({})).await?;
+                Ok(json!({ "protocol": crate::host::HERDR_PROTOCOL }))
+            }
+            "agent.list" => {
+                let agents: Vec<Value> = self.inventory().await?.iter().map(info).collect();
+                Ok(json!({ "agents": agents }))
+            }
+            "agent.get" => {
+                let t = self.terminal(&s("target")).await?;
+                Ok(json!({ "agent": info(&t) }))
+            }
+            "agent.rename" => {
+                let t = self.terminal(&s("target")).await?;
+                let pane = t["address"].as_str().unwrap_or_default().to_string();
+                let terms = self.inventory().await?;
+                self.check_name(&terms, &pane, &s("name"))?;
+                self.rpc(
+                    "terminal.label",
+                    json!({ "terminal": pane, "labels": { "fleet.name": s("name") } }),
+                )
+                .await?;
+                Ok(json!({}))
+            }
+            "pane.process_info" => {
+                let t = self.terminal(&s("pane_id")).await?;
+                let pid = t["pid"].as_u64().ok_or_else(|| {
+                    NotTaken(format!(
+                        "pane_not_found: {} has no live shell pid",
+                        s("pane_id")
+                    ))
+                })?;
+                Ok(json!({ "process_info": {
+                    "pane_id": t["address"],
+                    "shell_pid": pid,
+                    "foreground_process_group_id": t["foreground"]["pid"],
+                }}))
+            }
+            "workspace.create" => {
+                let t = self.launch(&s("cwd"), &[("fleet.shell", "setup")]).await?;
+                Ok(json!({
+                    "root_pane": { "pane_id": t["address"] },
+                    "workspace": { "workspace_id": t["address"], "worktree": { "checkout_path": s("cwd") } },
+                }))
+            }
+            "worktree.create" => {
+                let (repo, branch, base, label) = (s("cwd"), s("branch"), s("base"), s("label"));
+                let tree = self.new_tree(&repo, &branch, &base).await?;
+                let made = match self
+                    .launch(
+                        &tree,
+                        &[("fleet.shell", "setup"), ("fleet.branch", &branch)],
+                    )
+                    .await
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        // Core's explicit refusal proves no terminal survived; a lost answer does
+                        // not. Only the first may drop the tree the shell may already be using.
+                        if e.downcast_ref::<NotTaken>().is_some() {
+                            self.unmake_tree(&repo, &tree, &branch).await;
+                        }
+                        return Err(e);
+                    }
+                };
+                let pane = made["address"].as_str().unwrap_or_default().to_string();
+                self.trees.lock().unwrap().insert(
+                    pane.clone(),
+                    Tree {
+                        repo: repo.clone(),
+                        path: tree.clone(),
+                        branch: branch.clone(),
+                        label,
+                    },
+                );
+                if let Err(e) = self.save_trees() {
+                    // The shell is already running. The rollback tree may be dropped only when
+                    // Core proves it is gone; an uncertain kill leaves both behind, attributed in
+                    // memory, rather than a live agent suddenly losing its cwd.
+                    match self.rpc("terminal.kill", json!({ "terminal": pane })).await {
+                        Ok(_) => self.unmake_tree(&repo, &tree, &branch).await,
+                        Err(kill) if format!("{kill:#}").contains("pane_not_found") => {
+                            self.unmake_tree(&repo, &tree, &branch).await
+                        }
+                        Err(_) => {}
+                    }
+                    return Err(acted(e));
+                }
+                Ok(json!({
+                    "root_pane": { "pane_id": pane },
+                    "workspace": { "workspace_id": pane },
+                    "worktree": { "path": tree },
+                }))
+            }
+            "worktree.list" => {
+                let repo = crate::scan::real(&s("cwd"));
+                let worktrees: Vec<Value> = self
+                    .trees
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, t)| {
+                        crate::scan::real(&t.repo) == repo && Path::new(&t.path).exists()
+                    })
+                    .map(|(pane, t)| {
+                        json!({
+                            "branch": t.branch,
+                            "label": t.label,
+                            "open_workspace_id": pane,
+                            "path": t.path,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "worktrees": worktrees }))
+            }
+            "worktree.remove" => {
+                let pane = s("workspace_id");
+                let tree = self
+                    .trees
+                    .lock()
+                    .unwrap()
+                    .get(&pane)
+                    .cloned()
+                    .ok_or_else(|| {
+                        NotTaken(format!(
+                            "invalid_target: {pane} holds no worktree the fleet made here"
+                        ))
+                    })?;
+                // The pane is normally already closed. If it is not, it is part of the workspace
+                // being removed; a missing one is already the goal. Every other answer stops the
+                // removal: an inventory or kill failure proves neither that the terminal is gone
+                // nor that it is still live, and the tree must not drop out from under it.
+                let missing = |e: &anyhow::Error| format!("{e:#}").contains("pane_not_found");
+                match self.terminal(&pane).await {
+                    Ok(_) => match self.rpc("terminal.kill", json!({ "terminal": pane })).await {
+                        Ok(_) => {}
+                        Err(e) if missing(&e) => {}
+                        Err(e) => return Err(e),
+                    },
+                    Err(e) if missing(&e) => {}
+                    Err(e) => return Err(e),
+                }
+                let current =
+                    crate::spawn::git(Path::new(&tree.path), &["branch", "--show-current"])
+                        .await
+                        .map_err(acted)?
+                        .trim()
+                        .to_string();
+                if current != tree.branch {
+                    bail!(
+                        "worktree_changed_branch: {} is on {current}, not {}",
+                        tree.path,
+                        tree.branch
+                    );
+                }
+                let mut args = vec!["worktree", "remove"];
+                if p["force"] == json!(true) {
+                    args.push("--force");
+                }
+                args.push(&tree.path);
+                crate::spawn::git(Path::new(&tree.repo), &args)
+                    .await
+                    .map_err(acted)?;
+                self.trees.lock().unwrap().remove(&pane);
+                self.save_trees().map_err(acted)?;
+                Ok(json!({ "removed": tree.path }))
+            }
+            "pane.close" => self.close_terminal(&s("pane_id"), false).await,
+            "workspace.close" => self.close_terminal(&s("workspace_id"), true).await,
+            "pane.read" | "agent.read" => {
+                let key = if method == "pane.read" {
+                    s("pane_id")
+                } else {
+                    s("target")
+                };
+                let t = self.terminal(&key).await?;
+                let address = t["address"].as_str().unwrap_or_default();
+                let read = self
+                    .rpc(
+                        "terminal.read",
+                        json!({ "terminal": address, "lines": p["lines"].as_u64().unwrap_or(0) }),
+                    )
+                    .await?;
+                Ok(json!({ "read": read }))
+            }
+            "pane.wait_for_output" => {
+                let t = self.terminal(&s("pane_id")).await?;
+                let address = t["address"].as_str().unwrap_or_default().to_string();
+                let marker = p["match"]["value"].as_str().unwrap_or_default().to_string();
+                let lines = p["lines"].as_u64().unwrap_or(80);
+                let ms = p["timeout_ms"].as_u64().unwrap_or(2_000);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+                loop {
+                    let read = self
+                        .rpc(
+                            "terminal.read",
+                            json!({ "terminal": address, "lines": lines }),
+                        )
+                        .await?;
+                    if read["text"].as_str().unwrap_or_default().contains(&marker) {
+                        return Ok(json!({}));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        bail!("timeout: {marker:?} not in {address} after {ms} ms");
+                    }
+                    tokio::time::sleep(WAIT_POLL).await;
+                }
+            }
+            "pane.send_input" => {
+                let t = self.terminal(&s("pane_id")).await?;
+                if t["labels"]["fleet.shell"].as_str() != Some("setup") {
+                    return Err(NotTaken(format!(
+                        "agent_pane_busy: {} is not a setup shell",
+                        s("pane_id")
+                    ))
+                    .into());
+                }
+                let keys: Vec<&str> = p["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if keys != ["enter"] {
+                    return Err(NotTaken(
+                        "invalid_params: pane.send_input is text plus enter".into(),
+                    )
+                    .into());
+                }
+                let address = t["address"].as_str().unwrap_or_default();
+                self.rpc(
+                    "terminal.send",
+                    json!({ "terminal": address, "text": s("text") }),
+                )
+                .await?;
+                Ok(json!({}))
+            }
+            "pane.send_keys" | "agent.send_keys" => {
+                let key = if method == "pane.send_keys" {
+                    s("pane_id")
+                } else {
+                    s("target")
+                };
+                let t = self.terminal(&key).await?;
+                let address = t["address"].as_str().unwrap_or_default();
+                self.rpc(
+                    "terminal.keys",
+                    json!({ "terminal": address, "keys": p["keys"] }),
+                )
+                .await?;
+                Ok(json!({}))
+            }
+            "agent.wait" => {
+                let t = self.terminal(&s("target")).await?;
+                let pane = t["address"].as_str().unwrap_or_default();
+                let ms = p["timeout_ms"].as_u64().unwrap_or(30_000);
+                self.wait_terminal(pane, &p["until"], ms, None).await
+            }
+            "agent.start" => {
+                let t = self.terminal(&s("pane_id")).await?;
+                let pane = t["address"].as_str().unwrap_or_default().to_string();
+                let running = info(&t);
+                if t["labels"]["fleet.shell"].as_str() != Some("setup")
+                    || !running["agent"].is_null()
+                {
+                    return Err(
+                        NotTaken(format!("agent_pane_busy: {pane} is not a setup shell")).into(),
+                    );
+                }
+                let terms = self.inventory().await?;
+                self.check_name(&terms, &pane, &s("name"))?;
+                self.rpc(
+                    "terminal.label",
+                    json!({ "terminal": pane, "labels": {
+                        "fleet.name": s("name"), "fleet.kind": s("kind"), "fleet.shell": "",
+                    }}),
+                )
+                .await?;
+                let argv: Vec<String> = std::iter::once(s("kind"))
+                    .chain(
+                        p["args"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string),
+                    )
+                    .collect();
+                let line = format!(
+                    "exec {}",
+                    argv.iter()
+                        .map(|a| crate::rotate::sh_quote(a))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                let sent = self
+                    .rpc("terminal.send", json!({ "terminal": pane, "text": line }))
+                    .await;
+                if let Err(e) = sent {
+                    // Only Core's definite refusal proves nothing was typed. An internal,
+                    // cancelled or unavailable answer can be lost after the paste, and restoring
+                    // setup then would let a retry type a second exec over the first.
+                    if e.downcast_ref::<NotTaken>().is_some() {
+                        let _ = self
+                            .rpc(
+                                "terminal.label",
+                                json!({ "terminal": pane, "labels": { "fleet.shell": "setup" } }),
+                            )
+                            .await;
+                    }
+                    return Err(e);
+                }
+                // Typed: every failure from here is unknown-action, never `NotTaken`.
+                let ms = p["timeout_ms"].as_u64().unwrap_or(120_000);
+                let until = json!(["idle", "working", "done", "blocked", "error"]);
+                self.wait_terminal(&pane, &until, ms, Some((0, None)))
+                    .await
+                    .map_err(acted)
+            }
+            "agent.prompt" => {
+                let t = self.terminal(&s("target")).await?;
+                let pane = t["address"].as_str().unwrap_or_default().to_string();
+                let a = info(&t);
+                let state = a["agent_status"].as_str().unwrap_or_default();
+                if a["agent"].is_null() || !matches!(state, "idle" | "done" | "working") {
+                    return Err(NotTaken(format!(
+                        "agent_not_accepting: {} is {state}",
+                        s("target")
+                    ))
+                    .into());
+                }
+                let mut params = json!({ "terminal": pane, "text": s("text") });
+                // Core's exact-state guard exists for idle and working. `done` cannot be guarded
+                // there, so the turn proof below is what counts for it.
+                if matches!(state, "idle" | "working") {
+                    params["if"] = json!(state);
+                }
+                let answer = self.rpc("terminal.send", params).await?;
+                if p["wait"].is_object() {
+                    let wait = &p["wait"];
+                    let ms = wait["timeout_ms"].as_u64().unwrap_or(30_000);
+                    let baseline = answer["status"].as_str().map(str::to_string);
+                    let turn = answer["turn"]
+                        .as_u64()
+                        .unwrap_or_else(|| t["turn"].as_u64().unwrap_or(0));
+                    self.wait_terminal(&pane, &wait["until"], ms, Some((turn, baseline)))
+                        .await
+                        .map_err(acted)?;
+                }
+                Ok(json!({}))
+            }
+            other => Err(NotTaken(format!(
+                "unknown_method: {other} has no Herdr App equivalent"
+            ))
+            .into()),
+        }
+    }
+
+    /// herdr's `events.subscribe`, directly from Core's push subscription.
+    pub async fn subscribe(self: &Arc<Self>, subs: &Value) -> Result<CoreFeed> {
+        let labels = json!({ "fleet.instance": self.instance });
+        let (snapshot, lines, wr) = self
+            .rpc_stream("events.subscribe", json!({ "labels": labels }))
+            .await?;
+        Ok(CoreFeed::new(
+            lines,
+            wr,
+            self.instance.clone(),
+            snapshot,
+            wants_of(subs),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::sync::broadcast;
+
+    #[derive(Default)]
+    struct CoreState {
+        terminals: BTreeMap<String, Value>,
+        requests: Vec<(String, Value)>,
+        next: u32,
+        seq: u64,
+        events: Option<broadcast::Sender<String>>,
+        send_error: Option<String>,
+        kill_error: Option<String>,
+        drop_run_response: bool,
+    }
+
+    struct FakeCore {
+        socket: PathBuf,
+        state: Arc<Mutex<CoreState>>,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    fn labels_of(params: &Value) -> BTreeMap<String, String> {
+        params["labels"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+            .collect()
+    }
+
+    fn matches_labels(t: &Value, labels: &BTreeMap<String, String>) -> bool {
+        labels
+            .iter()
+            .all(|(k, v)| t["labels"][k].as_str() == Some(v))
+    }
+
+    fn terminal(address: &str, cwd: &str, labels: Value) -> Value {
+        json!({
+            "address": address,
+            "argv": ["/bin/sh", "-i"],
+            "cwd": cwd,
+            "state": "live",
+            "labels": labels,
+            "name": null,
+            "status": null,
+            "records": {},
+            "reported": false,
+            "turn": 0,
+            "pid": 4321,
+            "foreground": { "pid": 4321, "name": "sh", "argv": ["sh"], "cwd": cwd },
+        })
+    }
+
+    async fn write_json(wr: &mut tokio::net::unix::OwnedWriteHalf, v: Value) {
+        wr.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+    }
+
+    fn emit(state: &Arc<Mutex<CoreState>>, terminal: &str, kind: &str, data: Value) {
+        let line = {
+            let mut st = state.lock().unwrap();
+            st.seq += 1;
+            json!({
+                "jsonrpc": "2.0", "method": "event",
+                "params": { "type": kind, "terminal": terminal, "data": data, "seq": st.seq }
+            })
+            .to_string()
+        };
+        if let Some(tx) = state.lock().unwrap().events.as_ref() {
+            let _ = tx.send(line);
+        }
+    }
+
+    fn set_status(state: &Arc<Mutex<CoreState>>, terminal: &str, word: &str, app: &str) {
+        let status = json!({"state": word, "app": app});
+        {
+            let mut st = state.lock().unwrap();
+            let t = st.terminals.get_mut(terminal).unwrap();
+            t["status"] = status.clone();
+            t["reported"] = json!(true);
+        }
+        emit(
+            state,
+            terminal,
+            "status",
+            json!({"status": status, "records": {}, "reported": true, "status_ms": 1}),
+        );
+    }
+
+    async fn handle(stream: tokio::net::UnixStream, state: Arc<Mutex<CoreState>>) {
+        let (rd, mut wr) = stream.into_split();
+        let mut lines = BufReader::new(rd).lines();
+        let Some(line) = lines.next_line().await.unwrap() else {
+            return;
+        };
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let method = req["method"].as_str().unwrap().to_string();
+        let params = req["params"].clone();
+        let id = req["id"].clone();
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .push((method.clone(), params.clone()));
+        if method == "events.subscribe" {
+            let (result, rx) = {
+                let mut st = state.lock().unwrap();
+                if st.events.is_none() {
+                    let (tx, _) = broadcast::channel(64);
+                    st.events = Some(tx);
+                }
+                let rx = st.events.as_ref().unwrap().subscribe();
+                let labels = labels_of(&params);
+                let terminals: Vec<Value> = st
+                    .terminals
+                    .values()
+                    .filter(|t| matches_labels(t, &labels))
+                    .cloned()
+                    .collect();
+                (
+                    json!({"seq": st.seq, "terminals": terminals, "channel": null}),
+                    rx,
+                )
+            };
+            write_json(&mut wr, json!({"jsonrpc":"2.0","id":id,"result":result})).await;
+            let mut rx = rx;
+            while let Ok(line) = rx.recv().await {
+                wr.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            }
+            return;
+        }
+        let mut after: Option<(String, String, Value)> = None;
+        let mut error: Option<Value> = None;
+        let result = {
+            let mut st = state.lock().unwrap();
+            match method.as_str() {
+                "server.status" => json!({"version":"test"}),
+                "terminal.list" => {
+                    let labels = labels_of(&params);
+                    json!({"terminals": st.terminals.values().filter(|t| matches_labels(t, &labels)).cloned().collect::<Vec<_>>()})
+                }
+                "terminal.run" => {
+                    st.next += 1;
+                    let address = format!("t{}", st.next);
+                    let t = terminal(
+                        &address,
+                        params["cwd"].as_str().unwrap_or("/"),
+                        params["labels"].clone(),
+                    );
+                    st.terminals.insert(address.clone(), t.clone());
+                    after = Some((address, "created".into(), t.clone()));
+                    t
+                }
+                "terminal.label" => {
+                    let key = params["terminal"].as_str().unwrap().to_string();
+                    let t = st.terminals.get_mut(&key).unwrap();
+                    for (k, v) in params["labels"].as_object().unwrap() {
+                        if v.as_str().is_none_or(str::is_empty) {
+                            t["labels"].as_object_mut().unwrap().remove(k);
+                        } else {
+                            t["labels"][k] = v.clone();
+                        }
+                    }
+                    let t = t.clone();
+                    after = Some((key, "labels".into(), json!({"labels": t["labels"].clone()})));
+                    t
+                }
+                "terminal.send" => {
+                    if let Some(kind) = st.send_error.clone() {
+                        error = Some(
+                            json!({"code":-32000,"message":format!("send {kind}"),"data":{"kind":kind,"hint":"test"}}),
+                        );
+                        Value::Null
+                    } else {
+                        let t = &st.terminals[params["terminal"].as_str().unwrap()];
+                        json!({"status": t["status"]["state"].clone(), "turn": t["turn"].clone(), "started": false, "wait": null})
+                    }
+                }
+                "terminal.keys" => json!({"status": null, "turn": 0}),
+                "terminal.kill" => {
+                    if let Some(kind) = st.kill_error.clone() {
+                        error = Some(
+                            json!({"code":-32000,"message":format!("kill {kind}"),"data":{"kind":kind}}),
+                        );
+                        Value::Null
+                    } else {
+                        let key = params["terminal"].as_str().unwrap();
+                        let t = st.terminals.remove(key).unwrap();
+                        after = Some((key.into(), "removed".into(), json!({})));
+                        t
+                    }
+                }
+                "terminal.read" => {
+                    json!({"text":"screen text","complete":true,"how":"screen","why":null})
+                }
+                other => panic!("unexpected core method {other}"),
+            }
+        };
+        if let Some((key, kind, data)) = after.take() {
+            emit(&state, &key, &kind, data);
+        }
+        if method == "terminal.run" && state.lock().unwrap().drop_run_response {
+            return;
+        }
+        if method == "terminal.kill" && error.is_none() {
+            error = Some(
+                json!({"code":-32000,"message":"terminal was removed","data":{"kind":"not_found"}}),
+            );
+        }
+        if let Some(error) = error {
+            write_json(&mut wr, json!({"jsonrpc":"2.0","id":id,"error":error})).await;
+        } else {
+            write_json(&mut wr, json!({"jsonrpc":"2.0","id":id,"result":result})).await;
+        }
+    }
+
+    async fn fake_core(dir: &Path) -> FakeCore {
+        let socket = dir.join("core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(Mutex::new(CoreState::default()));
+        let serve_state = state.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle(stream, serve_state.clone()));
+            }
+        });
+        FakeCore {
+            socket,
+            state,
+            _server: server,
+        }
+    }
+
+    fn put_terminal(core: &FakeCore, t: Value) {
+        core.state
+            .lock()
+            .unwrap()
+            .terminals
+            .insert(t["address"].as_str().unwrap().into(), t);
+    }
+
+    fn requests(core: &FakeCore, method: &str) -> Vec<Value> {
+        core.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    fn app_stub(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("herdr-app");
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s' '{\"spaces\":[{\"id\":\"space-1\",\"active\":true,\"machine\":null}]}'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn backend(core: &FakeCore, dir: &Path) -> Arc<HerdrApp> {
+        HerdrApp::for_test(
+            &core.socket,
+            "inst",
+            "sess",
+            dir.join("trees.json"),
+            app_stub(dir),
+        )
+    }
+
+    fn fleet_labels(extra: &[(&str, &str)]) -> Value {
+        let mut labels = json!({"fleet.instance": "inst"});
+        for (k, v) in extra {
+            labels[*k] = json!(v);
+        }
+        labels
+    }
+
+    #[test]
+    fn core_json_rpc_errors_keep_their_kind_and_uncertain_failures_are_not_refusals() {
+        let not_found = json!({
+            "code": -32000,
+            "message": "t9 does not exist",
+            "data": {"kind": "not_found", "hint": "hc ls"}
+        });
+        let e = refusal("terminal.send", &not_found);
+        assert!(e.downcast_ref::<NotTaken>().is_some(), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("pane_not_found: t9 does not exist"),
+            "{e:#}"
+        );
+
+        let unavailable = json!({
+            "code": -32000,
+            "message": "the holder did not answer",
+            "data": {"kind": "unavailable", "hint": "retry"}
+        });
+        let e = refusal("terminal.send", &unavailable);
+        assert!(
+            e.downcast_ref::<NotTaken>().is_none(),
+            "an unavailable send may already have been typed: {e:#}"
+        );
+        assert!(format!("{e:#}").contains("unavailable"), "{e:#}");
+
+        let settling = json!({
+            "code": -32000,
+            "message": "t9 is still starting: its output has not settled",
+            "data": {"kind": "unavailable", "hint": "nothing was typed; check hc read t9, then retry"}
+        });
+        let e = refusal("terminal.send", &settling);
+        assert!(
+            e.downcast_ref::<NotTaken>().is_some(),
+            "Core's settle error explicitly proves nothing was typed: {e:#}"
+        );
+    }
+
+    #[test]
+    fn core_terminal_addresses_use_cores_whole_local_alphabet() {
+        for pane in ["t1", "t9", "t10", "t1b", "t9z", "t100"] {
+            assert!(core_terminal_address(pane), "{pane}");
+        }
+        for pane in ["", "t", "t0", "t01", "x1", "machine/t1", "t1a", "%1"] {
+            assert!(!core_terminal_address(pane), "{pane}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_list_scopes_live_local_labeled_terminals() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(
+            &core,
+            terminal(
+                "t1",
+                "/trees/w-1",
+                fleet_labels(&[("fleet.name", "w-1"), ("fleet.kind", "claude")]),
+            ),
+        );
+        core.state.lock().unwrap().terminals.get_mut("t1").unwrap()["status"] =
+            json!({"state":"working","app":"claude"});
+        put_terminal(
+            &core,
+            terminal("t2", "/other", json!({"fleet.instance":"other"})),
+        );
+        let mut finished = terminal("t3", "/done", fleet_labels(&[]));
+        finished["state"] = json!("finished");
+        put_terminal(&core, finished);
+        put_terminal(&core, terminal("machine/t9", "/remote", fleet_labels(&[])));
+
+        let app = backend(&core, d.path());
+        let got = app.call("agent.list", json!({})).await.unwrap();
+        assert_eq!(
+            got,
+            json!({"agents": [{
+                "pane_id":"t1", "workspace_id":"t1", "cwd":"/trees/w-1",
+                "foreground_cwd":"/trees/w-1", "name":"w-1", "agent":"claude", "agent_status":"working"
+            }]})
+        );
+        let one = app
+            .call("agent.get", json!({"target":"w-1"}))
+            .await
+            .unwrap();
+        assert_eq!(one["agent"]["pane_id"], "t1");
+        let err = app
+            .call("agent.get", json!({"target":"t2"}))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("pane_not_found"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn workspace_create_runs_a_labeled_shell_without_core_access_in_its_env() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        let got = app
+            .call("workspace.create", json!({"cwd":"/tree","label":"w-1"}))
+            .await
+            .unwrap();
+        assert_eq!(got["root_pane"]["pane_id"], "t1");
+        assert_eq!(got["workspace"]["workspace_id"], "t1");
+        let runs = requests(&core, "terminal.run");
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert_eq!(run["cwd"], "/tree");
+        assert_eq!(run["labels"]["fleet.instance"], "inst");
+        assert_eq!(run["labels"]["fleet.shell"], "setup");
+        assert_eq!(run["labels"]["herdr.space"], "space-1");
+        assert_eq!(run["no_parent"], true);
+        assert_eq!(run["no_notify"], true);
+        assert_eq!(run["rm"], true);
+        let script = run["argv"][2].as_str().unwrap();
+        assert!(
+            script.contains("HERDR_PANE_ID=\"$HC_TERMINAL_ID\""),
+            "{script}"
+        );
+        assert!(script.contains("HERDR_SESSION=sess"), "{script}");
+        assert!(
+            script.contains(
+                "unset HC_SOCKET HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SESSION HERDR_SOCKET_PATH HERDR_ENV"
+            ),
+            "{script}"
+        );
+        assert!(
+            run["env"]["HC_SOCKET"].is_null(),
+            "the agent env never carries Core's socket"
+        );
+        assert!(
+            run["env"]["HERDR_ENV"].is_null(),
+            "with no herdr socket to answer agent.get, this pane is Orca-like to the fleet CLI"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_rename_refuses_a_name_core_or_a_shell_would_misread() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(
+            &core,
+            terminal("t1", "/tree", fleet_labels(&[("fleet.shell", "setup")])),
+        );
+        let app = backend(&core, d.path());
+        for name in ["-lead", ".hidden", "_private"] {
+            let err = app
+                .call("agent.rename", json!({"target":"t1","name":name}))
+                .await
+                .unwrap_err();
+            assert!(err.downcast_ref::<NotTaken>().is_some(), "{name}: {err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_rename_refuses_a_name_shaped_like_a_future_core_address() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(
+            &core,
+            terminal("t1", "/tree", fleet_labels(&[("fleet.shell", "setup")])),
+        );
+        let app = backend(&core, d.path());
+        let err = app
+            .call("agent.rename", json!({"target":"t1","name":"t1b"}))
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("Core terminal address"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_start_labels_then_sends_exec_and_waits_for_a_reported_state() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(
+            &core,
+            terminal("t1", "/tree", fleet_labels(&[("fleet.shell", "setup")])),
+        );
+        let app = backend(&core, d.path());
+        let start = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.call(
+                    "agent.start",
+                    json!({"pane_id":"t1","name":"w-1","kind":"claude","args":["--print","two words"],"timeout_ms":2000}),
+                )
+                .await
+            })
+        };
+        for _ in 0..100 {
+            if !requests(&core, "terminal.send").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(requests(&core, "terminal.send").len(), 1);
+        set_status(&core.state, "t1", "working", "claude");
+        start.await.unwrap().unwrap();
+        let labels = requests(&core, "terminal.label");
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0]["labels"]["fleet.name"], "w-1");
+        assert_eq!(labels[0]["labels"]["fleet.kind"], "claude");
+        assert_eq!(labels[0]["labels"]["fleet.shell"], "");
+        let send = &requests(&core, "terminal.send")[0];
+        assert_eq!(send["terminal"], "t1");
+        assert_eq!(send["text"], "exec claude --print 'two words'");
+    }
+
+    #[tokio::test]
+    async fn agent_start_restores_setup_only_when_core_proves_nothing_was_typed() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(
+            &core,
+            terminal("t1", "/tree", fleet_labels(&[("fleet.shell", "setup")])),
+        );
+        let app = backend(&core, d.path());
+
+        core.state.lock().unwrap().send_error = Some("status_mismatch".into());
+        let err = app
+            .call(
+                "agent.start",
+                json!({"pane_id":"t1","name":"w-1","kind":"claude","args":[]}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
+        assert_eq!(
+            core.state.lock().unwrap().terminals["t1"]["labels"]["fleet.shell"],
+            "setup",
+            "Core says nothing was typed, so the pane is still a setup shell"
+        );
+
+        core.state.lock().unwrap().send_error = Some("unavailable".into());
+        let err = app
+            .call(
+                "agent.start",
+                json!({"pane_id":"t1","name":"w-1","kind":"claude","args":[]}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<NotTaken>().is_none(), "{err:#}");
+        assert!(
+            core.state.lock().unwrap().terminals["t1"]["labels"]
+                .get("fleet.shell")
+                .is_none(),
+            "an unavailable answer proves nothing: the exec may already be typed"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_proves_a_new_turn_before_done_counts_again() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let mut t = terminal(
+            "t1",
+            "/tree",
+            fleet_labels(&[("fleet.name", "w-1"), ("fleet.kind", "claude")]),
+        );
+        t["status"] = json!({"state":"done","app":"claude"});
+        t["reported"] = json!(true);
+        t["turn"] = json!(7);
+        put_terminal(&core, t);
+        let app = backend(&core, d.path());
+
+        let err = app
+            .call(
+                "agent.prompt",
+                json!({"target":"w-1","text":"brief","wait":{"until":["working","blocked","done"],"timeout_ms":40}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("timeout"), "{err:#}");
+
+        let prompt = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.call(
+                    "agent.prompt",
+                    json!({"target":"w-1","text":"brief","wait":{"until":["working","blocked","done"],"timeout_ms":2000}}),
+                )
+                .await
+            })
+        };
+        for _ in 0..100 {
+            if requests(&core, "terminal.send").len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(requests(&core, "terminal.send").len(), 2);
+        {
+            let mut st = core.state.lock().unwrap();
+            st.terminals.get_mut("t1").unwrap()["turn"] = json!(8);
+        }
+        emit(&core.state, "t1", "turn", json!({"turn": 8}));
+        prompt.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_prompts_turn_proof_still_requires_a_waited_for_state() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let mut t = terminal(
+            "t1",
+            "/tree",
+            fleet_labels(&[("fleet.name", "w-1"), ("fleet.kind", "claude")]),
+        );
+        t["status"] = json!({"state":"done","app":"claude"});
+        t["reported"] = json!(true);
+        t["turn"] = json!(7);
+        put_terminal(&core, t);
+        let app = backend(&core, d.path());
+
+        let prompt = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.call(
+                    "agent.prompt",
+                    json!({"target":"w-1","text":"brief","wait":{"until":["done"],"timeout_ms":120}}),
+                )
+                .await
+            })
+        };
+        for _ in 0..100 {
+            if !requests(&core, "terminal.send").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(requests(&core, "terminal.send").len(), 1);
+        {
+            let mut st = core.state.lock().unwrap();
+            let t = st.terminals.get_mut("t1").unwrap();
+            t["turn"] = json!(8);
+            t["status"] = json!({"state":"error","app":"claude"});
+        }
+        set_status(&core.state, "t1", "error", "claude");
+        emit(&core.state, "t1", "turn", json!({"turn": 8}));
+        let err = prompt.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("timeout"),
+            "a turn that ended in error is not the waited-for done: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_events_become_herdr_events_and_close_ends_a_pane_watch() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(
+            &core,
+            terminal("t1", "/tree", fleet_labels(&[("fleet.shell", "setup")])),
+        );
+        let app = backend(&core, d.path());
+        let mut sub = app
+            .subscribe(&json!([
+                {"type":"pane.agent_detected"},
+                {"type":"pane.closed"},
+                {"type":"pane.agent_status_changed","pane_id":"t1"}
+            ]))
+            .await
+            .unwrap();
+        let labels = fleet_labels(&[
+            ("fleet.shell", ""),
+            ("fleet.name", "w-1"),
+            ("fleet.kind", "claude"),
+        ]);
+        {
+            let mut st = core.state.lock().unwrap();
+            st.terminals.get_mut("t1").unwrap()["labels"] = labels.clone();
+        }
+        emit(&core.state, "t1", "labels", json!({"labels": labels}));
+        set_status(&core.state, "t1", "idle", "claude");
+        let first: Value = serde_json::from_str(&sub.next().await.unwrap()).unwrap();
+        assert_eq!(first["event"], "pane_agent_detected");
+        assert_eq!(first["data"]["pane_id"], "t1");
+        let initial: Value = serde_json::from_str(&sub.next().await.unwrap()).unwrap();
+        assert_eq!(initial["event"], "pane.agent_status_changed");
+        assert_eq!(initial["data"]["agent_status"], "idle");
+        set_status(&core.state, "t1", "working", "claude");
+        let working: Value = serde_json::from_str(&sub.next().await.unwrap()).unwrap();
+        assert_eq!(working["event"], "pane.agent_status_changed");
+        assert_eq!(working["data"]["agent"], "claude");
+        assert_eq!(working["data"]["agent_status"], "working");
+        let key = {
+            let mut st = core.state.lock().unwrap();
+            st.terminals.remove("t1");
+            "t1"
+        };
+        emit(&core.state, key, "removed", json!({}));
+        let mut saw_closed = false;
+        for _ in 0..3 {
+            let Some(line) = sub.next().await else { break };
+            let ev: Value = serde_json::from_str(&line).unwrap();
+            saw_closed |= ev["event"] == "pane_closed";
+        }
+        assert!(saw_closed);
+    }
+
+    #[tokio::test]
+    async fn a_status_watch_for_a_pane_already_gone_ends_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        let mut sub = app
+            .subscribe(&json!([{ "type": "pane.agent_status_changed", "pane_id": "t9" }]))
+            .await
+            .unwrap();
+        let answered =
+            tokio::time::timeout(std::time::Duration::from_millis(100), sub.next()).await;
+        assert!(
+            matches!(answered, Ok(None)),
+            "a watch that starts after its pane is gone must end, not wait forever: {answered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pane_close_accepts_a_kill_answer_lost_to_the_terminals_rm_race() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(
+            &core,
+            terminal("t1", "/tree", fleet_labels(&[("fleet.shell", "setup")])),
+        );
+        let app = backend(&core, d.path());
+        app.call("pane.close", json!({"pane_id":"t1"}))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worktree_remove_does_not_drop_a_tree_while_its_terminal_may_still_be_alive() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(
+            &core,
+            terminal("t1", "/tree", fleet_labels(&[("fleet.shell", "setup")])),
+        );
+        let app = backend(&core, d.path());
+        app.trees.lock().unwrap().insert(
+            "t1".into(),
+            Tree {
+                repo: "/repo".into(),
+                path: "/tree".into(),
+                branch: "w-1".into(),
+                label: "w-1".into(),
+            },
+        );
+        core.state.lock().unwrap().kill_error = Some("unavailable".into());
+        let err = app
+            .call("worktree.remove", json!({"workspace_id":"t1","force":true}))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unavailable"),
+            "the failed kill must stop the removal before git runs: {err:#}"
+        );
+        assert!(
+            app.trees.lock().unwrap().contains_key("t1"),
+            "the worktree stays attributed while its terminal may still be alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_create_does_not_unmake_the_tree_when_cleanup_kill_is_uncertain() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        std::fs::write(repo.join(".gitignore"), ".worktree/\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "init"]);
+
+        let core = fake_core(d.path()).await;
+        core.state.lock().unwrap().kill_error = Some("unavailable".into());
+        std::fs::create_dir(d.path().join("trees.tmp")).unwrap();
+        let app = backend(&core, d.path());
+        let err = app
+            .call(
+                "worktree.create",
+                json!({"cwd":repo,"branch":"w-1","base":"HEAD","label":"w-1"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<NotTaken>().is_none(),
+            "the terminal did start, so the failed save is an acted error: {err:#}"
+        );
+        assert!(
+            repo.join(".worktree/w-1").exists(),
+            "the tree must stay while the terminal that may be using it is unaccounted for"
+        );
+        assert!(
+            core.state.lock().unwrap().terminals.contains_key("t1"),
+            "the uncertain kill did not remove the terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_create_does_not_unmake_the_tree_when_the_launch_answer_is_lost() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        std::fs::write(repo.join(".gitignore"), ".worktree/\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "init"]);
+
+        let core = fake_core(d.path()).await;
+        core.state.lock().unwrap().drop_run_response = true;
+        let app = backend(&core, d.path());
+        let err = app
+            .call(
+                "worktree.create",
+                json!({"cwd":repo,"branch":"w-1","base":"HEAD","label":"w-1"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<NotTaken>().is_none(),
+            "a lost terminal.run answer is uncertain, never a clean refusal: {err:#}"
+        );
+        assert!(
+            repo.join(".worktree/w-1").exists(),
+            "the tree must stay while the terminal that may be using it is unaccounted for"
+        );
+        assert!(
+            core.state.lock().unwrap().terminals.contains_key("t1"),
+            "the fake really did launch a terminal before losing the answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_worktree_map_survives_a_backend_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        std::fs::write(repo.join(".gitignore"), ".worktree/\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "init"]);
+
+        let core = fake_core(d.path()).await;
+        let state_file = d.path().join("trees.json");
+        let app = HerdrApp::for_test(
+            &core.socket,
+            "inst",
+            "sess",
+            state_file.clone(),
+            app_stub(d.path()),
+        );
+        let made = app
+            .call(
+                "worktree.create",
+                json!({"cwd":repo,"branch":"w-1","base":"HEAD","label":"w-1 #1"}),
+            )
+            .await
+            .unwrap();
+        let tree = repo.join(".worktree/w-1");
+        assert!(tree.join(".git").is_file());
+        assert_eq!(made["worktree"]["path"], json!(tree.to_string_lossy()));
+        drop(app);
+
+        let restarted =
+            HerdrApp::for_test(&core.socket, "inst", "sess", state_file, app_stub(d.path()));
+        let list = restarted
+            .call("worktree.list", json!({"cwd":repo}))
+            .await
+            .unwrap();
+        assert_eq!(list["worktrees"].as_array().unwrap().len(), 1);
+        assert_eq!(list["worktrees"][0]["branch"], "w-1");
+        assert_eq!(list["worktrees"][0]["label"], "w-1 #1");
+        assert_eq!(list["worktrees"][0]["open_workspace_id"], "t1");
+        restarted
+            .call("worktree.remove", json!({"workspace_id":"t1","force":true}))
+            .await
+            .unwrap();
+        assert!(!tree.exists());
+        let empty = restarted
+            .call("worktree.list", json!({"cwd":repo}))
+            .await
+            .unwrap();
+        assert_eq!(empty["worktrees"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_wait_on_a_terminal_already_ended_fails_as_gone_not_timeout() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let mut t = terminal("t1", "/repo", fleet_labels(&[]));
+        t["state"] = json!("finished");
+        t["status"] = Value::Null;
+        put_terminal(&core, t);
+        let app = backend(&core, d.path());
+        let started = tokio::time::Instant::now();
+        let err = app
+            .wait_terminal("t1", &json!(["idle"]), 5_000, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("pane_not_found"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{err:#}");
+    }
+
+    /// Against a real Herdr App and herdr-core:
+    /// `AGENT_FLEET_TEST_CORE_SOCKET=/path/to/core.sock cargo test herdr_app_live -- --ignored`.
+    /// Makes a throwaway repo, one labeled terminal in the window's active local space, a
+    /// worktree and a status-reporting throwaway program, then closes and removes both.
+    #[tokio::test]
+    #[ignore]
+    async fn herdr_app_live() {
+        let socket = std::env::var_os("AGENT_FLEET_TEST_CORE_SOCKET")
+            .map(PathBuf::from)
+            .expect("set AGENT_FLEET_TEST_CORE_SOCKET to the machine's herdr-core socket");
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        std::fs::write(repo.join(".gitignore"), ".worktree/\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "init"]);
+
+        let program = d.path().join("fake-agent");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nprintf '\\033]7501;state=idle:app=fakeagent\\033\\\\'\nwhile :; do sleep 60; done\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let instance = format!("live-{}", std::process::id());
+        let app = Arc::new(
+            HerdrApp::new(socket, &instance, "live", d.path().join("trees.json")).unwrap(),
+        );
+        app.call("ping", json!({})).await.unwrap();
+        let branch = format!("fleet-live-{}", std::process::id());
+        let made = app
+            .call(
+                "worktree.create",
+                json!({"cwd":repo,"branch":branch,"base":"HEAD","label":"live"}),
+            )
+            .await
+            .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let tree = made["worktree"]["path"].as_str().unwrap().to_string();
+        app.call(
+            "pane.send_input",
+            json!({"pane_id":pane,"text":"printf '%s\\n' $((40 + 2))","keys":["enter"]}),
+        )
+        .await
+        .unwrap();
+        app.call(
+            "pane.wait_for_output",
+            json!({"pane_id":pane,"match":{"type":"substring","value":"42"},"timeout_ms":10_000}),
+        )
+        .await
+        .unwrap();
+        let started = app
+            .call(
+                "agent.start",
+                json!({"pane_id":pane,"name":"live-agent","kind":program,"args":[],"timeout_ms":10_000}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started["agent"]["agent_status"], "idle");
+        let got = app
+            .call("agent.get", json!({"target":"live-agent"}))
+            .await
+            .unwrap();
+        assert_eq!(got["agent"]["agent"], "fakeagent");
+        assert_eq!(got["agent"]["cwd"], tree.as_str());
+
+        let mut closed = app
+            .subscribe(&json!([{ "type": "pane.closed" }]))
+            .await
+            .unwrap();
+        app.call("worktree.remove", json!({"workspace_id":pane,"force":true}))
+            .await
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(10), closed.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ev.contains(&pane), "{ev}");
+        assert!(!Path::new(&tree).exists());
+    }
+}

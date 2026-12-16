@@ -27,6 +27,8 @@ pub enum Mux {
     Orca(Arc<Orca>),
     /// tmux, through its CLI, on the fleet's own server.
     Tmux(Arc<crate::tmux::Tmux>),
+    /// Herdr App's herdr-core, over its JSON-RPC socket.
+    HerdrApp(Arc<crate::herdr_app::HerdrApp>),
 }
 
 /// The same herdr socket, or the very same Orca or tmux.
@@ -36,6 +38,7 @@ impl PartialEq for Mux {
             (Mux::Herdr(a), Mux::Herdr(b)) => a == b,
             (Mux::Orca(a), Mux::Orca(b)) => Arc::ptr_eq(a, b),
             (Mux::Tmux(a), Mux::Tmux(b)) => Arc::ptr_eq(a, b),
+            (Mux::HerdrApp(a), Mux::HerdrApp(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -61,6 +64,7 @@ impl Mux {
             Mux::Herdr(s) => format!("herdr={}", s.display()),
             Mux::Orca(o) => format!("orca={}", o.bin.display()),
             Mux::Tmux(t) => format!("tmux={}", t.describe()),
+            Mux::HerdrApp(a) => format!("herdr-app={}", a.describe()),
         }
     }
 
@@ -71,6 +75,7 @@ impl Mux {
             Mux::Herdr(_) => None,
             Mux::Orca(o) => Some(&o.instance),
             Mux::Tmux(t) => Some(&t.instance),
+            Mux::HerdrApp(a) => Some(a.told_instance()),
         }
     }
 
@@ -82,6 +87,7 @@ impl Mux {
             Mux::Herdr(_) => false,
             Mux::Orca(_) => ORCA_TERMINAL_HOST.iter().any(|n| procs.under(pid, n)),
             Mux::Tmux(t) => t.holds(procs, pid),
+            Mux::HerdrApp(a) => a.holds(procs, pid),
         }
     }
 
@@ -97,7 +103,7 @@ impl Mux {
     pub fn reads_herdr_ground(&self) -> bool {
         match self {
             Mux::Herdr(_) | Mux::Tmux(_) => true,
-            Mux::Orca(_) => false,
+            Mux::Orca(_) | Mux::HerdrApp(_) => false,
         }
     }
 }
@@ -113,19 +119,31 @@ pub const ORCA_BIN: &str = if cfg!(target_os = "linux") {
 /// fleet `session` as a tmux session on the instance's own server (`tmux::Tmux::new`).
 pub fn for_host(
     kind: crate::setup::MuxKind,
-    herdr_socket: Option<PathBuf>,
+    socket: Option<PathBuf>,
     instance: &str,
     session: &str,
+    data_dir: &Path,
 ) -> Result<Mux> {
-    match (kind, herdr_socket) {
+    match (kind, socket) {
         (crate::setup::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
         (crate::setup::MuxKind::Tmux, _) => Ok(Mux::Tmux(Arc::new(crate::tmux::Tmux::new(
             instance, session,
         )?))),
+        (crate::setup::MuxKind::HerdrApp, Some(s)) => {
+            Ok(Mux::HerdrApp(Arc::new(crate::herdr_app::HerdrApp::new(
+                s,
+                instance,
+                session,
+                data_dir.join("herdr-app-worktrees.json"),
+            )?)))
+        }
+        (crate::setup::MuxKind::HerdrApp, None) => {
+            bail!("mux = \"herdr-app\" needs core_socket in the machine's fleet.toml")
+        }
         (crate::setup::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
         (crate::setup::MuxKind::Herdr, None) => {
             bail!(
-                "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\" or \"tmux\" in the machine's fleet.toml"
+                "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\", \"tmux\" or \"herdr-app\" in the machine's fleet.toml"
             )
         }
     }
@@ -282,13 +300,13 @@ pub(crate) fn acted(e: anyhow::Error) -> anyhow::Error {
 
 /// One subscription's wish, from herdr's `events.subscribe` list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Want {
+pub(crate) enum Want {
     Detected,
     Closed,
     Status(String),
 }
 
-fn wants_of(subs: &Value) -> Vec<Want> {
+pub(crate) fn wants_of(subs: &Value) -> Vec<Want> {
     subs.as_array()
         .into_iter()
         .flatten()
@@ -1802,26 +1820,33 @@ pub(crate) mod tests {
     fn herdr_needs_its_socket_and_orca_none() {
         use crate::setup::MuxKind;
         assert!(matches!(
-            for_host(MuxKind::Orca, None, "i", "s").unwrap(),
+            for_host(MuxKind::Orca, None, "i", "s", Path::new("/d")).unwrap(),
             Mux::Orca(_)
         ));
         // A host started in a herdr pane has a socket in its env: Orca still wins.
         assert!(matches!(
-            for_host(MuxKind::Orca, Some("/s".into()), "i", "s").unwrap(),
+            for_host(MuxKind::Orca, Some("/s".into()), "i", "s", Path::new("/d")).unwrap(),
             Mux::Orca(_)
         ));
         assert_eq!(
-            for_host(MuxKind::Herdr, Some("/s".into()), "i", "s").unwrap(),
+            for_host(MuxKind::Herdr, Some("/s".into()), "i", "s", Path::new("/d")).unwrap(),
             Mux::herdr("/s")
         );
-        let e = for_host(MuxKind::Herdr, None, "i", "s").unwrap_err();
+        let e = for_host(MuxKind::Herdr, None, "i", "s", Path::new("/d")).unwrap_err();
         assert!(format!("{e:#}").contains("mux = \"orca\""), "{e:#}");
     }
 
     #[test]
     fn tmux_needs_no_socket_is_told_its_instance_and_its_window_takes_its_panes() {
         use crate::setup::MuxKind;
-        let m = for_host(MuxKind::Tmux, Some("/s".into()), "inst", "sess").unwrap();
+        let m = for_host(
+            MuxKind::Tmux,
+            Some("/s".into()),
+            "inst",
+            "sess",
+            Path::new("/d"),
+        )
+        .unwrap();
         assert!(
             matches!(m, Mux::Tmux(_)),
             "a herdr socket in the env does not win"
@@ -1833,6 +1858,22 @@ pub(crate) mod tests {
             "{}",
             m.describe()
         );
+        let d = tempfile::tempdir().unwrap();
+        let app = for_host(
+            MuxKind::HerdrApp,
+            Some("/core.sock".into()),
+            "inst",
+            "sess",
+            d.path(),
+        )
+        .unwrap();
+        assert!(matches!(app, Mux::HerdrApp(_)));
+        assert_eq!(app.told_instance(), Some("inst"));
+        assert!(app.workspace_close_closes_panes());
+        assert!(!app.reads_herdr_ground());
+        assert_eq!(app.describe(), "herdr-app=/core.sock");
+        let e = for_host(MuxKind::HerdrApp, None, "inst", "sess", d.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("core_socket"), "{e:#}");
         let orca = Mux::orca("orca", "i");
         assert_eq!(orca.told_instance(), Some("i"));
         assert!(!orca.workspace_close_closes_panes());
