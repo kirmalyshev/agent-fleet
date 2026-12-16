@@ -3701,15 +3701,15 @@ fn tail_bytes(s: &str, n: usize) -> String {
 /// outside the fleet tree is never rung on the fleet's own initiative — the coordinator hears
 /// (`State::outcome_recipient`). A retry does not ring again.
 async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
-    let event = {
+    let writing = {
         let mut rejects = host.rejects.lock().unwrap();
         rejects.writing_or_begin(id, error, Utc::now())
     };
-    let Some(event) = event else {
+    let Some((event, error)) = writing else {
         return;
     };
     let ring = host.reject_rings.lock().unwrap().insert(id.to_string());
-    let mv = write_reject(host, id, sp, error, s, ring, &event).await;
+    let mv = write_reject(host, id, sp, &error, s, ring, &event).await;
     let refused = match &mv {
         RejectMove::Refused { why, .. } => Some(why.clone()),
         _ => None,
@@ -4938,24 +4938,31 @@ impl Rejects {
         })
     }
 
-    /// The event of the attempt already in `Writing` (this scan chose it), or of a first
-    /// attempt a direct writer may begin now. `None` means not due or terminal.
-    fn writing_or_begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> Option<String> {
-        if let Some(RejectPhase::Writing { event, .. }) = self.inner.get(id) {
-            return Some(event.clone());
+    /// The event and answer text of the attempt already in `Writing` (this scan chose it), or
+    /// of an attempt a direct writer may begin now. `None` means not due or terminal. The text
+    /// comes from the attempt, so a retry re-sends the first answer even when its caller names a
+    /// newer failure.
+    fn writing_or_begin(
+        &mut self,
+        id: &str,
+        error: &str,
+        at: DateTime<Utc>,
+    ) -> Option<(String, String)> {
+        if let Some(answer) = self.writing_answer(id) {
+            return Some(answer);
         }
         let began = if self.contains(id) {
             self.begin_retry(id, at)
         } else {
             self.begin(id, error, at)
         };
-        if began { self.writing_event(id) } else { None }
+        if began { self.writing_answer(id) } else { None }
     }
 
-    /// The event of an attempt in flight.
-    fn writing_event(&self, id: &str) -> Option<String> {
+    /// The event and answer text of an attempt in flight.
+    fn writing_answer(&self, id: &str) -> Option<(String, String)> {
         match self.inner.get(id) {
-            Some(RejectPhase::Writing { event, .. }) => Some(event.clone()),
+            Some(RejectPhase::Writing { event, error, .. }) => Some((event.clone(), error.clone())),
             _ => None,
         }
     }
@@ -5708,7 +5715,7 @@ profile = "devin"
         id: &str,
         outcome: impl FnOnce(String) -> RejectMove,
     ) -> bool {
-        let event = rejects.writing_event(id).expect("an answer is writing");
+        let (event, _) = rejects.writing_answer(id).expect("an answer is writing");
         rejects.finish(id, outcome(event))
     }
 
@@ -17198,7 +17205,31 @@ profile = "devin"
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
         let sp = spawn_of(req(None));
+        let answer_ids = || {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnResult(_))))
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let recorded_event = || {
+            let rejects = host.rejects.lock().unwrap();
+            let Some(RejectPhase::Cooling { event, .. }) = rejects.inner.get("req1") else {
+                panic!("the answer is cooling");
+            };
+            event.clone()
+        };
         reject(&host, "req1", &sp, "expired", &State::default()).await;
+        let first_event = recorded_event();
+        assert_eq!(
+            answer_ids(),
+            vec![first_event.clone()],
+            "the publish carries the event id the attempt chose"
+        );
         let rings = msgs(&host)
             .iter()
             .filter(|m| m.kind == "SPAWN-FAILED")
@@ -17212,11 +17243,23 @@ profile = "devin"
             *at -= chrono::Duration::minutes(2);
         }
         let answers = results(&host).len();
-        reject(&host, "req1", &sp, "expired", &State::default()).await;
+        reject(&host, "req1", &sp, "a newer failure", &State::default()).await;
+        let second_event = recorded_event();
+        assert_ne!(first_event, second_event, "each send is its own event");
+        assert_eq!(
+            answer_ids().last(),
+            Some(&second_event),
+            "the retry publishes the event id its new attempt chose"
+        );
         assert_eq!(
             results(&host).len(),
             answers + 1,
             "the due answer is retried"
+        );
+        assert_eq!(
+            results(&host).last().and_then(|r| r.error.as_deref()),
+            Some("expired"),
+            "the retry re-sends the first answer's text, not the caller's new one"
         );
         assert_eq!(
             msgs(&host)
