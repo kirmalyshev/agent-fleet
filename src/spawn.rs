@@ -1482,6 +1482,14 @@ pub fn title_task_id(repo: &str, name: &str) -> String {
     format!("task:{}/{name}", task_project(repo))
 }
 
+/// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the
+/// project names; a slug that is not all digits names work with no issue (#785).
+pub fn issue_of(task: &str) -> Option<(&str, u64)> {
+    let (p, n) = task.strip_prefix("task:")?.split_once('/')?;
+    n.bytes().all(|b| b.is_ascii_digit()).then_some(n)?;
+    n.parse().ok().map(|n| (p, n))
+}
+
 /// The task an ok spawn assigns to its agent: the issue's, or a `--title` spawn's own. A handoff
 /// with no issue has none; the replaced agent's task stays where it is.
 pub fn spawn_task(r: &SpawnRequested) -> Option<String> {

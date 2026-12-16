@@ -1701,6 +1701,13 @@ impl Host {
                 .write_exclusive(&e)
                 .await
                 .map(|duplicate| Sent::Accepted { duplicate }),
+            // The other exclusive writes: the host's own `task.state`/`task.unassigned`
+            // (its GitHub check, a repo's disconnect) need the sequencer, never the spool.
+            Known::TaskUnassigned(_) | Known::TaskState(_) => self
+                .client
+                .write_unspooled(&e)
+                .await
+                .map(|()| Sent::Accepted { duplicate: false }),
             _ => self.client.write(&e).await,
         };
         let spooled = match sent {

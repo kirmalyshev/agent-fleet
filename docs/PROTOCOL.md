@@ -201,7 +201,10 @@ finished task. The reclaim names the terminal `task.state` it reopens in `re`: a
 before that close but sequenced after it is refused, not silently made the new owner. A second
 claim of an `owned` task is refused except the handoff takeover. The owner, an agent on its lead
 chain or the root coordinator may write `working`/`input-required`, a terminal state, or a
-release for an owned task. Those `task.state` and `task.unassigned` writes name the current
+release for an owned task. A host may write only `completed` or `canceled` for an open task
+whose record a repository it serves holds — the task's project is the repository's name, or
+its url points into it: when GitHub says the issue closed or the pull request ended, the host
+ends the task itself (#785). Those `task.state` and `task.unassigned` writes name the current
 assignment id in `re`, and a handoff takeover names the assignment it takes over; a write naming
 an older attempt is refused. Events written before attempts existed carry no `re`; the fold
 skips the actor and one-PR checks for that history, but the table's other refusals apply to it
@@ -209,8 +212,17 @@ too, so a refold drops a terminal after a terminal, a bare reopen, progress on a
 released task, and a write about a task that was never created. The sequencer refuses a new
 write that omits the attempt once the assignment is a logged event. `submitted` on an owned task, a bare non-terminal state on a
 finished task, and terminal after terminal are refused. A terminal state by the last owner, its
-lead chain or the root coordinator closes an orphaned task; any other progress on one is refused.
+lead chain or the root coordinator closes an orphaned task — and one by the host serving its
+repository, on the same two outcomes; any other progress on one is refused.
 A terminal state closes a still queued task (there is no owner to protect).
+
+Each host asks GitHub once a minute about the records of the open tasks its repositories
+hold — `task:<repo name>/<n>` with `n` all digits is issue `n`, and a task url that is a
+GitHub issue or pull request link is that record. One batched `gh api graphql` read per
+repository, one `task.state` write per ended record, naming the current attempt in `re` so a
+task reassigned meanwhile is left alone: a completed issue or a merged pull request writes
+`completed`, any other close writes `canceled`. When more than one host reports serving the
+repository, the first live one by name writes.
 
 Attempts are a rolling-upgrade migration, not a second ordering system. Writers that read the
 hub's `/state` and send the current attempt or terminal id can run against an old hub, which

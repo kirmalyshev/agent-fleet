@@ -3935,6 +3935,25 @@ impl State {
                 .is_some_and(|r| r.level == Level::RootCoordinator)
     }
 
+    /// Whether `actor` is `host:<h>` where `h` reports serving a repository the task's record
+    /// names: the task's project is the repository's name, or the task's url points into the
+    /// repository. The right reaches `completed` and `canceled` only — the host ends the task
+    /// when the record says the work is over, it never reports progress for it.
+    fn host_serves_task(&self, actor: &str, task: &str) -> bool {
+        let (Some(h), Some(t)) = (
+            actor.strip_prefix("host:").and_then(|h| self.hosts.get(h)),
+            self.tasks.get(task),
+        ) else {
+            return false;
+        };
+        h.repos.iter().any(|r| {
+            crate::spawn::task_project(r) == t.project
+                || t.url
+                    .as_deref()
+                    .is_some_and(|u| u.contains(&format!("github.com/{r}/")))
+        })
+    }
+
     /// Whether a state or release event names the task's current ownership attempt. Events from
     /// before attempts existed carry no `re`; for those the actor check is the only guard.
     fn current_attempt(e: &Event, phase: &TaskPhase) -> bool {
@@ -4115,6 +4134,10 @@ impl State {
                     TaskState::Canceled => Some(TaskOutcome::Canceled),
                     _ => None,
                 };
+                // A host ends a task of a repository it serves when the record says it is
+                // over; it has no other say in the task's state.
+                let host_close = matches!(d.state, TaskState::Completed | TaskState::Canceled)
+                    && self.host_serves_task(actor, e.task.as_deref().unwrap_or_default());
                 match current {
                     TaskPhase::Owned {
                         owner,
@@ -4122,7 +4145,7 @@ impl State {
                         assigned_at,
                         ..
                     } => {
-                        if !legacy && !self.may_write_task(actor, owner) {
+                        if !legacy && !(self.may_write_task(actor, owner) || host_close) {
                             Err(format!("{actor} does not own the task and is not its lead"))
                         } else {
                             let owned = |sub| TaskPhase::Owned {
@@ -4156,8 +4179,9 @@ impl State {
                     } => {
                         if let Some(outcome) = outcome {
                             // The last owner's late finish still lands (its pane may have closed
-                            // first); nobody outside its lead chain closes the work it left.
-                            if !legacy && !self.may_write_task(actor, last_owner) {
+                            // first); nobody outside its lead chain closes the work it left —
+                            // but the host that serves its repository.
+                            if !legacy && !(self.may_write_task(actor, last_owner) || host_close) {
                                 Err(format!("{actor} did not own the task and is not its lead"))
                             } else {
                                 Ok(TaskPhase::Finished {
@@ -17379,6 +17403,133 @@ mod tests {
             schema["properties"]["state"].get("enum").is_some(),
             "the compatibility state schema must not reference a definition Task does not have"
         );
+    }
+
+    /// `host` reports it serves `repos` (`owner/name` slugs, as `host.health` carries them).
+    fn host_serves(s: &mut State, host: &str, repos: &[&str]) {
+        s.hosts.insert(
+            host.into(),
+            serde_json::from_value(serde_json::json!({
+                "disk_free": 0, "disk_total": 0, "agents": 0,
+                "ts": Utc::now(), "repos": repos,
+            }))
+            .unwrap(),
+        );
+    }
+
+    /// A host ends an open task of a repository it serves when GitHub, the record, says the
+    /// work is over: `completed` and `canceled` only, and only its own repositories' tasks.
+    #[test]
+    fn a_serving_host_closes_an_owned_task_of_its_repo() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = assign_ev(a, a).into_event();
+        s.apply(&assigned);
+        let host_write = |state| {
+            by("host:h", Known::TaskState(TaskStateChanged { state }))
+                .task("task:p/1")
+                .re(&assigned.id)
+        };
+        for (state, ok) in [
+            (TaskState::Completed, true),
+            (TaskState::Canceled, true),
+            (TaskState::Failed, false),
+            (TaskState::Working, false),
+        ] {
+            let e = host_write(state).into_event();
+            assert_eq!(
+                s.refuses_task_event(&e).is_none(),
+                ok,
+                "{state:?} by a serving host"
+            );
+        }
+        s.apply(&host_write(TaskState::Completed).into_event());
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert_eq!(s.tasks["task:p/1"].owner_or_finisher(), Some(a));
+    }
+
+    #[test]
+    fn a_serving_host_closes_an_orphaned_task_of_its_repo() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        s.apply(&assigned);
+        s.apply(&release);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task("task:p/1")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_none());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/1"].owner_or_finisher(), Some(a));
+    }
+
+    #[test]
+    fn a_host_of_another_repo_cannot_close_the_task() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/q"]);
+        let assigned = assign_ev(a, a).into_event();
+        s.apply(&assigned);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task("task:p/1")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_some());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_serving_host_closes_a_task_whose_url_its_repo_records() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: a.into(),
+            },
+            "x",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }),
+        )
+        .task("task:x/review-fix")
+        .into_event();
+        s.apply(&assigned);
+        let t = s.tasks.get_mut("task:x/review-fix").unwrap();
+        t.url = Some("https://github.com/o/p/pull/7".into());
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task("task:x/review-fix")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_none());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:x/review-fix"].state(), TaskState::Completed);
     }
 
     #[test]
