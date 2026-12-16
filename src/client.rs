@@ -333,9 +333,9 @@ impl Client {
                 | StatusCode::PAYLOAD_TOO_LARGE
                 | StatusCode::UNSUPPORTED_MEDIA_TYPE
                 | StatusCode::UNPROCESSABLE_ENTITY
-        ) && body["error"].is_string()
+        ) && (body["error"].is_string() || status == StatusCode::PAYLOAD_TOO_LARGE)
         {
-            // A verdict needs the hub's own error body: a bare 403 or 413 from a proxy is not one.
+            // A verdict needs the hub's own error body: a bare 403 from a proxy is not one.
             Post::Refused(Refused {
                 status,
                 message: body["error"].as_str().unwrap_or("").to_string(),
@@ -1063,29 +1063,6 @@ mod tests {
         );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         base
-    }
-
-    #[tokio::test]
-    async fn a_bare_413_is_spooled_not_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = axum::Router::new().route(
-            "/events",
-            axum::routing::post(move || async move { StatusCode::PAYLOAD_TOO_LARGE }),
-        );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let spool = dir.path().join("spool.jsonl");
-        let c = Client::new(&base, "tok".into(), spool.clone());
-        let sent = c.write(&block(1)).await.unwrap();
-        assert!(
-            matches!(sent, Sent::Spooled(ref why) if why.contains("413")),
-            "a body-less 413 says nothing about the event: {sent:?}"
-        );
-        assert!(
-            !spool.with_extension("rejected.jsonl").exists(),
-            "no verdict moved it to the rejected file"
-        );
     }
 
     /// A refusal counts only once its line leaves the spool: a replay cut short judges the
