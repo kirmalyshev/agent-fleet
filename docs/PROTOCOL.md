@@ -2364,8 +2364,11 @@ clean unless the agent works in it; the host checks it again and also that it is
 worktree of its own checkout of the repo. `--fresh` leaves `worktree` unset: the host prunes
 git's entries for gone trees, makes a branch only origin has local, refuses a branch checked out
 in a live tree, and never reclaims for a handoff, so the agent's branch is never rebuilt from the
-base. A create that answers with a pane another agent holds fails the spawn and leaves that pane
-alone. With
+base. It creates the tree at an explicit `path` beside the gone one, named for the replacement:
+herdr answers a create at its default path for the branch (the gone tree's own) with the
+workspace still open there, the replaced agent's. The host refuses either flag while the replaced
+agent's own tree is on disk. A create that answers with a pane another up agent holds, or the
+replaced agent's recorded pane, fails the spawn and leaves that pane alone. With
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
 refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the
