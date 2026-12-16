@@ -5701,6 +5701,13 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
     let now = Utc::now();
     for m in
         crate::stuck::account_resumes(state, events, &host.cfg.host, &prefix, host.cfg.stuck_act)
+            .into_iter()
+            .chain(crate::stuck::account_notices(
+                state,
+                events,
+                &host.cfg.host,
+                &prefix,
+            ))
     {
         host.publish(host.presence(Known::MsgSent(m))).await;
     }

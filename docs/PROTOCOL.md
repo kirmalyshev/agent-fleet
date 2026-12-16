@@ -1130,12 +1130,16 @@ pass:
   cause and the screen's last lines.
 - `permission` from a known blocking startup screen: one `PERMISSION` tell to the lead on the
   first pass, without the `--stall-min` grace; the host never types into that screen.
-- `context_full`, `error`, `account`, `unsent` (screen hint only) and the never-started
+- `context_full`, `error`, `unsent` (screen hint only) and the never-started
   agent: one tell to the lead. No keystrokes, no handoffs — those two were the dangerous
   guesses: an Escape could wipe a long pasted brief, and an automatic handoff on anything
   but quota spawned agents the fleet could not pay for.
 - An agent stopped on its account (its `account` signal stands and it has not worked since)
-  waits on a human login, not on work (#460): after that one `ACCOUNT` tell it gets no
+  waits on a human login, not on work (#460). The host sends no tell per agent: one `ACCOUNT`
+  notice per host and outage (`ref` `account:<host>:<program>`) goes to the root coordinator and
+  names every agent of that login it stopped. An outage is the login's (same program, same host)
+  since its last `turn_end`; an agent it stops after the notice is named in one more notice.
+  Beyond that notice it gets no
   `STALLED`/`HUNG` push or escalation, no `IDLE` "retire?" ring, and a tell it leaves unread does
   not go back `UNREAD`. Its cause stays `account` even when herdr shows it `blocked` or its
   worktree holds a resource, and with every task it owns closed. Claude's `idle` signal a

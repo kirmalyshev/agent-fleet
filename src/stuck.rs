@@ -4,7 +4,7 @@
 //! handoff or a word to the lead — logged as events.
 
 use crate::mux::Mux;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
@@ -1238,11 +1238,15 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             }
         }
         // A held task and a resource wait are silent; `permission`, `waiting` and `unknown`
-        // are covered by the HUNG/STALLED push, which already names the cause.
-        StuckCause::Held | StuckCause::Permission | StuckCause::Waiting | StuckCause::Unknown => {
-            None
-        }
-        // question, context_full, error, account, unsent: one tell to the lead per episode.
+        // are covered by the HUNG/STALLED push, which already names the cause. An account
+        // stop is one login's outage: `account_notices` names every agent it stopped in one
+        // notice per host and outage (#460).
+        StuckCause::Held
+        | StuckCause::Permission
+        | StuckCause::Waiting
+        | StuckCause::Unknown
+        | StuckCause::Account => None,
+        // question, context_full, error, unsent: one tell to the lead per episode.
         _ if told => None,
         _ => tell_or_fail(
             s,
@@ -2172,6 +2176,82 @@ pub fn account_resumes(
         })
         .collect()
 }
+/// The `ref` of the one `ACCOUNT` notice per host and login (`<host>:<program>`).
+fn account_ref(host: &str, program: &str) -> String {
+    format!("account:{host}:{program}")
+}
+
+/// #460: one `ACCOUNT` notice per host and outage, in place of one per agent. An outage is one
+/// login's (the same program on the same host, `State::turns`) since its last turn ended; it
+/// names every agent of this host process (`prefix`) in the fleet tree it stopped, to the root
+/// coordinator: only a human `/login` fixes it, and `account_resumes` then resumes them. An
+/// agent the outage stops after a notice went is named in one more notice, so each stopped
+/// agent is named once per outage.
+pub fn account_notices(s: &State, events: &[Event], host: &str, prefix: &str) -> Vec<MsgSent> {
+    let mut stopped: BTreeMap<&str, Vec<(&String, DateTime<Utc>)>> = BTreeMap::new();
+    for (id, a) in &s.agents {
+        if a.host != host || !id.starts_with(prefix) || !s.in_tree(id) || !s.stopped_on_account(id)
+        {
+            continue;
+        }
+        let Some(stop) = s.episodes.get(id).and_then(|e| e.program.as_ref()) else {
+            continue;
+        };
+        // A turn of the same login since the stop: fixed, `account_resumes`' business.
+        if s
+            .turns
+            .get(&format!("{host}:{}", stop.name))
+            .is_some_and(|t| *t > stop.since)
+        {
+            continue;
+        }
+        stopped
+            .entry(stop.name.as_str())
+            .or_default()
+            .push((id, stop.since));
+    }
+    let to = s.coordinator().unwrap_or(crate::event::COORDINATOR).to_string();
+    stopped
+        .into_iter()
+        .filter_map(|(program, agents)| {
+            let reference = account_ref(host, program);
+            // The outage began after the login's last turn: earlier notices were another's.
+            let began = s.turns.get(&format!("{host}:{program}"));
+            let last = events
+                .iter()
+                .filter(|e| {
+                    began.is_none_or(|t| e.ts > *t)
+                        && matches!(&e.body, Body::Known(Known::MsgSent(m))
+                        if m.kind == "ACCOUNT" && m.reference == reference)
+                })
+                .map(|e| e.ts)
+                .max();
+            let new: Vec<String> = agents
+                .iter()
+                .filter(|(_, since)| last.is_none_or(|l| l < *since))
+                .map(|(id, _)| crate::host::short(id).to_string())
+                .collect();
+            if new.is_empty() {
+                return None;
+            }
+            let more = if last.is_some() { " more" } else { "" };
+            Some(MsgSent {
+                to: to.clone(),
+                kind: "ACCOUNT".into(),
+                reference,
+                text: format!(
+                    "the {program} login on {host} stopped {}{more} agent{}: {}. Run /login in any {program} pane there; the host resumes them once a turn of that login ends",
+                    new.len(),
+                    if new.len() == 1 { "" } else { "s" },
+                    new.join(", ")
+                ),
+                closes: Vec::new(),
+                group: None,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2630,6 +2710,129 @@ profile = "work"
     /// #460: after a login expiry, an agent stopped on its account gets one CONTINUE once a turn
     /// of the same login (same host, same program) ends after its stop; a turn from before the
     /// stop, another host's or another program's never resumes it.
+    #[test]
+    fn one_account_notice_per_host_and_outage_names_every_agent_it_stopped() {
+        use crate::event::{Actor, ActorKind, AgentSignal, AgentUp, Envelope};
+        let t0 = Utc::now() - Duration::minutes(30);
+        let ev = |mins: i64, actor: (ActorKind, &str), body| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: actor.0,
+                    id: actor.1.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event();
+            e.ts = t0 + Duration::minutes(mins);
+            e
+        };
+        let up = |name: &str| {
+            ev(
+                0,
+                (ActorKind::Host, "host:h"),
+                Known::AgentUp(AgentUp {
+                    agent: format!("agent:h/s/{name}"),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Done,
+                    pane: None,
+                }),
+            )
+        };
+        let sig = |mins, agent: &str, signal: &str| {
+            ev(
+                mins,
+                (ActorKind::Agent, agent),
+                Known::AgentSignal(AgentSignal {
+                    agent: agent.into(),
+                    program: "claude".into(),
+                    signal: signal.into(),
+                    detail: None,
+                }),
+            )
+        };
+        let (a, b, l, c) = (
+            "agent:h/s/a",
+            "agent:h/s/b",
+            "agent:h/s/l",
+            "agent:h/s/c",
+        );
+        let role = |agent: &str, level, lead: Option<&str>| {
+            ev(
+                0,
+                (ActorKind::Agent, c),
+                Known::AgentRole(crate::event::AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                }),
+            )
+        };
+        use crate::event::Level;
+        let mut log = vec![
+            up("a"),
+            up("b"),
+            up("l"),
+            up("c"),
+            role(c, Level::RootCoordinator, None),
+            role(l, Level::DomainLead, Some(c)),
+            role(a, Level::Implementer, Some(l)),
+            role(b, Level::Implementer, Some(l)),
+        ];
+        log.push(sig(1, c, "turn_end"));
+        log.push(sig(2, a, "account"));
+        log.push(sig(2, b, "account"));
+        log.push(sig(2, l, "account"));
+        let notices = |log: &[Event]| account_notices(&State::fold(log), log, "h", "agent:h/s/");
+        let got = notices(&log);
+        assert_eq!(got.len(), 1, "one notice for the outage: {got:?}");
+        assert_eq!((got[0].to.as_str(), got[0].kind.as_str()), (c, "ACCOUNT"));
+        for name in ["a", "b", "l"] {
+            assert!(got[0].text.contains(name), "{}", got[0].text);
+        }
+        assert!(got[0].text.contains("stopped 3 agents"), "{}", got[0].text);
+        // The per-agent step says nothing of its own.
+        let s = State::fold(&log);
+        let ag = &s.agents[a];
+        let mut ep = Episode::default();
+        let ep = ep.for_cause(ag, ag.since, StuckCause::Account);
+        let ctx = Ctx {
+            s: &s,
+            id: a,
+            a: ag,
+            hint: "",
+            now: Utc::now(),
+            handoff: None,
+        };
+        let cause = Cause {
+            kind: StuckCause::Account,
+            detail: String::new(),
+            until: None,
+        };
+        assert!(step(&ctx, &cause, ep).is_none());
+        // Sent: nothing again for the same agents.
+        log.push(ev(3, (ActorKind::Host, "host:h"), Known::MsgSent(got[0].clone())));
+        assert!(notices(&log).is_empty());
+        // The coordinator itself stops later in the same outage: named once, as "more".
+        log.push(sig(4, c, "account"));
+        let more = notices(&log);
+        assert_eq!(more.len(), 1, "{more:?}");
+        assert!(more[0].text.contains("1 more agent: c"), "{}", more[0].text);
+        log.push(ev(5, (ActorKind::Host, "host:h"), Known::MsgSent(more[0].clone())));
+        assert!(notices(&log).is_empty());
+        // A turn of the login fixes the outage: no notice; `account_resumes` takes over.
+        log.push(sig(6, "agent:h/s/l", "turn_end"));
+        let fixed = State::fold(&log);
+        assert!(account_notices(&fixed, &log, "h", "agent:h/s/").is_empty());
+        // A later outage is a new one: its stops are named again.
+        log.push(sig(7, a, "account"));
+        let again = notices(&log);
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert!(again[0].text.contains("1 agent: a"), "{}", again[0].text);
+    }
+
     #[test]
     fn a_turn_of_the_same_login_after_the_stop_resumes_an_agent_stopped_on_its_account() {
         use crate::event::{Actor, ActorKind, AgentSignal, AgentUp, Envelope};
@@ -3607,13 +3810,12 @@ profile = "work"
         ));
         assert!(go(&ctx("", later, None), &rl, ep4).is_none());
         // an unknown rate-limit wait defaults to 5 min — the caller sets `until`
-        // error, question, context_full, account, unsent: one tell each, never a keystroke,
+        // error, question, context_full, unsent: one tell each, never a keystroke,
         // never a handoff — even with a target on the context
         for k in [
             StuckCause::Error,
             StuckCause::Question,
             StuckCause::ContextFull,
-            StuckCause::Account,
             StuckCause::Unsent,
         ] {
             let mut e = Episode::default();
