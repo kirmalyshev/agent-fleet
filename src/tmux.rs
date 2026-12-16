@@ -1036,10 +1036,11 @@ mod tests {
                 .output()
                 .is_err()
             {
-                // CI installs tmux: there a missing one is a failure, never a silent skip.
+                // The Linux CI job installs tmux and sets this: there a missing one fails, never a
+                // silent skip. macOS CI has no tmux (Homebrew builds it from source on Intel).
                 assert!(
-                    std::env::var_os("CI").is_none(),
-                    "tmux is missing under CI: the live tmux tests would not run"
+                    std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+                    "tmux is missing under AGENT_FLEET_REQUIRE_TMUX: the live tmux tests would not run"
                 );
                 eprintln!("tmux unavailable: skipped");
                 return None;

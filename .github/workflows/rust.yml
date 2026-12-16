@@ -29,6 +29,8 @@ jobs:
     - name: Build
       run: cargo build --verbose
     - name: Run tests
+      env:
+        AGENT_FLEET_REQUIRE_TMUX: "1"
       run: cargo test --verbose
 
   build-macos:
@@ -38,9 +40,6 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - name: Install tmux
-      timeout-minutes: 5
-      run: command -v tmux || brew install tmux
     - name: Clippy
       timeout-minutes: 15
       run: cargo clippy --all-targets -- -D warnings
