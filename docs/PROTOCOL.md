@@ -1708,11 +1708,12 @@ agents are all down and that nothing claims — not assigned, not a spawn in fli
 request or the marker's agent name), not a landing agent's — or a recorded worktree like it
 gone from disk while its repo still answers `worktree list` — is an orphan once it
 used no CPU between the scan's two samples or it is two minutes old. The same reparented,
-idle-or-old proof inside a linked worktree under herdr's worktree directory, whether or not
-its repo is served, is an orphan too when no live agent is assigned the tree and no spawn in
-flight claims it (`stray in an unheld worktree`), but only once it is ten minutes old, idle
-or not (a job someone made by hand may still run there and wait on the network; an unknown
-start time proves nothing); the fleet need not
+idle-or-old proof inside a linked worktree under herdr's worktree directory is an orphan too
+when the host runs herdr, the tree's repository (its git common dir) is one the host serves,
+no live agent is assigned the tree and no spawn in flight claims it (`stray in an unheld
+worktree`), but only once it is ten minutes old, idle or not (a job someone made by hand may
+still run there and wait on the network; an unknown start time proves nothing). An Orca host
+has no herdr orphan ground. The fleet need not
 have made that tree, because the reparented process itself is the leak proof. A repository's
 main checkout, a live agent's own worktree, a linked worktree outside herdr's directory (the
 operator's own, or one a tool makes inside a checkout), a tree a spawn in flight claims, a

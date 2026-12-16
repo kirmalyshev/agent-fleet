@@ -1194,6 +1194,41 @@ fn worktree_ground(w: &WorktreeState) -> (String, bool) {
     (path, linked)
 }
 
+/// herdr's worktree directory as orphan ground for this host's multiplexer. An Orca host makes
+/// no herdr worktrees, so another multiplexer's directory is none of its ground.
+fn herdr_orphan_root(mux: &Mux, root: Option<PathBuf>) -> Option<PathBuf> {
+    match mux {
+        Mux::Herdr(_) => root,
+        Mux::Orca(_) => None,
+    }
+}
+
+/// The linked trees under herdr's root that join orphan ground: only trees whose repository —
+/// their git common dir — is one this host serves. Another instance's repos share the directory
+/// but are its own responsibility. A tree whose git metadata does not answer joins nothing.
+async fn herdr_orphan_ground(root: &Path, repos: &[String]) -> Vec<String> {
+    let paths = scan::linked_worktrees_under(root);
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut served = BTreeSet::new();
+    for repo in repos {
+        if let Some(common) = scan::git_common_dir(repo).await {
+            served.insert(scan::real(&common));
+        }
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        if scan::git_common_dir(&path)
+            .await
+            .is_some_and(|common| served.contains(&scan::real(&common)))
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// The linked worktrees under herdr's worktree directory that no live agent holds and no
 /// spawn claims. `assigned` containment runs both ways, as it does for a grave: a pane first
 /// seen in a subdirectory still holds its tree, and a held nested tree protects the root
@@ -4939,6 +4974,7 @@ impl Host {
         let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut unanswered: HashSet<String> = HashSet::new();
         let herdr = scan::herdr_worktrees();
+        let orphan_herdr = herdr_orphan_root(&self.cfg.mux, herdr.clone());
         for repo in repos {
             let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
             let ours = known
@@ -5031,11 +5067,11 @@ impl Host {
                 .await;
             }
         }
-        // A linked tree under herdr's worktree directory is orphan ground even when its
-        // repository is not served any more. It joins only here, after `worktree.procs`:
-        // an orphan proof must not make an unserved tree a reported worktree.
-        if let Some(root) = &herdr {
-            for path in scan::linked_worktrees_under(root) {
+        // A linked tree under herdr's worktree directory whose repository this host serves is
+        // orphan ground even when that repository's scan did not list it. It joins only here,
+        // after `worktree.procs`: an orphan proof must not make an unserved tree a reported worktree.
+        if let Some(root) = &orphan_herdr {
+            for path in herdr_orphan_ground(root, &repo_list).await {
                 if !all.iter().any(|(p, _)| *p == path) {
                     all.push((path, true));
                 }
@@ -5090,7 +5126,7 @@ impl Host {
             .map(|w| (crate::scan::real(&w.path), w.repo.clone()))
             .collect();
         let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
-        let herdr_root = herdr
+        let herdr_root = orphan_herdr
             .as_ref()
             .map(|root| crate::scan::real(&root.to_string_lossy()));
         // A scratch tree a live agent here made itself (`<name>-check`) is its own (#317).
@@ -12952,6 +12988,111 @@ profile = "work"
         let (path, linked) = worktree_ground(&w);
         assert_eq!(path, repo.canonicalize().unwrap().to_string_lossy());
         assert!(!linked, "a main checkout is never unheld-worktree ground");
+    }
+
+    /// #721: another instance's tree under the same herdr worktree directory is not this
+    /// host's orphan ground: it joins `all` only when its git common dir is a repo this host serves.
+    #[tokio::test]
+    async fn a_tree_of_an_unserved_repository_under_herdr_yields_no_orphan_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("herdr");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git -C {} {}", dir.display(), args.join(" "));
+        };
+        let mut trees = BTreeMap::new();
+        for name in ["served", "other"] {
+            let repo = tmp.path().join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q", "-b", "main"]);
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            let tree = root.join(name).join("tree");
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    tree.to_str().unwrap(),
+                    "-b",
+                    &format!("{name}-wt"),
+                ],
+            );
+            trees.insert(name, scan::real(&tree.to_string_lossy()));
+        }
+        let served_repo = scan::real(&tmp.path().join("served").to_string_lossy());
+        let repos = vec![served_repo];
+        let ground = herdr_orphan_ground(&root, &repos).await;
+        let all: Vec<(String, bool)> = ground.iter().cloned().map(|p| (p, true)).collect();
+        let now = Utc::now();
+        let stray = scan::Proc {
+            ppid: 1,
+            cpu_ms: 0,
+            rss_kb: 10,
+            name: "node".into(),
+            cwd: Some(format!("{}/x", trees["other"])),
+            deleted: false,
+            args: None,
+            started: Some(now - chrono::Duration::hours(1)),
+            pgid: Some(41),
+            sid: None,
+            zombie: false,
+            service: None,
+        };
+        let procs = scan::Procs(HashMap::from([(41, stray.clone())]));
+        let before = scan::Procs(HashMap::from([(41, stray)]));
+        let (owners, claimed, up, assigned, recorded, unanswered) = (
+            HashMap::new(),
+            HashSet::new(),
+            HashSet::new(),
+            Vec::new(),
+            Vec::new(),
+            HashSet::new(),
+        );
+        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
+        let marked = |_: &str, _: Option<&str>| false;
+        let ground = Ground {
+            trees: &HashMap::new(),
+            now,
+            all: &all,
+            assigned: &assigned,
+            owners: &owners,
+            claimed: &claimed,
+            up: &up,
+            recorded: &recorded,
+            on_disk: &on_disk,
+            unanswered: &unanswered,
+            marked: &marked,
+        };
+        let herdr_root = scan::real(&root.to_string_lossy());
+        let unheld = unheld_worktrees(&ground, Some(&herdr_root));
+        assert!(
+            scan::unheld_strays(&procs, &before, &unheld, &HashSet::new(), now).is_empty(),
+            "a tree of a repository this host does not serve is another instance's ground"
+        );
+        assert_eq!(ground, vec![trees["served"].clone()]);
+    }
+
+    /// #721: an Orca host makes no herdr worktrees, so herdr's directory is none of its ground.
+    #[test]
+    fn an_orca_host_reads_no_herdr_scan_ground() {
+        let root = PathBuf::from("/herdr-worktrees");
+        assert_eq!(
+            herdr_orphan_root(&Mux::orca("orca", "test"), Some(root)),
+            None
+        );
     }
 
     #[test]

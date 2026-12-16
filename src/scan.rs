@@ -409,14 +409,21 @@ async fn git(dir: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The main checkout of the repository `dir` is in.
-pub async fn repo_of(dir: &str) -> Option<String> {
-    let common = git(
+/// The repository's git common dir, absolute as git answers it.
+pub async fn git_common_dir(dir: &str) -> Option<String> {
+    git(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
-    .await?;
-    let common = Path::new(common.trim());
+    .await
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+/// The main checkout of the repository `dir` is in.
+pub async fn repo_of(dir: &str) -> Option<String> {
+    let common = git_common_dir(dir).await?;
+    let common = Path::new(&common);
     match common.file_name()?.to_str()? {
         ".git" => Some(common.parent()?.to_str()?.to_string()),
         _ => None, // a bare repository has no main checkout to look at
