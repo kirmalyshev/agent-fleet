@@ -956,14 +956,12 @@ pub(crate) mod tests {
     /// `calls` and answers `<cmd>-<sub>.json` (else `<cmd>.json`), or a refusal when there is
     /// none. A `<file>.then.json` next to it replaces the answer once it was given.
     pub(crate) fn stub(dir: &Path) -> Arc<Orca> {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("orca");
-        std::fs::write(
+        // Not `fs::write`: a test thread forking meanwhile would make it "Text file busy" (#770).
+        crate::write_script(
             &bin,
             "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nprintf '%s\\037' \"$@\" >> \"$d/calls\"\nprintf '\\n' >> \"$d/calls\"\nf=\"$d/$1-$2.json\"\n[ -f \"$f\" ] || f=\"$d/$1.json\"\nif [ -f \"$f\" ]; then cat \"$f\"; n=\"${f%.json}.then.json\"; [ -f \"$n\" ] && mv \"$n\" \"$f\"; else echo '{\"ok\":false,\"error\":{\"code\":\"invalid_argument\",\"message\":\"no_stub\"}}'; fi\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         Arc::new(Orca::new(bin))
     }
 

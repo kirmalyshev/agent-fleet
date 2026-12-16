@@ -189,19 +189,17 @@ enum Cmd {
     Init,
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
-    /// with the project rules to read for it. Start the one coordinator with it, e.g.
-    /// `claude --append-system-prompt "$(agent-fleet coordinator)"`, then
-    /// `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program
-    /// with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first
-    /// message has it take the root-coordinator role. `tick` snapshots host pressure, quota,
-    /// PRs and probes and wakes it only on change; `rotate` hands the role to a fresh session.
+    /// with the project rules to read for it. With `claude` or `omp`, start that program in this
+    /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
+    /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
+    /// and probes and wakes the coordinator only on change.
     #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
         #[command(subcommand)]
         cmd: Option<CoordinatorCmd>,
-        /// The agent program to start (only `claude`). Omit to print the prompt.
+        /// The agent program to start (`claude` or `omp`). Omit to print the prompt.
         program: Option<String>,
-        /// Start it in this herdr pane (at a shell prompt) instead of this terminal.
+        /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
         #[arg(long, requires = "program")]
         pane: Option<String>,
     },
@@ -266,8 +264,8 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         grace: u64,
     },
-    /// Declare a process on this host intentional: it — and a descendant inside the
-    /// declared working tree that started at or after it — gets no ORPHAN verdict or kill
+    /// Declare a process on this host intentional: it — and each descendant of it,
+    /// whatever the descendant's working directory — gets no ORPHAN verdict or kill
     /// suggestion while the keep holds — until `--until` passes, the process exits, the
     /// owning agent retires, or, with no `--until` set, the owner stays down past a
     /// restart's length. Only the agent
@@ -329,10 +327,18 @@ enum Cmd {
         cmd: Option<AskCmd>,
         task: Option<String>,
         question: Option<String>,
+        /// An option the operator picks; repeatable. Its text is the button, so write it
+        /// self-contained ("push the branch", not "b") and never restate the options in the
+        /// question. "label — one-line detail" puts the detail under the label on the card,
+        /// and a URL in the text links under the button.
         #[arg(long = "option")]
         options: Vec<String>,
+        /// The recommended option: its text, or its label before " — ". It is the card's
+        /// primary button.
         #[arg(long = "rec")]
         recommendation: Option<String>,
+        /// Context shown under the question; its http(s) URLs become links, and a
+        /// "Label: <url>" line becomes an "Open <label>" link.
         #[arg(long)]
         context: Option<String>,
         /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask
@@ -438,6 +444,16 @@ enum Cmd {
         /// and the other tokens the handoff sets itself stay its own. Repeatable.
         #[arg(long = "set", value_parser = parse_set)]
         set: Vec<(String, String)>,
+        /// Once its recorded worktree is gone: hand over this tree instead, for example the one
+        /// it works in now. It must be a live worktree a fleet spawn of the repo made, that no
+        /// other agent works in or a newer spawn holds, and clean unless the agent works in it.
+        #[arg(long, conflicts_with = "fresh")]
+        worktree: Option<String>,
+        /// Once its recorded worktree is gone: hand over a new worktree on the agent's branch
+        /// (origin's if only origin has it, else from the base), as `spawn` makes one. Refused
+        /// while the branch is checked out in a live tree.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Close a spawned agent and retire its worktree, locked: real uncommitted changes stop the
     /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
@@ -768,7 +784,7 @@ enum ApiCmd {
 
 #[derive(Subcommand)]
 enum CoordinatorCmd {
-    /// Hand the root-coordinator role to a fresh session in this herdr pane, under the same
+    /// Hand the root-coordinator role to a fresh Claude session in this herdr pane, under the same
     /// name, so its role and unread tells carry over. Run it as the coordinator, after writing
     /// the handover (open asks, in-flight work, decisions pending, standing leads) to
     /// `coordinator-handover.md` in the config dir. Then end the turn: once this session is
@@ -1022,6 +1038,15 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
         .as_u64()
         .ok_or("herdr named no shell pid")?;
     Ok(spawn::background_shells(&scan::Procs::read(), shell as u32))
+}
+
+/// The tree `handoff --worktree`/`--fresh` asks for (#779); clap refuses both together.
+fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> spawn::Tree {
+    match (worktree, fresh) {
+        (Some(p), _) => spawn::Tree::At(p.to_string()),
+        (None, true) => spawn::Tree::Fresh,
+        (None, false) => spawn::Tree::Recorded,
+    }
 }
 
 fn parse_set(s: &str) -> Result<(String, String), String> {
@@ -1562,10 +1587,9 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
             };
             let argv = setup::coordinator_argv(
                 program,
-                &setup::write_prompt(&dir, setup::PROMPT_FILE, &prompt)?,
+                &dir,
+                prompt,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
-                setup::COORDINATOR_OPENING,
-                setup::coordinator_model(&dir)?.as_deref(),
             )?;
             if setup::registered(&dir)?.is_empty() {
                 eprintln!(
@@ -2172,13 +2196,12 @@ async fn main() -> Result<()> {
                     // Its own file: a `coordinator claude` meanwhile must not drop the handover
                     // from the command a failure reports.
                     let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
-                    let argv = setup::coordinator_argv(
-                        "claude",
+                    let argv = setup::claude_argv(
                         &file,
                         Some((pane, &name)),
                         rotate::ROTATED_OPENING,
                         setup::coordinator_model(&dir)?.as_deref(),
-                    )?;
+                    );
                     Ok((name, argv))
                 };
                 let (name, argv) = match prep() {
@@ -3282,21 +3305,7 @@ async fn main() -> Result<()> {
                 .map_or_else(Default::default, |s| doctor::killable(s, now, &host));
             // The scan is minutes old: the pid must still be the process the proof recorded (its
             // start time, every platform), and a cwd-backed proof's directory must still contain it.
-            // A descendant keep's cover needs the live cwd too, which macOS only has through
-            // the lsof-backed table. If the table or this pid's cwd cannot be read while a
-            // cwd-declared keep stands, fail closed: the keep may cover this pid and the
-            // missing cwd cannot disprove it.
-            let has_covering_keep = state.as_ref().is_some_and(|s| {
-                s.kepts()
-                    .any(|k| k.host == host && k.cwd.is_some() && s.keep_live(k, now))
-            });
-            let live_table = if has_covering_keep {
-                scan::table_wait().await
-            } else {
-                None
-            };
-            let table_unknown = has_covering_keep && live_table.is_none();
-            let live = live_table.unwrap_or_else(scan::Procs::read);
+            let live = scan::Procs::read();
             // Both signals bind the attempt `pinned` read, never whatever later reuses its pid:
             // the checks and the hung confirmation can take seconds.
             let first_started: std::collections::HashMap<u32, Option<chrono::DateTime<Utc>>> = pids
@@ -3313,11 +3322,9 @@ async fn main() -> Result<()> {
             let still_orphaned = |pid: u32| {
                 let started = live.0.get(&pid).and_then(|p| p.started);
                 orphans.get(&pid).is_some_and(|proof| {
-                    let keep_covered = table_unknown
-                        || state.as_ref().is_some_and(|s| {
-                            crate::scan::keep_covers(s, &live, &host, pid, now)
-                                || crate::scan::keep_cover_unknown(s, &live, &host, pid, now)
-                        });
+                    let keep_covered = state
+                        .as_ref()
+                        .is_some_and(|s| crate::scan::keep_covers(s, &live, &host, pid, now));
                     let cwd =
                         cwd_of_live(pid).map(|c| c.trim_end_matches(" (deleted)").to_string());
                     let here = doctor::proof_cwd_matches(proof, cwd.as_deref());
@@ -4245,6 +4252,8 @@ async fn main() -> Result<()> {
             to,
             note,
             set,
+            worktree,
+            fresh,
         } => {
             let state = ctx.state().await?;
             let Some((_, sp)) =
@@ -4328,6 +4337,10 @@ async fn main() -> Result<()> {
                 spawn::machine_dir(&ctx.cli.instance).as_deref(),
             )?;
             spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
+            let tree = handoff_tree_of(worktree.as_deref(), *fresh);
+            // On the agent's host the disk answers for its tree; elsewhere the host's scan does.
+            let local = req.host == ctx.host_name();
+            spawn::handoff_tree(&state, &sp, &mut req, &tree, local)?;
             if state.agents.contains_key(&req.agent) {
                 bail!("{} is already up", req.agent);
             }
@@ -6197,6 +6210,30 @@ mod tests {
         ]);
         assert!(force && text == ["all", "done"]);
         assert!(!f(&["agent-fleet", "tell", "lead", "DONE", "r", "t"]).0);
+    }
+
+    /// #779: `handoff`'s tree flags, and clap refuses both at once.
+    #[test]
+    fn handoff_worktree_and_fresh_pick_the_tree() {
+        let f = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Handoff {
+                worktree, fresh, ..
+            } => handoff_tree_of(worktree.as_deref(), fresh),
+            _ => panic!("not handoff"),
+        };
+        assert_eq!(f(&["agent-fleet", "handoff", "a"]), spawn::Tree::Recorded);
+        assert_eq!(
+            f(&["agent-fleet", "handoff", "a", "--fresh"]),
+            spawn::Tree::Fresh
+        );
+        assert_eq!(
+            f(&["agent-fleet", "handoff", "a", "--worktree", "/w/t"]),
+            spawn::Tree::At("/w/t".into())
+        );
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "handoff", "a", "--fresh", "--worktree", "/w"])
+                .is_err()
+        );
     }
 
     #[test]

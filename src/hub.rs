@@ -1,10 +1,11 @@
 //! `agent-fleet hub`: the log, the fold, and the one sequencer for exclusive writes, over HTTP + SSE.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,7 +46,26 @@ pub struct Hub {
     outcomes: BTreeMap<&'static str, u64>,
     /// Where asks' pictures are kept, one directory per ask id (#761); `None`: nowhere.
     images: Option<PathBuf>,
+    /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
+    /// whole-log fold never sits inside this lock (#774).
+    db: Option<PathBuf>,
+    /// `state` as `/board` serves it, dropped the moment an event lands: a poll can never be
+    /// served a fold older than the state at its own arrival.
+    board_state: Option<Arc<Vec<u8>>>,
+    /// One `/stats` fold at a time; the vitals are computed fresh each answer.
+    stats_gate: StatsGate,
+    /// Whole-log folds this hub has run: the dedup tests count them.
+    stats_folds: u64,
 }
+
+/// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
+/// fold holds the gate even if the request that started it goes away; queued callers then
+/// take the cached `log` instead of folding again (#774). `Some((when, window seconds, log))`.
+type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
+
+/// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
+/// answer is never older than one poll.
+const STATS_FRESH: Duration = Duration::from_secs(25);
 
 /// The most pictures one ask carries, and the largest picture the hub keeps (#761).
 pub const MAX_ASK_IMAGES: usize = 8;
@@ -241,6 +261,7 @@ pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
 impl Hub {
     pub fn new(store: Store) -> Result<Self> {
         let state = fold_log(&store)?;
+        let db = store.path().map(Path::to_path_buf);
         Ok(Self {
             store,
             state,
@@ -249,6 +270,10 @@ impl Hub {
             post_us: VecDeque::with_capacity(TIMINGS),
             outcomes: BTreeMap::new(),
             images: None,
+            db,
+            board_state: None,
+            stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            stats_folds: 0,
         })
     }
 
@@ -350,23 +375,38 @@ impl Hub {
         *self.outcomes.entry(outcome).or_default() += 1;
     }
 
-    /// The hub's own vitals plus `stats::compute` over the last `window`.
-    pub fn stats(&self, window: chrono::Duration) -> anyhow::Result<Value> {
+    /// The hub's own vitals: cheap in-memory counters and `/proc`, so reading them never makes
+    /// a write or a board poll wait (#774). The log's share of `GET /stats` comes from
+    /// `stats_report`, which runs the fold on `store`.
+    fn vitals(&self) -> Value {
         let (max_rss_kb, cpu_ms) = stats::self_usage();
-        let log = stats::compute(&self.store.all_with_arrival()?, chrono::Utc::now(), window);
-        Ok(json!({
-            "hub": {
-                "uptime_s": self.started.elapsed().as_secs(),
-                "max_rss_kb": max_rss_kb,
-                "cpu_ms": cpu_ms,
-                "events": self.store.len()?,
-                "db_bytes": self.store.bytes()?,
-                "followers": self.tx.receiver_count(),
-                "post_us": Dist::of(self.post_us.iter().copied().collect()),
-                "outcomes": self.outcomes,
-            },
-            "log": log,
-        }))
+        json!({
+            "uptime_s": self.started.elapsed().as_secs(),
+            "max_rss_kb": max_rss_kb,
+            "cpu_ms": cpu_ms,
+            "followers": self.tx.receiver_count(),
+            "post_us": Dist::of(self.post_us.iter().copied().collect()),
+            "outcomes": self.outcomes,
+        })
+    }
+
+    /// The `hub` object of `GET /stats`: the vitals plus the log's size, all cheap, all fresh
+    /// per answer — only the `log` fold is shared from `stats_gate` (#774).
+    fn stats_hub(&self) -> anyhow::Result<Value> {
+        let mut vitals = self.vitals();
+        vitals["events"] = json!(self.store.len()?);
+        vitals["db_bytes"] = json!(self.store.bytes()?);
+        Ok(vitals)
+    }
+
+    /// `state` as `/board` serves it; rebuilt lazily after an append cleared it.
+    fn state_json(&mut self) -> Result<Arc<Vec<u8>>, Reject> {
+        if self.board_state.is_none() {
+            self.board_state = Some(Arc::new(
+                serde_json::to_vec(&self.state).map_err(|e| Reject::Internal(e.to_string()))?,
+            ));
+        }
+        Ok(self.board_state.clone().unwrap())
     }
 
     /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
@@ -441,6 +481,7 @@ impl Hub {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         self.store.append(&e).map_err(internal)?;
         self.state.apply(&e);
+        self.board_state = None;
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
         let _ = self.tx.send((e.id.clone(), json));
         Ok(Accepted {
@@ -647,9 +688,84 @@ fn restart_command(exe: &Path) -> std::process::Command {
     c
 }
 
+/// Names the listening sockets a restarting hub hands to the binary that replaces it (#789):
+/// `<addr>=<fd>,…`. This build only reads it; handing over comes in a later build, once every
+/// hub reads it (the wire rule: a binary that does not read it would fail to bind).
+const HANDED_FDS: &str = "AGENT_FLEET_HUB_FDS";
+
+/// The sockets in a `HANDED_FDS` value. A malformed entry is skipped.
+fn handed(spec: &str) -> HashMap<SocketAddr, RawFd> {
+    spec.split(',')
+        .filter_map(|e| {
+            let (a, fd) = e.rsplit_once('=')?;
+            Some((a.parse().ok()?, fd.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The listener for `a`: the socket a predecessor handed over for it, else a fresh bind. A handed
+/// fd is taken only when it is a listening socket on exactly `a`; any other is left untouched.
+async fn listener(
+    a: SocketAddr,
+    from: &mut HashMap<SocketAddr, RawFd>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    use std::os::fd::FromRawFd;
+    if let Some(fd) = from.remove(&a) {
+        // SAFETY: the fd came from our predecessor through `HANDED_FDS`; `ManuallyDrop` leaves
+        // it open whenever it is not the socket we expect.
+        let l = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+        if listening_stream(fd) && l.local_addr().is_ok_and(|got| got == a) {
+            let l = std::mem::ManuallyDrop::into_inner(l);
+            set_cloexec(fd);
+            // A handed socket that cannot be taken is closed, and the address bound afresh.
+            if l.set_nonblocking(true).is_ok()
+                && let Ok(l) = tokio::net::TcpListener::from_std(l)
+            {
+                return Ok(l);
+            }
+        }
+    }
+    tokio::net::TcpListener::bind(a).await
+}
+
+/// Whether `fd` is an unconnected TCP socket: a UDP socket or a connected stream on the same
+/// address is not one to accept on. (`SO_ACCEPTCONN` would say "listening" directly, but macOS
+/// refuses it with ENOPROTOOPT.)
+fn listening_stream(fd: RawFd) -> bool {
+    let mut ty: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `ty`; a non-socket fd returns -1.
+    let stream = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut ty).cast(),
+            &raw mut len,
+        )
+    } == 0
+        && ty == libc::SOCK_STREAM;
+    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut plen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: getpeername writes at most `plen` bytes into `peer`; it fails on an unconnected socket.
+    let connected = unsafe { libc::getpeername(fd, (&raw mut peer).cast(), &raw mut plen) } == 0;
+    stream && !connected
+}
+
+/// Marks a taken-over socket close-on-exec again, so the hub's own children never inherit it.
+fn set_cloexec(fd: RawFd) {
+    // SAFETY: F_GETFD/F_SETFD on an fd this process holds; a failure leaves the flag as it was.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
 /// Replaces this process with the new binary: same pid, so a supervisor sees no exit, and with
-/// none nothing is lost. Its sockets are close-on-exec, so the new hub binds them again. If the
-/// exec fails, exit 75 and let a supervisor start it.
+/// none nothing is lost. Its sockets are close-on-exec, so the new hub binds them again, before
+/// it loads the log (#789). If the exec fails, exit 75 and let a supervisor start it.
 fn restart_in_place(exe: &Path) -> ! {
     use std::os::unix::process::CommandExt;
     let err = restart_command(exe).exec();
@@ -913,16 +1029,20 @@ pub async fn serve(
     // Taken before the log loads, which can take a while: a replacement meanwhile is noticed.
     let exe = crate::update::this_exe();
     let started_as = exe.as_ref().ok().and_then(|e| file_id(e));
-    // Pictures live beside the log, one directory per ask (#761).
-    let images = db.with_file_name("ask-images");
-    let hub = Hub::new(Store::open(db)?)?.with_images(images);
+    // Bound before the log loads (#789): a client meanwhile waits in the accept queue instead of
+    // being refused. A restarted hub takes the sockets its predecessor handed over.
+    let mut from = std::env::var(HANDED_FDS)
+        .map(|s| handed(&s))
+        .unwrap_or_default();
+    // SAFETY: read once at start, before any other thread looks at the environment.
+    unsafe { std::env::remove_var(HANDED_FDS) };
     // With a loopback address to fall back on, an address that will not bind yet (a Tailscale IP
     // before Tailscale is up, 3 Nov) is retried in the background instead of taking the hub down.
     let has_loopback = listen.iter().any(|a| a.ip().is_loopback());
     let mut listeners = Vec::new();
     let mut late = Vec::new();
     for a in listen {
-        match tokio::net::TcpListener::bind(a).await {
+        match listener(*a, &mut from).await {
             Ok(l) => listeners.push(l),
             Err(e)
                 if has_loopback
@@ -939,6 +1059,9 @@ pub async fn serve(
             }
         }
     }
+    // Pictures live beside the log, one directory per ask (#761).
+    let images = db.with_file_name("ask-images");
+    let hub = Hub::new(Store::open(db)?)?.with_images(images);
     let bound = listeners
         .iter()
         .map(|l| l.local_addr())
@@ -1117,40 +1240,71 @@ const BOARD_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; script-
 
 /// What the board shows: the state, `doctor`'s findings, and which worktree each agent is in.
 async fn get_board(AxState(hub): AxState<Shared>) -> Response {
-    let (mut board, dirs) = board_json(&hub.lock().unwrap());
+    let r = board_json(&mut hub.lock().unwrap());
     // The picture directories are read after the lock is let go.
+    let (mut body, dirs) = match r {
+        Ok(x) => x,
+        Err(r) => return reject(r),
+    };
     let images: BTreeMap<String, Vec<String>> = dirs
         .into_iter()
         .map(|(id, dir)| (id, list_images(&dir)))
         .filter(|(_, names)| !names.is_empty())
         .collect();
-    board["images"] = json!(images);
-    Json(board).into_response()
+    let mut spliced = match serde_json::to_vec(&images) {
+        Ok(spliced) => spliced,
+        Err(e) => return reject(Reject::Internal(e.to_string())),
+    };
+    spliced.extend_from_slice(b"}");
+    body.pop(); // the closing brace makes room for `"images":…`
+    body.extend_from_slice(b",\"images\":");
+    body.extend_from_slice(&spliced);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
-/// `/board` without its pictures, and the picture directory of each open Inbox ask.
-fn board_json(hub: &Hub) -> (Value, Vec<(String, PathBuf)>) {
+/// An open ask's id and the directory its pictures live in.
+type AskPics = Vec<(String, PathBuf)>;
+
+/// `/board` without its pictures — `state` spliced in from the hub's cached bytes — and the
+/// picture directory of each open Inbox ask.
+fn board_json(hub: &mut Hub) -> Result<(Vec<u8>, AskPics), Reject> {
     let (s, now) = (&hub.state, chrono::Utc::now());
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
         .iter()
         .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
         .collect();
-    let board = json!({
-        "now": now,
-        "state": s,
-        "findings": crate::doctor::findings(s, now),
-        "worktree_of": worktree_of,
-        "inbox": s.inbox(),
-    });
-    let dirs = s
-        .inbox()
-        .into_iter()
+    let inbox = s.inbox();
+    let dirs = inbox
+        .iter()
         .filter(|i| i.answer.is_none())
-        .filter_map(|i| Some((hub.ask_dir(&i.id)?, i.id)))
+        .filter_map(|i| Some((hub.ask_dir(&i.id)?, i.id.clone())))
         .map(|(dir, id)| (id, dir))
         .collect();
-    (board, dirs)
+    let mut body = Vec::with_capacity(4096);
+    put(&mut body, b"{\"now\":", &now)?;
+    put(
+        &mut body,
+        b",\"findings\":",
+        &crate::doctor::findings(s, now),
+    )?;
+    put(&mut body, b",\"worktree_of\":", &worktree_of)?;
+    put(&mut body, b",\"inbox\":", &inbox)?;
+    body.extend_from_slice(b",\"state\":");
+    body.extend_from_slice(&hub.state_json()?);
+    body.extend_from_slice(b"}");
+    Ok((body, dirs))
+}
+
+/// `"key":<json of v>` onto `body`.
+fn put<T: serde::Serialize + ?Sized>(body: &mut Vec<u8>, key: &[u8], v: &T) -> Result<(), Reject> {
+    body.extend_from_slice(key);
+    serde_json::to_writer(body, v).map_err(|e| Reject::Internal(e.to_string()))
 }
 
 fn reject(r: Reject) -> Response {
@@ -1388,9 +1542,70 @@ struct Window {
 
 async fn get_stats(AxState(hub): AxState<Shared>, Query(q): Query<Window>) -> Response {
     let window = chrono::Duration::seconds(q.since.unwrap_or(86_400));
-    match hub.lock().unwrap().stats(window) {
-        Ok(v) => Json(v).into_response(),
+    let secs = window.num_seconds();
+    let gate = hub.lock().unwrap().stats_gate.clone();
+    // One fold at a time: callers that arrive while it runs queue here and all take the
+    // fresh `log` the first one produced, instead of each loading the whole log (#774).
+    let last = gate.lock_owned().await;
+    if let Some((at, w, log)) = &*last
+        && at.elapsed() < STATS_FRESH
+        && *w == secs
+    {
+        return stats_response(&hub, (**log).clone());
+    }
+    // The window fold deserializes every row of the log — seconds on a fleet's log. It runs on
+    // a blocking thread with the gate's guard riding in the closure, so a caller going away
+    // never lets a second fold stack on; for a file-backed hub it reads a read-only twin of
+    // the log, so it holds neither a worker nor the hub lock.
+    let hub2 = hub.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let mut last = last;
+        let log = log_fold(&hub2, window)?;
+        *last = Some((Instant::now(), secs, Arc::new(log)));
+        Ok::<Arc<Value>, anyhow::Error>(last.as_ref().unwrap().2.clone())
+    })
+    .await;
+    match r {
+        Ok(Ok(log)) => stats_response(&hub, (*log).clone()),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `{hub, log}` with the vitals read fresh; `log` comes from the fold or `stats_gate`'s cache.
+fn stats_response(hub: &Shared, log: Value) -> Response {
+    match hub.lock().unwrap().stats_hub() {
+        Ok(hub) => Json(json!({ "hub": hub, "log": log })).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// The log's share of `GET /stats` — the window fold where the log is: on a read-only twin of
+/// a file-backed store, so it never sits inside the lock; a store with no file (tests) reads
+/// the live one under it.
+fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
+    let db = {
+        let mut h = hub.lock().unwrap();
+        h.stats_folds += 1;
+        h.db.clone()
+    };
+    match db {
+        Some(db) => {
+            let store = Store::open_readonly(&db)?;
+            Ok(json!(stats::compute(
+                &store.all_with_arrival()?,
+                chrono::Utc::now(),
+                window,
+            )))
+        }
+        None => {
+            let h = hub.lock().unwrap();
+            Ok(json!(stats::compute(
+                &h.store.all_with_arrival()?,
+                chrono::Utc::now(),
+                window,
+            )))
+        }
     }
 }
 
@@ -1809,6 +2024,61 @@ mod tests {
         let args: Vec<_> = c.get_args().collect();
         let mine: Vec<_> = std::env::args_os().skip(1).collect();
         assert_eq!(args, mine.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_handed_spec_is_parsed() {
+        let a: SocketAddr = "127.0.0.1:7710".parse().unwrap();
+        let b: SocketAddr = "[::1]:7711".parse().unwrap();
+        assert_eq!(
+            handed("127.0.0.1:7710=3,[::1]:7711=4"),
+            HashMap::from([(a, 3), (b, 4)])
+        );
+        // A malformed entry is skipped, never guessed.
+        assert_eq!(handed("x=3,127.0.0.1:1=y,,"), HashMap::new());
+    }
+
+    /// #789: a restarted hub takes the socket its predecessor handed over instead of binding the
+    /// address again, so a connection made while the log loads waits instead of being refused.
+    #[tokio::test]
+    async fn a_restarted_hub_serves_on_the_socket_it_was_handed() {
+        use std::os::fd::IntoRawFd;
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = old.local_addr().unwrap();
+        // Before the new hub takes it, a client connects: the kernel queues it.
+        let early = std::net::TcpStream::connect(a).unwrap();
+        let fd = old.into_raw_fd();
+        let mut from = HashMap::from([(a, fd)]);
+        // The address is still held by the handed socket, so a fresh bind would fail.
+        let l = listener(a, &mut from).await.unwrap();
+        assert_eq!(l.local_addr().unwrap(), a);
+        assert!(from.is_empty());
+        let (_, peer) = l.accept().await.unwrap();
+        assert_eq!(peer, early.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_handed_socket_that_is_not_listening_is_not_taken() {
+        use std::os::fd::AsRawFd;
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let a = udp.local_addr().unwrap();
+        let mut from = HashMap::from([(a, udp.as_raw_fd())]);
+        // TCP and UDP ports are separate, so the fresh TCP bind on the same address succeeds.
+        let l = listener(a, &mut from).await.unwrap();
+        assert_eq!(l.local_addr().unwrap(), a);
+        assert!(udp.local_addr().is_ok(), "the UDP socket is left open");
+    }
+
+    #[tokio::test]
+    async fn a_handed_socket_on_another_address_is_not_taken() {
+        use std::os::fd::AsRawFd;
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let want: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut from = HashMap::from([(want, other.as_raw_fd())]);
+        let l = listener(want, &mut from).await.unwrap();
+        assert_ne!(l.local_addr().unwrap(), other.local_addr().unwrap());
+        // `other` still owns its fd: nothing closed it.
+        assert!(other.local_addr().is_ok());
     }
 
     #[tokio::test]
@@ -2648,6 +2918,236 @@ mod tests {
         assert!(board["state"]["agents"].is_object() && board["findings"].is_array());
     }
 
+    /// One more line in the log: a task write on the same task, so a long log does not mean a
+    /// big state.
+    fn task_event(n: u32) -> Event {
+        Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskRenamed(TaskRenamed {
+                to: None,
+                title: Some(format!("t{n}")),
+            }),
+        )
+        .task("task:p/1")
+        .into_event()
+    }
+
+    /// #774: `/stats` folds the whole log; on a fleet's log that is seconds, all of it spent
+    /// holding the hub lock if the fold reads the live store. A board poll must not wait on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_board_poll_does_not_wait_for_the_stats_fold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        store
+            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let gate = shared.lock().unwrap().stats_gate.clone();
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let stats = tokio::spawn({
+            let (http, base) = (http.clone(), base.clone());
+            async move {
+                let t = Instant::now();
+                http.get(format!("{base}/stats?since=86400"))
+                    .bearer_auth("tok")
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                t.elapsed()
+            }
+        });
+        // The poll fires only once the fold is really running: the gate is held for the fold's
+        // whole run, so the first moment it cannot be taken is the fold's start signal.
+        let t = Instant::now();
+        while gate.try_lock().is_ok() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the stats fold never started"
+            );
+            std::thread::yield_now();
+        }
+        let board = {
+            let t = Instant::now();
+            let r = http
+                .get(format!("{base}/board"))
+                .bearer_auth("tok")
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+            r.bytes().await.unwrap();
+            t.elapsed()
+        };
+        let board_done = Instant::now();
+        let stats_took = stats.await.unwrap();
+        assert!(
+            stats_took > Duration::from_millis(400),
+            "the fold was not slow enough to race: {stats_took:?}"
+        );
+        let lead = Instant::now() - board_done;
+        assert!(
+            lead > Duration::from_millis(300),
+            "the board waited on the stats fold: board {board:?} answered, stats still {stats_took:?} (lead {lead:?})"
+        );
+    }
+
+    /// #774: two `/stats` calls in flight share one fold; a whole-log read each was the waste
+    /// the gate exists to stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_stats_calls_in_flight_run_one_fold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        store
+            .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
+            .unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let gate = shared.lock().unwrap().stats_gate.clone();
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let get = |base: &str| {
+            let (http, base) = (http.clone(), base.to_string());
+            async move {
+                http.get(format!("{base}/stats?since=86400"))
+                    .bearer_auth("tok")
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let a = tokio::spawn(get(&base));
+        // B goes out only once A's fold holds the gate: it queues there and takes the result.
+        let t = Instant::now();
+        while gate.try_lock().is_ok() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the stats fold never started"
+            );
+            std::thread::yield_now();
+        }
+        let b = get(&base);
+        let (a, b) = tokio::join!(a, b);
+        for r in [a.unwrap(), b] {
+            assert!(r.status().is_success());
+        }
+        assert_eq!(
+            shared.lock().unwrap().stats_folds,
+            1,
+            "two callers in flight must run one fold"
+        );
+    }
+
+    /// #774: `/board` keeps the state's bytes between polls; a write must still show on the
+    /// very next read — the cache is dropped on every append, never served stale.
+    #[tokio::test]
+    async fn a_write_is_on_the_board_one_poll_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let app = router(Hub::new(store).unwrap(), "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let board = |base: &str| {
+            let (http, base) = (http.clone(), base.to_string());
+            async move {
+                http.get(format!("{base}/board"))
+                    .bearer_auth("tok")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(
+            board(&base).await["state"]["tasks"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        let e = Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: "t".into(),
+                url: None,
+            }),
+        )
+        .task("task:p/9")
+        .into_event();
+        let r = http
+            .post(format!("{base}/events"))
+            .bearer_auth("tok")
+            .json(&serde_json::to_value(&e).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let board = board(&base).await;
+        assert!(
+            board["state"]["tasks"]
+                .as_object()
+                .unwrap()
+                .contains_key("task:p/9"),
+            "the write did not reach the next board: {}",
+            board["state"]["tasks"]
+        );
+    }
+
+    /// #774's tripwire: `/board` alone carries the first paint — state, findings, Inbox — and
+    /// on a fleet-sized state it answers inside the budget.
+    #[tokio::test]
+    async fn the_board_answers_inside_the_paint_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        for n in 0..600 {
+            let e = Envelope::new(
+                agent("agent:h/s/a"),
+                "p",
+                Known::TaskCreated(TaskCreated {
+                    title: format!("task {n}"),
+                    url: None,
+                }),
+            )
+            .task(format!("task:p/{n}"));
+            store.append(&e.into_event()).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(Hub::new(store).unwrap(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        for round in 0..2 {
+            let t = Instant::now();
+            let r = http
+                .get(format!("{base}/board"))
+                .bearer_auth("tok")
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+            let board: Value = r.json().await.unwrap();
+            assert_eq!(board["state"]["tasks"].as_object().unwrap().len(), 600);
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "round {round}: {:?}",
+                t.elapsed()
+            );
+        }
+    }
+
     fn agent(id: &str) -> Actor {
         Actor {
             kind: ActorKind::Agent,
@@ -3390,6 +3890,67 @@ mod tests {
             "${esc(a.question)}",
         ] {
             assert!(super::BOARD.contains(needle), "{needle}");
+        }
+    }
+
+    /// #772: on an Inbox card every URL in the question, the context and the options is a link
+    /// (http(s) only, `noopener noreferrer`, the host in the link's title, escaped text
+    /// around it; an option's URLs sit as links under its button and out of the text it
+    /// shows, since a button cannot hold a link), a `Label: <url>` line reads "Open <label>",
+    /// an option's `label — detail` shows the detail under its label, the recommended
+    /// option is the marked primary button (the first matching option only; the
+    /// `Recommended:` line only when the recommendation is no option), and `Approve…` is
+    /// the quiet secondary act its hint explains.
+    #[test]
+    fn the_ask_card_links_context_and_marks_the_recommended_option() {
+        for needle in [
+            "linkify(a.question)",
+            "linkify(a.context)",
+            "opt-url",
+            "noopener noreferrer",
+            "Open ",
+            "opt-detail",
+            "rec-tag",
+            "indexOf(\" — \")",
+            "Recommended:",
+            "not an option",
+            // The link's title names its host so the reader sees where it goes.
+            "hostOf(url)",
+            "new URL(",
+            // URLs leave the button text when they render as links under it.
+            "deurl",
+            // The recommendation marks the first matching option, never two.
+            "findIndex(",
+        ] {
+            assert!(super::BOARD.contains(needle), "{needle}");
+        }
+        // A javascript: or data: "URL" stays text: only http(s) is linked.
+        let linkify = super::BOARD
+            .split("linkify")
+            .nth(1)
+            .unwrap_or("")
+            .split("};")
+            .next()
+            .unwrap_or("");
+        assert!(linkify.contains("https?:"), "{linkify}");
+        // Every href and link text goes through esc: dropping esc breaks these needles.
+        for esc in ["href=\"${esc(url)}\"", "title=\"${esc(hostOf(url))}\""] {
+            assert!(
+                super::BOARD.contains(esc),
+                "unescaped link attribute: {esc}"
+            );
+        }
+        // And no agent-supplied field reaches the markup but through esc.
+        for raw in [
+            "${a.context}",
+            "${a.recommendation}",
+            "${o}",
+            "${a.question}</",
+            "${url}",
+            "${label}",
+            "${detail}",
+        ] {
+            assert!(!super::BOARD.contains(raw), "unescaped agent text: {raw}");
         }
     }
 }

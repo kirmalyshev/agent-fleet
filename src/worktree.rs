@@ -560,7 +560,6 @@ pub async fn run(
                 let protect = |table: &crate::scan::Procs, pid: u32| {
                     let at = chrono::Utc::now();
                     crate::scan::keep_covers_for_automation(s, table, &host, pid, at)
-                        || crate::scan::keep_cover_unknown_for_automation(s, table, &host, pid, at)
                 };
                 match crate::scan::stop_guarded(
                     r.verdict.stops(),

@@ -103,6 +103,18 @@ pub(crate) fn mux_gone(e: &anyhow::Error, codes: &[&str]) -> bool {
         .any(|n| codes.iter().any(|c| n.0.contains(*c)))
 }
 
+/// The workspace label a rename from `old` to `new` gives `label`, when the spawn made it: the
+/// bare name, or the name and its issue (`spawn::label_of`: `name #12`), which keeps its suffix.
+/// Any other label is someone's choice and stays (#795).
+fn relabelled(label: &str, old: &str, new: &str) -> Option<String> {
+    let rest = label.strip_prefix(old)?;
+    let spawned = rest.is_empty()
+        || rest
+            .strip_prefix(" #")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    spawned.then(|| format!("{new}{rest}"))
+}
+
 /// One call in herdr's vocabulary, answered by `mux`.
 pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value> {
     match mux {
@@ -539,7 +551,7 @@ fn unmanaged_wire(
 }
 
 /// How often the host samples agents' processes and the worktrees.
-const SCAN_EVERY: Duration = Duration::from_secs(300);
+pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
 
 /// A failed ring is retried at most this often.
 const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
@@ -2278,6 +2290,31 @@ impl Host {
         self.watch_pane(pane.to_string(), epoch);
     }
 
+    /// The renamed agent's own workspace takes its new name (#795): a herdr workspace with this
+    /// one pane, still labelled with the old name, is the one its spawn made for it. A shared
+    /// workspace, or one someone relabelled, keeps its label. Orca and tmux have no workspace
+    /// label to keep in step.
+    async fn relabel_workspace(&self, pane: &str, old: &str, new: &str) -> Result<()> {
+        let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (&self.cfg.mux, pane.split_once(':'))
+        else {
+            return Ok(());
+        };
+        let get = json!({ "workspace_id": ws });
+        let info = match herdr_call(&self.cfg.mux, "workspace.get", get).await {
+            Ok(info) => info,
+            // No such workspace: nothing to keep in step.
+            Err(e) if mux_gone(&e, &["workspace_not_found"]) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let w = &info["workspace"];
+        let label = w["label"].as_str().unwrap_or_default();
+        if let (Some(1), Some(relabel)) = (w["pane_count"].as_u64(), relabelled(label, old, new)) {
+            let params = json!({ "workspace_id": ws, "label": relabel });
+            herdr_call(&self.cfg.mux, "workspace.rename", params).await?;
+        }
+        Ok(())
+    }
+
     /// `agent-fleet rename` renamed an agent of this host (#711): its pane record takes the new
     /// id, in place, so its session and counters go on, and its herdr pane the new name. A herdr
     /// rename that failed is tried again `RENAME_RETRY` later (`failed`: pane -> when).
@@ -2311,8 +2348,18 @@ impl Host {
             failed.remove(&pane);
             {
                 let params = json!({ "target": pane, "name": name });
+                let old_name = crate::spawn::short(old);
+                // The pane and then its own workspace (#795).
+                let call = async {
+                    herdr_call(&self.cfg.mux, "agent.rename", params).await?;
+                    // ponytail: the label is cosmetic, so a failed relabel is logged, not
+                    // retried; retry it on its own if labels are seen to stay stale.
+                    if let Err(e) = self.relabel_workspace(&pane, old_name, name).await {
+                        eprintln!("agent-fleet host: relabel the workspace of {pane}: {e:#}");
+                    }
+                    anyhow::Ok(())
+                };
                 // Timed: this runs under the one pane write permit.
-                let call = herdr_call(&self.cfg.mux, "agent.rename", params);
                 match tokio::time::timeout(Duration::from_secs(10), call)
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
@@ -5448,18 +5495,11 @@ impl Host {
         // leaked into a deleted worktree — is nobody's to signal (#449).
         let group_now = chrono::Utc::now();
         // A keep's cover is kill evidence too: in a deleted-worktree group, a descendant
-        // inside its tree never joins the kill line merely because the keep was written
-        // after the group's scan proof. An unreadable cwd cannot disprove that cover.
+        // never joins the kill line merely because the keep was written after the group's
+        // scan proof, whatever cwd that descendant moved to.
         for g in groups.values_mut().filter(|g| g.orphaned) {
             g.pids.retain(|pid| {
                 !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, group_now)
-                    && !scan::keep_cover_unknown_for_automation(
-                        state,
-                        &procs,
-                        &self.cfg.host,
-                        *pid,
-                        group_now,
-                    )
             });
         }
         scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
@@ -5565,39 +5605,12 @@ impl Host {
         ) {
             proved.entry(pid).or_insert_with(|| why.to_string());
         }
-        scan::descendants(&procs, &mut proved);
-        scan::spare_detached(&procs, &mut proved);
-        scan::spare_fleet_waits(&procs, &mut proved);
-        // A service manager's own process is intentional however it reparents: it
-        // carries no orphan proof, and `proc.service` names its unit for the views.
-        let serviced = scan::spare_services(&procs, &mut proved);
-        // A zombie has exited: nothing to prove orphaned or to kill. No live start, no
-        // proof: the scan cannot name the process attempt a later kill would have to match.
-        proved.retain(|p, _| {
-            procs
-                .0
-                .get(p)
-                .is_some_and(|x| !x.zombie && x.started.is_some())
-        });
         let now = chrono::Utc::now();
-        // What a live keep covers — or may cover while its cwd is unreadable — is no orphan:
-        // the kept pid, or a descendant inside its declared cwd tree that started at or
-        // after it. It carries no proof, so the
-        // reports skip it, no hot-group stop can prove it killable, and a stale record
-        // clears below.
-        proved.retain(|pid, _| {
-            // A standing keep record refuses any proof of its pid; publishing one each scan
-            // would only be refused again.
-            state.keep(&self.cfg.host, *pid).is_none()
-                && !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, now)
-                && !scan::keep_cover_unknown_for_automation(
-                    state,
-                    &procs,
-                    &self.cfg.host,
-                    *pid,
-                    now,
-                )
-        });
+        // Proof descends before the keep cover is applied: a kept process can carry proof
+        // down to a descendant its own cover does not prove. What a live keep covers is no
+        // orphan, whatever its cwd; a stale record clears below.
+        let serviced =
+            scan::finalize_orphan_proofs(state, &procs, &self.cfg.host, &mut proved, now);
         // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
         // tree, its own or any attributed ancestor's — is never an orphan, whatever the
         // scans above proved (#449).
@@ -5771,7 +5784,6 @@ impl Host {
             let protect = |table: &scan::Procs, pid: u32| {
                 let at = Utc::now();
                 scan::keep_covers_for_automation(state, table, &host, pid, at)
-                    || scan::keep_cover_unknown_for_automation(state, table, &host, pid, at)
             };
             match scan::stop_identified_guarded(&targets, scan::GRACE, &protect).await {
                 Ok(how) => {
@@ -8383,6 +8395,10 @@ pub(crate) mod tests {
         keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
         refuse_rename: Mutex<bool>,
+        /// `workspace.get`: id -> (label, pane count); absent answers `workspace_not_found`.
+        workspaces: Mutex<HashMap<String, (String, u64)>>,
+        /// The `(workspace_id, label)` of each `workspace.rename`.
+        ws_renames: Mutex<Vec<(String, String)>>,
         /// What `agent.list` lists.
         list: Mutex<Vec<Value>>,
         /// How long `agent.list` takes to answer, in ms; its rows are already chosen.
@@ -8514,6 +8530,33 @@ pub(crate) mod tests {
                                 reply(json!({ "type": "ok" }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();
+                        }
+                        "workspace.get" => {
+                            let id = req["params"]["workspace_id"].as_str().unwrap_or("");
+                            let got = fake.workspaces.lock().unwrap().get(id).cloned();
+                            let answer = match got {
+                                Some((label, panes)) => reply(json!({
+                                    "type": "workspace_info",
+                                    "workspace": { "workspace_id": id, "label": label, "pane_count": panes }
+                                })),
+                                None => format!(
+                                    "{}\n",
+                                    json!({ "id": req["id"], "error": { "code": "workspace_not_found", "message": "no" } })
+                                ),
+                            };
+                            wr.write_all(answer.as_bytes()).await.unwrap();
+                        }
+                        "workspace.rename" => {
+                            let p = &req["params"];
+                            let id = p["workspace_id"].as_str().unwrap().to_string();
+                            let label = p["label"].as_str().unwrap().to_string();
+                            if let Some(w) = fake.workspaces.lock().unwrap().get_mut(&id) {
+                                w.0 = label.clone();
+                            }
+                            fake.ws_renames.lock().unwrap().push((id, label));
+                            wr.write_all(reply(json!({ "type": "workspace_info" })).as_bytes())
+                                .await
+                                .unwrap();
                         }
                         "agent.list" => {
                             *fake.list_calls.lock().unwrap() += 1;
@@ -10806,6 +10849,81 @@ pub(crate) mod tests {
         assert!(failed.is_empty());
         assert_eq!(running(&host), ("agent:h/s/new".to_string(), session));
         assert!(!types(&host).contains(&"agent.down".to_string()));
+    }
+
+    /// #795: the agent's own workspace (one pane, still labelled with the old name) takes the new
+    /// name with the pane; a shared or hand-relabelled workspace keeps its label.
+    #[tokio::test]
+    async fn a_rename_relabels_the_agents_own_workspace_only() {
+        for (label, panes, want) in [
+            ("a", 1, Some("new")),
+            ("a #12", 1, Some("new #12")),
+            ("a", 2, None),
+            ("mine", 1, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+            fake.workspaces
+                .lock()
+                .unwrap()
+                .insert("w".into(), (label.into(), panes));
+            let ev = |actor: &str, kind, body| {
+                Envelope::new(
+                    Actor {
+                        kind,
+                        id: actor.into(),
+                    },
+                    "p",
+                    body,
+                )
+                .into_event()
+            };
+            let mut state = State::default();
+            state.apply(&ev(
+                "host:h",
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/a".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            ));
+            state.follows_renames("h");
+            state.apply(&ev(
+                "agent:h/s/a",
+                ActorKind::Agent,
+                Known::AgentRenamed(AgentRenamed {
+                    agent: "agent:h/s/new".into(),
+                    pane: "w:1".into(),
+                    from: Some("agent:h/s/a".into()),
+                    rule: crate::state::RENAME.into(),
+                }),
+            ));
+            let mut failed = HashMap::new();
+            host.renamed(&state, &mut failed).await;
+            let want: Vec<(String, String)> = want
+                .map(|l| ("w".to_string(), l.to_string()))
+                .into_iter()
+                .collect();
+            assert_eq!(
+                *fake.ws_renames.lock().unwrap(),
+                want,
+                "{label} with {panes} pane(s)"
+            );
+            assert!(failed.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_spawn_made_label_follows_a_rename() {
+        assert_eq!(relabelled("a", "a", "b").as_deref(), Some("b"));
+        assert_eq!(relabelled("a #7", "a", "b").as_deref(), Some("b #7"));
+        assert_eq!(relabelled("a #", "a", "b"), None);
+        assert_eq!(relabelled("a #x", "a", "b"), None);
+        assert_eq!(relabelled("ab", "a", "b"), None);
+        assert_eq!(relabelled("my a", "a", "b"), None);
     }
 
     /// A rename in one pane takes down that pane's incarnation of the old name, not a newer one.
@@ -13352,7 +13470,17 @@ profile = "work"
             .set_meta("cursor", "01J00000000000000000000000")
             .unwrap();
         let host = Host::new(cfg, client, replica);
-        let _ = tokio::time::timeout(Duration::from_secs(1), host.sync_once()).await;
+        // `sync_once` follows the stream forever: stop it once both events are in, or at a
+        // deadline a loaded runner cannot reach (#770).
+        let synced = async {
+            while host.replica.lock().unwrap().len().unwrap() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! { _ = host.sync_once() => {}, () = synced => {} }
+        })
+        .await;
         assert_eq!(host.replica.lock().unwrap().len().unwrap(), 2);
     }
 
