@@ -1722,13 +1722,12 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             continue;
         }
         let p = procs.0.get(&o.pid);
-        // A pid a live keep covers is no orphan: the kept process itself, or a descendant
-        // inside its declared cwd tree that started at or after it.
+        // A pid a live keep covers is no orphan: the kept process itself, or its descendant
+        // whatever its cwd, started at or after it.
         if s.covering_keep(
             &me,
             o.pid,
             p.and_then(|p| p.started).or(Some(o.started)),
-            p.and_then(|p| p.cwd.as_deref()).or(o.cwd.as_deref()),
             // the kept pid must still run the process the keep named — a reused keep
             // pid covers nothing — and `o.pid` descend from it
             |k| {

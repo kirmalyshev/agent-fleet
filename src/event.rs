@@ -1105,8 +1105,8 @@ pub struct ProcessService {
 /// An agent's declaration that a process on `host` it runs on purpose is not an orphan:
 /// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the
 /// process exits (`proc.unkept`), the owning `agent` retires, or — with no `until`
-/// set — the owning agent stays down past a restart's length. A descendant inside the
-/// declared `cwd` tree, started at or after the kept process, shares the cover. Written by the owning agent or its lead — or,
+/// set — the owning agent stays down past a restart's length. A descendant that started at or after the kept
+/// process shares the cover whatever its own cwd. Written by the owning agent or its lead — or,
 /// for a process no worktree owns, by the agent named in `--for` itself, a domain-lead or
 /// the root-coordinator (`agent` is then `--for` or the caller). A second keep for the same
 /// `<host>:<pid>` replaces the first.
@@ -1124,8 +1124,8 @@ pub struct ProcessKept {
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: the keep dies with the process it named.
     pub started: DateTime<Utc>,
-    /// Where the process ran when declared: a descendant inside this tree, started at or
-    /// after the kept process, is covered by the same keep.
+    /// Where the process ran when declared. Descendant cover walks parentage instead:
+    /// a descendant of the kept process is covered whatever its cwd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }
