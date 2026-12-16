@@ -2218,7 +2218,7 @@ Work with no issue: `agent-fleet spawn <owner/repo> --title "<what>"`. The rules
 title, the default name is the profile's prefix plus the title's words (32 characters at most),
 ISSUE renders empty, and the task is `task:<repo name>/<name>`. The CLI creates that task; the host
 assigns it to the new agent when its `spawn.result` is ok, as for an issue, so `--no-wait` leaves it
-assigned too. A handoff with no issue assigns no task. A waiting `spawn` that then finds the task
+assigned too. A handoff with no issue assigns no task of its own: it moves the tasks the replaced agent owns. A waiting `spawn` that then finds the task
 unowned (a host older than this) assigns it itself, a 409 counting as done, and warns when another
 agent holds it.
 Every brief also has REF (`owner/repo#N`, or `owner/repo` with no issue) and TASK (the task id).
@@ -2325,8 +2325,19 @@ took and answers `ok=false`. The host reads each request again immediately befor
 one answered meanwhile, claimed by another run or whose agent came up is left alone; one older than
 15 min is answered `expired`, never run.
 
-`agent-fleet handoff <agent> [--to <profile>] [--note TEXT]` gives the agent's issue, branch and
+`agent-fleet handoff <agent> [--to <profile>] [--note TEXT] [--set KEY=VALUE]...` gives the agent's issue, branch and
 existing worktree to a new agent of `--to` (default: its profile's fallback) with a HANDOFF note.
+Its brief has REF as `spawn` gives it and TASK the agent's current task: its spawn's own while it
+still owns it open, else the first other open task it owns (a `--title` agent given other work
+keeps working on that), else its spawn's; the note names the other open tasks, which move with it.
+`--set` (and `[vars]`) win over REF and TASK; a token nothing gives fails the handoff, naming
+`--set`. Its lead is the one its `agent.role` names now. Before it writes the request the CLI
+warns about the agent's sub-agents that are not down (roles whose lead it is) and, on the agent's
+own host inside herdr, the shells its program started in the pane (tool calls and background
+jobs, not MCP servers), which closing the pane stops; those go in the note too. Once the
+handoff lands with the work moved, before the old pane closes, the host writes `agent.role` for each sub-agent with
+the new agent as lead. A `HANDOFF?` tell names `agent-fleet handoff <name> --to <its profile>`
+only when its host built that request itself; else it says why the command would fail.
 The host does the same itself only for the quota case and only under `--stuck-act` — an agent
 that never reached `working` whose kind went out of quota on this host before it stopped, with
 the reset known and far out, goes to `on_quota` as under

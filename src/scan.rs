@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 
 use crate::event::{MAX_FILES, WorktreeState};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Proc {
     pub ppid: u32,
     /// CPU time so far, reaped children included.
