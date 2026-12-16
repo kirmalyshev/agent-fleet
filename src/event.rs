@@ -350,6 +350,47 @@ pub enum Known {
     RotateStarted(RotateStarted),
     #[serde(rename = "rotate.failed")]
     RotateFailed(RotateFailed),
+    #[serde(rename = "pr.state")]
+    PrState(PrState),
+}
+
+/// #456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can
+/// wake on a state transition instead of a text diff. Reader half: the hub and every host fold
+/// it; no writer sends it yet (the tick switches in a later PR).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrState {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    pub state: PrPhase,
+    /// The head commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<PrChecks>,
+    /// GitHub's review decision, e.g. `approved`, `changes_requested`, `review_required`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mergeable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrPhase {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrChecks {
+    Pending,
+    Pass,
+    Fail,
 }
 
 /// The host asked the root coordinator `agent` to rotate its `session` (an `agent.up` id), for
@@ -1824,6 +1865,7 @@ impl Known {
             Self::RotateNudged(_) => "rotate.nudged",
             Self::RotateStarted(_) => "rotate.started",
             Self::RotateFailed(_) => "rotate.failed",
+            Self::PrState(_) => "pr.state",
         }
     }
 
@@ -1877,6 +1919,8 @@ impl Known {
             // The rotating session reports its own failures; its host may report the one
             // failure the session cannot — the detached finish process is already gone.
             Self::RotateFailed(_) => &[Agent, Host],
+            // The coordinator's tick reads GitHub as the coordinator or its host.
+            Self::PrState(_) => &[Agent, Host],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],

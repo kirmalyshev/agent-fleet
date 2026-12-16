@@ -1251,6 +1251,78 @@
           ],
           "type": "object"
         },
+        "PrChecks": {
+          "enum": [
+            "pending",
+            "pass",
+            "fail"
+          ],
+          "type": "string"
+        },
+        "PrPhase": {
+          "enum": [
+            "open",
+            "draft",
+            "merged",
+            "closed"
+          ],
+          "type": "string"
+        },
+        "PrState": {
+          "additionalProperties": false,
+          "description": "wake on a state transition instead of a text diff. Reader half: the hub and every host fold\nit; no writer sends it yet (the tick switches in a later PR).",
+          "properties": {
+            "checks": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrChecks"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "head": {
+              "description": "The head commit.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mergeable": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "review": {
+              "description": "GitHub's review decision, e.g. `approved`, `changes_requested`, `review_required`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/PrPhase"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "state"
+          ],
+          "title": "456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can",
+          "type": "object"
+        },
         "ProcessDetached": {
           "additionalProperties": false,
           "description": "A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,\nwhich `run` made its own process group, so `pid` is also the group id. While the\nleader lives the group is `agent`'s however it reparents — never an orphan, the watch\ncovers it like the agent's own, and `agent`'s retire stops it by process group.\n`started` pins the leader against pid reuse; `started` absent clears the record — the\nhost's scan found the leader gone — and only that host may clear it.",
@@ -4033,6 +4105,22 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/PrState"
+            },
+            "type": {
+              "const": "pr.state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -6041,6 +6129,14 @@
             }
           ]
         },
+        "PrChecks": {
+          "enum": [
+            "pending",
+            "pass",
+            "fail"
+          ],
+          "type": "string"
+        },
         "PrEnded": {
           "description": "The terminal end of the PR's merge lifecycle.",
           "properties": {
@@ -6098,6 +6194,91 @@
               "type": "object"
             }
           ]
+        },
+        "PrObserved": {
+          "description": "One `pr.state` observation: what the PR looked like, who read it and when.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/PrState"
+            }
+          },
+          "required": [
+            "state",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
+        "PrPhase": {
+          "enum": [
+            "open",
+            "draft",
+            "merged",
+            "closed"
+          ],
+          "type": "string"
+        },
+        "PrState": {
+          "additionalProperties": false,
+          "description": "wake on a state transition instead of a text diff. Reader half: the hub and every host fold\nit; no writer sends it yet (the tick switches in a later PR).",
+          "properties": {
+            "checks": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrChecks"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "head": {
+              "description": "The head commit.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mergeable": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "review": {
+              "description": "GitHub's review decision, e.g. `approved`, `changes_requested`, `review_required`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/PrPhase"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "state"
+          ],
+          "title": "456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can",
+          "type": "object"
         },
         "ProcProof": {
           "description": "One process attempt's proof state. `Unproved` is stored too: its `last_started` and the\nrecord's `at` are what refuse a late proof or clear of the attempt that just ended.",
@@ -9308,6 +9489,14 @@
           },
           "default": {},
           "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
+          "type": "object"
+        },
+        "pr_states": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PrObserved"
+          },
+          "description": "refused.",
+          "title": "456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is",
           "type": "object"
         },
         "proofs": {

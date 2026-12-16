@@ -203,6 +203,10 @@ pub struct State {
     /// session or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.
     #[serde(default)]
     pub rotations: BTreeMap<String, Rotation>,
+    /// #456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is
+    /// refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pr_states: BTreeMap<String, PrObserved>,
     /// Ids a rename replaced (`agent.renamed` rule `rename`, `task.renamed`), old id -> the id
     /// it has now (#711). The hub writes a later event that names an old id that nothing holds
     /// now under the current one, so a queued tell or a late task write still lands.
@@ -2158,6 +2162,14 @@ pub struct Unmanaged {
     /// nothing. Absent in records written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<DateTime<Utc>>,
+}
+
+/// One `pr.state` observation: what the PR looked like, who read it and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PrObserved {
+    pub state: crate::event::PrState,
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 /// A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come
@@ -7652,6 +7664,19 @@ impl State {
             // counts. A legacy report without either is ambiguous by design — it can be the late
             // report of an old incarnation — so the fold leaves it in the log but changes no
             // rotation state.
+            Known::PrState(d) => {
+                let key = Self::verdict_key(&d.repo, d.pr);
+                if self.pr_states.get(&key).is_none_or(|o| o.at <= ts) {
+                    self.pr_states.insert(
+                        key,
+                        PrObserved {
+                            state: d.clone(),
+                            by: e.actor.id.clone(),
+                            at: ts,
+                        },
+                    );
+                }
+            }
             Known::RotateFailed(d) => {
                 let host_report =
                     agent_host(&d.agent).is_some_and(|h| e.actor.id == format!("host:{h}"));
@@ -7766,6 +7791,13 @@ impl State {
                     ))
         });
         self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
+        // A merged or closed PR's last observation is kept a day; an open one while it stands.
+        self.pr_states.retain(|_, o| {
+            matches!(
+                o.state.state,
+                crate::event::PrPhase::Open | crate::event::PrPhase::Draft
+            ) || e.ts - o.at <= SPAWN_KEPT
+        });
         self.early_spawn_results.retain(|_, answers| {
             answers.retain(|answer| e.ts - answer.at <= SPAWN_KEPT);
             !answers.is_empty()
@@ -21852,6 +21884,55 @@ mod tests {
             down_since.is_some(),
             "the current session's down did not count"
         );
+    }
+
+    /// #456 reader half: `pr.state` folds the newest observation per PR, refuses an older
+    /// one, prunes a closed PR's a day later, and a snapshot from before the field still loads.
+    #[test]
+    fn pr_state_keeps_the_newest_observation_per_pr() {
+        use crate::event::{PrChecks, PrPhase, PrState};
+        let obs = |mins: i64, state: PrPhase, checks| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::PrState(PrState {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    state,
+                    head: Some("abc".into()),
+                    checks: Some(checks),
+                    review: None,
+                    mergeable: None,
+                }),
+            )
+            .into_event();
+            e.ts = DateTime::from_timestamp(1_700_000_000 + mins * 60, 0).unwrap();
+            e
+        };
+        let mut s = State::default();
+        s.apply(&obs(10, PrPhase::Open, PrChecks::Pass));
+        s.apply(&obs(5, PrPhase::Open, PrChecks::Fail));
+        let key = State::verdict_key("o/r", 7);
+        assert_eq!(s.pr_states[&key].state.checks, Some(PrChecks::Pass), "older refused");
+        s.apply(&obs(20, PrPhase::Merged, PrChecks::Pass));
+        assert_eq!(s.pr_states[&key].state.state, PrPhase::Merged);
+        let mut later = obs(20 + 25 * 60, PrPhase::Merged, PrChecks::Pass);
+        later.body = Body::Known(Known::PrState(PrState {
+            repo: "o/r".into(),
+            pr: 8,
+            state: PrPhase::Open,
+            head: None,
+            checks: None,
+            review: None,
+            mergeable: None,
+        }));
+        let mut t = State::default();
+        t.apply(&obs(20, PrPhase::Closed, PrChecks::Pass));
+        t.apply(&later);
+        assert!(!t.pr_states.contains_key(&key), "a closed PR's is pruned a day on");
+        let mut snapshot = serde_json::to_value(&s).unwrap();
+        snapshot.as_object_mut().unwrap().remove("pr_states");
+        let old: State = serde_json::from_value(snapshot).unwrap();
+        assert!(old.pr_states.is_empty(), "a snapshot from before the field loads");
     }
 
     #[test]
