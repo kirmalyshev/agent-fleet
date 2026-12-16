@@ -8608,15 +8608,25 @@ profile = "devin"
 
     /// `run` against a real hub, for a write that only counts once the hub takes it.
     async fn run_hubbed(dir: &Path, script: &[(&str, Vec<Value>)]) -> (Arc<Host>, Arc<Stub>) {
+        run_hubbed_tokens(dir, script, crate::hub::Tokens::new("t".into()), "t").await
+    }
+
+    /// `run_hubbed` with the hub's token table chosen by the test.
+    async fn run_hubbed_tokens(
+        dir: &Path,
+        script: &[(&str, Vec<Value>)],
+        tokens: crate::hub::Tokens,
+        token: &str,
+    ) -> (Arc<Host>, Arc<Stub>) {
         let (_, stub) = run(dir, script).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();
-        let app = crate::hub::router(hub, "t".into());
+        let app = crate::hub::scoped_router(hub, tokens);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let host = Arc::new(Host::new(
             host_cfg(dir, dir.join("herdr.sock"), false),
-            Client::new(&base, "t".into(), dir.join("spool-hubbed.jsonl")),
+            Client::new(&base, token.into(), dir.join("spool-hubbed.jsonl")),
             Store::open(&dir.join("replica-hubbed.db")).unwrap(),
         ));
         (host, stub)
@@ -11944,6 +11954,69 @@ profile = "devin"
     }
 
     #[test]
+    fn reject_backoff_doubles_to_a_fifteen_minute_cap() {
+        let want = [(1, 1), (2, 2), (3, 4), (4, 8), (5, 15), (8, 15)];
+        for (attempt, minutes) in want {
+            assert_eq!(
+                reject_retry_after(attempt),
+                chrono::Duration::minutes(minutes),
+                "attempt {attempt}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folded_result_ends_an_owed_answers_retries() {
+        let mut s = State::default();
+        let mut stale = req(None);
+        stale.name = "old".into();
+        stale.agent = "agent:h/s/old".into();
+        let mut oe = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale.clone())))
+            .into_event();
+        oe.ts = Utc::now() - chrono::Duration::minutes(20);
+        s.apply(&oe);
+        let mut seen = HashSet::new();
+        let mut rejects = Rejects::default();
+        let first = Utc::now();
+        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, first);
+        assert_eq!(ex, [oe.id.as_str()]);
+        assert!(rejects.finish(
+            oe.id.as_str(),
+            RejectMove::Unwritten {
+                event: "answer".into(),
+            },
+        ));
+        s.apply(
+            &Envelope::new(
+                host_actor(),
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    agent: stale.agent.clone(),
+                    ok: false,
+                    pane: None,
+                    worktree: None,
+                    error: Some(SPAWN_EXPIRED.into()),
+                }),
+            )
+            .re(&oe.id)
+            .into_event(),
+        );
+        let (_, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &mut rejects,
+            first + chrono::Duration::minutes(1),
+        );
+        assert!(
+            retry.is_empty(),
+            "the folded answer is the end of the retry"
+        );
+    }
+
+    #[test]
     fn a_failed_answer_from_this_run_is_retried_with_its_own_text() {
         let mut s = State::default();
         let ev =
@@ -12109,6 +12182,16 @@ profile = "devin"
             why: "a second answer".into(),
         }]);
         assert_eq!(notice, [("req".into(), "a second answer".into())]);
+        assert!(
+            rejects
+                .apply_verdicts(&[crate::client::Verdict {
+                    id: "answer".into(),
+                    status: 409,
+                    why: "a second answer".into(),
+                }])
+                .is_empty(),
+            "the same verdict is not logged again"
+        );
         assert!(
             !rejects.begin("req", "expired", at + chrono::Duration::hours(1)),
             "a refused answer is not retried"
@@ -16903,6 +16986,40 @@ profile = "devin"
                 .any(|m| m.kind == "SPAWN-FAILED" && m.to == "coordinator"),
             "{got:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_hub_refusal_ends_a_reject_answers_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        // The shared test token may post as anyone except a host that has its own token. This
+        // host writes as that host anyway: the hub's 403 is a definitive actor verdict.
+        let table = dir.path().join("tokens");
+        std::fs::write(&table, "host:h scoped-test-token\n").unwrap();
+        let tokens = crate::hub::Tokens::load("t".into(), &table).unwrap();
+        let (host, _stub) = run_hubbed_tokens(dir.path(), &[], tokens, "t").await;
+        let sp = spawn_of(req(None));
+        reject(&host, "req1", &sp, SPAWN_EXPIRED, &State::default()).await;
+        assert!(
+            matches!(
+                host.rejects.lock().unwrap().inner.get("req1"),
+                Some(RejectPhase::Refused { .. })
+            ),
+            "the hub's own verdict is terminal: {:?}",
+            host.rejects.lock().unwrap().inner.get("req1")
+        );
+        let results_in_hub = || {
+            Store::open_readonly(&dir.path().join("hub.db"))
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnResult(_))))
+                .count()
+        };
+        assert_eq!(results_in_hub(), 0, "the reject itself was refused");
+        reject(&host, "req1", &sp, SPAWN_EXPIRED, &State::default()).await;
+        assert_eq!(results_in_hub(), 0, "a refused answer is not posted again");
     }
 
     #[tokio::test]
