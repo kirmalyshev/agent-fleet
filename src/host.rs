@@ -465,14 +465,13 @@ fn bump(c: &AtomicU64) {
 /// How often the host reads the locks it watches.
 const LOCKS_EVERY: Duration = Duration::from_secs(5);
 
-/// A hold or queue seat on the wire: `started` stays `None` until every deployed
-/// binary reads it (events are `deny_unknown_fields`); #698's phase 2 writes it.
+/// A hold or queue seat on the wire, pinned to its process attempt.
 fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     ResourceHold {
         host: host.to_string(),
         resource: resource.to_string(),
         pid: h.pid(),
-        started: None,
+        started: h.started(),
         cwd: h
             .cwd()
             .map(str::to_string)
@@ -482,8 +481,7 @@ fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     }
 }
 
-/// The wire form of one `lock_changes` move. A release names only its pid (the seat's
-/// `started`/`since` stay `None` for the same phase-1 reason), which is why
+/// The wire form of one `lock_changes` move. A release names its seat, and
 /// `lock_changes` re-announces a pid's surviving seats right behind it.
 pub(crate) fn lock_change_event(host: &str, resource: &str, c: &scan::LockChange<'_>) -> Known {
     match c {
@@ -498,21 +496,22 @@ pub(crate) fn lock_change_event(host: &str, resource: &str, c: &scan::LockChange
             host: host.to_string(),
             resource: resource.to_string(),
             pid: Some(s.pid()),
-            started: None,
-            since: None,
+            started: s.started(),
+            since: Some(s.since()),
         }),
         scan::LockChange::Taken(h) => Known::ResourceTaken(hold_wire(host, resource, h)),
         scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold_wire(host, resource, h)),
     }
 }
 
-/// `agent.unmanaged` on the wire, set or clear: `started` stays `None` for phase 1.
+/// `agent.unmanaged` on the wire, set or clear, pinned to the process attempt.
 fn unmanaged_wire(
     host: &str,
     pid: u32,
     program: Option<String>,
     cwd: Option<String>,
     since: Option<DateTime<Utc>>,
+    started: Option<DateTime<Utc>>,
 ) -> AgentUnmanaged {
     AgentUnmanaged {
         host: host.to_string(),
@@ -520,7 +519,7 @@ fn unmanaged_wire(
         program,
         cwd,
         since,
-        started: None,
+        started,
     }
 }
 
@@ -5008,13 +5007,15 @@ impl Host {
             seen.insert(pid);
             let key = format!("{}:{pid}", self.cfg.host);
             let known = state.unmanaged.get(&key);
-            if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd) {
+            if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd || u.started != p.started)
+            {
                 self.publish(self.presence(Known::AgentUnmanaged(unmanaged_wire(
                     &self.cfg.host,
                     pid,
                     Some(p.name.clone()),
                     p.cwd.clone(),
                     Some(chrono::Utc::now()),
+                    p.started,
                 ))))
                 .await;
             }
@@ -5027,6 +5028,7 @@ impl Host {
                     None,
                     None,
                     None,
+                    u.started,
                 ))))
                 .await;
             }
@@ -7275,48 +7277,69 @@ pub(crate) mod tests {
         );
     }
 
-    /// Phase 1 of the seat fields: the writers' serialized events carry no `started`,
-    /// and a release no `since` — byte-identical to what an old binary reads.
+    /// The writers pin their seats on the wire: a reused pid or a re-take is a
+    /// different seat to every reader, not just to the host that read the lock.
     #[test]
-    fn lock_and_unmanaged_writers_send_none_of_the_seat_fields() {
+    fn lock_and_unmanaged_writers_send_the_seat_fields() {
+        let started = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let since = DateTime::from_timestamp(1_700_000_100, 0).unwrap();
         let seat = scan::Seat::Holding {
             pid: 5,
-            started: Some(Utc::now()),
+            started: Some(started),
             cwd: Some("/w".into()),
             scope: None,
-            since: Utc::now(),
+            since,
+        };
+        let waiting = scan::Seat::Waiting {
+            pid: 5,
+            started: Some(started),
+            cwd: Some("/w".into()),
+            scope: None,
+            since,
         };
         for c in [
             scan::LockChange::Taken(&seat),
-            scan::LockChange::Waiting(&seat),
+            scan::LockChange::Waiting(&waiting),
         ] {
             let v = serde_json::to_value(lock_change_event("h", "sim", &c)).unwrap();
             let d = &v["data"];
-            assert!(d.get("started").is_none(), "{v}");
-            assert!(d.get("since").is_some(), "the old field stays: {v}");
+            assert_eq!(d["started"], serde_json::to_value(started).unwrap(), "{v}");
+            assert_eq!(d["since"], serde_json::to_value(since).unwrap(), "{v}");
         }
-        for c in [
-            scan::LockChange::ReleasedAll,
-            scan::LockChange::Released(&seat),
-        ] {
-            let v = serde_json::to_value(lock_change_event("h", "sim", &c)).unwrap();
-            let d = &v["data"];
-            assert!(
-                d.get("started").is_none() && d.get("since").is_none(),
-                "{v}"
-            );
-        }
+        let v = serde_json::to_value(lock_change_event(
+            "h",
+            "sim",
+            &scan::LockChange::Released(&seat),
+        ))
+        .unwrap();
+        let d = &v["data"];
+        assert_eq!(d["started"], serde_json::to_value(started).unwrap(), "{v}");
+        assert_eq!(d["since"], serde_json::to_value(since).unwrap(), "{v}");
+        let v = serde_json::to_value(lock_change_event(
+            "h",
+            "sim",
+            &scan::LockChange::ReleasedAll,
+        ))
+        .unwrap();
+        let d = &v["data"];
+        assert!(
+            d.get("started").is_none() && d.get("since").is_none(),
+            "a full release names no seat: {v}"
+        );
+
         let v = serde_json::to_value(unmanaged_wire(
             "h",
             5,
             Some("claude".into()),
             Some("/w".into()),
-            Some(Utc::now()),
+            Some(since),
+            Some(started),
         ))
         .unwrap();
-        assert!(v.get("started").is_none(), "{v}");
-        let v = serde_json::to_value(unmanaged_wire("h", 5, None, None, None)).unwrap();
-        assert!(v.get("started").is_none(), "{v}");
+        assert_eq!(v["started"], serde_json::to_value(started).unwrap(), "{v}");
+        let v =
+            serde_json::to_value(unmanaged_wire("h", 5, None, None, None, Some(started))).unwrap();
+        assert_eq!(v["started"], serde_json::to_value(started).unwrap(), "{v}");
     }
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.

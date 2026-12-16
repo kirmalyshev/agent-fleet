@@ -15533,7 +15533,7 @@ mod tests {
     }
 
     /// The scan→wire→fold path for a seat that vanished under a standing holder of the
-    /// same pid: the pid-only release is followed by the surviving seat's re-announce,
+    /// same pid: an old-shape release is followed by the surviving seat's re-announce,
     /// and the lock stays held.
     #[test]
     fn a_release_while_the_pid_still_holds_reannounces_the_seat() {
@@ -15570,6 +15570,16 @@ mod tests {
             .chain(crate::scan::lock_changes(Some(&prev), &now).iter())
             .map(|c| crate::host::lock_change_event("h", "sim", c))
             .collect();
+        // A phase-1 peer's release named no seat. Model that wire shape explicitly:
+        // the re-announce behind it is what keeps the standing seat.
+        let bodies = bodies.into_iter().map(|b| match b {
+            Known::ResourceReleased(mut d) if d.pid.is_some() => {
+                d.started = None;
+                d.since = None;
+                Known::ResourceReleased(d)
+            }
+            b => b,
+        });
         let events: Vec<Event> = bodies
             .into_iter()
             .map(|b| ev(ActorKind::Host, b).into_event())
@@ -15584,11 +15594,11 @@ mod tests {
         assert!(r.waiting.is_empty());
     }
 
-    /// A pid holding a lock re-queues (a new waiter file under the same pid): the release
-    /// of the old queue entry clears every seat of the pid on the wire, so the surviving
-    /// hold must be announced again ahead of the new waiter — folded after the waiter, the
-    /// older take reads as a late event of an earlier seat and the lock shows free while
-    /// held.
+    /// A pid holding a lock re-queues (a new waiter file under the same pid): an
+    /// old-shape release of the old queue entry clears every seat of the pid on the
+    /// wire, so the surviving hold must be announced again ahead of the new waiter —
+    /// folded after the waiter, the older take reads as a late event of an earlier seat
+    /// and the lock shows free while held.
     #[test]
     fn a_requeued_waiter_of_the_holders_pid_keeps_the_hold() {
         let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
@@ -15624,6 +15634,16 @@ mod tests {
             .chain(crate::scan::lock_changes(Some(&prev), &now).iter())
             .map(|c| crate::host::lock_change_event("h", "sim", c))
             .collect();
+        // A phase-1 peer's release named no seat. Model that wire shape explicitly:
+        // the re-announce behind it is what keeps the standing seat.
+        let bodies = bodies.into_iter().map(|b| match b {
+            Known::ResourceReleased(mut d) if d.pid.is_some() => {
+                d.started = None;
+                d.since = None;
+                Known::ResourceReleased(d)
+            }
+            b => b,
+        });
         let events: Vec<Event> = bodies
             .into_iter()
             .map(|b| ev(ActorKind::Host, b).into_event())
@@ -15640,10 +15660,9 @@ mod tests {
     }
 
     /// A pid takes the lock while its own older queue entry still stands. The take wipes
-    /// the pid's waiting seats on the fold, and the entry cannot be announced again —
-    /// a pid's seats are one attempt on the wire, so the newer seat's narrative wins
-    /// (`started` on the wire is what will tell them apart). The queue entry resurfaces
-    /// only if the pid's hold releases without it.
+    /// the pid's waiting seats on the fold, and the entry cannot be announced again:
+    /// one process never stands as holder and waiter at once when events reorder. The
+    /// queue entry resurfaces only if the pid's hold releases without it.
     #[test]
     fn a_take_drops_the_pids_older_queue_entry_on_the_wire() {
         let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
