@@ -1255,15 +1255,15 @@ pub fn lock_changes<'a>(before: Option<&'a Lock>, now: &'a Lock) -> Vec<LockChan
         })
         .collect();
     // One announce pass behind the releases, the holder first and the queue oldest-first.
-    // A release names only its pid on the wire and clears every seat of it, so a pid that
+    // A release of the old wire shape names neither `started` nor `since` and clears
+    // every seat of its pid. While such events can still cross a mixed fleet, a pid that
     // kept a seat gets that seat announced again right behind the release — before the
     // waiters, because a take folded behind a newer queue entry of the same pid reads as
     // a late event of an earlier seat (`Hold::newer_seat_of` refuses it) and the hold is
     // lost. A re-announce of a standing seat is no grant (`key` is unchanged). Only
     // released pids earn one: a take or a queue clears the pid's waiting seats on the
-    // fold too, but a standing seat behind it re-lands only where the fold still has it
-    // or is refused as the older seat of the same attempt, so announcing it again would
-    // fold nothing — a pid's seats are one attempt on the wire until `started` ships.
+    // fold too, but the standing seat's re-announce repairs the old release's wider
+    // clear and otherwise folds as the same seat again.
     let holder_key = before.and_then(|b| b.holder.as_ref().map(|s| s.key()));
     let queued: BTreeSet<_> = before
         .map(|b| b.waiting.iter().map(|s| s.key()).collect())
@@ -3790,8 +3790,8 @@ mod tests {
                 LockChange::Taken(next.holder.as_ref().unwrap()),
             ]
         );
-        // A waiter that re-queued sits on a new seat. The same release would clear the
-        // standing holder on the wire, so it is announced again — ahead of the new
+        // A waiter that re-queued sits on a new seat. An old-shape release would clear
+        // the standing holder on the wire, so it is announced again — ahead of the new
         // waiter: folded after it, the older take would be refused as a late event.
         let prev = Lock {
             holder: Some(holding(30, 50)),
@@ -3811,8 +3811,8 @@ mod tests {
             ],
             "a re-queued waiter left its old seat and joined again"
         );
-        // The holder's own leftover waiter file vanished under a standing holder: the
-        // pid-only release would free the hold, so the surviving seat is announced
+        // The holder's own leftover waiter file vanished under a standing holder: an
+        // old-shape release would free the hold, so the surviving seat is announced
         // again right behind it.
         let prev = Lock {
             holder: Some(holding(30, 50)),
