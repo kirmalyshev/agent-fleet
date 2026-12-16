@@ -1,10 +1,11 @@
 //! `agent-fleet hub`: the log, the fold, and the one sequencer for exclusive writes, over HTTP + SSE.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -647,12 +648,75 @@ fn restart_command(exe: &Path) -> std::process::Command {
     c
 }
 
+/// Names the listening sockets a restarting hub hands to the binary that replaces it (#789):
+/// `<addr>=<fd>,…`.
+const HANDED_FDS: &str = "AGENT_FLEET_HUB_FDS";
+
+fn handed_spec(fds: &[(SocketAddr, RawFd)]) -> String {
+    fds.iter()
+        .map(|(a, fd)| format!("{a}={fd}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The sockets in a `HANDED_FDS` value. A malformed entry is skipped.
+fn handed(spec: &str) -> HashMap<SocketAddr, RawFd> {
+    spec.split(',')
+        .filter_map(|e| {
+            let (a, fd) = e.rsplit_once('=')?;
+            Some((a.parse().ok()?, fd.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The listener for `a`: the socket a predecessor handed over for it, else a fresh bind. A handed
+/// fd is taken only when it is a listening socket on exactly `a`; any other is left untouched.
+async fn listener(
+    a: SocketAddr,
+    from: &mut HashMap<SocketAddr, RawFd>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    use std::os::fd::FromRawFd;
+    if let Some(fd) = from.remove(&a) {
+        // SAFETY: the fd came from our predecessor through `HANDED_FDS`; `ManuallyDrop` leaves
+        // it open whenever it is not the socket we expect.
+        let l = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+        if l.local_addr().is_ok_and(|got| got == a) {
+            let l = std::mem::ManuallyDrop::into_inner(l);
+            set_cloexec(fd, true);
+            l.set_nonblocking(true)?;
+            return tokio::net::TcpListener::from_std(l);
+        }
+    }
+    tokio::net::TcpListener::bind(a).await
+}
+
+fn set_cloexec(fd: RawFd, on: bool) {
+    // SAFETY: F_GETFD/F_SETFD on an fd this process holds; a failure leaves the flag as it was.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let flags = if on {
+                flags | libc::FD_CLOEXEC
+            } else {
+                flags & !libc::FD_CLOEXEC
+            };
+            libc::fcntl(fd, libc::F_SETFD, flags);
+        }
+    }
+}
+
 /// Replaces this process with the new binary: same pid, so a supervisor sees no exit, and with
-/// none nothing is lost. Its sockets are close-on-exec, so the new hub binds them again. If the
-/// exec fails, exit 75 and let a supervisor start it.
-fn restart_in_place(exe: &Path) -> ! {
+/// none nothing is lost. The listening sockets in `keep` stay open across the exec and are
+/// handed over (`HANDED_FDS`), so a client waits through the new hub's log load instead of
+/// being refused (#789). If the exec fails, exit 75 and let a supervisor start it.
+fn restart_in_place(exe: &Path, keep: &[(SocketAddr, RawFd)]) -> ! {
     use std::os::unix::process::CommandExt;
-    let err = restart_command(exe).exec();
+    for (_, fd) in keep {
+        set_cloexec(*fd, false);
+    }
+    let err = restart_command(exe)
+        .env(HANDED_FDS, handed_spec(keep))
+        .exec();
     eprintln!(
         "agent-fleet hub: cannot start {}: {err}; exiting",
         exe.display()
@@ -913,16 +977,20 @@ pub async fn serve(
     // Taken before the log loads, which can take a while: a replacement meanwhile is noticed.
     let exe = crate::update::this_exe();
     let started_as = exe.as_ref().ok().and_then(|e| file_id(e));
-    // Pictures live beside the log, one directory per ask (#761).
-    let images = db.with_file_name("ask-images");
-    let hub = Hub::new(Store::open(db)?)?.with_images(images);
+    // Bound before the log loads (#789): a client meanwhile waits in the accept queue instead of
+    // being refused. A restarted hub takes the sockets its predecessor handed over.
+    let mut from = std::env::var(HANDED_FDS)
+        .map(|s| handed(&s))
+        .unwrap_or_default();
+    // SAFETY: read once at start, before any other thread looks at the environment.
+    unsafe { std::env::remove_var(HANDED_FDS) };
     // With a loopback address to fall back on, an address that will not bind yet (a Tailscale IP
     // before Tailscale is up, 3 Nov) is retried in the background instead of taking the hub down.
     let has_loopback = listen.iter().any(|a| a.ip().is_loopback());
     let mut listeners = Vec::new();
     let mut late = Vec::new();
     for a in listen {
-        match tokio::net::TcpListener::bind(a).await {
+        match listener(*a, &mut from).await {
             Ok(l) => listeners.push(l),
             Err(e)
                 if has_loopback
@@ -939,6 +1007,22 @@ pub async fn serve(
             }
         }
     }
+    // A handed socket for an address this hub no longer serves is closed, once it is proved ours.
+    for (a, fd) in from.drain() {
+        use std::os::fd::FromRawFd;
+        // SAFETY: as in `listener`: taken only when it is a listening socket on `a`.
+        let l = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+        if l.local_addr().is_ok_and(|got| got == a) {
+            drop(std::mem::ManuallyDrop::into_inner(l));
+        }
+    }
+    let keep: Vec<(SocketAddr, RawFd)> = listeners
+        .iter()
+        .filter_map(|l| Some((l.local_addr().ok()?, l.as_raw_fd())))
+        .collect();
+    // Pictures live beside the log, one directory per ask (#761).
+    let images = db.with_file_name("ask-images");
+    let hub = Hub::new(Store::open(db)?)?.with_images(images);
     let bound = listeners
         .iter()
         .map(|l| l.local_addr())
@@ -975,7 +1059,7 @@ pub async fn serve(
                     // Between requests: one that writes twice (an answer) is not cut in half.
                     let _held = shared.lock().unwrap_or_else(|e| e.into_inner());
                     eprintln!("agent-fleet hub: binary replaced; starting the new one");
-                    restart_in_place(&at)
+                    restart_in_place(&at, &keep)
                 },
             ));
         }
@@ -1809,6 +1893,47 @@ mod tests {
         let args: Vec<_> = c.get_args().collect();
         let mine: Vec<_> = std::env::args_os().skip(1).collect();
         assert_eq!(args, mine.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn handed_sockets_read_back_as_written() {
+        let a: SocketAddr = "127.0.0.1:7710".parse().unwrap();
+        let b: SocketAddr = "[::1]:7711".parse().unwrap();
+        let spec = handed_spec(&[(a, 3), (b, 4)]);
+        assert_eq!(handed(&spec), HashMap::from([(a, 3), (b, 4)]));
+        // A malformed entry is skipped, never guessed.
+        assert_eq!(handed("x=3,127.0.0.1:1=y,,"), HashMap::new());
+    }
+
+    /// #789: a restarted hub takes the socket its predecessor handed over instead of binding the
+    /// address again, so a connection made while the log loads waits instead of being refused.
+    #[tokio::test]
+    async fn a_restarted_hub_serves_on_the_socket_it_was_handed() {
+        use std::os::fd::IntoRawFd;
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = old.local_addr().unwrap();
+        // Before the new hub takes it, a client connects: the kernel queues it.
+        let early = std::net::TcpStream::connect(a).unwrap();
+        let fd = old.into_raw_fd();
+        let mut from = HashMap::from([(a, fd)]);
+        // The address is still held by the handed socket, so a fresh bind would fail.
+        let l = listener(a, &mut from).await.unwrap();
+        assert_eq!(l.local_addr().unwrap(), a);
+        assert!(from.is_empty());
+        let (_, peer) = l.accept().await.unwrap();
+        assert_eq!(peer, early.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_handed_socket_on_another_address_is_not_taken() {
+        use std::os::fd::AsRawFd;
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let want: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut from = HashMap::from([(want, other.as_raw_fd())]);
+        let l = listener(want, &mut from).await.unwrap();
+        assert_ne!(l.local_addr().unwrap(), other.local_addr().unwrap());
+        // `other` still owns its fd: nothing closed it.
+        assert!(other.local_addr().is_ok());
     }
 
     #[tokio::test]

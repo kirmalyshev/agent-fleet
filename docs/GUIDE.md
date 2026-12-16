@@ -258,7 +258,9 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
 A host started by hand stays down after an update. The hub follows a replaced binary by itself
-(same pid), so it needs a supervisor only to start at login and to recover from a crash.
+(same pid), so it needs a supervisor only to start at login and to recover from a crash. Its
+listening sockets stay open across that restart and are bound before the log loads, so a request
+made while the new hub refolds the log waits for it instead of being refused.
 
 When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
 a new writer's `re` is accepted by an old hub, while an old writer that omits it is refused by a
