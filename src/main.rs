@@ -328,10 +328,17 @@ enum Cmd {
         cmd: Option<AskCmd>,
         task: Option<String>,
         question: Option<String>,
+        /// An option the operator picks; repeatable. Its text is the button, so write it
+        /// self-contained ("push the branch", not "b") and never restate the options in the
+        /// question. "label — one-line detail" puts the detail under the label on the card.
         #[arg(long = "option")]
         options: Vec<String>,
+        /// The recommended option: its text, or its label before " — ". It is the card's
+        /// primary button.
         #[arg(long = "rec")]
         recommendation: Option<String>,
+        /// Context shown under the question; its http(s) URLs become links, and a
+        /// "Label: <url>" line becomes an "Open <label>" link.
         #[arg(long)]
         context: Option<String>,
         /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask

@@ -3392,4 +3392,47 @@ mod tests {
             assert!(super::BOARD.contains(needle), "{needle}");
         }
     }
+
+    /// #772: on an Inbox card every URL in the question, the context and the options is a link
+    /// (http(s) only, `noopener noreferrer`, escaped text around it; an option's URLs sit
+    /// under its button since a button cannot hold a link), a `Label: <url>` line reads
+    /// "Open <label>", an option's `label — detail` shows the detail under its label, the
+    /// recommended option is the marked primary button (the `Recommended:` line only when
+    /// the recommendation is no option), and `Approve…` is the quiet secondary act its hint
+    /// explains.
+    #[test]
+    fn the_ask_card_links_context_and_marks_the_recommended_option() {
+        for needle in [
+            "linkify(a.question)",
+            "linkify(a.context)",
+            "opt-url",
+            "noopener noreferrer",
+            "Open ",
+            "opt-detail",
+            "rec-tag",
+            "indexOf(\" — \")",
+            "Recommended:",
+            "not an option",
+        ] {
+            assert!(super::BOARD.contains(needle), "{needle}");
+        }
+        // A javascript: or data: "URL" stays text: only http(s) is linked.
+        let linkify = super::BOARD
+            .split("linkify")
+            .nth(1)
+            .unwrap_or("")
+            .split("};")
+            .next()
+            .unwrap_or("");
+        assert!(linkify.contains("https?:"), "{linkify}");
+        // And no agent-supplied field reaches the markup but through esc.
+        for raw in [
+            "${a.context}",
+            "${a.recommendation}",
+            "${o}",
+            "${a.question}</",
+        ] {
+            assert!(!super::BOARD.contains(raw), "unescaped agent text: {raw}");
+        }
+    }
 }

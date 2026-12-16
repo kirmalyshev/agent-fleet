@@ -150,11 +150,19 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .inbox { display: grid; gap: 10px; max-width: 760px; }
 .icard { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; display: grid; gap: 8px; }
 .icard.sent { opacity: .75; }
-.ic-q { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-ui); }
+.ic-q { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-ui); font-weight: 600; }
+.ic-ctx { white-space: pre-wrap; }
 .ic-opts, .ic-reply { display: flex; gap: 6px; flex-wrap: wrap; align-items: flex-start; }
-.ic-opts button, .ic-reply .send { height: 30px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--surface-2); cursor: pointer; }
+.ic-opts button, .ic-reply .send { padding: 0 12px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--surface-2); cursor: pointer; }
+.ic-reply .send { height: 30px; }
+.ic-opts button { min-height: 30px; padding-top: 4px; padding-bottom: 4px; display: inline-flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; text-align: left; }
 .ic-opts button:hover, .ic-reply .send:hover { background: var(--hover); }
-.ic-opts button.rec { border-color: var(--accent); }
+.ic-opts button.rec { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.ic-opts button.rec:hover { background: var(--accent); filter: brightness(1.06); }
+.opt-detail { flex: 1 1 100%; font-size: var(--fs-meta); font-weight: 400; color: var(--text-3); }
+.opt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.opt-url { font-size: var(--fs-meta); overflow-wrap: anywhere; padding-left: 12px; }
+.ic-opts button.rec .opt-detail, .ic-opts button.rec .rec-tag { color: inherit; opacity: .82; font-weight: 500; }
 .rec-tag { color: var(--accent); font-size: var(--fs-meta); }
 .ic-pics { display: flex; gap: 8px; flex-wrap: wrap; }
 .ic-pics img { max-width: 100%; max-height: 360px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); }
@@ -164,6 +172,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .ic-approve { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 8px; }
 .ic-approve .approve { height: 30px; padding: 0 12px; border: 1px solid var(--ok); border-radius: var(--r); background: var(--ok-soft); color: var(--ok); font-weight: 600; cursor: pointer; }
 .ic-approve .approve.go { background: var(--ok); color: #fff; }
+.ic-approve-hint { color: var(--text-3); font-size: var(--fs-meta); }
 .ic-err { color: var(--bad); font-size: var(--fs-meta); }
 .kempty { color: var(--line-2); padding: 0 4px 6px; text-align: center; }
 .kfoot { margin-top: 12px; color: var(--text-2); font-size: var(--fs-meta); }
@@ -193,7 +202,7 @@ h2 .dim { font-weight: 400; }
 .gate input { flex: 1; height: 34px; padding: 0 10px; font: 12px var(--mono); border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2); color: var(--text); }
 .gate input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .primary { height: 34px; padding: 0 14px; border: 0; border-radius: var(--r); background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
-@media (prefers-color-scheme: dark) { .primary { color: #0b1220; } }
+@media (prefers-color-scheme: dark) { .primary, .ic-opts button.rec { color: #0b1220; } }
 .primary:hover { filter: brightness(1.06); }
 .err { color: var(--bad); margin-top: 10px; }
 
@@ -467,6 +476,33 @@ const drafts = {}, sending = {}, confirming = {};
 const pics = {};
 let inboxErr = null;
 const OPEN_ACKED_MS = 10 * 60 * 1000;
+// An option is its own label; `label — detail` gives the button a second line. Clicking it
+// sends the option's full text either way.
+const optParts = o => {
+  const i = String(o).indexOf(" — ");
+  return i < 0 ? { label: o, detail: "" } : { label: o.slice(0, i), detail: o.slice(i + 3) };
+};
+// The asker's free text (question, context) is escaped like everything else: each http(s)
+// URL becomes a link and a `Label: <url>` line becomes one "Open <label>" link. Anything
+// else — a javascript: or data: "URL" too — stays text.
+const TRAIL = /[.,;:!?\)\]}]+$/;
+const URLS = /https?:\/\/[^\s<>"'()]+/g;
+const openLabel = l => /^[A-Z][a-z]/.test(l) ? l[0].toLowerCase() + l.slice(1) : l;
+const linkify = text => String(text ?? "").split("\n").map(line => {
+  const m = line.trim().match(/^([^:\n]{1,60}?):\s*(https?:\/\/\S+)$/);
+  const link = (url, label) => `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label || url)}</a>`;
+  if (m) {
+    const url = m[2].replace(TRAIL, "");
+    return link(url, "Open " + openLabel(m[1].trim())) + esc(m[2].slice(url.length));
+  }
+  let out = "", last = 0;
+  for (const u of line.matchAll(URLS)) {
+    const url = u[0].replace(TRAIL, "");
+    out += esc(line.slice(last, u.index)) + link(url) + esc(u[0].slice(url.length));
+    last = u.index + u[0].length;
+  }
+  return out + esc(line.slice(last));
+}).join("\n");
 function inboxItems() {
   const items = (data.inbox || []).filter(i => match(i.ask.by, i.ask.question, i.ask.task));
   const live = items.filter(i => !i.answer);
@@ -474,16 +510,26 @@ function inboxItems() {
   return { live, sent };
 }
 function inboxCard(i) {
-  const a = i.ask, id = esc(i.id), url = /^https?:\/\//.test(a.context || "");
+  const a = i.ask, id = esc(i.id);
   const head = `<div class="kc-top"><span class="mono" title="${esc(a.by)}">${esc(short(a.by))}</span>${badge("b-dim", i.level)}${a.task ? `<span class="mono dim">${esc(a.task.replace(/^task:/, ""))}</span>` : ""}<span class="meta num" title="asked">${ago(a.since)}</span></div>
-    <div class="ic-q">${esc(a.question)}</div>${a.context ? `<div class="kc-meta">${url ? `<a href="${esc(a.context)}" target="_blank" rel="noopener">${esc(a.context)}</a>` : esc(a.context)}</div>` : ""}`;
+    <div class="ic-q">${linkify(a.question)}</div>${a.context ? `<div class="kc-meta ic-ctx">${linkify(a.context)}</div>` : ""}`;
   if (i.answer) {
     const r = i.answer;
     return `<article class="icard sent">${head}<div class="kc-meta">${r.approve ? "Approved" : "Answered"}: <b>${esc(r.answer)}</b> ${badge(r.acked ? "b-ok" : "b-warn", r.acked ? "acked" : "sent", r.acked ? "the agent took it" : "waiting for the agent to read it")}</div></article>`;
   }
   const busy = sending[i.id] ? " disabled" : "";
-  const opts = (a.options || []).map(o => `<button data-opt="${id}" data-ans="${esc(o)}" class="${o === a.recommendation ? "rec" : ""}"${busy}${o === a.recommendation ? ' title="recommended"' : ""}>${esc(o)}${o === a.recommendation ? ` <span class="rec-tag">recommended</span>` : ""}</button>`).join("");
-  const rec = a.recommendation && !(a.options || []).includes(a.recommendation) ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
+  const isRec = o => o === a.recommendation || optParts(o).label === a.recommendation;
+  const opts = (a.options || []).map(o => {
+    const p = optParts(o), r = isRec(o);
+    // A button cannot hold a link, so an option's URLs go under it; the button text is the
+    // option's text as the asker wrote it.
+    const links = (String(o).match(URLS) || []).map(u => {
+      const url = u.replace(TRAIL, "");
+      return `<a class="opt-url" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`;
+    }).join("");
+    return `<div class="opt"><button data-opt="${id}" data-ans="${esc(o)}" class="${r ? "rec" : ""}"${busy}${r ? ' title="recommended"' : ""}><span>${esc(p.label)}</span>${r ? ` <span class="rec-tag">recommended</span>` : ""}${p.detail ? `<span class="opt-detail">${esc(p.detail)}</span>` : ""}</button>${links}</div>`;
+  }).join("");
+  const rec = a.recommendation && !(a.options || []).some(isRec) ? `<div class="kc-meta">Recommended: <b>${esc(a.recommendation)}</b></div>` : "";
   const shots = (data.images?.[i.id] || []).map(n => {
     const key = i.id + "/" + n, src = pics[key];
     return typeof src === "string"
@@ -492,10 +538,10 @@ function inboxCard(i) {
   }).join("");
   const approve = confirming[i.id]
     ? `<span class="kc-meta">Approve exactly: “${esc(a.question)}”</span><button class="approve go" data-approve-go="${id}"${busy}>Confirm approval</button><button class="linkbtn" data-approve-no="${id}">Cancel</button>`
-    : `<button class="approve" data-approve="${id}"${busy}>Approve…</button>`;
+    : `<button class="linkbtn" data-approve="${id}"${busy}>Approve…</button><span class="ic-approve-hint">signs off on the exact question text, not an option</span>`;
   return `<article class="icard">${head}
-    ${shots ? `<div class="ic-pics">${shots}</div>` : ""}${rec}
-    ${opts ? `<div class="ic-opts">${opts}</div>` : ""}
+    ${shots ? `<div class="ic-pics">${shots}</div>` : ""}
+    ${opts ? `<div class="ic-opts">${opts}</div>` : ""}${rec}
     <div class="ic-reply"><textarea data-draft="${id}" rows="1" placeholder="${opts ? "A note sent with the option you pick, or a free answer" : "Reply"}" aria-label="Reply">${esc(drafts[i.id] || "")}</textarea><button class="send" data-send="${id}"${busy}>Send</button></div>
     <div class="ic-approve">${approve}</div></article>`;
 }
