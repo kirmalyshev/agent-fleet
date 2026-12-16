@@ -2461,16 +2461,24 @@ enum Brief {
 }
 
 /// The composer line of `kind`'s input box on `screen`: the only place a brief can land.
-/// codex opens it with `›`, claude with `❯` — either may hold our text, or none of it.
-/// A screen without one — a dialog, a spinner, the agent mid-work — is no place to
-/// re-send.
-fn input_box_shows(screen: &str) -> bool {
+/// codex opens it with `›`, devin with `❭`, agy with `>`, claude with `❯` — it may hold
+/// our text, or none of it. A screen without one — a dialog, a spinner, the agent
+/// mid-work — is no place to re-send. An unknown kind answers to the usual `›`/`❯` pair.
+fn input_box_shows(kind: &str, screen: &str) -> bool {
+    let glyphs: &[char] = match kind {
+        "devin" => &['❭'],
+        "agy" => &['>'],
+        _ => &['›', '❯'],
+    };
     screen
         .lines()
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(5)
-        .any(|l| l.trim_start().starts_with('›') || l.trim_start().starts_with('❯'))
+        .any(|l| {
+            let t = l.trim_start();
+            glyphs.iter().any(|g| t.starts_with(*g))
+        })
 }
 
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
@@ -2562,7 +2570,7 @@ async fn brief_send(
                 let takes_more = if claude {
                     claude_ready(&screen)
                 } else {
-                    input_box_shows(&screen)
+                    input_box_shows(kind, &screen)
                 };
                 if let Some(cause) = blocking_screen(Some(kind), &screen) {
                     state = Brief::Blocked { cause };
@@ -9192,6 +9200,43 @@ profile = "devin"
             res.error.unwrap().contains("never took"),
             "the NeverTook state names itself"
         );
+    }
+
+    /// The re-send gate reads `kind`'s own composer, not codex's: a devin box opens with
+    /// `❭`, an agy box with `>`. A stall on either still earns the one re-send.
+    #[tokio::test]
+    async fn a_devin_or_agy_brief_re_sends_while_its_own_composer_shows() {
+        let devin = format!(
+            "○ done with the last thing\n{0}\n❭ Ask Devin to build features\n{0}\nSWE-2.1 Medium · bypass   Context: 10%\n",
+            "─".repeat(60)
+        );
+        let agy = format!(
+            "Antigravity CLI 1.3.6\n{0}\n>\n{0}\n? for shortcuts            Gemini 3.8 Flash · high\n",
+            "─".repeat(60)
+        );
+        for (kind, screen) in [("devin", devin), ("agy", agy)] {
+            let (calls, res) = program_spawn(
+                kind,
+                &[
+                    (
+                        "agent.prompt",
+                        vec![err("agent_prompt_stalled"), json!({"result": {}})],
+                    ),
+                    ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                    ("pane.read", vec![pane_read(&screen)]),
+                ],
+            )
+            .await;
+            assert!(
+                res.ok,
+                "{kind}: the brief re-sends while its composer shows: {res:?}"
+            );
+            assert_eq!(
+                calls.iter().filter(|(n, _)| n == "agent.prompt").count(),
+                2,
+                "{kind}: {calls:?}"
+            );
+        }
     }
 
     #[tokio::test]

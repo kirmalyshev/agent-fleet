@@ -356,18 +356,22 @@ fn close_gate(
 
 /// Close PR `n` with a comment; the branch stays. First the `Closing` re-check: `gh pr
 /// view` must still name the snapshot's `snap_sha` and the PR must still be open, and
-/// `live_branches(s)` — live agents, spawns in flight, agents briefly down — must still
-/// find no owner, else the close is refused: the comment claims "no live agent owns this
-/// branch" only while that still holds. `s` is folded fresh by the caller — the scan's
-/// state is stale by the time the close runs.
-pub async fn close(
+/// `live_branches` on a state folded NOW — `fresh` re-reads it after `gh` answered; the
+/// scan's state is stale by the time the close runs — must still find no owner, else
+/// the close is refused: the comment claims "no live agent owns this branch" only while
+/// that still holds.
+pub async fn close<F, Fut>(
     bin: &str,
     repo: &str,
     n: u64,
     by: Option<u64>,
     snap_sha: &str,
-    s: &crate::state::State,
-) -> Result<CloseOut> {
+    fresh: F,
+) -> Result<CloseOut>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::state::State>>,
+{
     let v = gh(
         bin,
         &[
@@ -387,7 +391,8 @@ pub async fn close(
             v["state"].as_str().unwrap_or("gone")
         )));
     }
-    let (live, unknown) = live_branches(s);
+    let s = fresh().await.context("the live state is unreadable")?;
+    let (live, unknown) = live_branches(&s);
     if let Err(why) = close_gate(
         snap_sha,
         v["headRefOid"].as_str().unwrap_or_default(),
@@ -545,11 +550,16 @@ fn missing(e: &anyhow::Error) -> bool {
 }
 
 /// The `--apply` outcome of one orphan, as a finding-detail suffix: a `Closing` re-checks
-/// then runs `gh pr close`, a report adds nothing.
-pub async fn close_note(bin: &str, s: &crate::state::State, o: &Orphan) -> String {
+/// then runs `gh pr close`, a report adds nothing. `fresh` folds the state at the close —
+/// the scan's snapshot is stale by then (`close` re-reads live branches through it).
+pub async fn close_note<F, Fut>(bin: &str, fresh: F, o: &Orphan) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::state::State>>,
+{
     match &o.action {
         OrphanPr::Closing { by, head_sha } => {
-            match close(bin, &o.repo, o.number, *by, head_sha, s).await {
+            match close(bin, &o.repo, o.number, *by, head_sha, fresh).await {
                 Ok(CloseOut::Closed) => "; closed, branch kept".into(),
                 Ok(CloseOut::Refused(why)) => format!("; left open: {why}"),
                 Err(e) => format!("; close failed: {e:#}"),
@@ -1139,7 +1149,9 @@ esac
             }
         );
         assert!(matches!(found[1].action, OrphanPr::Reported(_)));
-        let out = close(&bin, "o/r", 1, Some(9), "sha1", &s).await.unwrap();
+        let out = close(&bin, "o/r", 1, Some(9), "sha1", || async { Ok(s.clone()) })
+            .await
+            .unwrap();
         assert_eq!(out, CloseOut::Closed);
         let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(calls.starts_with("pr close 1 -R o/r --comment"), "{calls}");
@@ -1464,14 +1476,9 @@ esac
         let e = fetch(bad.to_str().unwrap(), "o/r").await.unwrap_err();
         assert!(format!("{e:#}").contains("unreadable PR"), "{e:#}");
         assert!(
-            close(
-                "/nonexistent/gh",
-                "o/r",
-                1,
-                Some(9),
-                "sha1",
-                &crate::state::State::default()
-            )
+            close("/nonexistent/gh", "o/r", 1, Some(9), "sha1", || async {
+                Ok(crate::state::State::default())
+            })
             .await
             .is_err()
         );

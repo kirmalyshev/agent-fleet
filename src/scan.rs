@@ -1254,33 +1254,29 @@ pub fn lock_changes<'a>(before: Option<&'a Lock>, now: &'a Lock) -> Vec<LockChan
             _ => None,
         })
         .collect();
-    let mut announced: BTreeSet<_> = BTreeSet::new();
-    if let Some(h) = &now.holder
-        && before.and_then(|b| b.holder.as_ref().map(|s| s.key())) != Some(h.key())
-    {
-        announced.insert(h.key());
-        out.push(LockChange::Taken(h));
-    }
+    // One announce pass behind the releases, the holder first and the queue oldest-first.
+    // A release names only its pid on the wire and clears every seat of it, so a pid that
+    // kept a seat gets that seat announced again right behind the release — before the
+    // waiters, because a take folded behind a newer queue entry of the same pid reads as
+    // a late event of an earlier seat (`Hold::newer_seat_of` refuses it) and the hold is
+    // lost. A re-announce of a standing seat is no grant (`key` is unchanged).
+    let holder_key = before.and_then(|b| b.holder.as_ref().map(|s| s.key()));
     let queued: BTreeSet<_> = before
         .map(|b| b.waiting.iter().map(|s| s.key()).collect())
         .unwrap_or_default();
-    for w in now.waiting.iter().filter(|w| !queued.contains(&w.key())) {
-        announced.insert(w.key());
-        out.push(LockChange::Waiting(w));
+    for s in now.holder.iter().chain(&now.waiting) {
+        let fresh = match s {
+            Seat::Holding { .. } => holder_key != Some(s.key()),
+            Seat::Waiting { .. } => !queued.contains(&s.key()),
+        };
+        if !fresh && !released.contains(&s.pid()) {
+            continue;
+        }
+        out.push(match s {
+            Seat::Holding { .. } => LockChange::Taken(s),
+            Seat::Waiting { .. } => LockChange::Waiting(s),
+        });
     }
-    // A release names only its pid on the wire and clears every seat of it, so a
-    // pid that kept a seat gets that seat announced again right behind the release;
-    // a re-announce of a standing seat is no grant (`key` is unchanged).
-    out.extend(
-        now.holder
-            .iter()
-            .chain(&now.waiting)
-            .filter(|s| released.contains(&s.pid()) && !announced.contains(&s.key()))
-            .map(|s| match s {
-                Seat::Holding { .. } => LockChange::Taken(s),
-                Seat::Waiting { .. } => LockChange::Waiting(s),
-            }),
-    );
     out
 }
 
@@ -3772,7 +3768,9 @@ mod tests {
                 LockChange::Taken(next.holder.as_ref().unwrap()),
             ]
         );
-        // A waiter that re-queued sits on a new seat.
+        // A waiter that re-queued sits on a new seat. The same release would clear the
+        // standing holder on the wire, so it is announced again — ahead of the new
+        // waiter: folded after it, the older take would be refused as a late event.
         let prev = Lock {
             holder: Some(holding(30, 50)),
             waiting: vec![waiting(10, 15)],
@@ -3786,9 +3784,8 @@ mod tests {
             c,
             vec![
                 LockChange::Released(prev.waiting.first().unwrap()),
-                LockChange::Waiting(next.waiting.first().unwrap()),
-                // The same release would clear the standing holder on the wire.
                 LockChange::Taken(next.holder.as_ref().unwrap()),
+                LockChange::Waiting(next.waiting.first().unwrap()),
             ],
             "a re-queued waiter left its old seat and joined again"
         );

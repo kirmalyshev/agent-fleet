@@ -15584,6 +15584,61 @@ mod tests {
         assert!(r.waiting.is_empty());
     }
 
+    /// A pid holding a lock re-queues (a new waiter file under the same pid): the release
+    /// of the old queue entry clears every seat of the pid on the wire, so the surviving
+    /// hold must be announced again ahead of the new waiter — folded after the waiter, the
+    /// older take reads as a late event of an earlier seat and the lock shows free while
+    /// held.
+    #[test]
+    fn a_requeued_waiter_of_the_holders_pid_keeps_the_hold() {
+        let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
+        let seat = |waiting: bool, since: i64| {
+            if waiting {
+                crate::scan::Seat::Waiting {
+                    pid: 5,
+                    started: None,
+                    cwd: None,
+                    scope: None,
+                    since: at(since),
+                }
+            } else {
+                crate::scan::Seat::Holding {
+                    pid: 5,
+                    started: None,
+                    cwd: None,
+                    scope: None,
+                    since: at(since),
+                }
+            }
+        };
+        let prev = crate::scan::Lock {
+            holder: Some(seat(false, 20)),
+            waiting: vec![seat(true, 30)],
+        };
+        let now = crate::scan::Lock {
+            holder: Some(seat(false, 20)),
+            waiting: vec![seat(true, 60)],
+        };
+        let bodies: Vec<Known> = crate::scan::lock_changes(None, &prev)
+            .iter()
+            .chain(crate::scan::lock_changes(Some(&prev), &now).iter())
+            .map(|c| crate::host::lock_change_event("h", "sim", c))
+            .collect();
+        let events: Vec<Event> = bodies
+            .into_iter()
+            .map(|b| ev(ActorKind::Host, b).into_event())
+            .collect();
+        let s = State::fold(&events);
+        let r = &s.resources["h:sim"];
+        assert_eq!(
+            r.holder.as_ref().map(|h| (h.pid, h.since)),
+            Some((5, at(20))),
+            "the standing hold survives its pid's re-queue"
+        );
+        assert_eq!(r.waiting.len(), 1);
+        assert_eq!(r.waiting[0].since, at(60));
+    }
+
     #[test]
     fn refused_kills_keep_the_latest() {
         let events: Vec<Event> = (0..MAX_REFUSED as u32 + 3)
