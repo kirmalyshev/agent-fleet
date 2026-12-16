@@ -7,11 +7,13 @@
 # shared by worktrees ran one tree's test binary in another and reported its green (#590).
 # `target-dir = "target"` (relative to the tree) beats a shared one in ~/.cargo/config.toml;
 # only CARGO_TARGET_DIR in the agent's environment would still override it. Kept small: no
-# incremental cache, line tables only.
+# incremental cache, line tables only. At most 4 compile jobs per tree: several agents build at
+# once on one machine, and uncapped each takes every core (16 Dec: load 275 on 12 cores).
+# CARGO_BUILD_JOBS in the agent's environment still overrides it.
 set -e
 W=$(cd "$1" && pwd -P)
 mkdir -p "$W/.cargo"
-printf '[build]\ntarget-dir = "target"\nincremental = false\n\n[profile.dev]\ndebug = "line-tables-only"\n\n[profile.test]\ndebug = "line-tables-only"\n' > "$W/.cargo/config.toml"
+printf '[build]\ntarget-dir = "target"\nincremental = false\njobs = 4\n\n[profile.dev]\ndebug = "line-tables-only"\n\n[profile.test]\ndebug = "line-tables-only"\n' > "$W/.cargo/config.toml"
 CD=$(cd "$W" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
 mkdir -p "$CD/info"
 EX="$CD/info/exclude"

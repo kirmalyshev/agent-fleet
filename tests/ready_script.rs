@@ -73,6 +73,8 @@ fn a_worktree_keeps_its_own_target_and_a_shared_one_is_dropped() {
     // Relative to the tree: its own `target/`, over any shared one in ~/.cargo/config.toml.
     assert_eq!(parsed["build"]["target-dir"].as_str(), Some("target"));
     assert_eq!(parsed["build"]["incremental"].as_bool(), Some(false));
+    // Several agents build at once on one machine: each tree's cargo is capped.
+    assert_eq!(parsed["build"]["jobs"].as_integer(), Some(4));
     for p in ["dev", "test"] {
         assert_eq!(
             parsed["profile"][p]["debug"].as_str(),
