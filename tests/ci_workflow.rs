@@ -58,7 +58,7 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 25"),
+            .any(|line| line == "    timeout-minutes: 35"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -67,11 +67,12 @@ fn macos_ci_avoids_the_starved_arm64_pool_cancels_superseded_runs_and_bounds_wor
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    for name in ["Clippy", "Run tests"] {
+    // 1.5x the cold-cache times measured in #770; together they fit the job's 35.
+    for (name, limit) in [("Clippy", 10), ("Run tests", 20)] {
         assert!(
             step(macos, name)
                 .lines()
-                .any(|line| line.trim() == "timeout-minutes: 15"),
+                .any(|line| line.trim() == format!("timeout-minutes: {limit}")),
             "a hung macOS {name} step is bounded instead of holding a scarce runner"
         );
     }
