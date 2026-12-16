@@ -1155,32 +1155,59 @@ pub fn hook(stdin: &str) -> Option<String> {
 }
 
 /// A shell command that moves the branch or commit a checkout's HEAD is on: the directories
-/// `git -C` aims it at (each relative to the one before it; empty means the pane's own cwd)
-/// and the argv as written.
+/// a `cd`/`pushd` or `git -C` aims it at (each relative to the one before it; empty means the
+/// pane's own cwd), the bare word the refusal hinges on when one does, and the argv as written.
 #[derive(Debug, PartialEq)]
 pub struct CheckoutMove {
     pub dir: Vec<String>,
+    /// A `checkout`'s or `reset`'s first bare word: a ref to move to — or a pathspec, when it
+    /// names a path that exists under the target dir.
+    pub word: Option<String>,
     pub cmd: String,
+}
+
+/// A path the hook can resolve as written: no `~` expansion, no `$VAR`.
+fn literal(d: &str) -> bool {
+    !d.starts_with('~') && !d.contains('$')
 }
 
 /// Every command in a shell line that moves a checkout's HEAD — `git checkout <ref>` (but not
 /// `git checkout [--] <path>` or `git checkout <ref> -- <path>`), `git checkout -b/-B`,
-/// `git switch`, `gh pr checkout`, `git reset <mode> <ref>` or `git rebase` (its recovery
-/// flags pass) — wherever `scan_cmds` finds it. One sent to another machine (`ssh <host> …`)
-/// moves no local checkout.
+/// `git switch`, `gh pr checkout`, `git reset <ref>` or `git rebase` (its recovery flags
+/// pass) — wherever `scan_cmds` finds it. One sent to another machine (`ssh <host> …`) moves
+/// no local checkout. A `cd`/`pushd` to a literal dir retargets what follows it; a move after
+/// one whose target is not knowable (`cd`, `cd -`, a `~` or `$` form, `popd`) passes.
 pub fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
     let found = std::cell::RefCell::new(Vec::new());
+    let led = std::cell::RefCell::new(Vec::<String>::new());
+    let lost = std::cell::RefCell::new(false);
     scan_cmds(line, 0, false, &|w: &[String], remote| {
-        if !remote && let Some(mv) = head_move(w) {
-            found.borrow_mut().push(mv);
+        if remote {
+            return None;
+        }
+        match base(&w[0]) {
+            "cd" | "pushd" if w.len() == 2 && !w[1].starts_with('-') && literal(&w[1]) => {
+                led.borrow_mut().push(w[1].clone());
+            }
+            "cd" | "pushd" | "popd" => *lost.borrow_mut() = true,
+            _ => {
+                if let Some(mut mv) = head_move(w)
+                    && !*lost.borrow()
+                {
+                    mv.dir = led.borrow().iter().cloned().chain(mv.dir).collect();
+                    found.borrow_mut().push(mv);
+                }
+            }
         }
         None::<()>
     });
     found.into_inner()
 }
 
-/// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone. git's
-/// own options sit before the subcommand; `-C` names where it runs.
+/// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone —
+/// including one whose repository the argv redirects (`--git-dir`, a `GIT_DIR`/`GIT_WORK_TREE`
+/// assignment the parser stripped): where it aims is not cheaply knowable, so it passes.
+/// git's own options sit before the subcommand; `-C` names where it runs.
 fn head_move(w: &[String]) -> Option<CheckoutMove> {
     match base(&w[0]) {
         "gh" => {
@@ -1201,6 +1228,7 @@ fn head_move(w: &[String]) -> Option<CheckoutMove> {
             )
             .then(|| CheckoutMove {
                 dir: Vec::new(),
+                word: None,
                 cmd: w.join(" "),
             })
         }
@@ -1213,68 +1241,83 @@ fn head_move(w: &[String]) -> Option<CheckoutMove> {
                         dir.push(w.get(i + 1)?.clone());
                         i += 2;
                     }
-                    "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => i += 2,
+                    "--git-dir" => return None,
+                    a if a.starts_with("--git-dir=") => return None,
+                    "-c" | "--work-tree" | "--namespace" | "--exec-path" => i += 2,
                     _ if a.starts_with('-') => i += 1,
                     _ => break,
                 }
             }
             let sub = w.get(i)?;
-            let moves = match sub.as_str() {
-                "switch" => true,
-                // `--abort` and its kin recover a rebase already running; the rest move HEAD.
-                "rebase" => !w[i + 1..]
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "--abort" | "--continue" | "--skip" | "--quit")),
+            let (moves, word) = match sub.as_str() {
+                "switch" => (true, None),
+                // `--abort` and its kin recover or read a rebase; the rest move HEAD.
+                "rebase" => (
+                    !w[i + 1..].iter().any(|a| {
+                        matches!(
+                            a.as_str(),
+                            "--abort"
+                                | "--continue"
+                                | "--skip"
+                                | "--quit"
+                                | "--edit-todo"
+                                | "--show-current-patch"
+                        )
+                    }),
+                    None,
+                ),
                 // Words before `--` are flags or a ref: a switching flag always moves HEAD,
                 // and a bare word does too — unless a `--` follows and makes it the tree-ish
                 // of a pathspec restore. What follows `--` never moves it.
                 "checkout" => {
                     let rest = &w[i + 1..];
                     let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
-                    let mut switches = false;
+                    let mut mv = (false, None);
                     let mut j = 0;
                     while j < boundary {
                         match rest[j].as_str() {
                             "-b" | "-B" | "-d" | "--detach" | "--orphan" | "-" => {
-                                switches = true;
+                                mv = (true, None);
                                 break;
                             }
                             a if a.starts_with("-b") || a.starts_with("-B") => {
-                                switches = true;
+                                mv = (true, None);
                                 break;
                             }
                             "--conflict" | "--pathspec-from-file" => j += 1,
                             a if !a.starts_with('-') => {
-                                switches = boundary == rest.len();
+                                mv = (boundary == rest.len(), Some(a.to_string()));
                                 break;
                             }
                             _ => {}
                         }
                         j += 1;
                     }
-                    switches
+                    mv
                 }
-                // An explicit mode makes a bare word a commit, not a pathspec: it moves the
-                // branch. `git reset` alone, or with `-- <path>`, only unstages.
+                // `git reset <commit>` moves the tip, with or without a mode; `HEAD`/`@`
+                // reset to where it already is, and a `--` makes the whole form pathspecs.
                 "reset" => {
-                    let mut mode = false;
-                    let mut has_ref = false;
-                    for a in w[i + 1..].iter().take_while(|a| a.as_str() != "--") {
-                        if matches!(
-                            a.as_str(),
-                            "--hard" | "--soft" | "--mixed" | "--keep" | "--merge"
-                        ) {
-                            mode = true;
-                        } else if !a.starts_with('-') {
-                            has_ref = true;
+                    let rest = &w[i + 1..];
+                    let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+                    if boundary < rest.len() {
+                        (false, None)
+                    } else {
+                        match rest
+                            .iter()
+                            .find(|a| !a.starts_with('-'))
+                            .map(String::as_str)
+                        {
+                            None | Some("HEAD") | Some("@") => (false, None),
+                            Some(a) => (true, Some(a.to_string())),
                         }
                     }
-                    mode && has_ref
                 }
-                _ => false,
+                _ => (false, None),
             };
             moves.then(|| CheckoutMove {
                 dir,
+                word,
                 cmd: w.join(" "),
             })
         }
@@ -1295,11 +1338,39 @@ moves its HEAD — the deployed binary and every in-place agent share it. Work i
 (`git worktree add`, or `agent-fleet spawn` one) or read the change with `gh pr diff` — \
 `git checkout -- <path>` and the reads pass.";
 
+/// Whether the pane the hook runs in is a fleet agent's, decided as `herdr_hook` decides a
+/// target's holder: herdr answers `agent.get` for the caller's own pane (`HERDR_PANE_ID` on
+/// `HERDR_SOCKET_PATH`'s session) with a running agent — a pane it names none for, or will not
+/// answer for, is a person's and passes. With no socket the marks `spawn` gave an Orca pane
+/// decide (`AGENT_FLEET_AGENT` and `AGENT_FLEET_INSTANCE`, both).
+pub async fn agent_pane() -> bool {
+    agent_pane_env(&|k| std::env::var(k).ok()).await
+}
+
+async fn agent_pane_env(env: &impl Fn(&str) -> Option<String>) -> bool {
+    if let (Some(sock), Some(pane)) = (env("HERDR_SOCKET_PATH"), env("HERDR_PANE_ID")) {
+        return pane_is_agents(&std::path::PathBuf::from(sock), &pane).await;
+    }
+    env("AGENT_FLEET_AGENT").is_some() && env("AGENT_FLEET_INSTANCE").is_some()
+}
+
+/// Whether herdr at `sock` says a running agent holds `pane` — a second to answer, no hub.
+async fn pane_is_agents(sock: &std::path::Path, pane: &str) -> bool {
+    let mux = crate::mux::Mux::herdr(sock.to_path_buf());
+    let call = crate::host::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
+    let Ok(Ok(got)) = tokio::time::timeout(std::time::Duration::from_secs(1), call).await else {
+        return false;
+    };
+    crate::host::running_agent(&got).is_some()
+}
+
 /// The `hook bash` shared-checkout guard: a `Bash`/`exec` `command` that moves the HEAD of the
 /// repository's own checkout — refused (the message names the worktree and `gh pr diff` way)
 /// when the caller is an agent's pane (`in_pane`) and the move runs where a `.git` is a
-/// directory: the payload's `cwd`, else the hook's own; `git -C` may name another. A linked
-/// worktree's `.git` is a file, and anything the guard cannot read passes.
+/// directory: the payload's `cwd`, else the hook's own; a `cd`/`pushd` or `git -C` may name
+/// another, and a dir the hook cannot resolve passes. A linked worktree's `.git` is a file,
+/// a bare word that names an existing path is a pathspec, and anything the guard cannot read
+/// passes.
 pub fn checkout_guard(stdin: &str, in_pane: bool) -> Option<String> {
     if !in_pane {
         return None;
@@ -1314,7 +1385,19 @@ pub fn checkout_guard(stdin: &str, in_pane: bool) -> Option<String> {
         .or_else(|| std::env::current_dir().ok())?;
     let mv = checkout_moves(v["tool_input"]["command"].as_str()?)
         .into_iter()
-        .find(|mv| main_checkout(&mv.dir.iter().fold(cwd.clone(), |d, c| d.join(c))))?;
+        .find(|mv| {
+            let mut d = cwd.clone();
+            for c in &mv.dir {
+                if !literal(c) {
+                    return false;
+                }
+                d = d.join(c);
+            }
+            if mv.word.as_deref().is_some_and(|w| d.join(w).exists()) {
+                return false;
+            }
+            main_checkout(&d)
+        })?;
     Some(format!("{CHECKOUT_REFUSAL}\nBlocked: {}", mv.cmd))
 }
 
@@ -3065,6 +3148,9 @@ mod tests {
             "git reset --hard origin/main",
             "git reset --soft HEAD~2",
             "git reset --keep x",
+            "git reset origin/main",
+            "git reset HEAD~3",
+            "git checkout missing",
             "gh pr checkout 7",
             "gh -R o/r pr checkout 7",
             "sudo git checkout main",
@@ -3093,17 +3179,32 @@ mod tests {
             "git checkout main -- file",
             "git checkout --conflict merge -- file",
             "git checkout",
+            "git checkout .",
             "git status",
             "git log",
             "git reset",
             "git reset HEAD",
-            "git reset f.rs",
+            "git reset @",
             "git reset --soft",
+            "git reset --soft HEAD",
             "git reset --hard",
+            "git reset --hard HEAD",
             "git reset -- file",
             "git reset HEAD~2 -- f",
             "git rebase --abort",
             "git rebase --continue",
+            "git rebase --skip",
+            "git rebase --quit",
+            "git rebase --edit-todo",
+            "git rebase --show-current-patch",
+            "git --git-dir=/r/.git checkout x",
+            "git -C ~/r checkout x",
+            "git -C $R checkout x",
+            "cd $R && git checkout x",
+            "cd - && git checkout x",
+            "cd && git checkout x",
+            "cd ~/r && git checkout x",
+            "popd && git checkout x",
             "gh pr view 7",
             "gh pr diff 7",
         ] {
@@ -3111,5 +3212,106 @@ mod tests {
                 assert_eq!(call(cmd, cwd, pane), None, "{cmd}");
             }
         }
+        // A bare word that names an existing path is a pathspec, not a ref.
+        std::fs::write(main.join("f.rs"), "x").unwrap();
+        assert_eq!(call("git checkout f.rs", &main, true), None);
+        assert_eq!(call("git reset f.rs", &main, true), None);
+        // A `cd`/`pushd` to a literal dir retargets the git command: into a worktree it
+        // passes, into the repository's own checkout it is refused.
+        assert_eq!(call("cd ../wt && git switch -c feat", &main, true), None);
+        assert_eq!(
+            call(
+                "git worktree add ../wt && cd ../wt && git switch -c feat",
+                &main,
+                true
+            ),
+            None
+        );
+        let m = main.to_str().unwrap();
+        for cmd in [
+            format!("cd {m} && git checkout x"),
+            format!("pushd {m} && git checkout x"),
+            format!("git -C {m} checkout x"),
+        ] {
+            assert!(call(&cmd, &wt, true).is_some(), "{cmd}");
+        }
+    }
+
+    /// A fake `agent.get` endpoint: answers held=true with a running agent, held=false with
+    /// a pane back at its shell.
+    fn fake_agent_get(
+        dir: &std::path::Path,
+        held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> String {
+        let sock = dir.join("h.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let held = held.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                    let (rd, mut wr) = s.into_split();
+                    let _ = tokio::io::BufReader::new(rd).lines().next_line().await;
+                    let inner = if held.load(std::sync::atomic::Ordering::SeqCst) {
+                        json!({ "agent": "claude", "name": "a", "pane_id": "w:1" })
+                    } else {
+                        json!({ "name": "p", "pane_id": "w:1" })
+                    };
+                    let reply = json!({ "id": "fleet", "result": { "agent": inner } });
+                    let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+                });
+            }
+        });
+        sock.to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_persons_pane_or_shell_is_never_an_agent_pane() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::sync::Arc::new(AtomicBool::new(true));
+        let sock = fake_agent_get(dir.path(), held.clone());
+        // The pane's own env: herdr answers whether an agent holds the pane.
+        let pane = |k: &str| match k {
+            "HERDR_SOCKET_PATH" => Some(sock.clone()),
+            "HERDR_PANE_ID" => Some("w:1".into()),
+            _ => None,
+        };
+        assert!(agent_pane_env(&pane).await, "a pane an agent holds");
+        held.store(false, Ordering::SeqCst);
+        assert!(
+            !agent_pane_env(&pane).await,
+            "a pane back at its shell is a person's"
+        );
+        // A socket that never answers: the pane is a person's.
+        assert!(
+            !agent_pane_env(&|k| match k {
+                "HERDR_SOCKET_PATH" =>
+                    Some(dir.path().join("gone.sock").to_string_lossy().into_owned()),
+                "HERDR_PANE_ID" => Some("w:1".into()),
+                _ => None,
+            })
+            .await
+        );
+        // With no socket the marks spawn gave an Orca pane decide — both, not either.
+        assert!(
+            agent_pane_env(&|k| match k {
+                "AGENT_FLEET_AGENT" | "AGENT_FLEET_INSTANCE" => Some("x".into()),
+                _ => None,
+            })
+            .await
+        );
+        for mark in [
+            "AGENT_FLEET_AGENT",
+            "AGENT_FLEET_INSTANCE",
+            "HERDR_PANE_ID",
+            "HERDR_ENV",
+        ] {
+            assert!(
+                !agent_pane_env(&|k| (k == mark).then(|| "x".to_string())).await,
+                "{mark} alone"
+            );
+        }
+        assert!(!agent_pane_env(&|_| None).await, "a plain shell");
     }
 }

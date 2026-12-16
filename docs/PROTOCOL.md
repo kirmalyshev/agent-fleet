@@ -1547,17 +1547,26 @@ passes, and so does a `send-keys` of named keys only (`enter`, `return`, `esc`, 
 pane no agent holds, a write to another machine (`--machine`, `--remote`,
 `ssh <host> herdr …`) and any write the hook cannot check (no `HERDR_SOCKET_PATH`, no answer, a
 target in a shell variable). A spawn's first prompt comes from the host, not from Bash. In an
-agent's pane (a herdr pane's `HERDR_*` env, or an Orca pane's `AGENT_FLEET_AGENT`) whose working
-directory — the payload's `cwd`, else the hook's own, or the checkout a `git -C` in the command
-aims it at — is a repository's own checkout (a `.git` directory; a linked worktree's is a
-file), it also refuses a command that moves that checkout's HEAD: `git checkout <ref>` and its
-switching forms (`-b/-B`, `-d/--detach`, `--orphan`, `-`), `git switch`, `gh pr checkout`,
-`git reset <mode> <ref>` or `git rebase` (`--abort`/`--continue`/`--skip`/`--quit` recover, and
-pass) — not `git checkout -- <path>` or `git checkout <ref> -- <path>`, which only restore a
-pathspec — the repository's own checkout is
-shared with the deployed binary and every in-place agent, so the refusal points at a worktree
-(`git worktree add`) or `gh pr diff`. It
-guards against a slip, not against an agent set on evading it.
+agent's pane — one herdr's `agent.get` says a running agent holds (the caller's own
+`HERDR_PANE_ID` on `HERDR_SOCKET_PATH`'s session; a pane it names none for, or will not answer
+for, is a person's own and passes), or an Orca pane's `AGENT_FLEET_AGENT` together with
+`AGENT_FLEET_INSTANCE` — whose working directory — the payload's `cwd`, else the hook's own,
+or the checkout a literal `cd`/`pushd` or `git -C` in the command aims it at — is a
+repository's own checkout (a `.git` directory; a linked worktree's is a file), it also refuses
+a command that moves that checkout's HEAD: `git checkout <ref>` and its switching forms
+(`-b/-B`, `-d/--detach`, `--orphan`, `-`), `git switch`, `gh pr checkout`, `git reset <ref>`
+or `git rebase`. Restores and recoveries pass: `git checkout [--] <path>` and
+`git checkout <ref> -- <path>`, a bare word that is `.` or names an existing path, `git reset`
+with no commit, `HEAD`/`@` or `-- <path>`, `git rebase
+--abort/--continue/--skip/--quit/--edit-todo/--show-current-patch` — the repository's own
+checkout is shared with the deployed binary and every in-place agent, so the refusal points
+at a worktree (`git worktree add`) or `gh pr diff`. It guards against a slip, not against an
+agent set on evading it, and passes what it cannot cheaply aim: a `cd`/`pushd`/`popd` to a
+`~`, `$VAR` or `-` target or none, `git -C` with `~` or `$VAR`, and a repo the command
+redirects with `--git-dir` or a `GIT_DIR`/`GIT_WORK_TREE` assignment (the parser does not
+read assignments — `--work-tree` names only where files land, so the pane's own repo stays
+guarded). The HEAD movers it does not match pass too: `pull --rebase`, `merge`,
+`cherry-pick`, `branch -f`, `update-ref`.
 
 ```json
 { "hooks": { "PreToolUse": [ { "matcher": "Bash|exec",

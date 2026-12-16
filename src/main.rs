@@ -1885,10 +1885,8 @@ async fn main() -> Result<()> {
                 }
                 // A pane in the repository's own checkout — a lead's, by default — shares it
                 // with the deployed binary and every in-place agent: nothing in it moves HEAD.
-                let in_agent_pane = std::env::var("AGENT_FLEET_AGENT").is_ok()
-                    || (std::env::var("HERDR_ENV").is_ok_and(|v| v == "1")
-                        && std::env::var("HERDR_PANE_ID").is_ok());
-                if let Some(msg) = kill::checkout_guard(&input, in_agent_pane) {
+                // A person's own pane or shell (`agent_pane`: a pane no agent holds) passes.
+                if let Some(msg) = kill::checkout_guard(&input, kill::agent_pane().await) {
                     eprintln!("{msg}");
                     std::process::exit(2);
                 }
@@ -3836,9 +3834,7 @@ async fn main() -> Result<()> {
             // own checkout of the repo: --in-place asks for that outright, and --branch (which
             // conflicts with it) is a lead's opt-out back to a worktree.
             let in_place_flag = *in_place;
-            let in_place = in_place_flag
-                || (branch.is_none()
-                    && matches!(d.level, Level::DomainLead | Level::RootCoordinator));
+            let in_place = spawn::in_place(in_place_flag, branch, d.level);
             let name = name.clone().unwrap_or_else(|| match issue_n {
                 Some(n) => format!("{}{n}", prof.prefix),
                 // herdr caps an agent name at 32 characters.
