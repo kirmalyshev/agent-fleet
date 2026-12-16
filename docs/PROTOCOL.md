@@ -2155,7 +2155,9 @@ passes to its `fallback`, unless `--profile` named it: an explicit profile is st
 or refused. Every step lands in `why`. The brief renders in one pass over the template: tokens
 NAME, KIND (the profile name), PROGRAM (the kind), SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST,
 LEVEL, LEAD (`coordinator` when the lead is the root coordinator, else the lead's agent id),
-HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a value is
+HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a handoff's TITLE is its
+task's: the issue's, else the `--title` spawn's own task, else the open task the replaced agent
+owns (#722); a value is
 never re-expanded and a placeholder with no value refuses the spawn. `--dry-run` prints the
 decision and the brief and writes nothing; otherwise `spawn.requested` is written and the CLI
 follows the hub until `spawn.result` arrives (10 min, `--no-wait` skips the wait). Before

@@ -4084,13 +4084,7 @@ async fn main() -> Result<()> {
                         )
                     })?,
             };
-            let title = match sp.request.issue {
-                Some(i) => spawn::gh_issue(&sp.request.repo, i)
-                    .await
-                    .map(|x| x.title)
-                    .unwrap_or_else(|_| format!("#{i}")),
-                None => String::new(),
-            };
+            let title = spawn::task_title(&state, &sp).await;
             let mut req = spawn::handoff_request(
                 &state,
                 &cfg,
