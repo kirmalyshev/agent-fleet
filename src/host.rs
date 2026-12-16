@@ -434,6 +434,12 @@ pub(crate) struct Host {
     run: Mutex<crate::run_mode::Run>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
+    /// Failed spawn answers this process owes, keyed by request: the retry state every reject
+    /// writer checks before publishing again.
+    pub(crate) rejects: Mutex<crate::spawn::Rejects>,
+    /// Requests whose failure notices this process already sent, so an answer retry does not
+    /// ring the requester or lead again.
+    pub(crate) reject_rings: Mutex<HashSet<String>>,
 }
 
 /// Held while the host does work a restart would cut short.
@@ -1469,6 +1475,8 @@ impl Host {
             n: Counters::default(),
             run: Mutex::default(),
             rotation_wait_logged: Mutex::default(),
+            rejects: Mutex::default(),
+            reject_rings: Mutex::default(),
         }
     }
 

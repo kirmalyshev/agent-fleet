@@ -3695,17 +3695,38 @@ fn tail_bytes(s: &str, n: usize) -> String {
     s[i..].to_string()
 }
 
-/// Answers request `id` with a failed `spawn.result` and rings `SPAWN-FAILED <name>: <error>` to
-/// whoever asked and to the agent's lead (once each): a `--no-wait` requester is not watching. A
-/// recipient outside the fleet tree is never rung on the fleet's own initiative — the
-/// coordinator hears (`State::outcome_recipient`). The returned move records how the answer's
-/// own publish ended.
-async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) -> RejectMove {
-    reject_with_ring(host, id, sp, error, s, true).await
+/// Answers request `id` with a failed `spawn.result`, unless its attempt state is cooling or
+/// terminally refused. The first attempt rings `SPAWN-FAILED <name>: <error>` to whoever asked
+/// and to the agent's lead (once each): a `--no-wait` requester is not watching. A recipient
+/// outside the fleet tree is never rung on the fleet's own initiative — the coordinator hears
+/// (`State::outcome_recipient`). A retry does not ring again.
+async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
+    let write = {
+        let mut rejects = host.rejects.lock().unwrap();
+        rejects.writing_or_begin(id, error, Utc::now())
+    };
+    if !write {
+        return;
+    }
+    let ring = host.reject_rings.lock().unwrap().insert(id.to_string());
+    let mv = write_reject(host, id, sp, error, s, ring).await;
+    let refused = match &mv {
+        RejectMove::Refused { why, .. } => Some(why.clone()),
+        _ => None,
+    };
+    let finished = host.rejects.lock().unwrap().finish(id, mv);
+    if !finished {
+        eprintln!("agent-fleet host: spawn {id}: reject answer finished with no recorded attempt");
+    } else if let Some(why) = refused {
+        eprintln!(
+            "agent-fleet host: spawn {id}: the hub refused its reject answer permanently: {why}"
+        );
+    }
 }
 
-/// `reject`; a retry does not ring again when this process already sent the notices.
-async fn reject_with_ring(
+/// Writes one failed answer and, when `ring` is true, its notices. The returned move records
+/// how the answer's own publish ended.
+async fn write_reject(
     host: &Host,
     id: &str,
     sp: &Spawn,
@@ -4715,19 +4736,22 @@ fn reject_retry_after(attempt: u32) -> chrono::Duration {
     chrono::Duration::minutes(minutes)
 }
 
-/// One expired or lost spawn's reject answer. `Ready` is no attempt yet, `Writing` is the
-/// publish in this scan, `Cooling` waits out the backoff after it, and `Refused` is terminal:
-/// the hub gave a verdict retrying cannot change.
+/// One spawn's failed answer. `Ready` is no attempt yet, `Writing` is the publish in this
+/// scan, `Cooling` waits out the backoff after it, and `Refused` is terminal: the hub gave a
+/// verdict retrying cannot change. The answer text lives on the attempt so a later scan can
+/// re-send the same answer rather than reinterpret the request.
 #[derive(Debug, Clone, PartialEq)]
 enum RejectPhase {
     Ready,
     Writing {
         attempt: u32,
         at: DateTime<Utc>,
+        error: String,
     },
     Cooling {
         attempt: u32,
         at: DateTime<Utc>,
+        error: String,
         event: String,
     },
     Refused {
@@ -4741,7 +4765,7 @@ enum RejectPhase {
 #[derive(Debug, Clone, PartialEq)]
 enum RejectMove {
     /// A scan begins an answer at `at`.
-    Begin { at: DateTime<Utc> },
+    Begin { at: DateTime<Utc>, error: String },
     /// Its `spawn.result` reached the hub or the spool.
     Written { event: String },
     /// Its `spawn.result` did not reach the replica, for a reason a retry may repair.
@@ -4755,23 +4779,29 @@ fn reject_next(phase: &RejectPhase, mv: &RejectMove) -> Option<RejectPhase> {
     use RejectMove as M;
     use RejectPhase as P;
     match (phase, mv) {
-        (P::Ready, M::Begin { at }) => Some(P::Writing {
+        (P::Ready, M::Begin { at, error }) => Some(P::Writing {
             attempt: 1,
             at: *at,
+            error: error.clone(),
         }),
         (
             P::Cooling {
-                attempt, at: since, ..
+                attempt,
+                at: since,
+                error,
+                ..
             },
-            M::Begin { at },
+            M::Begin { at, .. },
         ) if *at >= *since + reject_retry_after(*attempt) => Some(P::Writing {
             attempt: attempt + 1,
             at: *at,
+            error: error.clone(),
         }),
-        (P::Writing { attempt, at }, M::Written { event } | M::Unwritten { event }) => {
+        (P::Writing { attempt, at, error }, M::Written { event } | M::Unwritten { event }) => {
             Some(P::Cooling {
                 attempt: *attempt,
                 at: *at,
+                error: error.clone(),
                 event: event.clone(),
             })
         }
@@ -4806,19 +4836,60 @@ fn reject_apply(phase: &mut RejectPhase, mv: &RejectMove) -> bool {
 
 /// The reject attempts this host process has begun, keyed by spawn request id.
 #[derive(Default)]
-struct Rejects {
+pub(crate) struct Rejects {
     inner: BTreeMap<String, RejectPhase>,
 }
 
 impl Rejects {
-    /// Begin an answer attempt if the phase table lists the move. False means not due, already
-    /// being written, or terminally refused.
-    fn begin(&mut self, id: &str, at: DateTime<Utc>) -> bool {
+    /// Begin a first answer attempt if the phase table lists the move. False means not due,
+    /// already being written, or terminally refused.
+    fn begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> bool {
         let phase = self
             .inner
             .entry(id.to_string())
             .or_insert(RejectPhase::Ready);
-        reject_apply(phase, &RejectMove::Begin { at })
+        reject_apply(
+            phase,
+            &RejectMove::Begin {
+                at,
+                error: error.into(),
+            },
+        )
+    }
+
+    /// Begin the next attempt of an answer already recorded, keeping its original text. False
+    /// means no such answer, not due, already being written, or terminally refused.
+    fn begin_retry(&mut self, id: &str, at: DateTime<Utc>) -> bool {
+        let Some(error) = self.error(id) else {
+            return false;
+        };
+        self.inner
+            .get_mut(id)
+            .is_some_and(|phase| reject_apply(phase, &RejectMove::Begin { at, error }))
+    }
+
+    /// Whether this id is already in `Writing` (this scan chose it) or a direct writer may
+    /// begin its first attempt now.
+    fn writing_or_begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> bool {
+        if matches!(self.inner.get(id), Some(RejectPhase::Writing { .. })) {
+            return true;
+        }
+        self.begin(id, error, at)
+    }
+
+    /// Whether this request already has a reject attempt, due or not.
+    fn contains(&self, id: &str) -> bool {
+        self.inner.contains_key(id)
+    }
+
+    /// The answer text of an attempt in flight or cooling.
+    fn error(&self, id: &str) -> Option<String> {
+        match self.inner.get(id) {
+            Some(RejectPhase::Writing { error, .. } | RejectPhase::Cooling { error, .. }) => {
+                Some(error.clone())
+            }
+            _ => None,
+        }
     }
 
     /// Record how the attempt begun in this scan ended. False means it was not `Writing`.
@@ -4869,11 +4940,11 @@ fn accepted_replacement(state: &State, id: &str, sp: &Spawn) -> bool {
 }
 
 /// The unanswered requests for this host/session, split into `expired` (answered "expired",
-/// not executed), `todo`, and `lost`: started by an earlier host process (`run` is another)
-/// and not answered, so it is answered "host restarted" rather than run again (#503). A fresh
-/// execution is attempted at most once per process. An expired or lost reject answer is one
-/// recorded attempt instead: while no result folds it is retried after its backoff, and a
-/// definitive hub refusal ends the retries.
+/// not executed), `todo`, `lost` (started by an earlier host process — `run` is another — and
+/// answered "host restarted" rather than run again, #503), and `retry` (a failed answer this
+/// process already owes, due again after its backoff). A fresh execution is attempted at most
+/// once per process. A reject answer is one recorded attempt instead: while no result folds it
+/// is retried after its backoff, and a definitive hub refusal ends the retries.
 fn select(
     state: &State,
     host: &str,
@@ -4882,12 +4953,22 @@ fn select(
     seen: &mut HashSet<String>,
     rejects: &mut Rejects,
     now: DateTime<Utc>,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let mut expired = Vec::new();
     let mut todo = Vec::new();
     let mut lost = Vec::new();
+    let mut retry = Vec::new();
     for (id, sp) in &state.spawns {
         if sp.request.host != host || sp.request.session != session || sp.result().is_some() {
+            continue;
+        }
+        // A failed answer this process already owes supersedes the request's original class:
+        // the retry re-sends that answer, it does not reinterpret the spawn.
+        if rejects.begin_retry(id, now) {
+            retry.push(id.clone());
+            continue;
+        }
+        if rejects.contains(id) {
             continue;
         }
         // The agent is up: the request already ran and only its result was lost.
@@ -4895,10 +4976,10 @@ fn select(
             continue;
         }
         match sp.start() {
-            // This process began it and is running it now.
+            // This process began it and has not owed a failed answer for it.
             Some(started) if started.run == run => continue,
             Some(_) => {
-                if rejects.begin(id, now) {
+                if rejects.begin(id, "host restarted", now) {
                     lost.push(id.clone());
                 }
                 continue;
@@ -4909,14 +4990,14 @@ fn select(
             continue;
         }
         if now - sp.since > REQUEST_MAX_AGE {
-            if rejects.begin(id, now) {
+            if rejects.begin(id, SPAWN_EXPIRED, now) {
                 expired.push(id.clone());
             }
         } else if seen.insert(id.clone()) {
             todo.push(id.clone());
         }
     }
-    (expired, todo, lost)
+    (expired, todo, lost, retry)
 }
 
 /// One `msg.sent` per episode — `HUNG` or `STALLED`, the doctor predicates themselves — to
@@ -5085,38 +5166,10 @@ fn next_escalation(
         .then(|| next.to_string())
 }
 
-/// Writes one expired or lost reject answer and records the attempt in the phase table. A
-/// definitive hub verdict is terminal, so it is logged once rather than retried forever.
-async fn reject_answer(
-    host: &Host,
-    id: &str,
-    sp: &Spawn,
-    error: &str,
-    state: &State,
-    rejects: &mut Rejects,
-    rings: &mut HashSet<String>,
-) {
-    let ring = rings.insert(id.to_string());
-    let mv = reject_with_ring(host, id, sp, error, state, ring).await;
-    let refused = match &mv {
-        RejectMove::Refused { why, .. } => Some(why.clone()),
-        _ => None,
-    };
-    if !rejects.finish(id, mv) {
-        eprintln!("agent-fleet host: spawn {id}: reject answer finished with no recorded attempt");
-    } else if let Some(why) = refused {
-        eprintln!(
-            "agent-fleet host: spawn {id}: the hub refused its reject answer permanently: {why}"
-        );
-    }
-}
-
 /// Executes this host's `spawn.requested` events and hands off its stalling or out-of-quota
 /// agents. Polls the replica; `host.wake` stays for the doorbell loop alone.
 pub async fn spawn_loop(host: Arc<Host>) {
     let mut seen: HashSet<String> = HashSet::new();
-    let mut rejects = Rejects::default();
-    let mut reject_rings: HashSet<String> = HashSet::new();
     let mut warned: HashSet<String> = HashSet::new();
     let mut stuck_seen = crate::stuck::Seen::default();
     let mut agy_logs = crate::stuck::AgyLogs::default();
@@ -5146,36 +5199,33 @@ pub async fn spawn_loop(host: Arc<Host>) {
         };
         let (state, events) = (&view.state, &view.events);
         seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
-        rejects.retain_spawns(state);
-        reject_rings.retain(|id| state.spawns.contains_key(id));
-        if let Ok(verdicts) = host.client.verdicts() {
-            for (id, why) in rejects.apply_verdicts(&verdicts) {
-                eprintln!(
-                    "agent-fleet host: spawn {id}: the hub refused its spooled reject answer permanently: {why}"
-                );
+        host.reject_rings
+            .lock()
+            .unwrap()
+            .retain(|id| state.spawns.contains_key(id));
+        let (expired, todo, lost, retry) = {
+            let mut rejects = host.rejects.lock().unwrap();
+            rejects.retain_spawns(state);
+            if let Ok(verdicts) = host.client.verdicts() {
+                for (id, why) in rejects.apply_verdicts(&verdicts) {
+                    eprintln!(
+                        "agent-fleet host: spawn {id}: the hub refused its spooled reject answer permanently: {why}"
+                    );
+                }
             }
-        }
-        let (expired, todo, lost) = select(
-            state,
-            &host.cfg.host,
-            &host.cfg.session,
-            &run,
-            &mut seen,
-            &mut rejects,
-            Utc::now(),
-        );
+            select(
+                state,
+                &host.cfg.host,
+                &host.cfg.session,
+                &run,
+                &mut seen,
+                &mut rejects,
+                Utc::now(),
+            )
+        };
         for id in expired {
             if let Some(sp) = state.spawns.get(&id) {
-                reject_answer(
-                    &host,
-                    &id,
-                    sp,
-                    SPAWN_EXPIRED,
-                    state,
-                    &mut rejects,
-                    &mut reject_rings,
-                )
-                .await;
+                reject(&host, &id, sp, SPAWN_EXPIRED, state).await;
             }
         }
         for id in adoptable(state, &host.cfg.host, &host.cfg.session, &run) {
@@ -5185,16 +5235,13 @@ pub async fn spawn_loop(host: Arc<Host>) {
         }
         for id in lost {
             if let Some(sp) = state.spawns.get(&id) {
-                reject_answer(
-                    &host,
-                    &id,
-                    sp,
-                    "host restarted",
-                    state,
-                    &mut rejects,
-                    &mut reject_rings,
-                )
-                .await;
+                reject(&host, &id, sp, "host restarted", state).await;
+            }
+        }
+        for id in retry {
+            let error = host.rejects.lock().unwrap().error(&id);
+            if let (Some(sp), Some(error)) = (state.spawns.get(&id), error) {
+                reject(&host, &id, sp, &error, state).await;
             }
         }
         for id in todo {
@@ -8801,6 +8848,68 @@ profile = "devin"
         assert!(!got.ok && got.error.unwrap().contains("retire"));
     }
 
+    /// #701 review: the common reject path is a failure inside this run's own execution. Its
+    /// answer is in the same retry table even though `select` still skips the running start.
+    #[tokio::test]
+    async fn an_execution_reject_that_never_folds_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        retire_claim(&host, &wt);
+        // A spool path that cannot be opened makes the answer publish `Unwritten`: it reaches
+        // neither the hub nor the local replica.
+        let spool = dir.path().join("spool.jsonl");
+        std::fs::create_dir(&spool).unwrap();
+        let r = req(Some(wt.to_str().unwrap().into()));
+        let sp = spawn_of(r.clone());
+        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        assert!(
+            results(&host).is_empty(),
+            "the first failure answer never folded"
+        );
+        assert_eq!(
+            host.rejects.lock().unwrap().error("req1").as_deref(),
+            Some("a retire owns the tree")
+        );
+
+        // The scan still sees this run's start. Once the answer's backoff is due, the retry
+        // supersedes that start instead of being skipped with it.
+        let mut s = State::default();
+        let mut asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r)));
+        asked.id = "req1".into();
+        s.apply(&asked.into_event());
+        let mut started = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnStarted(crate::event::SpawnStarted {
+                agent: "agent:h/s/dv-7".into(),
+                run: RUN.into(),
+            }),
+        );
+        started.re = Some("req1".into());
+        s.apply(&started.into_event());
+        let mut seen = HashSet::new();
+        let retry = {
+            let mut rejects = host.rejects.lock().unwrap();
+            let Some(RejectPhase::Cooling { at, .. }) = rejects.inner.get_mut("req1") else {
+                panic!("the first answer is cooling");
+            };
+            *at -= chrono::Duration::minutes(2);
+            let (_, _, _, retry) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+            retry
+        };
+        assert_eq!(retry, ["req1"]);
+
+        std::fs::remove_dir(&spool).unwrap();
+        let error = host.rejects.lock().unwrap().error("req1").unwrap();
+        reject(&host, "req1", &sp, &error, &s).await;
+        let got = result(&host).unwrap();
+        assert!(!got.ok && got.error.as_deref() == Some("a retire owns the tree"));
+    }
+
     #[tokio::test]
     async fn new_worktree_happy_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -11656,11 +11765,13 @@ profile = "devin"
         s.apply(&ev);
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) =
+            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
         assert!(lost.is_empty());
         assert_eq!(todo, [ev.id.as_str()]);
         assert!(ex.is_empty());
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) =
+            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(
             ex.is_empty() && todo.is_empty(),
@@ -11673,11 +11784,13 @@ profile = "devin"
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale))).into_event();
         oe.ts = Utc::now() - chrono::Duration::minutes(20);
         s.apply(&oe);
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) =
+            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
         assert!(lost.is_empty());
         assert_eq!(ex, [oe.id.as_str()]);
         assert!(todo.is_empty());
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) =
+            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty());
     }
@@ -11695,7 +11808,7 @@ profile = "devin"
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let first = Utc::now();
-        let (ex, _, _) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, first);
+        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, first);
         assert_eq!(ex, [oe.id.as_str()]);
         assert!(rejects.finish(
             oe.id.as_str(),
@@ -11703,7 +11816,7 @@ profile = "devin"
                 event: "answer".into(),
             },
         ));
-        let (ex, _, _) = select(
+        let (ex, _, _, retry) = select(
             &s,
             "h",
             "s",
@@ -11712,8 +11825,11 @@ profile = "devin"
             &mut rejects,
             first + chrono::Duration::seconds(5),
         );
-        assert!(ex.is_empty(), "the scan right after the answer is too soon");
-        let (ex, _, _) = select(
+        assert!(
+            ex.is_empty() && retry.is_empty(),
+            "the scan right after the answer is too soon"
+        );
+        let (ex, _, _, retry) = select(
             &s,
             "h",
             "s",
@@ -11722,11 +11838,42 @@ profile = "devin"
             &mut rejects,
             first + chrono::Duration::minutes(1),
         );
+        assert!(ex.is_empty());
         assert_eq!(
-            ex,
+            retry,
             [oe.id.as_str()],
             "an answer that never folded is retried after its backoff"
         );
+        assert!(rejects.finish(
+            oe.id.as_str(),
+            RejectMove::Unwritten {
+                event: "answer2".into(),
+            },
+        ));
+        let second = first + chrono::Duration::minutes(1);
+        let (_, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &mut rejects,
+            second + chrono::Duration::seconds(5),
+        );
+        assert!(
+            retry.is_empty(),
+            "the second attempt backs off for two minutes"
+        );
+        let (_, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &mut rejects,
+            second + chrono::Duration::minutes(2),
+        );
+        assert_eq!(retry, [oe.id.as_str()]);
     }
 
     #[test]
@@ -11748,7 +11895,7 @@ profile = "devin"
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let first = Utc::now();
-        let (_, _, lost) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, first);
+        let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, first);
         assert_eq!(lost, [ev.id.as_str()]);
         assert!(rejects.finish(
             ev.id.as_str(),
@@ -11756,7 +11903,7 @@ profile = "devin"
                 event: "answer".into(),
             },
         ));
-        let (_, _, lost) = select(
+        let (_, _, lost, retry) = select(
             &s,
             "h",
             "s",
@@ -11766,10 +11913,10 @@ profile = "devin"
             first + chrono::Duration::seconds(5),
         );
         assert!(
-            lost.is_empty(),
+            lost.is_empty() && retry.is_empty(),
             "the scan right after the answer is too soon"
         );
-        let (_, _, lost) = select(
+        let (_, _, lost, retry) = select(
             &s,
             "h",
             "s",
@@ -11778,11 +11925,56 @@ profile = "devin"
             &mut rejects,
             first + chrono::Duration::minutes(1),
         );
+        assert!(lost.is_empty());
         assert_eq!(
-            lost,
+            retry,
             [ev.id.as_str()],
             "an answer that never folded is retried after its backoff"
         );
+    }
+
+    #[test]
+    fn a_failed_answer_from_this_run_is_retried_with_its_own_text() {
+        let mut s = State::default();
+        let ev =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        s.apply(&ev);
+        let mut started = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnStarted(crate::event::SpawnStarted {
+                agent: "agent:h/s/dv-7".into(),
+                run: RUN.into(),
+            }),
+        );
+        started.re = Some(ev.id.clone());
+        s.apply(&started.into_event());
+        let mut seen = HashSet::new();
+        let mut rejects = Rejects::default();
+        let first = Utc::now();
+        let (ex, todo, lost, retry) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, first);
+        assert!(
+            ex.is_empty() && todo.is_empty() && lost.is_empty() && retry.is_empty(),
+            "this run's start is still its own execution until a failure answer is owed"
+        );
+        assert!(rejects.begin(ev.id.as_str(), "boom", first));
+        assert!(rejects.finish(
+            ev.id.as_str(),
+            RejectMove::Unwritten {
+                event: "answer".into(),
+            },
+        ));
+        let (_, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &mut rejects,
+            first + chrono::Duration::minutes(1),
+        );
+        assert_eq!(retry, [ev.id.as_str()]);
+        assert_eq!(rejects.error(ev.id.as_str()).as_deref(), Some("boom"));
     }
 
     #[test]
@@ -11790,10 +11982,15 @@ profile = "devin"
         let at = Utc::now();
         let phases = [
             RejectPhase::Ready,
-            RejectPhase::Writing { attempt: 2, at },
+            RejectPhase::Writing {
+                attempt: 2,
+                at,
+                error: "expired".into(),
+            },
             RejectPhase::Cooling {
                 attempt: 2,
                 at,
+                error: "expired".into(),
                 event: "e1".into(),
             },
             RejectPhase::Refused {
@@ -11805,6 +12002,7 @@ profile = "devin"
         let moves = [
             RejectMove::Begin {
                 at: at + chrono::Duration::minutes(2),
+                error: "expired".into(),
             },
             RejectMove::Written { event: "e1".into() },
             RejectMove::Unwritten { event: "e1".into() },
@@ -11837,7 +12035,13 @@ profile = "devin"
     fn a_reject_answer_refusal_is_terminal_and_a_late_one_is_ignored() {
         let at = Utc::now();
         let mut phase = RejectPhase::Ready;
-        assert!(reject_apply(&mut phase, &RejectMove::Begin { at }));
+        assert!(reject_apply(
+            &mut phase,
+            &RejectMove::Begin {
+                at,
+                error: "expired".into(),
+            }
+        ));
         assert!(reject_apply(
             &mut phase,
             &RejectMove::Refused {
@@ -11849,12 +12053,14 @@ profile = "devin"
             &mut phase,
             &RejectMove::Begin {
                 at: at + chrono::Duration::hours(1),
+                error: "expired".into(),
             },
         ));
 
         let mut cooling = RejectPhase::Cooling {
             attempt: 2,
             at,
+            error: "expired".into(),
             event: "newer".into(),
         };
         assert!(!reject_apply(
@@ -11869,6 +12075,7 @@ profile = "devin"
             RejectPhase::Cooling {
                 attempt: 2,
                 at,
+                error: "expired".into(),
                 event: "newer".into(),
             },
             "a verdict for an older attempt changes nothing"
@@ -11879,7 +12086,7 @@ profile = "devin"
     fn a_spooled_reject_answers_verdict_ends_its_retries() {
         let at = Utc::now();
         let mut rejects = Rejects::default();
-        assert!(rejects.begin("req", at));
+        assert!(rejects.begin("req", "expired", at));
         assert!(rejects.finish(
             "req",
             RejectMove::Written {
@@ -11893,7 +12100,7 @@ profile = "devin"
         }]);
         assert_eq!(notice, [("req".into(), "a second answer".into())]);
         assert!(
-            !rejects.begin("req", at + chrono::Duration::hours(1)),
+            !rejects.begin("req", "expired", at + chrono::Duration::hours(1)),
             "a refused answer is not retried"
         );
     }
@@ -11922,7 +12129,8 @@ profile = "devin"
         s.apply(&start("old-run"));
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
-        let (ex, todo, lost) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) =
+            select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
         assert!(ex.is_empty() && todo.is_empty());
         assert_eq!(lost, [ev.id.as_str()], "the old run's start is lost");
         assert!(rejects.finish(
@@ -11931,13 +12139,13 @@ profile = "devin"
                 event: "answer".into(),
             },
         ));
-        let (_, _, again) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
+        let (_, _, again, _) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
         assert!(
             again.is_empty(),
             "a lost answer backs off after its first attempt"
         );
         // This run's own start is in flight, not lost.
-        let (_, _, lost) = select(&s, "h", "s", "old-run", &mut seen, &mut rejects, Utc::now());
+        let (_, _, lost, _) = select(&s, "h", "s", "old-run", &mut seen, &mut rejects, Utc::now());
         assert!(lost.is_empty());
     }
 
@@ -11972,7 +12180,7 @@ profile = "devin"
         assert!(adoptable(&s, "h", "other", "new-run").is_empty());
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
-        let (_, _, lost) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
+        let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
         assert!(lost.is_empty(), "an up agent is proof the start finished");
         s.agents.remove("agent:h/s/dv-7");
         assert!(adoptable(&s, "h", "s", "new-run").is_empty());
@@ -14841,7 +15049,8 @@ profile = "devin"
         );
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) =
+            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty(), "the request already ran");
     }
@@ -16571,6 +16780,42 @@ profile = "devin"
             got.iter()
                 .any(|m| m.kind == "SPAWN-FAILED" && m.to == "coordinator"),
             "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retried_reject_answer_does_not_ring_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let sp = spawn_of(req(None));
+        reject(&host, "req1", &sp, "expired", &State::default()).await;
+        let rings = msgs(&host)
+            .iter()
+            .filter(|m| m.kind == "SPAWN-FAILED")
+            .count();
+        assert!(rings > 0);
+        {
+            let mut rejects = host.rejects.lock().unwrap();
+            let Some(RejectPhase::Cooling { at, .. }) = rejects.inner.get_mut("req1") else {
+                panic!("the first answer is cooling");
+            };
+            *at -= chrono::Duration::minutes(2);
+        }
+        let answers = results(&host).len();
+        reject(&host, "req1", &sp, "expired", &State::default()).await;
+        assert_eq!(
+            results(&host).len(),
+            answers + 1,
+            "the due answer is retried"
+        );
+        assert_eq!(
+            msgs(&host)
+                .iter()
+                .filter(|m| m.kind == "SPAWN-FAILED")
+                .count(),
+            rings,
+            "the retry does not page the requester or lead again"
         );
     }
 
