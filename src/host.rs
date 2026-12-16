@@ -2155,7 +2155,7 @@ impl Host {
     }
 
     /// Who hears that `agent` is at its shell: every up domain lead for the root coordinator,
-    /// else its lead (its spawn's, else its role's, else the coordinator). None without a view:
+    /// else its lead (its role's, else its spawn's, else the coordinator). None without a view:
     /// the coordinator may be the very agent at its shell.
     fn at_shell_leads(&self, agent: &str) -> Vec<String> {
         let v = match self.view() {
@@ -2177,9 +2177,11 @@ impl Host {
                 .map(|(id, _)| id.clone())
                 .collect();
         }
-        let lead = crate::spawn::find_spawn(s, agent)
-            .map(crate::spawn::lead_of)
-            .or_else(|| s.roles.get(agent).and_then(|r| r.lead.clone()));
+        let lead = s
+            .roles
+            .get(agent)
+            .and_then(|r| r.lead.clone())
+            .or_else(|| crate::spawn::find_spawn(s, agent).map(crate::spawn::lead_of));
         vec![lead.unwrap_or_else(|| COORDINATOR.into())]
     }
 
@@ -2536,14 +2538,13 @@ impl Host {
         }
     }
 
-    /// A refused retire, told to the closed agent's lead (its spawn's `lead`, else whoever
+    /// A refused retire, told to the closed agent's lead (its role's, else its spawn's `lead`, else whoever
     /// spawned it, else the root coordinator): the changes it found and the command that decides
     /// are in `text`, so the lead can act on the message alone.
     async fn tell_lead(&self, agent: &str, repo: &str, issue: Option<u64>, text: &str) {
-        let lead = self
-            .view()
-            .ok()
-            .and_then(|v| crate::spawn::find_spawn(&v.state, agent).map(crate::spawn::lead_of));
+        let lead = self.view().ok().and_then(|v| {
+            crate::spawn::find_spawn(&v.state, agent).map(|sp| crate::spawn::lead_now(&v.state, sp))
+        });
         let reference = match issue {
             Some(n) => format!("{repo}#{n}"),
             None => repo.to_string(),
@@ -2823,8 +2824,10 @@ impl Host {
         let leads: BTreeMap<String, String> = gone
             .iter()
             .map(|a| {
-                let lead = crate::spawn::find_spawn(state, a)
-                    .map_or_else(|| crate::event::COORDINATOR.into(), crate::spawn::lead_of);
+                let lead = crate::spawn::find_spawn(state, a).map_or_else(
+                    || crate::event::COORDINATOR.into(),
+                    |sp| crate::spawn::lead_now(state, sp),
+                );
                 (a.clone(), lead)
             })
             .collect();
@@ -3986,7 +3989,9 @@ impl Host {
             let lead = claim
                 .os
                 .iter()
-                .find_map(|o| crate::spawn::find_spawn(&state, o).map(crate::spawn::lead_of))
+                .find_map(|o| {
+                    crate::spawn::find_spawn(&state, o).map(|sp| crate::spawn::lead_now(&state, sp))
+                })
                 .unwrap_or_else(|| crate::event::COORDINATOR.into());
             let rep = reps.entry(lead).or_default();
             self.retire_tree(rep, &mut cx, tree, &t, repo, &claim).await;
@@ -10896,6 +10901,60 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// #743: a handoff of a sub-agent's lead repoints its role, not its spawn record. The host's
+    /// notices about it (at its shell, a refused retire) follow the role, not the spawn's lead.
+    #[tokio::test]
+    async fn a_sub_agents_notices_go_to_its_lead_after_a_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("", false)).await;
+        let sub = "agent:h/s/c-sub";
+        let req: crate::event::SpawnRequested = serde_json::from_value(json!({
+            "name": "c-sub", "agent": sub, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "c-sub", "profile": "p", "brief": "x", "why": "t",
+            "lead": "agent:h/s/old", "level": "implementer"
+        }))
+        .unwrap();
+        let by = |id: &str, kind| Actor {
+            kind,
+            id: id.into(),
+        };
+        let spawned = Envelope::new(
+            by("agent:h/s/old", ActorKind::Agent),
+            "p",
+            Known::SpawnRequested(Box::new(req)),
+        )
+        .into_event();
+        let repointed = Envelope::new(
+            by("host:h", ActorKind::Host),
+            "p",
+            Known::AgentRole(crate::event::AgentRole {
+                agent: sub.into(),
+                level: Some(Level::Implementer),
+                lead: Some("agent:h/s/new".into()),
+                domain: None,
+            }),
+        )
+        .into_event();
+        for e in [&spawned, &repointed] {
+            host.replica.lock().unwrap().append(e).unwrap();
+        }
+        assert_eq!(host.at_shell_leads(sub), ["agent:h/s/new"]);
+        host.tell_lead(sub, "o/r", None, "refused").await;
+        let to: Vec<String> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::MsgSent(m)) if m.text == "refused" => Some(m.to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(to, ["agent:h/s/new"]);
     }
 
     /// `c` ran in `w:5` with the session of `RESTORED`, then herdr went away with it.
