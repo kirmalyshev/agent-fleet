@@ -431,6 +431,11 @@ enum Cmd {
         /// Added to the handoff note.
         #[arg(long)]
         note: Option<String>,
+        /// A brief token, `KEY=VALUE`. Unlike `spawn`, it (and fleet.toml's `[vars]`) wins
+        /// over the REF and TASK the agent's issue or tasks give; NAME, KIND, LEAD, HANDOFF
+        /// and the other tokens the handoff sets itself stay its own. Repeatable.
+        #[arg(long = "set", value_parser = parse_set)]
+        set: Vec<(String, String)>,
     },
     /// Close a spawned agent and retire its worktree, locked: real uncommitted changes stop the
     /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
@@ -988,6 +993,33 @@ fn parse_repo(s: &str) -> Result<(Option<String>, PathBuf), String> {
         _ if !s.is_empty() => Ok((None, PathBuf::from(s))),
         _ => Err(format!("not <owner/repo>=<dir> or <dir>: {s}")),
     }
+}
+
+/// The shells `agent`'s pane runs besides the agent (#743): read from herdr and the process
+/// table, so only on the agent's own host from inside its herdr session. ponytail: herdr only;
+/// an orca or tmux pane reads as unknown until the CLI asks the host's own mux.
+async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<String>, String> {
+    let a = state.agents.get(agent).ok_or("it is not up")?;
+    if a.host != me {
+        return Err(format!("it runs on {}, not here", a.host));
+    }
+    let pane = a.pane.as_deref().ok_or("its pane is unknown")?;
+    let session = agent.split('/').nth(1).unwrap_or_default();
+    let sock = std::env::var_os("HERDR_SOCKET_PATH")
+        .map(mux::Mux::herdr)
+        .ok_or("this is no herdr pane: HERDR_SOCKET_PATH is unset")?;
+    // Without HERDR_SESSION the caller is in herdr's default session, as `kill` reads it (#762).
+    let here = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+    if here != session {
+        return Err(format!("it runs in herdr session {session}, not {here}"));
+    }
+    let info = host::herdr_call(&sock, "pane.process_info", json!({ "pane_id": pane }))
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let shell = info["process_info"]["shell_pid"]
+        .as_u64()
+        .ok_or("herdr named no shell pid")?;
+    Ok(spawn::background_shells(&scan::Procs::read(), shell as u32))
 }
 
 fn parse_set(s: &str) -> Result<(String, String), String> {
@@ -4198,7 +4230,12 @@ async fn main() -> Result<()> {
             let after = ctx.state().await?;
             println!("{}", unqueue_report(&after, id, &target)?);
         }
-        Cmd::Handoff { agent, to, note } => {
+        Cmd::Handoff {
+            agent,
+            to,
+            note,
+            set,
+        } => {
             let state = ctx.state().await?;
             let Some((_, sp)) =
                 spawn::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
@@ -4212,7 +4249,8 @@ async fn main() -> Result<()> {
                     sp.handoff
                 );
             }
-            let (cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &sp.request.repo)?;
+            let (mut cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &sp.request.repo)?;
+            cfg.vars.extend(set.iter().cloned());
             let to = match to {
                 Some(t) => t.clone(),
                 None => cfg
@@ -4226,6 +4264,48 @@ async fn main() -> Result<()> {
                         )
                     })?,
             };
+            // #743: what closing the old pane stops or leaves, said before the request goes.
+            let mut note = note.clone().unwrap_or_default();
+            let mut warnings = Vec::new();
+            let subs = spawn::live_sub_agents(&state, &sp.request.agent);
+            if !subs.is_empty() {
+                warnings.push(format!(
+                    "{} leads {}: once the handoff lands and its work has moved, they report to its replacement; if the old agent stays up, its host tells the lead which still do not",
+                    sp.request.name,
+                    subs.join(", ")
+                ));
+            }
+            match handoff_shells(&state, &sp.request.agent, &ctx.host_name()).await {
+                Ok(shells) if shells.is_empty() => warnings.push(format!(
+                    "{}: no shells found under its {} in the pane",
+                    sp.request.name,
+                    state
+                        .agents
+                        .get(&sp.request.agent)
+                        .and_then(|a| a.kind.as_deref())
+                        .unwrap_or("program")
+                )),
+                Ok(shells) => {
+                    warnings.push(format!(
+                        "closing {}'s pane stops its shells:\n  {}",
+                        sp.request.name,
+                        shells.join("\n  ")
+                    ));
+                    let line = format!(
+                        "Its pane ran these shells, stopped when it closed; restart what the work still needs: {}",
+                        shells.join("; ")
+                    );
+                    note = if note.is_empty() {
+                        line
+                    } else {
+                        format!("{note}\n\n{line}")
+                    };
+                }
+                Err(why) => warnings.push(format!(
+                    "{}'s background shells are unknown ({why}); closing its pane stops them",
+                    sp.request.name
+                )),
+            }
             let title = spawn::task_title(&state, &sp).await;
             let mut req = spawn::handoff_request(
                 &state,
@@ -4233,13 +4313,16 @@ async fn main() -> Result<()> {
                 &cfg_dir,
                 &sp,
                 &to,
-                note.as_deref().unwrap_or(""),
+                &note,
                 &title,
                 spawn::machine_dir(&ctx.cli.instance).as_deref(),
             )?;
             spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
             if state.agents.contains_key(&req.agent) {
                 bail!("{} is already up", req.agent);
+            }
+            for w in &warnings {
+                eprintln!("warning: {w}");
             }
             let id = ctx
                 .write(Envelope::new(

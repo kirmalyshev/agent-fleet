@@ -4,7 +4,7 @@
 //! and answers `spawn.result`.
 
 use crate::mux::Mux;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1731,9 +1731,12 @@ pub fn handoff_request(
         }
     }
     let level = old.level.unwrap_or(Level::Implementer);
-    let lead = old
-        .lead
-        .clone()
+    // The lead it reports to now: a handoff of its own lead repoints its role (#743).
+    let lead = state
+        .roles
+        .get(&old.agent)
+        .and_then(|r| r.lead.clone())
+        .or_else(|| old.lead.clone())
         .filter(|l| is_agent_id(l))
         .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
     let worktree = sp
@@ -1743,7 +1746,27 @@ pub fn handoff_request(
         .context("the agent has no worktree to hand over")?;
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
+    // REF and TASK as `spawn` gives them (#743), unless `[vars]` or `handoff --set` does.
+    let tasks = current_tasks(state, sp);
     let mut vals = cfg.vars.clone();
+    let target_ref = old
+        .issue
+        .map_or_else(|| old.repo.clone(), |i| format!("{}#{i}", old.repo));
+    vals.entry("REF".into()).or_insert(target_ref);
+    if let Some(t) = tasks.first() {
+        vals.entry("TASK".into()).or_insert(t.clone());
+    }
+    let note = match &tasks[..] {
+        [_, rest @ ..] if !rest.is_empty() => {
+            let also = format!("Its other tasks move to you too: {}.", rest.join(", "));
+            if extra.is_empty() {
+                also
+            } else {
+                format!("{extra}\n\n{also}")
+            }
+        }
+        _ => extra.to_string(),
+    };
     for (k, v) in [
         ("NAME", name.as_str()),
         ("KIND", to),
@@ -1761,16 +1784,17 @@ pub fn handoff_request(
                 .as_deref()
                 .map_or(String::new(), |l| lead_name(state, l)),
         ),
-        ("HANDOFF", &handoff_note(&old.name, extra)),
+        ("HANDOFF", &handoff_note(&old.name, &note)),
     ] {
         vals.insert(k.into(), v.to_string());
     }
-    let mut brief = render(brief_body(&src), &vals)?;
+    let mut brief = render(brief_body(&src), &vals)
+        .map_err(|e| anyhow!("{e}: pass each with `--set KEY=VALUE`"))?;
     if let (Level::RootCoordinator, Some(m)) = (level, machine) {
         // A replacement coordinator is briefed as one: the handoff note, then the coordinator prompt.
         brief = format!(
             "{}\n\n{}",
-            handoff_note(&old.name, extra),
+            handoff_note(&old.name, &note),
             crate::setup::coordinator_prompt(m)?
         );
     }
@@ -1815,6 +1839,17 @@ pub fn lead_of(sp: &Spawn) -> String {
         .filter(|l| is_agent_id(l))
         .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
         .unwrap_or_else(|| COORDINATOR.into())
+}
+
+/// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
+/// (#743), else the spawn's (`lead_of`).
+pub fn lead_now(state: &State, sp: &Spawn) -> String {
+    state
+        .roles
+        .get(&sp.request.agent)
+        .and_then(|r| r.lead.clone())
+        .filter(|l| is_agent_id(l))
+        .unwrap_or_else(|| lead_of(sp))
 }
 
 /// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
@@ -3700,40 +3735,92 @@ fn tail_bytes(s: &str, n: usize) -> String {
     s[i..].to_string()
 }
 
-/// Answers request `id` with a failed `spawn.result` and rings `SPAWN-FAILED <name>: <error>` to
-/// whoever asked and to the agent's lead (once each): a `--no-wait` requester is not watching. A
-/// recipient outside the fleet tree is never rung on the fleet's own initiative — the
-/// coordinator hears (`State::outcome_recipient`).
+/// Answers request `id` with a failed `spawn.result`, unless its attempt state is cooling or
+/// terminal. The first attempt rings `SPAWN-FAILED <name>: <error>` to whoever asked
+/// and to the agent's lead (once each): a `--no-wait` requester is not watching. A recipient
+/// outside the fleet tree is never rung on the fleet's own initiative — the coordinator hears
+/// (`State::outcome_recipient`). A retry does not ring again.
 async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
+    let writing = {
+        let mut rejects = host.rejects.lock().unwrap();
+        rejects.writing_or_begin(id, error, Utc::now())
+    };
+    let Some((event, error)) = writing else {
+        return;
+    };
+    let ring = host.reject_rings.lock().unwrap().insert(id.to_string());
+    let mv = write_reject(host, id, sp, &error, s, ring, &event).await;
+    let refused = match &mv {
+        RejectMove::Refused { why, .. } => Some(why.clone()),
+        _ => None,
+    };
+    let (finished, capped) = {
+        let mut rejects = host.rejects.lock().unwrap();
+        let finished = rejects.finish(id, mv);
+        (finished, rejects.capped(id))
+    };
+    if !finished {
+        eprintln!("agent-fleet host: spawn {id}: reject answer finished with no recorded attempt");
+    } else if let Some(why) = refused {
+        eprintln!(
+            "agent-fleet host: spawn {id}: the hub refused its reject answer permanently: {why}"
+        );
+    } else if capped {
+        eprintln!(
+            "agent-fleet host: spawn {id}: reject answer never folded after {REJECT_RETRY_MAX} attempts; giving up"
+        );
+    }
+}
+
+/// Writes one failed answer and, when `ring` is true, its notices. The returned move records
+/// how the answer's own publish ended.
+async fn write_reject(
+    host: &Host,
+    id: &str,
+    sp: &Spawn,
+    error: &str,
+    s: &State,
+    ring: bool,
+    event: &str,
+) -> RejectMove {
     let r = &sp.request;
-    host.publish(
-        host.presence(Known::SpawnResult(SpawnResult {
+    let mut answer = host
+        .presence(Known::SpawnResult(SpawnResult {
             agent: r.agent.clone(),
             ok: false,
             pane: None,
             worktree: None,
             error: Some(error.to_string()),
         }))
-        .re(id),
-    )
-    .await;
-    let mut to: Vec<String> = [r.lead.clone(), Some(sp.by.clone())]
-        .into_iter()
-        .flatten()
-        .map(|a| s.outcome_recipient(&a))
-        .collect();
-    to.dedup();
-    for to in to {
-        host.publish(host.presence(Known::MsgSent(MsgSent {
-            to,
-            kind: "SPAWN-FAILED".into(),
-            reference: r.name.clone(),
-            text: error.to_string(),
-            closes: Vec::new(),
-            group: None,
-        })))
-        .await;
+        .re(id);
+    answer.id = event.to_string();
+    let event = event.to_string();
+    let outcome = host.publish_outcome(answer).await;
+    let mv = match outcome {
+        crate::host::PublishOutcome::Written => RejectMove::Written { event },
+        crate::host::PublishOutcome::Unwritten => RejectMove::Unwritten { event },
+        crate::host::PublishOutcome::Refused(why) => RejectMove::Refused { event, why },
+    };
+    if ring {
+        let mut to: Vec<String> = [r.lead.clone(), Some(sp.by.clone())]
+            .into_iter()
+            .flatten()
+            .map(|a| s.outcome_recipient(&a))
+            .collect();
+        to.dedup();
+        for to in to {
+            host.publish(host.presence(Known::MsgSent(MsgSent {
+                to,
+                kind: "SPAWN-FAILED".into(),
+                reference: r.name.clone(),
+                text: error.to_string(),
+                closes: Vec::new(),
+                group: None,
+            })))
+            .await;
+        }
     }
+    mv
 }
 
 /// Unanswered spawns this host started whose agent is already up: the old run's result was
@@ -4068,6 +4155,22 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     if let Some(replaces) = r.replaces.as_deref() {
         let view = host.view().ok();
         let mut left_open = false;
+        let old_agent = view
+            .as_ref()
+            .map_or(replaces, |v| v.state.replaced_agent(replaces));
+        // The old agent's sub-agents: each one left out of the repoint below is named to the
+        // lead (#743).
+        let mut unmoved: Vec<(String, crate::state::Role)> =
+            view.as_ref().map_or_else(Vec::new, |v| {
+                v.state
+                    .roles
+                    .iter()
+                    .filter(|(id, role)| {
+                        role.lead.as_deref() == Some(old_agent) && id.as_str() != r.agent
+                    })
+                    .map(|(id, role)| (id.clone(), role.clone()))
+                    .collect()
+            });
         if landed && tasks_known && untransferred.is_empty() {
             match view
                 .as_ref()
@@ -4076,6 +4179,22 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 // Retried here, behind the same gate: a later pass cannot know whether the
                 // start and the task moves were verified.
                 Some((_, old)) => {
+                    // Its sub-agents report to the replacement from now on (#743).
+                    let mut kept = Vec::new();
+                    for (sub, role) in std::mem::take(&mut unmoved) {
+                        let written = host
+                            .publish(host.presence(Known::AgentRole(AgentRole {
+                                agent: sub.clone(),
+                                level: Some(role.level),
+                                lead: Some(r.agent.clone()),
+                                domain: role.domain.clone(),
+                            })))
+                            .await;
+                        if !written {
+                            kept.push((sub, role));
+                        }
+                    }
+                    unmoved = kept;
                     left_open = true;
                     for _ in 0..3 {
                         let live = view
@@ -4095,9 +4214,24 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 ),
             }
         }
-        let old_agent = view
-            .as_ref()
-            .map_or(replaces, |v| v.state.replaced_agent(replaces));
+        // Only a sub-agent that may still work needs moving by hand (#762).
+        let now = Utc::now();
+        unmoved.retain(|(sub, _)| {
+            !view.as_ref().is_some_and(|v| {
+                matches!(
+                    v.state.life(sub, now),
+                    crate::presence::Life::Down { .. }
+                        | crate::presence::Life::Gone { .. }
+                        | crate::presence::Life::Retired
+                )
+            })
+        });
+        if !unmoved.is_empty() {
+            eprintln!(
+                "agent-fleet host: handoff of {old_agent}: its sub-agents were not repointed at {}",
+                r.agent
+            );
+        }
         if let Some(mut m) = lead.as_deref().and_then(|l| {
             handoff_tell_result(
                 r,
@@ -4116,9 +4250,33 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     " Closing the old agent's pane failed: `agent-fleet retire {old_agent} --pane-only` closes it without its worktree."
                 ));
             }
+            if !unmoved.is_empty() {
+                let cmds: Vec<String> = unmoved
+                    .iter()
+                    .map(|(sub, role)| repoint_command(sub, role, &r.agent))
+                    .collect();
+                m.text.push_str(&format!(
+                    " Its sub-agents still report to {old_agent}; {} points them at {}.",
+                    cmds.join(", "),
+                    r.agent
+                ));
+            }
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
+}
+
+/// The `agent-fleet role` command that points `sub` at `lead`, keeping its level and domain:
+/// `role` without `--domain` clears it (#762).
+fn repoint_command(sub: &str, role: &crate::state::Role, lead: &str) -> String {
+    let domain = role
+        .domain
+        .as_deref()
+        .map_or_else(String::new, |d| format!(" --domain {d}"));
+    format!(
+        "`agent-fleet role {sub} {} --lead {lead}{domain}`",
+        role.level
+    )
 }
 
 /// `retire_owns` with the request's tree canonical, as a retire keys its claim: a path through
@@ -4247,19 +4405,83 @@ pub fn replacement_open(state: &State, agent: &str) -> bool {
     })
 }
 
+/// The tasks `sp`'s agent works on, the one its brief names first: its spawn's own task while
+/// it still owns it open, then every other open task it owns in id order (#743: the operator
+/// may have given a `--title` agent other work), else its spawn's task. A replacement has no
+/// spawn task of its own (#722): it owns the ones it took over. So an issue agent whose issue
+/// task is done but which owns another open task hands off with REF the issue and TASK that
+/// other task.
+pub fn current_tasks(state: &State, sp: &Spawn) -> Vec<String> {
+    let mut owned: Vec<String> = state
+        .tasks
+        .iter()
+        .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(&sp.request.agent))
+        .map(|(id, _)| id.clone())
+        .collect();
+    match spawn_task(&sp.request) {
+        Some(own) if owned.contains(&own) => {
+            owned.retain(|t| t != &own);
+            owned.insert(0, own);
+        }
+        Some(own) if owned.is_empty() => owned.push(own),
+        _ => {}
+    }
+    owned
+}
+
+/// What closing a pane stops besides its agent (#743): the shells running anywhere under the
+/// agent program (a child of the pane's `shell`; codex's tool shells sit under a node
+/// wrapper), a tool call or a background job, as `name(pid) argv`. A shell counts once, not
+/// what runs under it; an MCP server's tree is the program's own and not listed.
+pub fn background_shells(procs: &crate::scan::Procs, shell: u32) -> Vec<String> {
+    const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "fish", "dash"];
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, p) in &procs.0 {
+        children.entry(p.ppid).or_default().push(pid);
+    }
+    let mut todo: Vec<u32> = children.get(&shell).cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    // `ps` is no atomic snapshot: a pid reused mid-read can close a parent cycle (#762).
+    let mut seen = HashSet::from([shell]);
+    while let Some(pid) = todo.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let Some(p) = procs.0.get(&pid) else { continue };
+        if crate::watch::is_mcp(p) {
+            continue;
+        }
+        if p.ppid != shell && SHELLS.contains(&p.name.rsplit('/').next().unwrap_or(&p.name)) {
+            let args = p.args.as_deref().map(crate::watch::short_cmd);
+            let line = format!("{}({pid}) {}", p.name, args.unwrap_or_default());
+            out.push((pid, line.trim_end().to_string()));
+            continue;
+        }
+        todo.extend(children.get(&pid).into_iter().flatten());
+    }
+    out.sort();
+    out.into_iter().map(|(_, s)| s).collect()
+}
+
+/// The sub-agents of `agent` that are up: a handoff that lands with its work moved points
+/// their lead at the replacement (#743).
+pub fn live_sub_agents<'a>(state: &'a State, agent: &str) -> Vec<&'a str> {
+    state
+        .roles
+        .iter()
+        .filter(|(id, r)| {
+            r.lead.as_deref() == Some(agent)
+                && id.as_str() != agent
+                && state.agents.contains_key(id.as_str())
+        })
+        .map(|(id, _)| id.as_str())
+        .collect()
+}
+
 /// The agent's task's title, read from the state or the issue itself.
 pub(crate) async fn task_title(state: &State, sp: &Spawn) -> String {
     let issue = sp.request.issue;
-    // With no issue (#722): a `--title` spawn's own task, else (a replacement, which has none)
-    // an open task the agent owns: the one it took over.
-    let task = spawn_task(&sp.request).or_else(|| {
-        state
-            .tasks
-            .iter()
-            .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(&sp.request.agent))
-            .map(|(id, _)| id.clone())
-            .min()
-    });
+    let task = current_tasks(state, sp).into_iter().next();
     let title = task
         .as_ref()
         .and_then(|t| state.tasks.get(t))
@@ -4273,6 +4495,38 @@ pub(crate) async fn task_title(state: &State, sp: &Spawn) -> String {
             .unwrap_or_else(|_| format!("#{i}")),
         _ => String::new(),
     }
+}
+
+/// The request a host's handoff of `sp` to `to` writes, built from the repo's own checkout;
+/// also the HANDOFF? ring's proof that the command it suggests will work (#743).
+pub async fn host_handoff_request(
+    host: &Host,
+    state: &State,
+    sp: &Spawn,
+    to: &str,
+    extra: &str,
+) -> Result<SpawnRequested> {
+    let checkout = host
+        .cfg
+        .checkouts_now()?
+        .remove(&sp.request.repo)
+        .ok_or_else(|| no_checkout(&sp.request.repo))?;
+    let (cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    let mut req = handoff_request(
+        state,
+        &cfg,
+        &cfg_dir,
+        sp,
+        to,
+        extra,
+        &task_title(state, sp).await,
+        host.cfg.config_dir.as_deref(),
+    )?;
+    canonicalize_worktree_at_writer(&mut req, &host.cfg.host);
+    if state.agents.contains_key(&req.agent) {
+        bail!("{} is already up", req.agent);
+    }
+    Ok(req)
 }
 
 /// The `spawn.requested` handing `sp`'s agent over to profile `to`: the agent's repo, issue,
@@ -4298,26 +4552,7 @@ pub async fn hand_off(
         }
         return Ok(());
     }
-    let checkout = host
-        .cfg
-        .checkouts_now()?
-        .remove(&sp.request.repo)
-        .ok_or_else(|| no_checkout(&sp.request.repo))?;
-    let (cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    let mut req = handoff_request(
-        state,
-        &cfg,
-        &cfg_dir,
-        sp,
-        to,
-        extra,
-        &task_title(state, sp).await,
-        host.cfg.config_dir.as_deref(),
-    )?;
-    canonicalize_worktree_at_writer(&mut req, &host.cfg.host);
-    if state.agents.contains_key(&req.agent) {
-        bail!("{} is already up", req.agent);
-    }
+    let req = host_handoff_request(host, state, sp, to, extra).await?;
     // The envelope's project is the original request's, so the task id it feeds is the same
     // convention the requester used.
     if !host
@@ -4696,6 +4931,293 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
     }
 }
 
+/// How long after a failed reject answer attempt `attempt` the next one is due: 1 min,
+/// doubling to a 15-minute cap.
+fn reject_retry_after(attempt: u32) -> chrono::Duration {
+    let minutes = match attempt {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => 15,
+    };
+    chrono::Duration::minutes(minutes)
+}
+
+/// How many times one failed answer is sent before this process stops retrying it. At the
+/// backoff above, the eighth send is one hour after the first; the spool itself still replays
+/// anything it holds, so more copies of the same answer do not help a fold that never took it.
+const REJECT_RETRY_MAX: u32 = 8;
+
+/// One spawn's failed answer. `Ready` is no attempt yet, `Writing` is the publish in this
+/// scan, `Cooling` waits out the backoff after it, and `Refused` and `Capped` are terminal:
+/// the hub gave a verdict retrying cannot change, or the answer never folded by the cap. The
+/// answer text lives on the attempt so a later scan can re-send the same answer rather than
+/// reinterpret the request.
+#[derive(Debug, Clone, PartialEq)]
+enum RejectPhase {
+    Ready,
+    Writing {
+        attempt: u32,
+        at: DateTime<Utc>,
+        error: String,
+        event: String,
+    },
+    Cooling {
+        attempt: u32,
+        at: DateTime<Utc>,
+        error: String,
+        event: String,
+    },
+    Refused {
+        attempt: u32,
+        event: String,
+        why: String,
+    },
+    Capped {
+        attempt: u32,
+        event: String,
+    },
+}
+
+/// What happens to one reject answer attempt.
+#[derive(Debug, Clone, PartialEq)]
+enum RejectMove {
+    /// A scan begins an answer at `at`, as event `event`.
+    Begin {
+        at: DateTime<Utc>,
+        error: String,
+        event: String,
+    },
+    /// Its `spawn.result` reached the hub or the spool.
+    Written { event: String },
+    /// Its `spawn.result` did not reach the replica, for a reason a retry may repair.
+    Unwritten { event: String },
+    /// The hub refused this answer event outright, now or when its spool replayed.
+    Refused { event: String, why: String },
+}
+
+/// The reject-answer transition table. `None` is a move it does not list; no side effects.
+/// A verdict or completion names its event, so one attempt never ends another.
+fn reject_next(phase: &RejectPhase, mv: &RejectMove) -> Option<RejectPhase> {
+    use RejectMove as M;
+    use RejectPhase as P;
+    match (phase, mv) {
+        (P::Ready, M::Begin { at, error, event }) => Some(P::Writing {
+            attempt: 1,
+            at: *at,
+            error: error.clone(),
+            event: event.clone(),
+        }),
+        (
+            P::Cooling {
+                attempt,
+                at: since,
+                error,
+                ..
+            },
+            M::Begin { at, event, .. },
+        ) if *attempt < REJECT_RETRY_MAX && *at >= *since + reject_retry_after(*attempt) => {
+            Some(P::Writing {
+                attempt: attempt + 1,
+                at: *at,
+                error: error.clone(),
+                event: event.clone(),
+            })
+        }
+        (
+            P::Writing {
+                attempt,
+                at,
+                error,
+                event: writing,
+            },
+            M::Written { event } | M::Unwritten { event },
+        ) if writing == event => {
+            if *attempt >= REJECT_RETRY_MAX {
+                Some(P::Capped {
+                    attempt: *attempt,
+                    event: event.clone(),
+                })
+            } else {
+                Some(P::Cooling {
+                    attempt: *attempt,
+                    at: *at,
+                    error: error.clone(),
+                    event: event.clone(),
+                })
+            }
+        }
+        (
+            P::Writing {
+                attempt,
+                event: writing,
+                ..
+            },
+            M::Refused { event, why },
+        ) if writing == event => Some(P::Refused {
+            attempt: *attempt,
+            event: event.clone(),
+            why: why.clone(),
+        }),
+        (
+            P::Cooling {
+                attempt,
+                event: written,
+                ..
+            },
+            M::Refused { event, why },
+        ) if written == event => Some(P::Refused {
+            attempt: *attempt,
+            event: event.clone(),
+            why: why.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn reject_apply(phase: &mut RejectPhase, mv: &RejectMove) -> bool {
+    let Some(next) = reject_next(phase, mv) else {
+        return false;
+    };
+    *phase = next;
+    true
+}
+
+/// The reject attempts this host process has begun, keyed by spawn request id.
+#[derive(Default)]
+pub(crate) struct Rejects {
+    inner: BTreeMap<String, RejectPhase>,
+}
+
+impl Rejects {
+    /// Begin a first answer attempt if the phase table lists the move. False means not due,
+    /// already being written, or terminal.
+    fn begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> bool {
+        let phase = self
+            .inner
+            .entry(id.to_string())
+            .or_insert(RejectPhase::Ready);
+        reject_apply(
+            phase,
+            &RejectMove::Begin {
+                at,
+                error: error.into(),
+                event: new_id(),
+            },
+        )
+    }
+
+    /// Begin the next attempt of an answer already recorded, keeping its original text. False
+    /// means no such answer, not due, already being written, or terminal.
+    fn begin_retry(&mut self, id: &str, at: DateTime<Utc>) -> bool {
+        let Some(error) = self.error(id) else {
+            return false;
+        };
+        self.inner.get_mut(id).is_some_and(|phase| {
+            reject_apply(
+                phase,
+                &RejectMove::Begin {
+                    at,
+                    error,
+                    event: new_id(),
+                },
+            )
+        })
+    }
+
+    /// The event and answer text of the attempt already in `Writing` (this scan chose it), or
+    /// of an attempt a direct writer may begin now. `None` means not due or terminal. The text
+    /// comes from the attempt, so a retry re-sends the first answer even when its caller names a
+    /// newer failure.
+    fn writing_or_begin(
+        &mut self,
+        id: &str,
+        error: &str,
+        at: DateTime<Utc>,
+    ) -> Option<(String, String)> {
+        if let Some(answer) = self.writing_answer(id) {
+            return Some(answer);
+        }
+        let began = if self.contains(id) {
+            self.begin_retry(id, at)
+        } else {
+            self.begin(id, error, at)
+        };
+        if began { self.writing_answer(id) } else { None }
+    }
+
+    /// The event and answer text of an attempt in flight.
+    fn writing_answer(&self, id: &str) -> Option<(String, String)> {
+        match self.inner.get(id) {
+            Some(RejectPhase::Writing { event, error, .. }) => Some((event.clone(), error.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether this answer reached its retry cap without folding.
+    fn capped(&self, id: &str) -> bool {
+        matches!(self.inner.get(id), Some(RejectPhase::Capped { .. }))
+    }
+
+    /// Whether a recorded answer is due for its next attempt now. Pure selection uses this;
+    /// only the writer, after it re-takes the spawn record, applies the `Begin` move.
+    fn retry_due(&self, id: &str, now: DateTime<Utc>) -> bool {
+        match self.inner.get(id) {
+            Some(RejectPhase::Cooling { attempt, at, .. }) => {
+                *attempt < REJECT_RETRY_MAX && now >= *at + reject_retry_after(*attempt)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this request already has a reject attempt, due or not.
+    fn contains(&self, id: &str) -> bool {
+        self.inner.contains_key(id)
+    }
+
+    /// The answer text of an attempt in flight or cooling.
+    fn error(&self, id: &str) -> Option<String> {
+        match self.inner.get(id) {
+            Some(RejectPhase::Writing { error, .. } | RejectPhase::Cooling { error, .. }) => {
+                Some(error.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Record how the attempt begun in this scan ended. False means it was not `Writing`.
+    fn finish(&mut self, id: &str, mv: RejectMove) -> bool {
+        self.inner
+            .get_mut(id)
+            .is_some_and(|phase| reject_apply(phase, &mv))
+    }
+
+    /// Move every spooled answer the hub has since refused to `Refused`. Returns the requests
+    /// newly terminal, for one log line each.
+    fn apply_verdicts(&mut self, verdicts: &[crate::client::Verdict]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (id, phase) in &mut self.inner {
+            for v in verdicts {
+                let mv = RejectMove::Refused {
+                    event: v.id.clone(),
+                    why: v.why.clone(),
+                };
+                if reject_apply(phase, &mv) {
+                    out.push((id.clone(), v.why.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// A spawn record is the bound of the retry's meaning: once it prunes, this process can
+    /// forget its answer attempts too.
+    fn retain_spawns(&mut self, state: &State) {
+        self.inner.retain(|id, _| state.spawns.contains_key(id));
+    }
+}
+
 /// Whether this request is the replacement its target incarnation's handoff table accepted.
 /// A second initiator's request that still reached a replica is inert: it is never run (#640).
 fn accepted_replacement(state: &State, id: &str, sp: &Spawn) -> bool {
@@ -4712,23 +5234,37 @@ fn accepted_replacement(state: &State, id: &str, sp: &Spawn) -> bool {
 }
 
 /// The unanswered requests for this host/session, split into `expired` (answered "expired",
-/// not executed), `todo`, and `lost`: started by an earlier host process (`run` is another)
-/// and not answered, so it is answered "host restarted" rather than run again (#503). Each
-/// request id is attempted at most once per process: a request whose `spawn.result` could not
-/// be published is not retried every scan.
+/// not executed), `todo`, `lost` (started by an earlier host process — `run` is another — and
+/// answered "host restarted" rather than run again, #503), and `retry` (a failed answer this
+/// process already owes, due again after its backoff). Selection is pure: the writer begins
+/// the attempt only after re-taking the spawn record. A fresh execution is attempted at most
+/// once per process. A reject answer is one recorded attempt instead: while no result folds it
+/// is retried after its backoff and capped after the eighth send, and a definitive hub refusal
+/// ends the retries.
 fn select(
     state: &State,
     host: &str,
     session: &str,
     run: &str,
     seen: &mut HashSet<String>,
+    rejects: &Rejects,
     now: DateTime<Utc>,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let mut expired = Vec::new();
     let mut todo = Vec::new();
     let mut lost = Vec::new();
+    let mut retry = Vec::new();
     for (id, sp) in &state.spawns {
         if sp.request.host != host || sp.request.session != session || sp.result().is_some() {
+            continue;
+        }
+        // A failed answer this process already owes supersedes the request's original class:
+        // the retry re-sends that answer, it does not reinterpret the spawn.
+        if rejects.retry_due(id, now) {
+            retry.push(id.clone());
+            continue;
+        }
+        if rejects.contains(id) {
             continue;
         }
         // The agent is up: the request already ran and only its result was lost.
@@ -4736,14 +5272,10 @@ fn select(
             continue;
         }
         match sp.start() {
-            // This process began it and is running it now.
+            // This process began it and has not owed a failed answer for it.
             Some(started) if started.run == run => continue,
             Some(_) => {
-                // Once per process, like every other request: a refused answer is not re-sent
-                // every scan.
-                if seen.insert(id.clone()) {
-                    lost.push(id.clone());
-                }
+                lost.push(id.clone());
                 continue;
             }
             None => {}
@@ -4751,16 +5283,13 @@ fn select(
         if !accepted_replacement(state, id, sp) && now - sp.since <= REQUEST_MAX_AGE {
             continue;
         }
-        if !seen.insert(id.clone()) {
-            continue;
-        }
         if now - sp.since > REQUEST_MAX_AGE {
             expired.push(id.clone());
-        } else {
+        } else if seen.insert(id.clone()) {
             todo.push(id.clone());
         }
     }
-    (expired, todo, lost)
+    (expired, todo, lost, retry)
 }
 
 /// One `msg.sent` per episode — `HUNG` or `STALLED`, the doctor predicates themselves — to
@@ -4781,11 +5310,32 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.
     for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix, chrono::Utc::now()) {
         if !host.cfg.stuck_act {
-            let m = crate::stuck::handoff_suggestion(
-                state,
-                id,
-                "this host does not act, no --stuck-act",
-            );
+            // #743: the ring names only a command its host could run now.
+            let why = "this host does not act, no --stuck-act";
+            let cmd = match state.spawn_entry_of(id) {
+                None => Err("it has no spawn record".to_string()),
+                Some((_, sp))
+                    if !crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Manual) =>
+                {
+                    Err(format!("its handoff is {:?}", sp.handoff))
+                }
+                Some((_, sp)) => {
+                    let to = &sp.request.profile;
+                    host_handoff_request(host, state, sp, to, "")
+                        .await
+                        .map(|_| format!("agent-fleet handoff {} --to {to}", sp.request.name))
+                        .map_err(|e| format!("{e:#}"))
+                }
+            };
+            let m = match cmd {
+                Ok(cmd) => crate::stuck::handoff_suggestion(state, id, Some(&cmd), why),
+                Err(e) => crate::stuck::handoff_suggestion(
+                    state,
+                    id,
+                    None,
+                    &format!("{why}; `agent-fleet handoff` would fail: {e}"),
+                ),
+            };
             host.publish(host.presence(Known::MsgSent(m))).await;
             continue;
         }
@@ -4808,7 +5358,7 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
             // The lead decides instead: one HANDOFF? naming why the host could not.
             eprintln!("agent-fleet host: {id}: handoff after {n} compactions: {err:#}");
             let why = format!("the host's own handoff failed: {err:#}");
-            let m = crate::stuck::handoff_suggestion(state, id, &why);
+            let m = crate::stuck::handoff_suggestion(state, id, None, &why);
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
@@ -4963,14 +5513,30 @@ pub async fn spawn_loop(host: Arc<Host>) {
         };
         let (state, events) = (&view.state, &view.events);
         seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
-        let (expired, todo, lost) = select(
-            state,
-            &host.cfg.host,
-            &host.cfg.session,
-            &run,
-            &mut seen,
-            Utc::now(),
-        );
+        host.reject_rings
+            .lock()
+            .unwrap()
+            .retain(|id| state.spawns.contains_key(id));
+        let (expired, todo, lost, retry) = {
+            let mut rejects = host.rejects.lock().unwrap();
+            rejects.retain_spawns(state);
+            if let Ok(verdicts) = host.client.verdicts() {
+                for (id, why) in rejects.apply_verdicts(&verdicts) {
+                    eprintln!(
+                        "agent-fleet host: spawn {id}: the hub refused its spooled reject answer permanently: {why}"
+                    );
+                }
+            }
+            select(
+                state,
+                &host.cfg.host,
+                &host.cfg.session,
+                &run,
+                &mut seen,
+                &rejects,
+                Utc::now(),
+            )
+        };
         for id in expired {
             if let Some(sp) = state.spawns.get(&id) {
                 reject(&host, &id, sp, SPAWN_EXPIRED, state).await;
@@ -4984,6 +5550,12 @@ pub async fn spawn_loop(host: Arc<Host>) {
         for id in lost {
             if let Some(sp) = state.spawns.get(&id) {
                 reject(&host, &id, sp, "host restarted", state).await;
+            }
+        }
+        for id in retry {
+            let error = host.rejects.lock().unwrap().error(&id);
+            if let (Some(sp), Some(error)) = (state.spawns.get(&id), error) {
+                reject(&host, &id, sp, &error, state).await;
             }
         }
         for id in todo {
@@ -5344,6 +5916,16 @@ profile = "devin"
             kind: ActorKind::Host,
             id: "host:h".into(),
         }
+    }
+
+    /// Finish the answer event whose id the attempt table chose, as `write_reject` does.
+    fn finish_answer(
+        rejects: &mut Rejects,
+        id: &str,
+        outcome: impl FnOnce(String) -> RejectMove,
+    ) -> bool {
+        let (event, _) = rejects.writing_answer(id).expect("an answer is writing");
+        rejects.finish(id, outcome(event))
     }
 
     fn cfg(src: &str) -> Result<FleetConfig> {
@@ -7416,6 +7998,122 @@ profile = "devin"
         assert_eq!(task_title(&s, &spawn_of(next)).await, "make BETA.txt");
     }
 
+    /// #743: an agent spawned with `--title`, whose work is now two tasks of another project,
+    /// is handed off: REF and TASK come from its repo and its tasks, the note names the other
+    /// task, its lead is the one its role names now, and a token nothing gives names `--set`.
+    #[test]
+    fn a_title_agents_handoff_fills_ref_and_task_from_its_tasks() {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let brief = "@@REF@@ | @@TASK@@ | @@TITLE@@ | @@LEAD@@\n@@HANDOFF@@";
+        std::fs::write(dir.path().join("b.md"), brief).unwrap();
+        let mut r = req(Some("/w/dv-demo".into()));
+        r.issue = None;
+        r.name = "dv-demo".into();
+        r.agent = "agent:h/s/dv-demo".into();
+        let mut s = State::default();
+        for (id, title) in [("task:default/b", "label"), ("task:default/a", "demo")] {
+            s.tasks.insert(
+                id.into(),
+                crate::state::task_for_test(
+                    "default",
+                    title,
+                    crate::event::TaskState::Working,
+                    Some(r.agent.clone()),
+                    Utc::now(),
+                ),
+            );
+        }
+        s.roles.insert(
+            r.agent.clone(),
+            crate::state::Role {
+                level: Level::Implementer,
+                lead: Some("agent:h/s/new-lead".into()),
+                domain: None,
+                by: "host:h".into(),
+                since: Utc::now(),
+            },
+        );
+        let sp = spawn_of(r);
+        let out = handoff_request(&s, &c, dir.path(), &sp, "sonnet", "", "demo", None).unwrap();
+        let first = out.brief.lines().next().unwrap();
+        assert_eq!(first, "o/r | task:default/a | demo | agent:h/s/new-lead");
+        assert!(
+            out.brief
+                .contains("Its other tasks move to you too: task:default/b."),
+            "{}",
+            out.brief
+        );
+        assert_eq!(out.lead.as_deref(), Some("agent:h/s/new-lead"));
+        assert_eq!(out.why, "handoff: dv-demo → sonnet");
+        // `--set` wins over what the tasks give.
+        let mut c2 = cfg(CFG).unwrap();
+        c2.vars.insert("TASK".into(), "task:default/other".into());
+        let out = handoff_request(&s, &c2, dir.path(), &sp, "sonnet", "", "", None).unwrap();
+        assert!(
+            out.brief.contains("| task:default/other |"),
+            "{}",
+            out.brief
+        );
+        // A token nothing gives names the flag that would.
+        std::fs::write(dir.path().join("b.md"), "@@FOO@@").unwrap();
+        let e = handoff_request(&s, &c, dir.path(), &sp, "sonnet", "", "", None).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("no value for FOO: pass each with `--set KEY=VALUE`"),
+            "{e:#}"
+        );
+    }
+
+    /// #743: what closing a pane stops: the shells anywhere under the agent program (codex's
+    /// sit under a node wrapper), not the program itself, its MCP servers, or what runs under
+    /// those shells.
+    #[test]
+    fn background_shells_are_the_agent_programs_own_shells() {
+        let p = |ppid, name: &str, args: &str| crate::scan::Proc {
+            ppid,
+            name: name.into(),
+            args: Some(args.into()),
+            ..Default::default()
+        };
+        let procs = crate::scan::Procs(
+            [
+                (10, p(1, "zsh", "-zsh")),
+                (11, p(10, "claude", "claude")),
+                (12, p(11, "zsh", "/bin/zsh -c cargo watch")),
+                (13, p(12, "cargo", "cargo watch")),
+                (14, p(11, "sh", "sh -c npx some-mcp")),
+                (15, p(11, "node", "node server.js")),
+                (16, p(14, "bash", "bash -c inside-mcp")),
+                (20, p(1, "bash", "bash -c other")),
+                (30, p(1, "zsh", "-zsh")),
+                (31, p(30, "node", "node codex.js")),
+                (32, p(31, "codex", "codex")),
+                (33, p(32, "bash", "bash -lc make test")),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            background_shells(&procs, 10),
+            ["zsh(12) /bin/zsh -c cargo watch"]
+        );
+        assert_eq!(
+            background_shells(&procs, 30),
+            ["bash(33) bash -lc make test"]
+        );
+        // #762: pids reused mid-read close a parent cycle through the pane shell; the walk ends.
+        let cycle = crate::scan::Procs(
+            [
+                (40, p(42, "zsh", "-zsh")),
+                (41, p(40, "claude", "claude")),
+                (42, p(41, "node", "node x.js")),
+                (43, p(42, "bash", "bash -c job")),
+            ]
+            .into(),
+        );
+        assert_eq!(background_shells(&cycle, 40), ["bash(43) bash -c job"]);
+        assert!(background_shells(&procs, 99).is_empty());
+    }
+
     /// #474: a handoff's replacement takes over the replaced agent's open tasks, also one an
     /// issue-less spawn names none of, and its lead is told `<old> → <new>`.
     #[test]
@@ -8343,15 +9041,25 @@ profile = "devin"
 
     /// `run` against a real hub, for a write that only counts once the hub takes it.
     async fn run_hubbed(dir: &Path, script: &[(&str, Vec<Value>)]) -> (Arc<Host>, Arc<Stub>) {
+        run_hubbed_tokens(dir, script, crate::hub::Tokens::new("t".into()), "t").await
+    }
+
+    /// `run_hubbed` with the hub's token table chosen by the test.
+    async fn run_hubbed_tokens(
+        dir: &Path,
+        script: &[(&str, Vec<Value>)],
+        tokens: crate::hub::Tokens,
+        token: &str,
+    ) -> (Arc<Host>, Arc<Stub>) {
         let (_, stub) = run(dir, script).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();
-        let app = crate::hub::router(hub, "t".into());
+        let app = crate::hub::scoped_router(hub, tokens);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let host = Arc::new(Host::new(
             host_cfg(dir, dir.join("herdr.sock"), false),
-            Client::new(&base, "t".into(), dir.join("spool-hubbed.jsonl")),
+            Client::new(&base, token.into(), dir.join("spool-hubbed.jsonl")),
             Store::open(&dir.join("replica-hubbed.db")).unwrap(),
         ));
         (host, stub)
@@ -8591,6 +9299,68 @@ profile = "devin"
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         let got = result(&host).unwrap();
         assert!(!got.ok && got.error.unwrap().contains("retire"));
+    }
+
+    /// #701 review: the common reject path is a failure inside this run's own execution. Its
+    /// answer is in the same retry table even though `select` still skips the running start.
+    #[tokio::test]
+    async fn an_execution_reject_that_never_folds_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(dir.path(), &[]).await;
+        retire_claim(&host, &wt);
+        // A spool path that cannot be opened makes the answer publish `Unwritten`: it reaches
+        // neither the hub nor the local replica.
+        let spool = dir.path().join("spool.jsonl");
+        std::fs::create_dir(&spool).unwrap();
+        let r = req(Some(wt.to_str().unwrap().into()));
+        let sp = spawn_of(r.clone());
+        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        assert!(
+            results(&host).is_empty(),
+            "the first failure answer never folded"
+        );
+        assert_eq!(
+            host.rejects.lock().unwrap().error("req1").as_deref(),
+            Some("a retire owns the tree")
+        );
+
+        // The scan still sees this run's start. Once the answer's backoff is due, the retry
+        // supersedes that start instead of being skipped with it.
+        let mut s = State::default();
+        let mut asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r)));
+        asked.id = "req1".into();
+        s.apply(&asked.into_event());
+        let mut started = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnStarted(crate::event::SpawnStarted {
+                agent: "agent:h/s/dv-7".into(),
+                run: RUN.into(),
+            }),
+        );
+        started.re = Some("req1".into());
+        s.apply(&started.into_event());
+        let mut seen = HashSet::new();
+        let retry = {
+            let mut rejects = host.rejects.lock().unwrap();
+            let Some(RejectPhase::Cooling { at, .. }) = rejects.inner.get_mut("req1") else {
+                panic!("the first answer is cooling");
+            };
+            *at -= chrono::Duration::minutes(2);
+            let (_, _, _, retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
+            retry
+        };
+        assert_eq!(retry, ["req1"]);
+
+        std::fs::remove_dir(&spool).unwrap();
+        let error = host.rejects.lock().unwrap().error("req1").unwrap();
+        reject(&host, "req1", &sp, &error, &s).await;
+        let got = result(&host).unwrap();
+        assert!(!got.ok && got.error.as_deref() == Some("a retire owns the tree"));
     }
 
     #[tokio::test]
@@ -10463,6 +11233,171 @@ profile = "devin"
         );
     }
 
+    /// #743: once the handoff lands, the replaced agent's sub-agents report to the new agent.
+    #[tokio::test]
+    async fn a_handoff_repoints_the_old_agents_sub_agents_to_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let old = "agent:h/s/dv-7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        let old_spawn = spawned_old(old);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let answered = replacement_answered(&asked, &r);
+        let sub = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/c-sub".into(),
+                level: Some(Level::Implementer),
+                lead: Some(old.into()),
+                domain: None,
+            }),
+        )
+        .into_event();
+        for e in old_spawn
+            .into_iter()
+            .chain([asked.clone(), answered.clone(), sub])
+        {
+            write_replayed(&host, &e).await;
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+
+        finish_up(&host, &spawn_of(r), true).await;
+
+        assert!(
+            stub.calls().contains(&"pane.close".into()),
+            "{:?}",
+            stub.calls()
+        );
+        let roles = host.view().unwrap().state.roles.clone();
+        assert_eq!(
+            roles["agent:h/s/c-sub"].lead.as_deref(),
+            Some("agent:h/s/dv-7-2")
+        );
+        assert_eq!(roles["agent:h/s/c-sub"].level, Level::Implementer);
+    }
+
+    /// #743: a handoff whose success is unverified leaves the old agent up and its sub-agents
+    /// where they were, and the lead hears which and how to move them.
+    #[tokio::test]
+    async fn an_unverified_handoff_repoints_nobody_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let old = "agent:h/s/dv-7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        let old_spawn = spawned_old(old);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let answered = replacement_answered(&asked, &r);
+        let sub = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/c-sub".into(),
+                level: Some(Level::Implementer),
+                lead: Some(old.into()),
+                domain: None,
+            }),
+        )
+        .into_event();
+        // #762: a domain lead keeps its domain in the printed command; a sub-agent that is
+        // down needs no moving.
+        let role = |agent: &str, level, domain: Option<&str>| {
+            Envelope::new(
+                host_actor(),
+                "p",
+                Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: Some(old.into()),
+                    domain: domain.map(Into::into),
+                }),
+            )
+            .into_event()
+        };
+        let domain_sub = role("agent:h/s/d-sub", Level::DomainLead, Some("payments"));
+        let gone_sub = role("agent:h/s/gone-sub", Level::Implementer, None);
+        let up = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/gone-sub".into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        let down = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: "agent:h/s/gone-sub".into(),
+                reason: None,
+                session: None,
+            }),
+        )
+        .into_event();
+        for e in old_spawn.into_iter().chain([
+            asked.clone(),
+            answered.clone(),
+            sub,
+            domain_sub,
+            gone_sub,
+            up,
+            down,
+        ]) {
+            write_replayed(&host, &e).await;
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+
+        finish_up(&host, &spawn_of(r), false).await;
+
+        assert!(
+            !stub.calls().contains(&"pane.close".into()),
+            "{:?}",
+            stub.calls()
+        );
+        let roles = host.view().unwrap().state.roles.clone();
+        assert_eq!(
+            roles["agent:h/s/c-sub"].lead.as_deref(),
+            Some("agent:h/s/dv-7")
+        );
+        let tell = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "HANDOFF" => Some(m.text.clone()),
+                _ => None,
+            })
+            .expect("the lead is told");
+        assert!(
+            tell.contains("Its sub-agents still report to agent:h/s/dv-7; `agent-fleet role agent:h/s/c-sub implementer --lead agent:h/s/dv-7-2`"),
+            "{tell}"
+        );
+        assert!(
+            tell.contains("`agent-fleet role agent:h/s/d-sub domain-lead --lead agent:h/s/dv-7-2 --domain payments`"),
+            "{tell}"
+        );
+        assert!(!tell.contains("gone-sub"), "{tell}");
+    }
+
     #[tokio::test]
     async fn a_handoff_close_rejects_proof_the_hub_does_not_have() {
         let dir = tempfile::tempdir().unwrap();
@@ -11441,17 +12376,18 @@ profile = "devin"
     }
 
     #[test]
-    fn each_request_is_attempted_once_per_process() {
+    fn a_fresh_execution_is_attempted_once_and_a_reject_backs_off() {
         let mut s = State::default();
         let ev =
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
         s.apply(&ev);
         let mut seen = HashSet::new();
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        let mut rejects = Rejects::default();
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert_eq!(todo, [ev.id.as_str()]);
         assert!(ex.is_empty());
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(
             ex.is_empty() && todo.is_empty(),
@@ -11464,13 +12400,472 @@ profile = "devin"
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale))).into_event();
         oe.ts = Utc::now() - chrono::Duration::minutes(20);
         s.apply(&oe);
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert_eq!(ex, [oe.id.as_str()]);
         assert!(todo.is_empty());
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        assert!(rejects.begin(oe.id.as_str(), SPAWN_EXPIRED, Utc::now()));
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty());
+    }
+
+    #[test]
+    fn select_does_not_begin_a_reject_before_the_spawn_record_is_taken() {
+        let mut s = State::default();
+        let mut stale = req(None);
+        stale.name = "old".into();
+        stale.agent = "agent:h/s/old".into();
+        let mut oe =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale))).into_event();
+        oe.ts = Utc::now() - chrono::Duration::minutes(20);
+        s.apply(&oe);
+        let mut seen = HashSet::new();
+        let rejects = Rejects::default();
+        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
+        assert_eq!(ex, [oe.id.as_str()]);
+        assert!(
+            !rejects.contains(oe.id.as_str()),
+            "only the writer begins an attempt, after it re-takes the spawn record"
+        );
+    }
+
+    #[test]
+    fn an_expired_answer_that_does_not_fold_is_retried_with_backoff() {
+        let mut s = State::default();
+        let mut stale = req(None);
+        stale.name = "old".into();
+        stale.agent = "agent:h/s/old".into();
+        let mut oe =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale))).into_event();
+        oe.ts = Utc::now() - chrono::Duration::minutes(20);
+        s.apply(&oe);
+        let mut seen = HashSet::new();
+        let mut rejects = Rejects::default();
+        let first = Utc::now();
+        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &rejects, first);
+        assert_eq!(ex, [oe.id.as_str()]);
+        assert!(rejects.begin(oe.id.as_str(), SPAWN_EXPIRED, first));
+        assert!(finish_answer(&mut rejects, oe.id.as_str(), |event| {
+            RejectMove::Written { event }
+        }));
+        let (ex, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &rejects,
+            first + chrono::Duration::seconds(5),
+        );
+        assert!(
+            ex.is_empty() && retry.is_empty(),
+            "the scan right after the answer is too soon"
+        );
+        let (ex, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &rejects,
+            first + chrono::Duration::minutes(1),
+        );
+        assert!(ex.is_empty());
+        assert_eq!(
+            retry,
+            [oe.id.as_str()],
+            "an answer that never folded is retried after its backoff"
+        );
+        assert!(rejects.begin_retry(oe.id.as_str(), first + chrono::Duration::minutes(1)));
+        assert!(finish_answer(&mut rejects, oe.id.as_str(), |event| {
+            RejectMove::Unwritten { event }
+        }));
+        let second = first + chrono::Duration::minutes(1);
+        let (_, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &rejects,
+            second + chrono::Duration::seconds(5),
+        );
+        assert!(
+            retry.is_empty(),
+            "the second attempt backs off for two minutes"
+        );
+        let (_, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &rejects,
+            second + chrono::Duration::minutes(2),
+        );
+        assert_eq!(retry, [oe.id.as_str()]);
+    }
+
+    #[test]
+    fn a_lost_start_answer_that_does_not_fold_is_retried_with_backoff() {
+        let mut s = State::default();
+        let ev =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        s.apply(&ev);
+        let mut started = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnStarted(crate::event::SpawnStarted {
+                agent: "agent:h/s/dv-7".into(),
+                run: "old-run".into(),
+            }),
+        );
+        started.re = Some(ev.id.clone());
+        s.apply(&started.into_event());
+        let mut seen = HashSet::new();
+        let mut rejects = Rejects::default();
+        let first = Utc::now();
+        let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &rejects, first);
+        assert_eq!(lost, [ev.id.as_str()]);
+        assert!(rejects.begin(ev.id.as_str(), "host restarted", first));
+        assert!(finish_answer(&mut rejects, ev.id.as_str(), |event| {
+            RejectMove::Written { event }
+        }));
+        let (_, _, lost, retry) = select(
+            &s,
+            "h",
+            "s",
+            "new-run",
+            &mut seen,
+            &rejects,
+            first + chrono::Duration::seconds(5),
+        );
+        assert!(
+            lost.is_empty() && retry.is_empty(),
+            "the scan right after the answer is too soon"
+        );
+        let (_, _, lost, retry) = select(
+            &s,
+            "h",
+            "s",
+            "new-run",
+            &mut seen,
+            &rejects,
+            first + chrono::Duration::minutes(1),
+        );
+        assert!(lost.is_empty());
+        assert_eq!(
+            retry,
+            [ev.id.as_str()],
+            "an answer that never folded is retried after its backoff"
+        );
+    }
+
+    #[test]
+    fn reject_backoff_doubles_to_a_fifteen_minute_cap() {
+        let want = [(1, 1), (2, 2), (3, 4), (4, 8), (5, 15), (8, 15)];
+        for (attempt, minutes) in want {
+            assert_eq!(
+                reject_retry_after(attempt),
+                chrono::Duration::minutes(minutes),
+                "attempt {attempt}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_verdict_for_another_event_does_not_end_a_writing_reject_answer() {
+        let at = Utc::now();
+        let mut rejects = Rejects::default();
+        assert!(rejects.begin("req", "expired", at));
+        let notice = rejects.apply_verdicts(&[crate::client::Verdict {
+            id: "another-answer".into(),
+            status: 409,
+            why: "a second answer".into(),
+        }]);
+        assert!(
+            notice.is_empty(),
+            "a verdict for another event is not this answer's verdict"
+        );
+        assert!(
+            matches!(rejects.inner.get("req"), Some(RejectPhase::Writing { .. })),
+            "the in-flight answer survives it: {:?}",
+            rejects.inner.get("req")
+        );
+    }
+
+    #[test]
+    fn an_unfolded_reject_answer_stops_at_the_retry_cap() {
+        let mut at = Utc::now();
+        let mut rejects = Rejects::default();
+        assert!(rejects.begin("req", "expired", at));
+        for attempt in 1..=REJECT_RETRY_MAX {
+            assert!(finish_answer(&mut rejects, "req", |event| {
+                RejectMove::Written { event }
+            }));
+            let due = at + reject_retry_after(attempt);
+            if attempt < REJECT_RETRY_MAX {
+                assert!(
+                    rejects.begin_retry("req", due),
+                    "attempt {} is still inside the cap",
+                    attempt + 1
+                );
+                at = due;
+            }
+        }
+        assert!(
+            matches!(
+                rejects.inner.get("req"),
+                Some(RejectPhase::Capped {
+                    attempt: REJECT_RETRY_MAX,
+                    ..
+                })
+            ),
+            "the last send closes the retry: {:?}",
+            rejects.inner.get("req")
+        );
+        assert!(
+            !rejects.begin_retry("req", at + chrono::Duration::minutes(15)),
+            "the attempt past the cap never begins"
+        );
+    }
+
+    #[test]
+    fn a_folded_result_ends_an_owed_answers_retries() {
+        let mut s = State::default();
+        let mut stale = req(None);
+        stale.name = "old".into();
+        stale.agent = "agent:h/s/old".into();
+        let mut oe = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale.clone())))
+            .into_event();
+        oe.ts = Utc::now() - chrono::Duration::minutes(20);
+        s.apply(&oe);
+        let mut seen = HashSet::new();
+        let mut rejects = Rejects::default();
+        let first = Utc::now();
+        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &rejects, first);
+        assert_eq!(ex, [oe.id.as_str()]);
+        assert!(rejects.begin(oe.id.as_str(), SPAWN_EXPIRED, first));
+        assert!(finish_answer(&mut rejects, oe.id.as_str(), |event| {
+            RejectMove::Unwritten { event }
+        }));
+        s.apply(
+            &Envelope::new(
+                host_actor(),
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    agent: stale.agent.clone(),
+                    ok: false,
+                    pane: None,
+                    worktree: None,
+                    error: Some(SPAWN_EXPIRED.into()),
+                }),
+            )
+            .re(&oe.id)
+            .into_event(),
+        );
+        let (_, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &rejects,
+            first + chrono::Duration::minutes(1),
+        );
+        assert!(
+            retry.is_empty(),
+            "the folded answer is the end of the retry"
+        );
+    }
+
+    #[test]
+    fn a_failed_answer_from_this_run_is_retried_with_its_own_text() {
+        let mut s = State::default();
+        let ev =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        s.apply(&ev);
+        let mut started = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnStarted(crate::event::SpawnStarted {
+                agent: "agent:h/s/dv-7".into(),
+                run: RUN.into(),
+            }),
+        );
+        started.re = Some(ev.id.clone());
+        s.apply(&started.into_event());
+        let mut seen = HashSet::new();
+        let mut rejects = Rejects::default();
+        let first = Utc::now();
+        let (ex, todo, lost, retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, first);
+        assert!(
+            ex.is_empty() && todo.is_empty() && lost.is_empty() && retry.is_empty(),
+            "this run's start is still its own execution until a failure answer is owed"
+        );
+        assert!(rejects.begin(ev.id.as_str(), "boom", first));
+        assert!(finish_answer(&mut rejects, ev.id.as_str(), |event| {
+            RejectMove::Unwritten { event }
+        }));
+        let (_, _, _, retry) = select(
+            &s,
+            "h",
+            "s",
+            RUN,
+            &mut seen,
+            &rejects,
+            first + chrono::Duration::minutes(1),
+        );
+        assert_eq!(retry, [ev.id.as_str()]);
+        assert_eq!(rejects.error(ev.id.as_str()).as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn reject_answer_attempts_move_only_on_their_table() {
+        let at = Utc::now();
+        let phases = [
+            RejectPhase::Ready,
+            RejectPhase::Writing {
+                attempt: 2,
+                at,
+                error: "expired".into(),
+                event: "e1".into(),
+            },
+            RejectPhase::Cooling {
+                attempt: 2,
+                at,
+                error: "expired".into(),
+                event: "e1".into(),
+            },
+            RejectPhase::Refused {
+                attempt: 2,
+                event: "e1".into(),
+                why: "actor mismatch".into(),
+            },
+            RejectPhase::Capped {
+                attempt: REJECT_RETRY_MAX,
+                event: "e1".into(),
+            },
+        ];
+        let moves = [
+            RejectMove::Begin {
+                at: at + chrono::Duration::minutes(2),
+                error: "expired".into(),
+                event: "e2".into(),
+            },
+            RejectMove::Written { event: "e1".into() },
+            RejectMove::Unwritten { event: "e1".into() },
+            RejectMove::Refused {
+                event: "e1".into(),
+                why: "actor mismatch".into(),
+            },
+        ];
+        for phase in &phases {
+            for mv in &moves {
+                let legal = matches!(
+                    (phase, mv),
+                    (RejectPhase::Ready, RejectMove::Begin { .. })
+                        | (RejectPhase::Cooling { .. }, RejectMove::Begin { .. })
+                        | (RejectPhase::Writing { .. }, RejectMove::Written { .. })
+                        | (RejectPhase::Writing { .. }, RejectMove::Unwritten { .. })
+                        | (RejectPhase::Writing { .. }, RejectMove::Refused { .. })
+                        | (RejectPhase::Cooling { .. }, RejectMove::Refused { .. })
+                );
+                assert_eq!(
+                    reject_next(phase, mv).is_some(),
+                    legal,
+                    "{phase:?} + {mv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reject_answer_refusal_is_terminal_and_a_late_one_is_ignored() {
+        let at = Utc::now();
+        let mut phase = RejectPhase::Ready;
+        assert!(reject_apply(
+            &mut phase,
+            &RejectMove::Begin {
+                at,
+                error: "expired".into(),
+                event: "e1".into(),
+            }
+        ));
+        assert!(reject_apply(
+            &mut phase,
+            &RejectMove::Refused {
+                event: "e1".into(),
+                why: "actor mismatch".into(),
+            },
+        ));
+        assert!(!reject_apply(
+            &mut phase,
+            &RejectMove::Begin {
+                at: at + chrono::Duration::hours(1),
+                error: "expired".into(),
+                event: "e2".into(),
+            },
+        ));
+
+        let mut cooling = RejectPhase::Cooling {
+            attempt: 2,
+            at,
+            error: "expired".into(),
+            event: "newer".into(),
+        };
+        assert!(!reject_apply(
+            &mut cooling,
+            &RejectMove::Refused {
+                event: "older".into(),
+                why: "actor mismatch".into(),
+            },
+        ));
+        assert_eq!(
+            cooling,
+            RejectPhase::Cooling {
+                attempt: 2,
+                at,
+                error: "expired".into(),
+                event: "newer".into(),
+            },
+            "a verdict for an older attempt changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_spooled_reject_answers_verdict_ends_its_retries() {
+        let at = Utc::now();
+        let mut rejects = Rejects::default();
+        assert!(rejects.begin("req", "expired", at));
+        assert!(finish_answer(&mut rejects, "req", |event| {
+            RejectMove::Written { event }
+        }));
+        let Some(RejectPhase::Cooling { event: answer, .. }) = rejects.inner.get("req") else {
+            panic!("the written answer is cooling");
+        };
+        let answer = answer.clone();
+        let notice = rejects.apply_verdicts(&[crate::client::Verdict {
+            id: answer.clone(),
+            status: 409,
+            why: "a second answer".into(),
+        }]);
+        assert_eq!(notice, [("req".into(), "a second answer".into())]);
+        assert!(
+            rejects
+                .apply_verdicts(&[crate::client::Verdict {
+                    id: answer,
+                    status: 409,
+                    why: "a second answer".into(),
+                }])
+                .is_empty(),
+            "the same verdict is not logged again"
+        );
+        assert!(
+            !rejects.begin("req", "expired", at + chrono::Duration::hours(1)),
+            "a refused answer is not retried"
+        );
     }
 
     #[test]
@@ -11496,16 +12891,22 @@ profile = "devin"
         };
         s.apply(&start("old-run"));
         let mut seen = HashSet::new();
-        let (ex, todo, lost) = select(&s, "h", "s", "new-run", &mut seen, Utc::now());
+        let mut rejects = Rejects::default();
+        let (ex, todo, lost, _retry) =
+            select(&s, "h", "s", "new-run", &mut seen, &rejects, Utc::now());
         assert!(ex.is_empty() && todo.is_empty());
         assert_eq!(lost, [ev.id.as_str()], "the old run's start is lost");
-        let (_, _, again) = select(&s, "h", "s", "new-run", &mut seen, Utc::now());
+        assert!(rejects.begin(ev.id.as_str(), "host restarted", Utc::now()));
+        assert!(finish_answer(&mut rejects, ev.id.as_str(), |event| {
+            RejectMove::Written { event }
+        }));
+        let (_, _, again, _) = select(&s, "h", "s", "new-run", &mut seen, &rejects, Utc::now());
         assert!(
             again.is_empty(),
-            "a lost answer is attempted once per process"
+            "a lost answer backs off after its first attempt"
         );
         // This run's own start is in flight, not lost.
-        let (_, _, lost) = select(&s, "h", "s", "old-run", &mut seen, Utc::now());
+        let (_, _, lost, _) = select(&s, "h", "s", "old-run", &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
     }
 
@@ -11539,7 +12940,8 @@ profile = "devin"
         assert!(adoptable(&s, "other", "s", "new-run").is_empty());
         assert!(adoptable(&s, "h", "other", "new-run").is_empty());
         let mut seen = HashSet::new();
-        let (_, _, lost) = select(&s, "h", "s", "new-run", &mut seen, Utc::now());
+        let rejects = Rejects::default();
+        let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty(), "an up agent is proof the start finished");
         s.agents.remove("agent:h/s/dv-7");
         assert!(adoptable(&s, "h", "s", "new-run").is_empty());
@@ -14407,7 +15809,8 @@ profile = "devin"
             },
         );
         let mut seen = HashSet::new();
-        let (ex, todo, lost) = select(&s, "h", "s", RUN, &mut seen, Utc::now());
+        let rejects = Rejects::default();
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty(), "the request already ran");
     }
@@ -16249,6 +17652,112 @@ profile = "devin"
             got.iter()
                 .any(|m| m.kind == "SPAWN-FAILED" && m.to == "coordinator"),
             "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hub_refusal_ends_a_reject_answers_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        // The shared test token may post as anyone except a host that has its own token. This
+        // host writes as that host anyway: the hub's 403 is a definitive actor verdict.
+        let table = dir.path().join("tokens");
+        std::fs::write(&table, "host:h scoped-test-token\n").unwrap();
+        let tokens = crate::hub::Tokens::load("t".into(), &table).unwrap();
+        let (host, _stub) = run_hubbed_tokens(dir.path(), &[], tokens, "t").await;
+        let sp = spawn_of(req(None));
+        reject(&host, "req1", &sp, SPAWN_EXPIRED, &State::default()).await;
+        assert!(
+            matches!(
+                host.rejects.lock().unwrap().inner.get("req1"),
+                Some(RejectPhase::Refused { .. })
+            ),
+            "the hub's own verdict is terminal: {:?}",
+            host.rejects.lock().unwrap().inner.get("req1")
+        );
+        let results_in_hub = || {
+            Store::open_readonly(&dir.path().join("hub.db"))
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnResult(_))))
+                .count()
+        };
+        assert_eq!(results_in_hub(), 0, "the reject itself was refused");
+        reject(&host, "req1", &sp, SPAWN_EXPIRED, &State::default()).await;
+        assert_eq!(results_in_hub(), 0, "a refused answer is not posted again");
+    }
+
+    #[tokio::test]
+    async fn a_retried_reject_answer_does_not_ring_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let sp = spawn_of(req(None));
+        let answer_ids = || {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnResult(_))))
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let recorded_event = || {
+            let rejects = host.rejects.lock().unwrap();
+            let Some(RejectPhase::Cooling { event, .. }) = rejects.inner.get("req1") else {
+                panic!("the answer is cooling");
+            };
+            event.clone()
+        };
+        reject(&host, "req1", &sp, "expired", &State::default()).await;
+        let first_event = recorded_event();
+        assert_eq!(
+            answer_ids(),
+            vec![first_event.clone()],
+            "the publish carries the event id the attempt chose"
+        );
+        let rings = msgs(&host)
+            .iter()
+            .filter(|m| m.kind == "SPAWN-FAILED")
+            .count();
+        assert!(rings > 0);
+        {
+            let mut rejects = host.rejects.lock().unwrap();
+            let Some(RejectPhase::Cooling { at, .. }) = rejects.inner.get_mut("req1") else {
+                panic!("the first answer is cooling");
+            };
+            *at -= chrono::Duration::minutes(2);
+        }
+        let answers = results(&host).len();
+        reject(&host, "req1", &sp, "a newer failure", &State::default()).await;
+        let second_event = recorded_event();
+        assert_ne!(first_event, second_event, "each send is its own event");
+        assert_eq!(
+            answer_ids().last(),
+            Some(&second_event),
+            "the retry publishes the event id its new attempt chose"
+        );
+        assert_eq!(
+            results(&host).len(),
+            answers + 1,
+            "the due answer is retried"
+        );
+        assert_eq!(
+            results(&host).last().and_then(|r| r.error.as_deref()),
+            Some("expired"),
+            "the retry re-sends the first answer's text, not the caller's new one"
+        );
+        assert_eq!(
+            msgs(&host)
+                .iter()
+                .filter(|m| m.kind == "SPAWN-FAILED")
+                .count(),
+            rings,
+            "the retry does not page the requester or lead again"
         );
     }
 

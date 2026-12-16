@@ -111,8 +111,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
-| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr, its worktree from the request or the request branch), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. With no agent up it is answered `host restarted`, never run again; one no process started is run | re = the request | host |
-| | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands | re = the request | host |
+| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr, its worktree from the request or the request branch), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. With no agent up it is answered `host restarted`, never run again (an unfolded reject answer is retried as `spawn.result` says); one no process started is run | re = the request | host |
+| | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands. A failed answer is one recorded attempt in the host process's memory: its first send rings `SPAWN-FAILED` whether or not the answer is written, and while no result for the request folds the host re-sends it after 1 min, then 2, 4, 8 and every 15 min after that, ending after the 8th send with one log line. A capped reject leaves the request open; the cap is seen only in the host log. A hub verdict that refuses the answer itself is logged once and ends that request's retries. A restart loses the attempt count and ring marker, so a restarted process may ring once again; `spawn_next` still refuses a duplicate answer | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
 | | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused. The retry runs in the host's session | re = the `spawn.queued` | host |
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
@@ -481,7 +481,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 
 | Method | Path | |
 |---|---|---|
-| `POST` | `/events` | append one event; `200 {"id", "duplicate"}`, or `400/401/403/409/500` with `{"error"}` |
+| `POST` | `/events` | append one event; `200 {"id", "duplicate"}`, or `400/401/403/409/413/415/422/500` with `{"error"}` |
 | `GET` | `/events?after=<id>&limit=<n>` | the log in arrival order after the given event, at most `limit` (default 1000); `410` if the cursor is not in the log |
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state |
@@ -492,6 +492,10 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
+
+Current hubs answer their own `400`, `413`, `415` and `422` extraction
+rejections with the `{"error"}` body. Older hubs answer those rejections without that body, so
+the status alone never proves the hub itself answered; the JSON error body is the wire proof.
 
 The cursor is an event id, but order is **arrival** order at the hub. A spooled event with an old
 ULID that arrives late is still returned after the cursor, so a follower never misses it.
@@ -2298,7 +2302,7 @@ Work with no issue: `agent-fleet spawn <owner/repo> --title "<what>"`. The rules
 title, the default name is the profile's prefix plus the title's words (32 characters at most),
 ISSUE renders empty, and the task is `task:<repo name>/<name>`. The CLI creates that task; the host
 assigns it to the new agent when its `spawn.result` is ok, as for an issue, so `--no-wait` leaves it
-assigned too. A handoff with no issue assigns no task. A waiting `spawn` that then finds the task
+assigned too. A handoff with no issue assigns no task of its own: it moves the tasks the replaced agent owns. A waiting `spawn` that then finds the task
 unowned (a host older than this) assigns it itself, a 409 counting as done, and warns when another
 agent holds it.
 Every brief also has REF (`owner/repo#N`, or `owner/repo` with no issue) and TASK (the task id).
@@ -2403,10 +2407,28 @@ for processes rooted in the tree to leave before the script runs: a closed pane'
 `blocker.raised` naming the agent, and nothing is forced. Any failure undoes what the spawn
 took and answers `ok=false`. The host reads each request again immediately before `spawn.started`:
 one answered meanwhile, claimed by another run or whose agent came up is left alone; one older than
-15 min is answered `expired`, never run.
+15 min is answered `expired`, never run; as for `host restarted`, an unfolded reject answer is retried as `spawn.result` says.
 
-`agent-fleet handoff <agent> [--to <profile>] [--note TEXT]` gives the agent's issue, branch and
+`agent-fleet handoff <agent> [--to <profile>] [--note TEXT] [--set KEY=VALUE]...` gives the agent's issue, branch and
 existing worktree to a new agent of `--to` (default: its profile's fallback) with a HANDOFF note.
+Its brief has REF as `spawn` gives it and TASK the agent's current task: its spawn's own while it
+still owns it open, else the first other open task it owns, in id order (a `--title` agent given
+other work keeps working on that), else its spawn's; the note names the other open tasks, which
+move with it. Unlike `spawn`, `--set` and `[vars]` win over REF and TASK; the tokens the handoff
+sets itself (NAME, KIND, LEAD, HANDOFF and the rest) stay its own. A token nothing gives fails the
+handoff, naming `--set`. Its lead is the one its `agent.role` names now. Before it writes the
+request the CLI warns about the agent's sub-agents that are up (roles whose lead it is) and, on
+the agent's own host inside its herdr session (no `HERDR_SESSION` is herdr's default one), lists the shells anywhere under its program in
+the pane (tool calls and background jobs, not MCP servers), which closing the pane stops, or says
+it found none; the list goes in the note too. Elsewhere (another host or session, orca, tmux) it
+says the shells are unknown. Once the handoff lands with the work moved, before the old pane
+closes, the host writes `agent.role` for each sub-agent with the new agent as lead; when it does
+not (the old agent stays up, or a write fails), the host logs it and the lead's `HANDOFF` tell
+names each one left that is not down, gone or retired, with the `agent-fleet role` command that
+moves it and keeps its level and domain. The host's notices about an agent (at its
+shell, a refused retire, sweep and retire reports) go to its role's lead before its spawn's. A
+`HANDOFF?` tell names `agent-fleet handoff <name> --to <its profile>` only when its host built
+that request itself and a manual handoff may start now; else it says why the command would fail.
 The host does the same itself only for the quota case and only under `--stuck-act` — an agent
 that never reached `working` whose kind went out of quota on this host before it stopped, with
 the reset known and far out, goes to `on_quota` as under
