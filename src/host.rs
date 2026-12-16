@@ -4999,12 +4999,7 @@ impl Host {
             if !crate::kill::AGENTS.contains(&p.name.as_str())
                 || own.contains(&pid)
                 || procs.under(pid, "herdr")
-                || self
-                    .cfg
-                    .mux
-                    .pane_hosts()
-                    .iter()
-                    .any(|n| procs.under(pid, n))
+                || self.cfg.mux.holds(&procs, pid)
                 || procs.under_any(pid, &infra)
             {
                 continue;

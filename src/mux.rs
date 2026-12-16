@@ -74,13 +74,14 @@ impl Mux {
         }
     }
 
-    /// The names of the process this multiplexer's panes run under, besides herdr (which every
-    /// host counts): a program under one runs in a pane, so it is no unmanaged agent.
-    pub fn pane_hosts(&self) -> &'static [&'static str] {
+    /// Whether process `pid` runs in one of this multiplexer's panes, besides herdr's (which
+    /// every host counts), so it is no unmanaged agent: under Orca's terminal host, or under
+    /// the fleet's own tmux server (never a person's own tmux).
+    pub fn holds(&self, procs: &crate::scan::Procs, pid: u32) -> bool {
         match self {
-            Mux::Herdr(_) => &[],
-            Mux::Orca(_) => &ORCA_TERMINAL_HOST,
-            Mux::Tmux(_) => &crate::tmux::SERVER,
+            Mux::Herdr(_) => false,
+            Mux::Orca(_) => ORCA_TERMINAL_HOST.iter().any(|n| procs.under(pid, n)),
+            Mux::Tmux(t) => t.holds(procs, pid),
         }
     }
 
@@ -110,7 +111,7 @@ pub fn for_host(
         (crate::setup::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
         (crate::setup::MuxKind::Tmux, _) => Ok(Mux::Tmux(Arc::new(crate::tmux::Tmux::new(
             instance, session,
-        )))),
+        )?))),
         (crate::setup::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
         (crate::setup::MuxKind::Herdr, None) => {
             bail!(
@@ -149,17 +150,17 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// One pane as the poller sees it: an Orca terminal, a tmux pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pane {
-    /// The fleet name from its `fleet:` title.
+    /// The fleet name: an Orca terminal's `fleet:` title, a tmux pane's `@fleet_name`.
     pub name: Option<String>,
-    /// Its worktree.
+    /// Orca's worktree of the terminal; tmux's current directory of the pane.
     pub cwd: String,
-    /// The agent program Orca detected in it.
+    /// The agent program in it: the one Orca detected, or the one under a tmux pane's process.
     pub kind: Option<String>,
     /// herdr's word for the agent's state.
     pub status: &'static str,
 }
 
-/// Terminal handle → pane.
+/// Orca terminal handle, or tmux pane id (`%N`) → pane.
 pub(crate) type Panes = BTreeMap<String, Pane>;
 
 /// One poll: the panes, or why they could not be read.
@@ -274,10 +275,11 @@ fn wants_of(subs: &Value) -> Vec<Want> {
             "pane.agent_detected" => Some(Want::Detected),
             "pane.closed" | "pane.exited" => Some(Want::Closed),
             "pane.agent_status_changed" => Some(Want::Status(s["pane_id"].as_str()?.to_string())),
-            // workspace.closed: an Orca workspace is its tree's terminals, each closed on its own.
+            // workspace.closed: an Orca workspace is its tree's terminals, a tmux one its window's
+            // panes, each told closed on its own.
             _ => None,
         })
-        // `pane.closed` and `pane.exited` are one Orca event: a closed pane is told once.
+        // `pane.closed` and `pane.exited` are one polled event: a closed pane is told once.
         .fold(Vec::new(), |mut out, w| {
             if !out.contains(&w) {
                 out.push(w);
@@ -333,7 +335,8 @@ fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
 }
 
 /// A polled subscription: the lines its diffs owe, oldest first. It ends when a poll fails, as
-/// a herdr subscription ends when herdr hangs up; the host re-subscribes.
+/// a herdr subscription ends when herdr hangs up (the host re-subscribes), and a per-pane one
+/// when its pane is gone (#730).
 pub struct Feed {
     rx: watch::Receiver<Shot>,
     prev: Arc<Panes>,
@@ -1736,7 +1739,6 @@ pub(crate) mod tests {
             "a herdr socket in the env does not win"
         );
         assert_eq!(m.told_instance(), Some("inst"));
-        assert!(m.pane_hosts().contains(&"tmux"));
         assert!(m.workspace_close_closes_panes());
         assert!(
             m.describe().starts_with("tmux=agent-fleet-inst/"),
@@ -1745,11 +1747,17 @@ pub(crate) mod tests {
         );
         let orca = Mux::orca("orca", "i");
         assert_eq!(orca.told_instance(), Some("i"));
-        assert_eq!(orca.pane_hosts(), ORCA_TERMINAL_HOST);
         assert!(!orca.workspace_close_closes_panes());
         let herdr = Mux::herdr("/s");
         assert_eq!(herdr.told_instance(), None);
-        assert!(herdr.pane_hosts().is_empty());
+        // Only the fleet's own tmux server holds a pane: none listed yet, so none.
+        let procs =
+            crate::scan::tests::procs(&[(1, 0, 1, "tmux"), (2, 1, 2, "zsh"), (3, 2, 2, "claude")]);
+        assert!(
+            !m.holds(&procs, 3),
+            "a person's own tmux is not the fleet's"
+        );
+        assert!(!herdr.holds(&procs, 3));
         assert!(herdr.workspace_close_closes_panes());
     }
 
