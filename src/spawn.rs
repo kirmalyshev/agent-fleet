@@ -4,7 +4,7 @@
 //! and answers `spawn.result`.
 
 use crate::mux::Mux;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1834,6 +1834,17 @@ pub fn lead_of(sp: &Spawn) -> String {
         .filter(|l| is_agent_id(l))
         .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
         .unwrap_or_else(|| COORDINATOR.into())
+}
+
+/// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
+/// (#743), else the spawn's (`lead_of`).
+pub fn lead_now(state: &State, sp: &Spawn) -> String {
+    state
+        .roles
+        .get(&sp.request.agent)
+        .and_then(|r| r.lead.clone())
+        .filter(|l| is_agent_id(l))
+        .unwrap_or_else(|| lead_of(sp))
 }
 
 /// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
@@ -4087,6 +4098,21 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     if let Some(replaces) = r.replaces.as_deref() {
         let view = host.view().ok();
         let mut left_open = false;
+        let old_agent = view
+            .as_ref()
+            .map_or(replaces, |v| v.state.replaced_agent(replaces));
+        // The old agent's sub-agents: each one left out of the repoint below is named to the
+        // lead (#743).
+        let mut unmoved: Vec<(String, Level)> = view.as_ref().map_or_else(Vec::new, |v| {
+            v.state
+                .roles
+                .iter()
+                .filter(|(id, role)| {
+                    role.lead.as_deref() == Some(old_agent) && id.as_str() != r.agent
+                })
+                .map(|(id, role)| (id.clone(), role.level))
+                .collect()
+        });
         if landed && tasks_known && untransferred.is_empty() {
             match view
                 .as_ref()
@@ -4096,20 +4122,25 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 // start and the task moves were verified.
                 Some((_, old)) => {
                     // Its sub-agents report to the replacement from now on (#743).
-                    if let Some(v) = view.as_ref() {
-                        for (sub, role) in v.state.roles.iter().filter(|(id, role)| {
-                            role.lead.as_deref() == Some(old.request.agent.as_str())
-                                && id.as_str() != r.agent
-                        }) {
-                            host.publish(host.presence(Known::AgentRole(AgentRole {
+                    let mut kept = Vec::new();
+                    for (sub, level) in std::mem::take(&mut unmoved) {
+                        let domain = view
+                            .as_ref()
+                            .and_then(|v| v.state.roles.get(&sub))
+                            .and_then(|role| role.domain.clone());
+                        let written = host
+                            .publish(host.presence(Known::AgentRole(AgentRole {
                                 agent: sub.clone(),
-                                level: Some(role.level),
+                                level: Some(level),
                                 lead: Some(r.agent.clone()),
-                                domain: role.domain.clone(),
+                                domain,
                             })))
                             .await;
+                        if !written {
+                            kept.push((sub, level));
                         }
                     }
+                    unmoved = kept;
                     left_open = true;
                     for _ in 0..3 {
                         let live = view
@@ -4129,9 +4160,6 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 ),
             }
         }
-        let old_agent = view
-            .as_ref()
-            .map_or(replaces, |v| v.state.replaced_agent(replaces));
         if let Some(mut m) = lead.as_deref().and_then(|l| {
             handoff_tell_result(
                 r,
@@ -4148,6 +4176,23 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 // retire of the replaced agent, which its host closes and nothing else.
                 m.text.push_str(&format!(
                     " Closing the old agent's pane failed: `agent-fleet retire {old_agent} --pane-only` closes it without its worktree."
+                ));
+            }
+            if !unmoved.is_empty() {
+                eprintln!(
+                    "agent-fleet host: handoff of {old_agent}: its sub-agents were not repointed at {}",
+                    r.agent
+                );
+                let cmds: Vec<String> = unmoved
+                    .iter()
+                    .map(|(sub, level)| {
+                        format!("`agent-fleet role {sub} {level} --lead {}`", r.agent)
+                    })
+                    .collect();
+                m.text.push_str(&format!(
+                    " Its sub-agents still report to {old_agent}; {} points them at {}.",
+                    cmds.join(", "),
+                    r.agent
                 ));
             }
             host.publish(host.presence(Known::MsgSent(m))).await;
@@ -4281,11 +4326,10 @@ pub fn replacement_open(state: &State, agent: &str) -> bool {
     })
 }
 
-/// The agent's task's title, read from the state or the issue itself.
 /// The tasks `sp`'s agent works on, the one its brief names first: its spawn's own task while
-/// it still owns it open, then every other open task it owns (#743: the operator may have
-/// given a `--title` agent other work), else its spawn's task. A replacement has no spawn task
-/// of its own (#722): it owns the ones it took over.
+/// it still owns it open, then every other open task it owns in id order (#743: the operator
+/// may have given a `--title` agent other work), else its spawn's task. A replacement has no
+/// spawn task of its own (#722): it owns the ones it took over.
 pub fn current_tasks(state: &State, sp: &Spawn) -> Vec<String> {
     let mut owned: Vec<String> = state
         .tasks
@@ -4304,59 +4348,51 @@ pub fn current_tasks(state: &State, sp: &Spawn) -> Vec<String> {
     owned
 }
 
-/// What closing a pane stops besides its agent (#743): the shells the agent program (a child
-/// of the pane's `shell`) started and that still run, a tool call or a background job, as
-/// `name(pid) argv`. Its MCP servers are the program's own and not listed.
+/// What closing a pane stops besides its agent (#743): the shells running anywhere under the
+/// agent program (a child of the pane's `shell`; codex's tool shells sit under a node
+/// wrapper), a tool call or a background job, as `name(pid) argv`. A shell counts once, not
+/// what runs under it; an MCP server's tree is the program's own and not listed.
 pub fn background_shells(procs: &crate::scan::Procs, shell: u32) -> Vec<String> {
     const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "fish", "dash"];
-    let programs: BTreeSet<u32> = procs
-        .0
-        .iter()
-        .filter(|(_, p)| p.ppid == shell)
-        .map(|(&pid, _)| pid)
-        .collect();
-    let mut out: Vec<(u32, String)> = procs
-        .0
-        .iter()
-        .filter(|(_, p)| {
-            programs.contains(&p.ppid)
-                && SHELLS.contains(&p.name.rsplit('/').next().unwrap_or(&p.name))
-                && !crate::watch::is_mcp(p)
-        })
-        .map(|(&pid, p)| {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, p) in &procs.0 {
+        children.entry(p.ppid).or_default().push(pid);
+    }
+    let mut todo: Vec<u32> = children.get(&shell).cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    while let Some(pid) = todo.pop() {
+        let Some(p) = procs.0.get(&pid) else { continue };
+        if crate::watch::is_mcp(p) {
+            continue;
+        }
+        if p.ppid != shell && SHELLS.contains(&p.name.rsplit('/').next().unwrap_or(&p.name)) {
             let args = p.args.as_deref().map(crate::watch::short_cmd);
-            (
-                pid,
-                format!("{}({pid}) {}", p.name, args.unwrap_or_default()),
-            )
-        })
-        .collect();
+            let line = format!("{}({pid}) {}", p.name, args.unwrap_or_default());
+            out.push((pid, line.trim_end().to_string()));
+            continue;
+        }
+        todo.extend(children.get(&pid).into_iter().flatten());
+    }
     out.sort();
-    out.into_iter()
-        .map(|(_, s)| s.trim_end().to_string())
-        .collect()
+    out.into_iter().map(|(_, s)| s).collect()
 }
 
-/// The sub-agents of `agent` that are not down, gone or retired: their lead moves to its
-/// replacement once a handoff lands (#743).
+/// The sub-agents of `agent` that are up: a handoff that lands with its work moved points
+/// their lead at the replacement (#743).
 pub fn live_sub_agents<'a>(state: &'a State, agent: &str) -> Vec<&'a str> {
-    let now = Utc::now();
     state
         .roles
         .iter()
-        .filter(|(id, r)| r.lead.as_deref() == Some(agent) && id.as_str() != agent)
-        .filter(|(id, _)| {
-            !matches!(
-                state.life(id, now),
-                crate::presence::Life::Down { .. }
-                    | crate::presence::Life::Gone { .. }
-                    | crate::presence::Life::Retired
-            )
+        .filter(|(id, r)| {
+            r.lead.as_deref() == Some(agent)
+                && id.as_str() != agent
+                && state.agents.contains_key(id.as_str())
         })
         .map(|(id, _)| id.as_str())
         .collect()
 }
 
+/// The agent's task's title, read from the state or the issue itself.
 pub(crate) async fn task_title(state: &State, sp: &Spawn) -> String {
     let issue = sp.request.issue;
     let task = current_tasks(state, sp).into_iter().next();
@@ -4898,6 +4934,11 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
             let why = "this host does not act, no --stuck-act";
             let cmd = match state.spawn_entry_of(id) {
                 None => Err("it has no spawn record".to_string()),
+                Some((_, sp))
+                    if !crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Manual) =>
+                {
+                    Err(format!("its handoff is {:?}", sp.handoff))
+                }
                 Some((_, sp)) => {
                     let to = &sp.request.profile;
                     host_handoff_request(host, state, sp, to, "")
@@ -7550,15 +7591,12 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let brief = "@@REF@@ | @@TASK@@ | @@TITLE@@ | @@LEAD@@\n@@HANDOFF@@";
         std::fs::write(dir.path().join("b.md"), brief).unwrap();
-        let mut r = req(Some("/w/acc-submittals".into()));
+        let mut r = req(Some("/w/dv-demo".into()));
         r.issue = None;
-        r.name = "dv-acc-submittals".into();
-        r.agent = "agent:h/s/dv-acc-submittals".into();
+        r.name = "dv-demo".into();
+        r.agent = "agent:h/s/dv-demo".into();
         let mut s = State::default();
-        for (id, title) in [
-            ("task:default/response-not-sent-label", "label"),
-            ("task:default/acc-build-prod-demo", "demo"),
-        ] {
+        for (id, title) in [("task:default/b", "label"), ("task:default/a", "demo")] {
             s.tasks.insert(
                 id.into(),
                 crate::state::task_for_test(
@@ -7583,18 +7621,15 @@ profile = "devin"
         let sp = spawn_of(r);
         let out = handoff_request(&s, &c, dir.path(), &sp, "sonnet", "", "demo", None).unwrap();
         let first = out.brief.lines().next().unwrap();
-        assert_eq!(
-            first,
-            "o/r | task:default/acc-build-prod-demo | demo | agent:h/s/new-lead"
-        );
+        assert_eq!(first, "o/r | task:default/a | demo | agent:h/s/new-lead");
         assert!(
             out.brief
-                .contains("Its other tasks move to you too: task:default/response-not-sent-label."),
+                .contains("Its other tasks move to you too: task:default/b."),
             "{}",
             out.brief
         );
         assert_eq!(out.lead.as_deref(), Some("agent:h/s/new-lead"));
-        assert_eq!(out.why, "handoff: dv-acc-submittals → sonnet");
+        assert_eq!(out.why, "handoff: dv-demo → sonnet");
         // `--set` wins over what the tasks give.
         let mut c2 = cfg(CFG).unwrap();
         c2.vars.insert("TASK".into(), "task:default/other".into());
@@ -7613,8 +7648,9 @@ profile = "devin"
         );
     }
 
-    /// #743: what closing a pane stops: the shells the agent program started, not the
-    /// program itself, its MCP servers, or what runs under those shells.
+    /// #743: what closing a pane stops: the shells anywhere under the agent program (codex's
+    /// sit under a node wrapper), not the program itself, its MCP servers, or what runs under
+    /// those shells.
     #[test]
     fn background_shells_are_the_agent_programs_own_shells() {
         let p = |ppid, name: &str, args: &str| crate::scan::Proc {
@@ -7631,13 +7667,22 @@ profile = "devin"
                 (13, p(12, "cargo", "cargo watch")),
                 (14, p(11, "sh", "sh -c npx some-mcp")),
                 (15, p(11, "node", "node server.js")),
+                (16, p(14, "bash", "bash -c inside-mcp")),
                 (20, p(1, "bash", "bash -c other")),
+                (30, p(1, "zsh", "-zsh")),
+                (31, p(30, "node", "node codex.js")),
+                (32, p(31, "codex", "codex")),
+                (33, p(32, "bash", "bash -lc make test")),
             ]
             .into(),
         );
         assert_eq!(
             background_shells(&procs, 10),
             ["zsh(12) /bin/zsh -c cargo watch"]
+        );
+        assert_eq!(
+            background_shells(&procs, 30),
+            ["bash(33) bash -lc make test"]
         );
         assert!(background_shells(&procs, 99).is_empty());
     }
@@ -10737,6 +10782,72 @@ profile = "devin"
             Some("agent:h/s/dv-7-2")
         );
         assert_eq!(roles["agent:h/s/c-sub"].level, Level::Implementer);
+    }
+
+    /// #743: a handoff whose success is unverified leaves the old agent up and its sub-agents
+    /// where they were, and the lead hears which and how to move them.
+    #[tokio::test]
+    async fn an_unverified_handoff_repoints_nobody_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let old = "agent:h/s/dv-7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        let old_spawn = spawned_old(old);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let answered = replacement_answered(&asked, &r);
+        let sub = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/c-sub".into(),
+                level: Some(Level::Implementer),
+                lead: Some(old.into()),
+                domain: None,
+            }),
+        )
+        .into_event();
+        for e in old_spawn
+            .into_iter()
+            .chain([asked.clone(), answered.clone(), sub])
+        {
+            write_replayed(&host, &e).await;
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+
+        finish_up(&host, &spawn_of(r), false).await;
+
+        assert!(
+            !stub.calls().contains(&"pane.close".into()),
+            "{:?}",
+            stub.calls()
+        );
+        let roles = host.view().unwrap().state.roles.clone();
+        assert_eq!(
+            roles["agent:h/s/c-sub"].lead.as_deref(),
+            Some("agent:h/s/dv-7")
+        );
+        let tell = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "HANDOFF" => Some(m.text.clone()),
+                _ => None,
+            })
+            .expect("the lead is told");
+        assert!(
+            tell.contains("Its sub-agents still report to agent:h/s/dv-7; `agent-fleet role agent:h/s/c-sub implementer --lead agent:h/s/dv-7-2`"),
+            "{tell}"
+        );
     }
 
     #[tokio::test]

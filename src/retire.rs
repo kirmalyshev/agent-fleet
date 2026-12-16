@@ -1733,7 +1733,13 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             let mut d = try_path(&args, Some((&u, h.sock.as_ref())), h.recheck).await?;
             // Only a refusal is a not-ok `Done` here: the lead hears of it as for a recorded tree.
             if !d.ok {
-                d.blocked = Some(blocked(sp, &sp.request.repo, sp.request.issue, &d.text));
+                d.blocked = Some(blocked(
+                    h.state,
+                    sp,
+                    &sp.request.repo,
+                    sp.request.issue,
+                    &d.text,
+                ));
             }
             return Ok(d);
         }
@@ -1858,7 +1864,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         Outcome::Refused(why) => Done {
             ok: false,
             outcome: RetireOutcome::Refused,
-            blocked: Some(blocked(sp, &repo, issue, &why)),
+            blocked: Some(blocked(h.state, sp, &repo, issue, &why)),
             text: why,
         },
     })
@@ -1911,13 +1917,14 @@ fn gone_done(wt: &str, notes: &str) -> Done {
 
 /// The BLOCKED message a refused retire sends the agent's lead.
 fn blocked(
+    state: &crate::state::State,
     sp: &crate::state::Spawn,
     repo: &str,
     issue: Option<u64>,
     why: &str,
 ) -> crate::event::MsgSent {
     crate::event::MsgSent {
-        to: crate::spawn::lead_of(sp),
+        to: crate::spawn::lead_now(state, sp),
         kind: "BLOCKED".into(),
         reference: issue.map_or_else(|| repo.to_string(), |n| format!("{repo}#{n}")),
         text: why.to_string(),

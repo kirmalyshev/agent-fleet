@@ -426,8 +426,9 @@ enum Cmd {
         /// Added to the handoff note.
         #[arg(long)]
         note: Option<String>,
-        /// A brief token, `KEY=VALUE`, as for `spawn`: it wins over the REF and TASK the
-        /// agent's issue or tasks give. Repeatable.
+        /// A brief token, `KEY=VALUE`. Unlike `spawn`, it (and fleet.toml's `[vars]`) wins
+        /// over the REF and TASK the agent's issue or tasks give; NAME, KIND, LEAD, HANDOFF
+        /// and the other tokens the handoff sets itself stay its own. Repeatable.
         #[arg(long = "set", value_parser = parse_set)]
         set: Vec<(String, String)>,
     },
@@ -981,13 +982,20 @@ fn parse_repo(s: &str) -> Result<(Option<String>, PathBuf), String> {
 }
 
 /// The shells `agent`'s pane runs besides the agent (#743): read from herdr and the process
-/// table, so only on the agent's own host from inside herdr.
+/// table, so only on the agent's own host from inside its herdr session. ponytail: herdr only;
+/// an orca or tmux pane reads as unknown until the CLI asks the host's own mux.
 async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<String>, String> {
     let a = state.agents.get(agent).ok_or("it is not up")?;
     if a.host != me {
         return Err(format!("it runs on {}, not here", a.host));
     }
     let pane = a.pane.as_deref().ok_or("its pane is unknown")?;
+    let session = agent.split('/').nth(1).unwrap_or_default();
+    match std::env::var("HERDR_SESSION") {
+        Ok(here) if here == session => {}
+        Ok(here) => return Err(format!("it runs in herdr session {session}, not {here}")),
+        Err(_) => return Err("this is no herdr pane: HERDR_SESSION is unset".into()),
+    }
     let sock = std::env::var_os("HERDR_SOCKET_PATH")
         .map(mux::Mux::herdr)
         .ok_or("HERDR_SOCKET_PATH is unset")?;
@@ -4120,13 +4128,21 @@ async fn main() -> Result<()> {
             let subs = spawn::live_sub_agents(&state, &sp.request.agent);
             if !subs.is_empty() {
                 warnings.push(format!(
-                    "{} leads {}: they report to its replacement once the handoff lands",
+                    "{} leads {}: once the handoff lands and its work has moved, they report to its replacement; if the old agent stays up, its host tells the lead which still do not",
                     sp.request.name,
                     subs.join(", ")
                 ));
             }
             match handoff_shells(&state, &sp.request.agent, &ctx.host_name()).await {
-                Ok(shells) if shells.is_empty() => {}
+                Ok(shells) if shells.is_empty() => warnings.push(format!(
+                    "{}: no shells found under its {} in the pane",
+                    sp.request.name,
+                    state
+                        .agents
+                        .get(&sp.request.agent)
+                        .and_then(|a| a.kind.as_deref())
+                        .unwrap_or("program")
+                )),
                 Ok(shells) => {
                     warnings.push(format!(
                         "closing {}'s pane stops its shells:\n  {}",

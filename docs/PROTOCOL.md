@@ -2328,16 +2328,22 @@ one answered meanwhile, claimed by another run or whose agent came up is left al
 `agent-fleet handoff <agent> [--to <profile>] [--note TEXT] [--set KEY=VALUE]...` gives the agent's issue, branch and
 existing worktree to a new agent of `--to` (default: its profile's fallback) with a HANDOFF note.
 Its brief has REF as `spawn` gives it and TASK the agent's current task: its spawn's own while it
-still owns it open, else the first other open task it owns (a `--title` agent given other work
-keeps working on that), else its spawn's; the note names the other open tasks, which move with it.
-`--set` (and `[vars]`) win over REF and TASK; a token nothing gives fails the handoff, naming
-`--set`. Its lead is the one its `agent.role` names now. Before it writes the request the CLI
-warns about the agent's sub-agents that are not down (roles whose lead it is) and, on the agent's
-own host inside herdr, the shells its program started in the pane (tool calls and background
-jobs, not MCP servers), which closing the pane stops; those go in the note too. Once the
-handoff lands with the work moved, before the old pane closes, the host writes `agent.role` for each sub-agent with
-the new agent as lead. A `HANDOFF?` tell names `agent-fleet handoff <name> --to <its profile>`
-only when its host built that request itself; else it says why the command would fail.
+still owns it open, else the first other open task it owns, in id order (a `--title` agent given
+other work keeps working on that), else its spawn's; the note names the other open tasks, which
+move with it. Unlike `spawn`, `--set` and `[vars]` win over REF and TASK; the tokens the handoff
+sets itself (NAME, KIND, LEAD, HANDOFF and the rest) stay its own. A token nothing gives fails the
+handoff, naming `--set`. Its lead is the one its `agent.role` names now. Before it writes the
+request the CLI warns about the agent's sub-agents that are up (roles whose lead it is) and, on
+the agent's own host inside its herdr session, lists the shells anywhere under its program in
+the pane (tool calls and background jobs, not MCP servers), which closing the pane stops, or says
+it found none; the list goes in the note too. Elsewhere (another host or session, orca, tmux) it
+says the shells are unknown. Once the handoff lands with the work moved, before the old pane
+closes, the host writes `agent.role` for each sub-agent with the new agent as lead; when it does
+not (the old agent stays up, or a write fails), the lead's `HANDOFF` tell names each one left
+and the `agent-fleet role` command that moves it. The host's notices about an agent (at its
+shell, a refused retire, sweep and retire reports) go to its role's lead before its spawn's. A
+`HANDOFF?` tell names `agent-fleet handoff <name> --to <its profile>` only when its host built
+that request itself and a manual handoff may start now; else it says why the command would fail.
 The host does the same itself only for the quota case and only under `--stuck-act` — an agent
 that never reached `working` whose kind went out of quota on this host before it stopped, with
 the reset known and far out, goes to `on_quota` as under
