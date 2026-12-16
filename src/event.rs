@@ -500,6 +500,10 @@ pub struct HostHealth {
     /// not behind, or cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
+    /// The host follows `agent-fleet rename` (#711): it renames the herdr pane and its own
+    /// record of it. Absent from an older host, whose agents the hub does not rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renames: Option<bool>,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;
@@ -1876,7 +1880,7 @@ impl Known {
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
-            Self::TaskRenamed(_) => &[Agent, Human],
+            Self::TaskRenamed(_) => &[Agent],
             _ => &[Agent, Host],
         }
     }

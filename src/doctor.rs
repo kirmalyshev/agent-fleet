@@ -2378,6 +2378,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                renames: false,
                 ts: now,
                 started: None,
             },
@@ -2429,6 +2430,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            renames: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
         };
@@ -2500,6 +2502,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            renames: false,
             ts: now,
             started: None,
         };
@@ -2556,6 +2559,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
+                renames: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
             },
@@ -2629,6 +2633,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
+            renames: false,
             ts: now - reported_ago,
             started: None,
         };
@@ -2683,6 +2688,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            renames: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
         };
@@ -3144,6 +3150,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
+                renames: false,
                 ts: now - Duration::minutes(age),
                 started: None,
             };
@@ -3184,6 +3191,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
+                renames: false,
                 ts: now,
                 started: None,
             };
@@ -4430,6 +4438,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                renames: false,
                 ts: now,
                 started: None,
             },

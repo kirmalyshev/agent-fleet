@@ -4815,7 +4815,14 @@ fn up_named(s: &State, name: &str) -> Result<String> {
         // A name a rename replaced still names its agent (#711).
         [] => match renamed_named(s, name).as_slice() {
             [one] => Ok((*one).clone()),
-            _ => bail!("no agent named {name} is up (see `agent-fleet ps`)"),
+            [] => bail!("no agent named {name} is up (see `agent-fleet ps`)"),
+            many => bail!(
+                "{name} was renamed in more than one session: {}",
+                many.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         },
         many => bail!(
             "{name} is ambiguous: {}",
@@ -5941,7 +5948,7 @@ mod tests {
     fn a_tell_to_a_name_a_rename_replaced_goes_to_the_agent_under_its_new_name() {
         let mut s = State::default();
         s.agents.insert(
-            "agent:h/s/lbpa-vp".into(),
+            "agent:h/s/new-1".into(),
             state::Agent {
                 life: String::new(),
                 host: "h".into(),
@@ -5956,9 +5963,9 @@ mod tests {
             },
         );
         s.renamed
-            .insert("agent:h/s/p-670".into(), "agent:h/s/lbpa-vp".into());
-        for old in ["p-670", "agent:h/s/p-670", "lbpa-vp"] {
-            assert_eq!(tell_to(&s, old).unwrap(), "agent:h/s/lbpa-vp", "{old}");
+            .insert("agent:h/s/old-1".into(), "agent:h/s/new-1".into());
+        for old in ["old-1", "agent:h/s/old-1", "new-1"] {
+            assert_eq!(tell_to(&s, old).unwrap(), "agent:h/s/new-1", "{old}");
         }
     }
 
