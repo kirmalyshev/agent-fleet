@@ -234,6 +234,26 @@ pub enum Delivery {
     Handed,
 }
 
+impl Delivery {
+    /// A rename (#711) changed the recipient's id, not the attempt: the attempt keeps going under
+    /// the new id instead of starting over (which would type the doorbell twice). No move.
+    pub fn renamed(&mut self, from: &str, to: &str) {
+        let key = match self {
+            Delivery::Mailed { key, .. } | Delivery::Unseen { key, .. } => key,
+            Delivery::Delivered { key, ring, .. } => {
+                if ring.to == from {
+                    ring.to = to.to_string();
+                }
+                key
+            }
+            Delivery::Pending | Delivery::Waiting | Delivery::Handed => return,
+        };
+        if key.to == from {
+            key.to = to.to_string();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Move {
     Block,

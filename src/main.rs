@@ -228,7 +228,8 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases.
+    /// Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename`
+    /// changes the slug or title.
     Task {
         #[command(subcommand)]
         cmd: TaskCmd,
@@ -466,6 +467,18 @@ enum Cmd {
         pane: String,
         /// The agent's name.
         name: String,
+    },
+    /// Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the
+    /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
+    /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
+    /// domain's lead or the root coordinator may; a name already up or still named by a record,
+    /// one herdr refuses, or an agent on a host too old to follow renames is refused.
+    Rename {
+        /// The agent: its short name or full id, old or new.
+        agent: String,
+        /// The new name: a lowercase letter, then lowercase letters, digits, `-` or `_`, 1-32
+        /// characters.
+        new_name: String,
     },
     /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
     /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
@@ -847,6 +860,19 @@ enum TaskCmd {
     Show {
         task: String,
     },
+    /// Change a task's slug, its title, or both. Its state, history, blockers, asks and owner
+    /// stay with it, and the old slug still names it. An owned task is its owner's, the owner's
+    /// lead chain's or the root coordinator's to rename.
+    Rename {
+        /// The task: its slug, `<project>/<slug>` or `task:<project>/<slug>`.
+        task: String,
+        /// The new slug, in the same project: no `/`, `:` or spaces.
+        #[arg(required_unless_present = "title")]
+        new_slug: Option<String>,
+        /// The new title.
+        #[arg(long)]
+        title: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1220,6 +1246,7 @@ impl Ctx {
                 )
             })?;
             let task = self.task_id(task);
+            let task = s.renamed_to(&task).cloned().unwrap_or(task);
             let attempt = s
                 .tasks
                 .get(&task)
@@ -2802,6 +2829,39 @@ async fn main() -> Result<()> {
                 detail.map(|d| format!(": {d}")).unwrap_or_default()
             );
         }
+        Cmd::Rename { agent, new_name } => {
+            if let Some(why) = spawn::name_problem(new_name) {
+                bail!(why);
+            }
+            // Decided against the hub's present and refused there, never spooled.
+            let client = ctx.client()?;
+            let state = client.state().await?;
+            let from = if agent.starts_with("agent:") {
+                state
+                    .renamed_to(agent)
+                    .cloned()
+                    .unwrap_or_else(|| agent.clone())
+            } else {
+                up_named(&state, agent)?
+            };
+            let Some(pane) = state.agents.get(&from).and_then(|a| a.pane.clone()) else {
+                bail!("{from} is not up in a pane (see `agent-fleet ps`)");
+            };
+            let base = from.rsplit_once('/').map_or("", |(b, _)| b);
+            let to = format!("{base}/{new_name}");
+            let body = Known::AgentRenamed(event::AgentRenamed {
+                agent: to.clone(),
+                pane: pane.clone(),
+                from: Some(from.clone()),
+                rule: state::RENAME.into(),
+            });
+            client
+                .write_unspooled(&Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+                .await?;
+            println!(
+                "renamed {from} to {to}; its host renames herdr pane {pane} within a tick. The old name still reaches it. Its worktree and branch keep their names."
+            );
+        }
         Cmd::Adopt { pane, name } => {
             let (Some(sock), Ok(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(mux::Mux::herdr),
@@ -2896,6 +2956,12 @@ async fn main() -> Result<()> {
                     })
                     .collect();
                 f.extend(doctor::unknown_panes(
+                    &state,
+                    &ctx.host_name(),
+                    &session,
+                    &panes,
+                ));
+                f.extend(doctor::name_mismatches(
                     &state,
                     &ctx.host_name(),
                     &session,
@@ -3072,9 +3138,43 @@ async fn main() -> Result<()> {
                     .await?;
             }
             TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state().await?, *all, now)),
-            TaskCmd::Show { task } => {
+            TaskCmd::Rename {
+                task,
+                new_slug,
+                title,
+            } => {
                 let id = ctx.task_id(task);
-                match ui::task(&ctx.state().await?, &id, now) {
+                let project = id.rsplit_once('/').map_or("", |(p, _)| p);
+                if let Some(slug) = new_slug
+                    && (slug.is_empty()
+                        || slug.contains(|c: char| c == '/' || c == ':' || c.is_whitespace()))
+                {
+                    bail!(
+                        "{slug:?} is not a slug: give the new slug alone, with no `/`, `:` or spaces"
+                    );
+                }
+                let to = new_slug.as_ref().map(|slug| format!("{project}/{slug}"));
+                let body = Known::TaskRenamed(event::TaskRenamed {
+                    to: to.clone(),
+                    title: title.clone(),
+                });
+                let e = Envelope::new(ctx.me().await?, ctx.project_of(&id), body).task(&id);
+                // Refused by the hub when the new id is taken; never spooled.
+                ctx.client()?.write_unspooled(&e).await?;
+                println!(
+                    "renamed {id}{}{}; the old slug still names it",
+                    to.map(|t| format!(" to {t}")).unwrap_or_default(),
+                    title
+                        .as_ref()
+                        .map(|t| format!(", titled {t:?}"))
+                        .unwrap_or_default()
+                );
+            }
+            TaskCmd::Show { task } => {
+                let state = ctx.state().await?;
+                let id = ctx.task_id(task);
+                let id = state.renamed_to(&id).cloned().unwrap_or(id);
+                match ui::task(&state, &id, now) {
                     Some(text) => print!("{text}"),
                     None => bail!("no task {id}"),
                 }
@@ -4743,7 +4843,18 @@ fn up_named(s: &State, name: &str) -> Result<String> {
     let found: Vec<&String> = s.agents.keys().filter(|a| short(a) == name).collect();
     match found.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => bail!("no agent named {name} is up (see `agent-fleet ps`)"),
+        // A name a rename replaced still names its agent (#711).
+        [] => match renamed_named(s, name).as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => bail!("no agent named {name} is up (see `agent-fleet ps`)"),
+            many => bail!(
+                "{name} was renamed in more than one session: {}",
+                many.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
         many => bail!(
             "{name} is ambiguous: {}",
             many.iter()
@@ -4752,6 +4863,16 @@ fn up_named(s: &State, name: &str) -> Result<String> {
                 .join(", ")
         ),
     }
+}
+
+/// The up agents whose old short name, before a rename, is `name`.
+fn renamed_named<'a>(s: &'a State, name: &str) -> Vec<&'a String> {
+    s.renamed
+        .keys()
+        .filter(|old| old.starts_with("agent:") && short(old) == name)
+        .filter_map(|old| s.renamed_to(old))
+        .filter(|id| s.agents.contains_key(id))
+        .collect()
 }
 
 /// The `msg.sent.to` of `tell <agent>`: `coordinator` while an up agent holds the role, else an
@@ -4767,6 +4888,9 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
     }
     if !agent.starts_with("agent:") {
         return up_named(s, agent);
+    }
+    if let Some(now) = s.renamed_to(agent).filter(|id| s.agents.contains_key(id)) {
+        return Ok(now.clone());
     }
     if !s.agents.contains_key(agent) {
         bail!("{agent} is not up; nothing would deliver the message (see `agent-fleet ps`)");
@@ -5849,6 +5973,31 @@ mod tests {
         );
         // The role name stays in the message, so delivery follows the role to its holder.
         assert_eq!(tell_to(&s, COORDINATOR).unwrap(), COORDINATOR);
+    }
+
+    #[test]
+    fn a_tell_to_a_name_a_rename_replaced_goes_to_the_agent_under_its_new_name() {
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/new-1".into(),
+            state::Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: Some("w1:p1".into()),
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.renamed
+            .insert("agent:h/s/old-1".into(), "agent:h/s/new-1".into());
+        for old in ["old-1", "agent:h/s/old-1", "new-1"] {
+            assert_eq!(tell_to(&s, old).unwrap(), "agent:h/s/new-1", "{old}");
+        }
     }
 
     #[test]

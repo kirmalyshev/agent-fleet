@@ -79,8 +79,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down; one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
 | | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell), so the tells rung to it have had no ring; written by its host | | host |
-| | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
-| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude profiles: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse), stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
+| | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`; `rename`: `agent-fleet rename <agent> <new-name>` (#711), see below); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
+| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude profiles: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse), stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute), renames? (`true`: the host follows `agent-fleet rename`, #711; absent from older hosts, whose agents the hub does not rename) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd?, session? (the `agent.up` id the sample is of; one naming another session changes nothing, one naming none is folded) (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
@@ -96,6 +96,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | task | `task.created` | title, url? | task | agent, host |
+| | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses it while no host, or not every host that reported in the week before the event, has said `renames: true` (an older replica skips the event and keeps the old slug), a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
 | | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive** | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
@@ -773,6 +774,63 @@ the size `sysctl vm.swapusage` or `/proc/meminfo` reports, and `other` is the vo
 minus everything measured;
 it is absent when `dust` is not installed or a scan fails, and never decides whether free space is
 low.
+
+### Renaming an agent or a task
+
+The commands named here ship with the writers (see the end of this section).
+
+`agent.renamed` with rule `rename` (#711) renames a live agent: `agent` the new id (same host
+and session), `from` the live agent, `pane` its pane. `agent-fleet rename <agent> <new-name>`
+writes it. The hub refuses (`409`) an agent that is not up, a name herdr refuses
+(`[a-z][a-z0-9_-]{0,31}`), a name already up, a name any record still names (an earlier agent's
+role, tells or keeps would merge into the renamed one), a pane that is not the agent's, a rename
+while the agent's host, or any host that reported in the week before the event, has not said
+`renames: true` in `host.health` (an older host would fold it the old way: neither rename the herdr
+pane nor ring the new id, and keep two ids), and a writer that is not the agent, its lead chain, its own
+domain's lead (the same `domain` on both roles) or the root coordinator. No `agent.up` follows:
+the fold moves the live incarnation and every record that names the old id (presence and
+session, roles and the leads that name it, task owners, queued tells, keeps, PR lifecycles,
+spawn records, idle episodes) to the new id, and records `renamed[old] = new`. It does so
+through the `/state` wire shape every reader round-trips, so a record added later moves too;
+presence, idle episodes and update requests, whose wire shape drops part of the record (an away
+agent's last session), are moved directly. Ids are matched whole, never inside text.
+
+`task.renamed` (see the table) moves a task the same way; `agent-fleet task rename <task>
+[<new-slug>] [--title <text>]` writes it.
+
+The agent's host moves its own record of the pane, its saved session, its incarnation counters
+and the tells it is ringing to the new id in place, then renames the herdr pane; a herdr rename
+that fails is tried again 5 minutes later. A re-listing of a pane the hub holds under the new id
+keeps it (and its counters), even while herdr still says the old name. An inventory that read the
+hub before a rename does not take the old id down while the pane holds its session under the new
+id. The worktree, the branch and the scratch dir keep their names; the disk sweep takes the
+scratch dir of the old name with the retired agent.
+
+While nothing holds an old id again, an event that names it is read under the current id, by
+the hub before it checks and appends the event and by the fold of every replica (a host's replica
+keeps its own copy of what it wrote, not the hub's rewrite): the writer (`actor.id`, except in
+`review.verdict` and `review.posted`, which stay pinned to the writing pane's own name), the
+envelope's `task` (not in a `task.created`), and `msg.sent.to`, `msg.delivered.to`,
+`handoff.to`, `task.assigned.agent`, `agent.role.agent`, `agent.role.lead`, `task.dep.*.on`,
+`agent.cleared.agent` and `agent.usage.agent`. The renamed agent's own host may report it under
+the old id before it folded the rename: an `agent.up` in the renamed agent's host and pane, and an
+`agent.seen`, `agent.state` or `agent.down` of its session, are read as the renamed agent's. So a
+tell queued before the rename, an agent's `task done <old slug>`, or a host's late report still
+land. `tell` resolves an old short name or id the same way. An `agent.up` or `spawn.requested` of
+another agent under the old id, or a `task.created` of the old slug, is a new holder of the name:
+it is left alone, and its fold ends the alias. An alias also ends once its target is gone (not
+up, not away, not a task).
+
+herdr is not followed: a pane herdr names otherwise than the hub (`herdr agent rename` alone) is
+a `doctor` finding (`name`) with the `agent-fleet rename` that makes the fleet follow. The fleet's
+name is the one tells, lead chains and tasks address, and only `rename` checks a new one and
+moves those records. Left alone, the host takes herdr's name at its next start as a new agent.
+
+The readers (the fold, the hub's checks and rewrites, the host's side, `host.health.renames`)
+ship before the writers (the `rename` and `task rename` commands, the `doctor` finding, and the
+host writing `renames: true`): a binary older than the readers folds rule `rename` as the earlier
+rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.health` carrying
+`renames`.
 
 ## Spool and replica
 

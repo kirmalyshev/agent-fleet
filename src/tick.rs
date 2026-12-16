@@ -436,6 +436,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
+                renames: false,
                 ts: at(),
                 started: None,
             },
