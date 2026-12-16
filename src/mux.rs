@@ -56,6 +56,12 @@ impl Mux {
             Mux::Orca(o) => format!("orca={}", o.bin.display()),
         }
     }
+
+    /// Whether herdr's worktree dir is this host's orphan ground (#721): only a herdr host's.
+    /// Another mux's agents never live there, and other instances' herdr agents may.
+    pub fn reads_herdr_ground(&self) -> bool {
+        matches!(self, Mux::Herdr(_))
+    }
 }
 
 /// The Orca CLI: `orca` on macOS, `orca-ide` on Linux (Orca's install docs).

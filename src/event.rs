@@ -2226,10 +2226,10 @@ mod tests {
     }
 
     #[test]
-    fn the_seat_fields_read_the_old_wire_shape_and_write_none_of_their_own() {
-        // Events are deny_unknown_fields: the deployed binary refuses an event carrying
-        // `started`/`since`, so until phase 2 every writer sends none and the serialized
-        // event is byte-identical. Both directions are pinned here.
+    fn the_seat_fields_read_the_old_wire_shape_and_stay_absent_when_unset() {
+        // Events are deny_unknown_fields, so the phase-1 wire shape remains the
+        // compatibility case: fields absent on the wire read as `None`, and `None`
+        // serializes back to absent. Both directions are pinned here.
         let hold: ResourceHold = serde_json::from_value(serde_json::json!({
             "host": "h", "resource": "r", "pid": 7, "since": "2025-01-01T00:00:00Z"
         }))

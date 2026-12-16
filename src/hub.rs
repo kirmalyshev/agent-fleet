@@ -2007,7 +2007,25 @@ mod tests {
             e["data"].as_object_mut().unwrap().remove("replaces");
             h.submit(&e).unwrap();
         }
-        h.submit(&spawn("agent:h/s/a-2", "agent:h/s/a")).unwrap();
+        let a2_spawn = spawn("agent:h/s/a-2", "agent:h/s/a");
+        let a2_spawn_id = a2_spawn["id"].as_str().unwrap().to_string();
+        h.submit(&a2_spawn).unwrap();
+        let result = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::SpawnResult(crate::event::SpawnResult {
+                agent: "agent:h/s/a-2".into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&a2_spawn_id);
+        h.submit(&serde_json::to_value(result).unwrap()).unwrap();
         h.submit(&spawn("agent:h/s/c-2", "agent:h/s/c")).unwrap();
         let by = |actor: &str, kind, to: &str| {
             let e = Envelope::new(

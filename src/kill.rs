@@ -1,5 +1,6 @@
-//! `agent-fleet kill`, and `hook bash`, which refuses raw kills, agents started outside herdr and
-//! herdr writes into another agent's pane. A process is killed only when it
+//! `agent-fleet kill`, and `hook bash`, which refuses raw kills, agents started outside herdr,
+//! herdr writes into another agent's pane and — in an agent pane whose cwd is a repository's own
+//! checkout — commands that move that checkout's HEAD. A process is killed only when it
 //! is the caller's own, an orphan doctor proved, or a process the watch reported hung and `kill`'s
 //! own sample finds idle; never an agent, a multiplexer pane, the fleet's own daemons, or anything
 //! above one of them.
@@ -975,14 +976,29 @@ fn scan_cmds<T>(
     remote: bool,
     hit: &impl Fn(&[String], bool) -> Option<T>,
 ) -> Option<T> {
+    scan_cmds_full(line, depth, remote, &|_, w, remote| hit(w, remote))
+}
+
+/// `scan_cmds`, with the environment assignments (`FOO=bar`, before the command or behind a
+/// wrapper like `env`) each command carried, for a guard whose answer they change.
+fn scan_cmds_full<T>(
+    line: &str,
+    depth: u32,
+    remote: bool,
+    hit: &impl Fn(&[String], &[String], bool) -> Option<T>,
+) -> Option<T> {
     if depth > 4 {
         return None;
     }
     for words in commands(line) {
         let mut w: &[String] = &words;
+        let mut assigns: Vec<String> = Vec::new();
         loop {
             match w.first().map(|s| base(s)) {
-                Some(f) if is_assignment(f) => w = &w[1..],
+                Some(f) if is_assignment(f) => {
+                    assigns.push(w[0].clone());
+                    w = &w[1..];
+                }
                 // `command -v|-V` asks where a program lives; it runs nothing.
                 Some("command") if matches!(w.get(1).map(String::as_str), Some("-v" | "-V")) => {
                     break;
@@ -995,10 +1011,13 @@ fn scan_cmds<T>(
                             // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
                             // `env -u FOO`, `timeout -k 2`.
                             w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
-                        } else if is_assignment(a) || a.parse::<f64>().is_ok() || is_duration(a) {
-                            w = &w[1..];
                         } else {
-                            break;
+                            if is_assignment(a) {
+                                assigns.push(a.clone());
+                            } else if !(a.parse::<f64>().is_ok() || is_duration(a)) {
+                                break;
+                            }
+                            w = &w[1..];
                         }
                     }
                 }
@@ -1008,7 +1027,7 @@ fn scan_cmds<T>(
         let Some(first) = w.first().map(|s| base(s)) else {
             continue;
         };
-        if let Some(found) = hit(w, remote) {
+        if let Some(found) = hit(assigns.as_slice(), w, remote) {
             return Some(found);
         }
         let inner: Vec<String> = if SHELLS.contains(&first) {
@@ -1037,7 +1056,7 @@ fn scan_cmds<T>(
         let remote = remote || first == "ssh";
         if let Some(found) = inner
             .iter()
-            .find_map(|s| scan_cmds(s, depth + 1, remote, hit))
+            .find_map(|s| scan_cmds_full(s, depth + 1, remote, hit))
         {
             return Some(found);
         }
@@ -1151,6 +1170,277 @@ pub fn hook(stdin: &str) -> Option<String> {
     }
     let hit = agent_start(line, std::env::var("HERDR_ENV").is_ok_and(|v| v == "1"))?;
     Some(format!("{UNMANAGED_REFUSAL}\nBlocked: {hit}"))
+}
+
+/// A shell command that moves the branch or commit a checkout's HEAD is on: the directories
+/// a `cd`/`pushd` or `git -C` aims it at (each relative to the one before it; empty means the
+/// pane's own cwd), the bare word the refusal hinges on when one does, and the argv as written.
+#[derive(Debug, PartialEq)]
+pub struct CheckoutMove {
+    pub dir: Vec<String>,
+    /// A `checkout`'s or `reset`'s first bare word: a ref to move to — or a pathspec, when it
+    /// names a path that exists under the target dir.
+    pub word: Option<String>,
+    pub cmd: String,
+}
+
+/// A path the hook can resolve as written: no `~` expansion, no `$VAR`.
+fn literal(d: &str) -> bool {
+    !d.starts_with('~') && !d.contains('$')
+}
+
+/// Every command in a shell line that moves a checkout's HEAD — `git checkout <ref>` (but not
+/// `git checkout [--] <path>` or `git checkout <ref> -- <path>`), `git checkout -b/-B`,
+/// `git switch`, `gh pr checkout`, `git reset <ref>` or `git rebase` (its recovery flags
+/// pass) — wherever `scan_cmds` finds it. One sent to another machine (`ssh <host> …`) moves
+/// no local checkout. A `cd`/`pushd` to a literal dir retargets what follows it; a move whose
+/// repository is redirected (`GIT_DIR`/`GIT_WORK_TREE` on the command) or whose target is not
+/// knowable (`cd`, `cd -`, a `~` or `$` form, `popd`) passes.
+pub fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let led = std::cell::RefCell::new(Vec::<String>::new());
+    let lost = std::cell::RefCell::new(false);
+    scan_cmds_full(
+        line,
+        0,
+        false,
+        &|assigns: &[String], w: &[String], remote| {
+            if remote {
+                return None;
+            }
+            match base(&w[0]) {
+                "cd" | "pushd" if w.len() == 2 && !w[1].starts_with('-') && literal(&w[1]) => {
+                    led.borrow_mut().push(w[1].clone());
+                }
+                "cd" | "pushd" | "popd" => *lost.borrow_mut() = true,
+                _ => {
+                    let redirected = assigns
+                        .iter()
+                        .any(|a| a.starts_with("GIT_DIR=") || a.starts_with("GIT_WORK_TREE="));
+                    if let Some(mut mv) = head_move(w)
+                        && !*lost.borrow()
+                        && !redirected
+                    {
+                        mv.dir = led.borrow().iter().cloned().chain(mv.dir).collect();
+                        found.borrow_mut().push(mv);
+                    }
+                }
+            }
+            None::<()>
+        },
+    );
+    found.into_inner()
+}
+
+/// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone —
+/// including one whose repository the argv redirects (`--git-dir`, a `GIT_DIR`/`GIT_WORK_TREE`
+/// assignment the parser stripped): where it aims is not cheaply knowable, so it passes.
+/// git's own options sit before the subcommand; `-C` names where it runs.
+fn head_move(w: &[String]) -> Option<CheckoutMove> {
+    match base(&w[0]) {
+        "gh" => {
+            let mut i = 1;
+            while let Some(a) = w.get(i) {
+                match a.as_str() {
+                    "-R" | "--repo" => i += 2,
+                    a if a.starts_with('-') => i += 1,
+                    _ => break,
+                }
+            }
+            matches!(
+                (
+                    w.get(i).map(String::as_str),
+                    w.get(i + 1).map(String::as_str)
+                ),
+                (Some("pr"), Some("checkout"))
+            )
+            .then(|| CheckoutMove {
+                dir: Vec::new(),
+                word: None,
+                cmd: w.join(" "),
+            })
+        }
+        "git" => {
+            let mut dir = Vec::new();
+            let mut i = 1;
+            while let Some(a) = w.get(i) {
+                match a.as_str() {
+                    "-C" => {
+                        dir.push(w.get(i + 1)?.clone());
+                        i += 2;
+                    }
+                    "--git-dir" => return None,
+                    a if a.starts_with("--git-dir=") => return None,
+                    "-c" | "--work-tree" | "--namespace" | "--exec-path" => i += 2,
+                    _ if a.starts_with('-') => i += 1,
+                    _ => break,
+                }
+            }
+            let sub = w.get(i)?;
+            let (moves, word) = match sub.as_str() {
+                "switch" => (true, None),
+                // `--abort` and its kin recover or read a rebase; the rest move HEAD.
+                "rebase" => (
+                    !w[i + 1..].iter().any(|a| {
+                        matches!(
+                            a.as_str(),
+                            "--abort"
+                                | "--continue"
+                                | "--skip"
+                                | "--quit"
+                                | "--edit-todo"
+                                | "--show-current-patch"
+                        )
+                    }),
+                    None,
+                ),
+                // Words before `--` are flags or a ref: a switching flag always moves HEAD,
+                // and a bare word does too — unless a `--` follows and makes it the tree-ish
+                // of a pathspec restore. What follows `--` never moves it.
+                "checkout" => {
+                    let rest = &w[i + 1..];
+                    let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+                    let mut mv = (false, None);
+                    let mut j = 0;
+                    while j < boundary {
+                        match rest[j].as_str() {
+                            "-b" | "-B" | "-d" | "--detach" | "--orphan" | "-" => {
+                                mv = (true, None);
+                                break;
+                            }
+                            a if a.starts_with("-b") || a.starts_with("-B") => {
+                                mv = (true, None);
+                                break;
+                            }
+                            "--conflict" | "--pathspec-from-file" => j += 1,
+                            a if !a.starts_with('-') => {
+                                mv = (boundary == rest.len(), Some(a.to_string()));
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    mv
+                }
+                // `git reset <commit>` moves the tip, with or without a mode; `HEAD`/`@`
+                // reset to where it already is, and a `--` makes the whole form pathspecs.
+                "reset" => {
+                    let rest = &w[i + 1..];
+                    let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+                    if boundary < rest.len() {
+                        (false, None)
+                    } else {
+                        match rest
+                            .iter()
+                            .find(|a| !a.starts_with('-'))
+                            .map(String::as_str)
+                        {
+                            None | Some("HEAD") | Some("@") => (false, None),
+                            Some(a) => (true, Some(a.to_string())),
+                        }
+                    }
+                }
+                _ => (false, None),
+            };
+            moves.then(|| CheckoutMove {
+                dir,
+                word,
+                cmd: w.join(" "),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `dir`'s enclosing checkout is a repository's own: the first `.git` walking up is a directory,
+/// where a linked worktree's is a file.
+fn main_checkout(dir: &std::path::Path) -> bool {
+    dir.ancestors()
+        .find_map(|d| std::fs::metadata(d.join(".git")).ok())
+        .is_some_and(|m| m.is_dir())
+}
+
+pub const CHECKOUT_REFUSAL: &str = "agent-fleet: a pane in the repository's own checkout never \
+moves its HEAD — the deployed binary and every in-place agent share it. Work in a worktree \
+(`git worktree add`, or `agent-fleet spawn` one) or read the change with `gh pr diff` — \
+`git checkout -- <path>` and the reads pass.";
+
+/// Whether the pane the hook runs in is an agent's, decided as `herdr_hook` decides a
+/// target's holder: herdr answers `agent.get` for the caller's own pane (`HERDR_PANE_ID` on
+/// `HERDR_SOCKET_PATH`'s session) with a running agent — a pane it names none for, or will
+/// not answer for, is a shell and passes. The answer does not tell a fleet agent from one a
+/// person started by hand; both are guarded. With no socket the marks `spawn` gave an Orca
+/// pane decide (`AGENT_FLEET_AGENT` and `AGENT_FLEET_INSTANCE`, both).
+async fn agent_pane_env(env: &impl Fn(&str) -> Option<String>) -> bool {
+    if let (Some(sock), Some(pane)) = (env("HERDR_SOCKET_PATH"), env("HERDR_PANE_ID")) {
+        return pane_is_agents(&std::path::PathBuf::from(sock), &pane).await;
+    }
+    env("AGENT_FLEET_AGENT").is_some() && env("AGENT_FLEET_INSTANCE").is_some()
+}
+
+/// Whether herdr at `sock` says a running agent holds `pane` — a second to answer, no hub.
+async fn pane_is_agents(sock: &std::path::Path, pane: &str) -> bool {
+    let mux = crate::mux::Mux::herdr(sock.to_path_buf());
+    let call = crate::host::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
+    let Ok(Ok(got)) = tokio::time::timeout(std::time::Duration::from_secs(1), call).await else {
+        return false;
+    };
+    crate::host::running_agent(&got).is_some()
+}
+
+/// The first `Bash`/`exec` `command` in the payload that would move the HEAD of a
+/// repository's own checkout — the payload's `cwd`, else the hook's own, folded with the
+/// line's literal `cd`/`pushd` and `git -C` dirs. Pure: no pane check, no socket — a dir
+/// that does not exist or cannot be spelled out, a bare word naming `.`/`..` or an existing
+/// file (a pathspec, not a ref), a linked worktree's `.git` (a file), and anything the guard
+/// cannot read pass.
+fn main_checkout_move(stdin: &str) -> Option<CheckoutMove> {
+    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
+        return None;
+    }
+    let cwd: std::path::PathBuf = v["cwd"]
+        .as_str()
+        .map(Into::into)
+        .or_else(|| std::env::current_dir().ok())?;
+    checkout_moves(v["tool_input"]["command"].as_str()?)
+        .into_iter()
+        .find(|mv| {
+            let mut d = cwd.clone();
+            for c in &mv.dir {
+                if !literal(c) {
+                    return false;
+                }
+                d = d.join(c);
+            }
+            if !d.exists() {
+                return false;
+            }
+            if mv
+                .word
+                .as_deref()
+                .is_some_and(|w| matches!(w, "." | "..") || d.join(w).is_file())
+            {
+                return false;
+            }
+            main_checkout(&d)
+        })
+}
+
+/// The `hook bash` shared-checkout guard: a `command` that moves the HEAD of the repository's
+/// own checkout — refused (the message names the worktree and `gh pr diff` way) when the
+/// caller's pane holds an agent (`agent_pane_env`). The pure part runs first, so a line with
+/// no move asks herdr nothing.
+pub async fn checkout_guard(stdin: &str) -> Option<String> {
+    checkout_guard_env(stdin, &|k| std::env::var(k).ok()).await
+}
+
+async fn checkout_guard_env(stdin: &str, env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mv = main_checkout_move(stdin)?;
+    agent_pane_env(env)
+        .await
+        .then(|| format!("{CHECKOUT_REFUSAL}\nBlocked: {}", mv.cmd))
 }
 
 /// A herdr command that types into a pane: `pane send-text|send-keys|run` or
@@ -2865,5 +3155,288 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_head_move_in_an_agent_panes_main_checkout_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        // A repository's own checkout has a .git directory; a linked worktree's is a file.
+        let main = root.path().join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /somewhere/worktrees/wt").unwrap();
+        let bare = root.path().join("elsewhere");
+        std::fs::create_dir(&bare).unwrap();
+        let call = |cmd: &str, cwd: &std::path::Path| {
+            main_checkout_move(
+                &json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": cwd })
+                    .to_string(),
+            )
+        };
+        // A real dir inside the main checkout: a `cd`/`-C` into it still runs the move there.
+        std::fs::create_dir(main.join("src")).unwrap();
+        for cmd in [
+            "git checkout main",
+            "git checkout -b x",
+            "git checkout -bx",
+            "git checkout -B x",
+            "git checkout -Bx",
+            "git checkout -d v1",
+            "git checkout --detach v1",
+            "git checkout --orphan n",
+            "git checkout -",
+            "git switch other",
+            "git switch -",
+            "git rebase main",
+            "git rebase -i HEAD~3",
+            "git reset --hard origin/main",
+            "git reset --soft HEAD~2",
+            "git reset --keep x",
+            "git reset origin/main",
+            "git reset HEAD~3",
+            "git checkout missing",
+            "gh pr checkout 7",
+            "gh -R o/r pr checkout 7",
+            "sudo git checkout main",
+            "sh -c 'git switch x'",
+            "cd src && git checkout x",
+            "git -C src checkout x",
+        ] {
+            assert!(
+                call(cmd, &main).is_some(),
+                "{cmd} passes in a main checkout"
+            );
+        }
+        // A directory named like a ref is still a switch candidate: git prefers the branch.
+        std::fs::create_dir(main.join("docs")).unwrap();
+        assert!(call("git checkout docs", &main).is_some());
+        // A `git -C` into a linked worktree works on it, not on the shared checkout.
+        assert_eq!(
+            call(&format!("git -C {} checkout x", wt.display()), &main),
+            None
+        );
+        for cmd in ["git checkout main", "git switch x", "git rebase main"] {
+            assert_eq!(call(cmd, &wt), None, "a linked worktree: {cmd}");
+            assert_eq!(call(cmd, &bare), None, "no checkout: {cmd}");
+        }
+        for cmd in [
+            "git checkout -- file",
+            "git checkout -q -- file",
+            "git checkout main -- file",
+            "git checkout --conflict merge -- file",
+            "git checkout --pathspec-from-file f",
+            "git checkout",
+            "git checkout .",
+            "git status",
+            "git log",
+            "git reset",
+            "git reset HEAD",
+            "git reset @",
+            "git reset --soft",
+            "git reset --soft HEAD",
+            "git reset --hard",
+            "git reset --hard HEAD",
+            "git reset -- file",
+            "git reset HEAD~2 -- f",
+            "git rebase --abort",
+            "git rebase --continue",
+            "git rebase --skip",
+            "git rebase --quit",
+            "git rebase --edit-todo",
+            "git rebase --show-current-patch",
+            "git --git-dir=/r/.git checkout x",
+            "git -C ~/r checkout x",
+            "git -C $R checkout x",
+            "GIT_DIR=/r/.git git checkout x",
+            "GIT_WORK_TREE=/r git checkout x",
+            "env GIT_DIR=/r/.git git checkout x",
+            "cd $R && git checkout x",
+            "cd - && git checkout x",
+            "cd && git checkout x",
+            "cd ~/r && git checkout x",
+            "cd nosuchdir && git checkout x",
+            "popd && git checkout x",
+            "ssh host git checkout x",
+            "gh pr view 7",
+            "gh pr diff 7",
+        ] {
+            for cwd in [&main, &wt, &bare] {
+                assert_eq!(call(cmd, cwd), None, "{cmd}");
+            }
+        }
+        // Not a Bash tool call, or a payload with no cwd: the hook's own dir decides.
+        assert_eq!(
+            main_checkout_move(
+                &json!({ "tool_name": "Read", "tool_input": { "command": "git checkout x" }, "cwd": &main })
+                    .to_string()
+            ),
+            None
+        );
+        assert_eq!(
+            main_checkout_move(
+                &json!({ "tool_name": "Bash", "tool_input": { "command": "git status" } })
+                    .to_string()
+            ),
+            None
+        );
+        // A bare word that names an existing file is a pathspec, not a ref.
+        std::fs::write(main.join("f.rs"), "x").unwrap();
+        assert_eq!(call("git checkout f.rs", &main), None);
+        assert_eq!(call("git reset f.rs", &main), None);
+        // A `cd`/`pushd` to a literal dir retargets the git command: into a worktree it
+        // passes, into the repository's own checkout it is refused, and a dir that does
+        // not exist yet (`git worktree add` would create it) passes.
+        assert_eq!(call("cd ../wt && git switch -c feat", &main), None);
+        assert_eq!(
+            call(
+                "git worktree add ../newtree && cd ../newtree && git switch -c feat",
+                &main
+            ),
+            None
+        );
+        let m = main.to_str().unwrap();
+        for cmd in [
+            format!("cd {m} && git checkout x"),
+            format!("pushd {m} && git checkout x"),
+            format!("git -C {m} checkout x"),
+        ] {
+            assert!(call(&cmd, &wt).is_some(), "{cmd}");
+        }
+    }
+
+    /// A fake `agent.get` endpoint: answers held=true with a running agent, held=false with
+    /// a pane back at its shell.
+    fn fake_agent_get(
+        dir: &std::path::Path,
+        held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> String {
+        let sock = dir.join("h.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let held = held.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                    let (rd, mut wr) = s.into_split();
+                    let _ = tokio::io::BufReader::new(rd).lines().next_line().await;
+                    let inner = if held.load(std::sync::atomic::Ordering::SeqCst) {
+                        json!({ "agent": "claude", "name": "a", "pane_id": "w:1" })
+                    } else {
+                        json!({ "name": "p", "pane_id": "w:1" })
+                    };
+                    let reply = json!({ "id": "fleet", "result": { "agent": inner } });
+                    let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+                });
+            }
+        });
+        sock.to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_persons_pane_or_shell_is_never_an_agent_pane() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::sync::Arc::new(AtomicBool::new(true));
+        let sock = fake_agent_get(dir.path(), held.clone());
+        // The pane's own env: herdr answers whether an agent holds the pane.
+        let pane = |k: &str| match k {
+            "HERDR_SOCKET_PATH" => Some(sock.clone()),
+            "HERDR_PANE_ID" => Some("w:1".into()),
+            _ => None,
+        };
+        assert!(agent_pane_env(&pane).await, "a pane an agent holds");
+        held.store(false, Ordering::SeqCst);
+        assert!(
+            !agent_pane_env(&pane).await,
+            "a pane back at its shell is a person's"
+        );
+        // A socket that never answers: the pane is a person's.
+        assert!(
+            !agent_pane_env(&|k| match k {
+                "HERDR_SOCKET_PATH" =>
+                    Some(dir.path().join("gone.sock").to_string_lossy().into_owned()),
+                "HERDR_PANE_ID" => Some("w:1".into()),
+                _ => None,
+            })
+            .await
+        );
+        // With no socket the marks spawn gave an Orca pane decide — both, not either.
+        assert!(
+            agent_pane_env(&|k| match k {
+                "AGENT_FLEET_AGENT" | "AGENT_FLEET_INSTANCE" => Some("x".into()),
+                _ => None,
+            })
+            .await
+        );
+        for mark in [
+            "AGENT_FLEET_AGENT",
+            "AGENT_FLEET_INSTANCE",
+            "HERDR_PANE_ID",
+            "HERDR_ENV",
+        ] {
+            assert!(
+                !agent_pane_env(&|k| (k == mark).then(|| "x".to_string())).await,
+                "{mark} alone"
+            );
+        }
+        assert!(!agent_pane_env(&|_| None).await, "a plain shell");
+        // The whole guard: a move is refused in the pane an agent holds, and passes in one
+        // back at its shell.
+        held.store(true, Ordering::SeqCst);
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        let call = |cmd: &str| {
+            json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": &main })
+                .to_string()
+        };
+        assert!(
+            checkout_guard_env(&call("git checkout x"), &pane)
+                .await
+                .is_some()
+        );
+        held.store(false, Ordering::SeqCst);
+        assert_eq!(
+            checkout_guard_env(&call("git checkout x"), &pane).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_without_a_move_never_asks_the_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        // A socket that counts its hits and never replies.
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let sock = dir.path().join("h.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                h.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let pane = |k: &str| match k {
+            "HERDR_SOCKET_PATH" => Some(sock.to_string_lossy().into_owned()),
+            "HERDR_PANE_ID" => Some("w:1".into()),
+            _ => None,
+        };
+        let call = |cmd: &str| {
+            json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": &main })
+                .to_string()
+        };
+        // The pure part decides first: a line with no move asks herdr nothing.
+        for cmd in ["ls", "git status", "cd /x && ls", "git checkout -- f"] {
+            assert_eq!(checkout_guard_env(&call(cmd), &pane).await, None, "{cmd}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no move asks no socket");
+        // A move on a socket that accepts but never replies waits its second and passes.
+        assert_eq!(
+            checkout_guard_env(&call("git checkout x"), &pane).await,
+            None
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

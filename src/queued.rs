@@ -456,7 +456,9 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
                     continue;
                 }
                 let mut c = tokio::process::Command::new(exe);
-                c.args(retry_args(&id, q)).current_dir(&q.request.dir);
+                c.args(retry_args(&id, q))
+                    .current_dir(&q.request.dir)
+                    .env("HERDR_SESSION", &host.cfg.session);
                 match crate::kill::limited(c, Wait::from_secs(60)).await {
                     Ok(o) if o.status.success() => {
                         done = true;
