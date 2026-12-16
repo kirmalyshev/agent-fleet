@@ -847,7 +847,8 @@ The agent's host moves its own record of the pane, its saved session, its incarn
 and the tells it is ringing to the new id in place, then renames the herdr pane (on Orca the
 terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the pane id kept). On
 herdr its own workspace follows (#795): a workspace with only this pane, still labelled with the old
-name (the one its spawn made), is relabelled; a shared or hand-relabelled workspace keeps its label,
+name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
+keeping that suffix; a shared or hand-relabelled workspace keeps its label,
 and a missing one is skipped. A herdr rename, of the pane or of that workspace, that fails is tried
 again 5 minutes later. A re-listing of a pane the hub holds under the new id
 keeps it (and its counters), even while herdr still says the old name. An inventory that read the
