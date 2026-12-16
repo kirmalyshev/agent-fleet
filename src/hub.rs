@@ -446,6 +446,31 @@ impl Hub {
         {
             return Err(Reject::Conflict(why));
         }
+        // #456: a second `msg.read` of a tell already read says nothing new: acknowledged,
+        // never logged.
+        if let (Known::MsgRead(_), Some(tell)) = (&e.body, &e.re)
+            && self
+                .state
+                .mail
+                .get(tell)
+                .is_some_and(|m| matches!(m.state(), crate::tell::MailState::Read { .. }))
+        {
+            return Ok(Accepted {
+                id: e.id.clone(),
+                duplicate: true,
+            });
+        }
+        // #456: a tell to an agent id the log never knew can only dead-letter hours later; it
+        // is refused at send time instead.
+        if let Known::MsgSent(m) = &e.body
+            && m.to.starts_with("agent:")
+            && !self.state.knows_agent(&m.to, e.ts)
+        {
+            return Err(Reject::BadRequest(format!(
+                "no agent {}: it never came up or was asked for here",
+                m.to
+            )));
+        }
         // A handoff request is sequenced through its target incarnation's one table too: a
         // second initiator's request is refused here, not merely ignored after it logged (#640).
         if let Some(why) = self.state.refuses_handoff_request(&e.clone().into_event()) {
@@ -2181,7 +2206,7 @@ mod tests {
             },
             "p",
             Known::MsgSent(MsgSent {
-                to: "agent:a/s/x".into(),
+                to: "coordinator".into(),
                 kind: "NOTE".into(),
                 reference: "r".into(),
                 text: "hi".into(),
@@ -2190,6 +2215,65 @@ mod tests {
             }),
         );
         serde_json::to_value(e).unwrap()
+    }
+
+    /// #456: a tell to an agent the log never knew is refused at send time, and a second
+    /// `msg.read` of a read tell is acknowledged without a log entry.
+    #[test]
+    fn a_tell_to_an_unknown_agent_is_refused_and_a_second_read_is_not_logged() {
+        let mut h = hub();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/b".into(),
+        };
+        let tell = |to: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/a".into(),
+                },
+                "p",
+                Known::MsgSent(MsgSent {
+                    to: to.into(),
+                    kind: "NOTE".into(),
+                    reference: "r".into(),
+                    text: "hi".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+        };
+        let got = h.submit(&serde_json::to_value(tell("agent:h/s/b")).unwrap());
+        assert!(
+            matches!(&got, Err(Reject::BadRequest(why)) if why.contains("no agent agent:h/s/b")),
+            "{got:?}"
+        );
+        let up = Envelope::new(
+            host,
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: me.id.clone(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        );
+        h.submit(&serde_json::to_value(up).unwrap()).unwrap();
+        let sent = h
+            .submit(&serde_json::to_value(tell("agent:h/s/b")).unwrap())
+            .unwrap();
+        let read = || Envelope::new(me.clone(), "p", Known::MsgRead(MsgRead {})).re(&sent.id);
+        let first = h.submit(&serde_json::to_value(read()).unwrap()).unwrap();
+        assert!(!first.duplicate);
+        let n = h.store.len().unwrap();
+        let second = h.submit(&serde_json::to_value(read()).unwrap()).unwrap();
+        assert!(second.duplicate, "{second:?}");
+        assert_eq!(h.store.len().unwrap(), n, "the second read is not logged");
     }
 
     #[test]

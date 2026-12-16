@@ -7791,6 +7791,23 @@ impl State {
         });
     }
 
+    /// Whether the log knows `agent` at all: up, away, down or gone, asked for or named the
+    /// lead of a spawn, given a role or named a role's lead, or renamed from (#456). A tell to
+    /// anything else is refused at send time.
+    pub fn knows_agent(&self, agent: &str, now: DateTime<Utc>) -> bool {
+        !matches!(self.life(agent, now), crate::presence::Life::Unknown)
+            || self.agents.contains_key(agent)
+            || self.renamed.contains_key(agent)
+            || self
+                .roles
+                .iter()
+                .any(|(id, r)| id == agent || r.lead.as_deref() == Some(agent))
+            || self
+                .spawns
+                .values()
+                .any(|s| s.request.agent == agent || s.request.lead.as_deref() == Some(agent))
+    }
+
     /// #503: a replacement request nobody will answer stops holding its agent's handoff open.
     /// It lapses once its record is pruned, or while it was never started past the window a
     /// host still begins a request in, its agent not up. A late answer still lands through the
@@ -15307,7 +15324,11 @@ mod tests {
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         let (ids, digest) = plan.digest.expect("the unread relay batches");
         assert_eq!(ids, vec!["u0", "u1"]);
-        assert!(digest.text.starts_with("2 relayed tells:"), "{}", digest.text);
+        assert!(
+            digest.text.starts_with("2 relayed tells:"),
+            "{}",
+            digest.text
+        );
     }
 
     #[test]
