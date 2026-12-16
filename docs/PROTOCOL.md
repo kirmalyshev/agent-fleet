@@ -224,6 +224,12 @@ task reassigned meanwhile is left alone: a completed issue or a merged pull requ
 `completed`, any other close writes `canceled`. When more than one host reports serving the
 repository, the first live one by name writes.
 
+`agent-fleet migrate` is the one-shot pass that folds the backlog accumulated before that
+check into the same rules: run as the root coordinator, it asks GitHub about every open
+task's record and ends the task when the record closed, when the task names no record and
+its owner is gone, or when its repository is connected on no live host — a dry run that
+counts `closed`, `no-issue`, `repo gone` and `stay` until `--apply` writes the ends.
+
 Attempts are a rolling-upgrade migration, not a second ordering system. Writers that read the
 hub's `/state` and send the current attempt or terminal id can run against an old hub, which
 accepts `re` without enforcing it; therefore writers and host daemons upgrade before the hub.
