@@ -2519,6 +2519,12 @@ mod tests {
             )
         };
         let mut h = hub();
+        h.submit(&ev(
+            "host:h",
+            json!({ "type": "host.health", "data": {
+            "host": "h", "disk_free": 1, "disk_total": 1, "agents": 1, "renames": true } }),
+        ))
+        .unwrap();
         h.submit(&up("agent:h/s/old", "w1:p1")).unwrap();
         h.submit(&up("agent:h/s/taken", "w2:p1")).unwrap();
         assert!(matches!(

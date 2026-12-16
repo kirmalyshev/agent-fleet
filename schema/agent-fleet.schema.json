@@ -843,6 +843,13 @@
               ],
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
+            "renames": {
+              "description": "The host follows `agent-fleet rename` (#711): it renames the herdr pane and its own\nrecord of it. Absent from an older host, whose agents the hub does not rename.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "repos": {
               "description": "Repositories this host serves (`[repos]` merged with its `--repo` flags), so routing can\ntell whether another host can take a spawn.",
               "items": {
@@ -4965,6 +4972,10 @@
                 }
               ],
               "description": "Machine load and memory from its last `host.health`; absent before host-load heartbeats."
+            },
+            "renames": {
+              "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
+              "type": "boolean"
             },
             "repos": {
               "description": "Repositories the host says it serves.",

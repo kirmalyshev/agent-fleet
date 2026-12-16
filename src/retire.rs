@@ -6564,6 +6564,7 @@ profile = "p"
                     claude_untrusted: None,
                     commit: None,
                     behind_since: None,
+                    renames: false,
                     ts: now - chrono::Duration::minutes(ago),
                     started: None,
                 },

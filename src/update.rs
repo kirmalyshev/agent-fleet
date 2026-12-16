@@ -2429,6 +2429,7 @@ chmod +x "$root/bin/agent-fleet"
                     claude_untrusted: None,
                     commit: commit.map(String::from),
                     behind_since: None,
+                    renames: false,
                     ts,
                     started: None,
                 },

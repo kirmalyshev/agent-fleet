@@ -5215,6 +5215,7 @@ profile = "devin"
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            renames: false,
             ts: Utc::now(),
             started: None,
         }
@@ -5439,6 +5440,7 @@ digest_sec = 0
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            renames: false,
             ts: Utc::now(),
             started: None,
         };
