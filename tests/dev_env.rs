@@ -29,15 +29,18 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-/// A free port with room above it for the test's slots.
+/// A base port whose three slot ports are all free, below the kernels' ephemeral ranges
+/// (Linux 32768+, macOS 49152+): a port `bind(:0)` picked could have its neighbours taken by
+/// any outgoing connection on a busy runner before the test listens on them (#770). Each call
+/// takes the next three ports, so this binary's tests never share one.
 fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(u32::MAX);
+    let start = std::process::id() % 4000 * 3;
+    let _ = NEXT.compare_exchange(u32::MAX, start, Ordering::SeqCst, Ordering::SeqCst);
     loop {
-        let p = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if (20000..65000).contains(&p) {
+        let p = 20000 + (NEXT.fetch_add(3, Ordering::SeqCst) % 12000) as u16;
+        if (p..p + 3).all(|q| TcpListener::bind(("127.0.0.1", q)).is_ok()) {
             return p;
         }
     }
