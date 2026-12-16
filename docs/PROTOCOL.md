@@ -824,7 +824,15 @@ up, not away, not a task).
 herdr is not followed: a pane herdr names otherwise than the hub (`herdr agent rename` alone) is
 a `doctor` finding (`name`) with the `agent-fleet rename` that makes the fleet follow. The fleet's
 name is the one tells, lead chains and tasks address, and only `rename` checks a new one and
-moves those records. Left alone, the host takes herdr's name at its next start as a new agent.
+moves those records. Left alone, the host keeps the fleet's id (#760): a pane herdr names
+otherwise is the agent the hub has up in that pane, of this host and session, while the pane runs
+the herdr session (`agent_session.value`) the host last saved under that id in `sessions.json`
+and that agent runs in no other pane. It is re-listed under that id, at every host start too: no
+`agent.down` of the old id, no `agent.up` of herdr's name. A pane that closed and opened another
+program runs another session, or none herdr reports, and is a new agent under herdr's name. The
+host holds the id rather than writing `agent.renamed` itself: it writes nothing new (no wire
+change, so any mix of hub and host versions agrees), and a name herdr chose skips the checks
+`rename` makes (a live name, a name a record still names, who may rename).
 
 The readers (the fold, the hub's checks and rewrites, the host's side, `host.health.renames`)
 ship before the writers (the `rename` and `task rename` commands, the `doctor` finding, and the
