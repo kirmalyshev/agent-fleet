@@ -97,8 +97,11 @@ with the decision and the evidence linked, then spawn on that issue. Never leave
 ## Asking the human
 
 Use one decisions surface: `agent-fleet ask <task> "<question>" --option ... --rec ... --context ...`.
-One card per question, with options and your recommendation. Put a page link to any picture in
-`--context`: a picture goes to the human as a page link, never only as a file attachment. Never
+One card per question, with options and your recommendation. An option's text is the button
+the human clicks: write each self-contained ("push the branch", not "b") and never restate the
+options in the question. `label — one-line detail` puts the detail under the label. Put a page
+link to any picture in `--context` (`Label: <url>` reads as an "Open <label>" link): a picture
+goes to the human as a page link, never only as a file attachment. Never
 ask in free text what an ask can carry, and never ask what the repository's rules already answer.
 
 - Check the hub's Asks view after you post one, and act on answers as they land.
