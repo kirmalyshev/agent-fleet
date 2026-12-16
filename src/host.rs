@@ -4938,15 +4938,16 @@ impl Host {
             seen.insert(pid);
             let key = format!("{}:{pid}", self.cfg.host);
             let known = state.unmanaged.get(&key);
-            if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd || u.started != p.started)
-            {
+            if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd) {
+                // `started` stays None on the wire until every deployed binary accepts it
+                // (events are deny_unknown_fields); phase 2 writes it.
                 self.publish(self.presence(Known::AgentUnmanaged(AgentUnmanaged {
                     host: self.cfg.host.clone(),
                     pid,
                     program: Some(p.name.clone()),
                     cwd: p.cwd.clone(),
                     since: Some(chrono::Utc::now()),
-                    started: p.started,
+                    started: None,
                 })))
                 .await;
             }
@@ -4959,7 +4960,7 @@ impl Host {
                     program: None,
                     cwd: None,
                     since: None,
-                    started: u.started,
+                    started: None,
                 })))
                 .await;
             }
@@ -5545,11 +5546,14 @@ impl Host {
                 let mut ok = true;
                 let mut grants = Vec::new();
                 for c in scan::lock_changes(seen.get(name), &now) {
+                    // `started`/`since` on a release stay None on the wire until every
+                    // deployed binary accepts them (events are deny_unknown_fields);
+                    // the seat's identity is host-local until phase 2 writes it.
                     let hold = |h: &scan::Seat| ResourceHold {
                         host: self.cfg.host.clone(),
                         resource: name.clone(),
                         pid: h.pid(),
-                        started: h.started(),
+                        started: None,
                         cwd: h
                             .cwd()
                             .map(str::to_string)
@@ -5557,20 +5561,18 @@ impl Host {
                         scope: h.scope().map(str::to_string),
                         since: h.since(),
                     };
-                    let released = |pid, started, since| {
+                    let released = |pid| {
                         Known::ResourceReleased(ResourceReleased {
                             host: self.cfg.host.clone(),
                             resource: name.clone(),
                             pid,
-                            started,
-                            since,
+                            started: None,
+                            since: None,
                         })
                     };
                     let body = match c {
-                        scan::LockChange::ReleasedAll => released(None, None, None),
-                        scan::LockChange::Released(s) => {
-                            released(Some(s.pid()), s.started(), Some(s.since()))
-                        }
+                        scan::LockChange::ReleasedAll => released(None),
+                        scan::LockChange::Released(s) => released(Some(s.pid())),
                         scan::LockChange::Taken(h) => Known::ResourceTaken(hold(h)),
                         scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold(h)),
                     };

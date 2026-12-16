@@ -2036,7 +2036,11 @@ fn hog_next(prev: Option<&Hog>, d: &ProcessHog, ts: DateTime<Utc>) -> Option<Hog
     if prev.is_some_and(|h| ts < h.ts) {
         return None;
     }
-    let same = prev.is_some_and(|h| h.group.started == d.started);
+    // A side that cannot name the start (a record or event a binary wrote before
+    // `started` existed) cannot disprove it is this attempt, so it matches.
+    let same = prev.is_some_and(|h| {
+        h.group.started.is_none() || d.started.is_none() || h.group.started == d.started
+    });
     // The report data a store keeps: the event's, with `since` kept from the record while
     // the start matches.
     let group = |d: &ProcessHog| HogGroup {
@@ -2046,9 +2050,11 @@ fn hog_next(prev: Option<&Hog>, d: &ProcessHog, ts: DateTime<Utc>) -> Option<Hog
         procs: d.procs,
         cpu_pct: d.cpu_pct,
         chain: d.chain.clone(),
-        started: d.started,
+        started: d
+            .started
+            .or(prev.filter(|_| same).and_then(|h| h.group.started)),
         since: prev
-            .filter(|h| h.group.started == d.started)
+            .filter(|_| same)
             .and_then(|h| h.group.since)
             .or(d.since)
             .or(Some(ts)),
@@ -2109,6 +2115,10 @@ pub struct Unmanaged {
     /// Absent in records written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+    /// The last report's event time: a set older than it — a spool's late replay — folds
+    /// nothing. Absent in records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<DateTime<Utc>>,
 }
 
 /// A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come
@@ -6685,28 +6695,38 @@ impl State {
                 let key = format!("{}:{}", d.host, d.pid);
                 match &d.program {
                     Some(program) => {
-                        self.unmanaged.insert(
-                            key,
-                            Unmanaged {
-                                host: d.host.clone(),
-                                pid: d.pid,
-                                program: program.clone(),
-                                cwd: d.cwd.clone(),
-                                since: d.since.unwrap_or(ts),
-                                started: d.started,
-                            },
-                        );
+                        // A report older than the record — a spool's late replay — is an
+                        // older attempt's event changing the state: refused.
+                        if !self
+                            .unmanaged
+                            .get(&key)
+                            .is_some_and(|u| u.ts.is_some_and(|t| ts < t))
+                        {
+                            self.unmanaged.insert(
+                                key,
+                                Unmanaged {
+                                    host: d.host.clone(),
+                                    pid: d.pid,
+                                    program: program.clone(),
+                                    cwd: d.cwd.clone(),
+                                    since: d.since.unwrap_or(ts),
+                                    started: d.started,
+                                    ts: Some(ts),
+                                },
+                            );
+                        }
                     }
                     None => {
                         // A clear names the start of the process it reports gone — one
                         // naming another start is a dead process's, not this record's,
-                        // and the reused pid's record stays. An older binary's clear
-                        // names nothing and still clears, as it always has.
+                        // and the reused pid's record stays. A record that cannot name
+                        // its start cannot disprove it is that attempt, and an older
+                        // binary's clear names nothing: both still clear, as always.
                         if d.started.is_none()
                             || self
                                 .unmanaged
                                 .get(&key)
-                                .is_some_and(|u| u.started == d.started)
+                                .is_some_and(|u| u.started.is_none() || u.started == d.started)
                         {
                             self.unmanaged.remove(&key);
                         }
@@ -10365,6 +10385,37 @@ mod tests {
         s.apply(&rep(Some("claude"), Some(t0)));
         s.apply(&rep(None, None));
         assert!(s.unmanaged.is_empty());
+        // A record that cannot name its start cannot disprove it is the attempt a
+        // started clear names: it clears too.
+        s.apply(&rep(Some("claude"), None));
+        s.apply(&rep(None, Some(t0)));
+        assert!(s.unmanaged.is_empty());
+    }
+
+    #[test]
+    fn an_unmanaged_set_older_than_the_record_folds_nothing() {
+        let mut s = State::default();
+        let t0 = Utc::now();
+        let rep = |program: &str, started| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUnmanaged(AgentUnmanaged {
+                    host: "h".into(),
+                    pid: 42,
+                    program: Some(program.into()),
+                    cwd: None,
+                    since: None,
+                    started,
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&rep("claude", Some(t0)));
+        // A report older than the record — a spool's late replay — is refused.
+        let mut stale = rep("zsh", Some(t0));
+        stale.ts -= chrono::Duration::minutes(5);
+        s.apply(&stale);
+        assert_eq!(s.unmanaged["h:42"].program, "claude");
     }
 
     #[test]

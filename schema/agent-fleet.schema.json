@@ -8511,6 +8511,14 @@
                 "string",
                 "null"
               ]
+            },
+            "ts": {
+              "description": "The last report's event time: a set older than it — a spool's late replay — folds\nnothing. Absent in records written before the field existed.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

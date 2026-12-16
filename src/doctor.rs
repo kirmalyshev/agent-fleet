@@ -4054,6 +4054,7 @@ mod tests {
                 cwd: Some("/w/x".into()),
                 since: now - Duration::minutes(10),
                 started: Some(now - Duration::minutes(20)),
+                ts: Some(now),
             },
         );
         let f = findings(&s, now);

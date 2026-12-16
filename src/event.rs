@@ -2203,6 +2203,46 @@ mod tests {
     }
 
     #[test]
+    fn the_seat_fields_read_the_old_wire_shape_and_write_none_of_their_own() {
+        // Events are deny_unknown_fields: the deployed binary refuses an event carrying
+        // `started`/`since`, so until phase 2 every writer sends none and the serialized
+        // event is byte-identical. Both directions are pinned here.
+        let hold: ResourceHold = serde_json::from_value(serde_json::json!({
+            "host": "h", "resource": "r", "pid": 7, "since": "2025-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(hold.started.is_none());
+        assert!(!serde_json::to_string(&hold).unwrap().contains("started"));
+
+        let released: ResourceReleased = serde_json::from_value(serde_json::json!({
+            "host": "h", "resource": "r", "pid": 7
+        }))
+        .unwrap();
+        assert!(released.started.is_none() && released.since.is_none());
+        let s = serde_json::to_string(&released).unwrap();
+        assert!(!s.contains("started") && !s.contains("since"), "{s}");
+
+        let unmanaged: AgentUnmanaged = serde_json::from_value(serde_json::json!({
+            "host": "h", "pid": 7, "program": "claude"
+        }))
+        .unwrap();
+        assert!(unmanaged.started.is_none());
+        assert!(
+            !serde_json::to_string(&unmanaged)
+                .unwrap()
+                .contains("started")
+        );
+
+        // And a peer that does write them is still read.
+        let hold: ResourceHold = serde_json::from_value(serde_json::json!({
+            "host": "h", "resource": "r", "pid": 7,
+            "started": "2025-01-01T00:00:00Z", "since": "2025-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(hold.started.is_some());
+    }
+
+    #[test]
     fn in_place_defaults_to_false_and_is_only_written_when_true() {
         let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
             "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
