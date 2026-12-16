@@ -10771,8 +10771,9 @@ profile = "devin"
     }
 
     #[test]
-    fn a_lead_spawned_in_place_by_default_hands_off_in_place() {
-        // The request's `in_place` is what the level default (#702) writes: no flag was passed.
+    fn a_lead_spawn_handed_off_in_place_keeps_its_level_place_and_checkout() {
+        // The level default (#702) writes `in_place` on the request; the handoff carries it,
+        // the level and the checkout home forward.
         let c = cfg(CFG).unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.md"), "implementer brief").unwrap();

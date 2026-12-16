@@ -1164,9 +1164,10 @@ pub struct CheckoutMove {
 }
 
 /// Every command in a shell line that moves a checkout's HEAD — `git checkout <ref>` (but not
-/// `git checkout -- <path>`), `git checkout -b/-B`, `git switch`, `gh pr checkout`,
-/// `git reset --hard <ref>` or `git rebase` — wherever `scan_cmds` finds it. One sent to another
-/// machine (`ssh <host> …`) moves no local checkout.
+/// `git checkout [--] <path>` or `git checkout <ref> -- <path>`), `git checkout -b/-B`,
+/// `git switch`, `gh pr checkout`, `git reset <mode> <ref>` or `git rebase` (its recovery
+/// flags pass) — wherever `scan_cmds` finds it. One sent to another machine (`ssh <host> …`)
+/// moves no local checkout.
 pub fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
     let found = std::cell::RefCell::new(Vec::new());
     scan_cmds(line, 0, false, &|w: &[String], remote| {
@@ -1219,24 +1220,32 @@ fn head_move(w: &[String]) -> Option<CheckoutMove> {
             }
             let sub = w.get(i)?;
             let moves = match sub.as_str() {
-                "switch" | "rebase" => true,
-                // Words before `--` are flags or a ref; a ref — or a switching flag — moves
-                // HEAD. What follows `--` is pathspecs, which never do.
+                "switch" => true,
+                // `--abort` and its kin recover a rebase already running; the rest move HEAD.
+                "rebase" => !w[i + 1..]
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--abort" | "--continue" | "--skip" | "--quit")),
+                // Words before `--` are flags or a ref: a switching flag always moves HEAD,
+                // and a bare word does too — unless a `--` follows and makes it the tree-ish
+                // of a pathspec restore. What follows `--` never moves it.
                 "checkout" => {
+                    let rest = &w[i + 1..];
+                    let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
                     let mut switches = false;
                     let mut j = 0;
-                    while let Some(a) = w.get(i + 1 + j) {
-                        if a == "--" {
-                            break;
-                        }
-                        match a.as_str() {
+                    while j < boundary {
+                        match rest[j].as_str() {
                             "-b" | "-B" | "-d" | "--detach" | "--orphan" | "-" => {
+                                switches = true;
+                                break;
+                            }
+                            a if a.starts_with("-b") || a.starts_with("-B") => {
                                 switches = true;
                                 break;
                             }
                             "--conflict" | "--pathspec-from-file" => j += 1,
                             a if !a.starts_with('-') => {
-                                switches = true;
+                                switches = boundary == rest.len();
                                 break;
                             }
                             _ => {}
@@ -1245,17 +1254,22 @@ fn head_move(w: &[String]) -> Option<CheckoutMove> {
                     }
                     switches
                 }
+                // An explicit mode makes a bare word a commit, not a pathspec: it moves the
+                // branch. `git reset` alone, or with `-- <path>`, only unstages.
                 "reset" => {
-                    let mut hard = false;
+                    let mut mode = false;
                     let mut has_ref = false;
                     for a in w[i + 1..].iter().take_while(|a| a.as_str() != "--") {
-                        if a.as_str() == "--hard" {
-                            hard = true;
+                        if matches!(
+                            a.as_str(),
+                            "--hard" | "--soft" | "--mixed" | "--keep" | "--merge"
+                        ) {
+                            mode = true;
                         } else if !a.starts_with('-') {
                             has_ref = true;
                         }
                     }
-                    hard && has_ref
+                    mode && has_ref
                 }
                 _ => false,
             };
@@ -3039,13 +3053,18 @@ mod tests {
         for cmd in [
             "git checkout main",
             "git checkout -b x",
+            "git checkout -bx",
             "git checkout -B x",
+            "git checkout -Bx",
             "git checkout --detach v1",
             "git checkout -",
             "git switch other",
             "git switch -",
             "git rebase main",
+            "git rebase -i HEAD~3",
             "git reset --hard origin/main",
+            "git reset --soft HEAD~2",
+            "git reset --keep x",
             "gh pr checkout 7",
             "gh -R o/r pr checkout 7",
             "sudo git checkout main",
@@ -3071,12 +3090,20 @@ mod tests {
         for cmd in [
             "git checkout -- file",
             "git checkout -q -- file",
+            "git checkout main -- file",
             "git checkout --conflict merge -- file",
             "git checkout",
             "git status",
             "git log",
+            "git reset",
+            "git reset HEAD",
+            "git reset f.rs",
+            "git reset --soft",
             "git reset --hard",
             "git reset -- file",
+            "git reset HEAD~2 -- f",
+            "git rebase --abort",
+            "git rebase --continue",
             "gh pr view 7",
             "gh pr diff 7",
         ] {

@@ -1548,10 +1548,13 @@ pane no agent holds, a write to another machine (`--machine`, `--remote`,
 `ssh <host> herdr …`) and any write the hook cannot check (no `HERDR_SOCKET_PATH`, no answer, a
 target in a shell variable). A spawn's first prompt comes from the host, not from Bash. In an
 agent's pane (a herdr pane's `HERDR_*` env, or an Orca pane's `AGENT_FLEET_AGENT`) whose working
-directory — the payload's `cwd`, else the hook's own — is a repository's own checkout (a `.git`
-directory; a linked worktree's is a file), it also refuses a command that moves that checkout's
-HEAD: `git checkout <ref>` (not `git checkout -- <path>`), `git checkout -b/-B`, `git switch`,
-`gh pr checkout`, `git reset --hard <ref>` or `git rebase` — the repository's own checkout is
+directory — the payload's `cwd`, else the hook's own, or the checkout a `git -C` in the command
+aims it at — is a repository's own checkout (a `.git` directory; a linked worktree's is a
+file), it also refuses a command that moves that checkout's HEAD: `git checkout <ref>` and its
+switching forms (`-b/-B`, `-d/--detach`, `--orphan`, `-`), `git switch`, `gh pr checkout`,
+`git reset <mode> <ref>` or `git rebase` (`--abort`/`--continue`/`--skip`/`--quit` recover, and
+pass) — not `git checkout -- <path>` or `git checkout <ref> -- <path>`, which only restore a
+pathspec — the repository's own checkout is
 shared with the deployed binary and every in-place agent, so the refusal points at a worktree
 (`git worktree add`) or `gh pr diff`. It
 guards against a slip, not against an agent set on evading it.

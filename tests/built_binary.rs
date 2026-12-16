@@ -486,6 +486,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
             .env("XDG_DATA_HOME", h.join("data"))
             .env("XDG_CONFIG_HOME", h.join("config"))
             .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
             .spawn()
             .unwrap(),
     );
@@ -520,6 +521,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
             .env("AGENT_FLEET_CONFIG_DIR", h.join("cfg"))
             .env("AGENT_FLEET_GH", &gh)
             .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
             .current_dir(&repo)
             .output()
             .unwrap()
@@ -574,14 +576,18 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut found = None;
     while Instant::now() < until {
-        if let Some((in_place, branch)) = place("agent:h/s/wt-1") {
-            assert!(!in_place, "--branch asks for a worktree");
-            assert_eq!(branch, "x");
+        if let Some(p) = place("agent:h/s/wt-1") {
+            found = Some(p);
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    let (in_place, branch) = found.expect("no spawn for wt-1");
+    assert!(!in_place, "--branch asks for a worktree");
+    assert_eq!(branch, "x");
     // An implementer is unchanged.
     let out = spawn(&["--name", "im-1", "--no-wait"]);
     assert!(
@@ -589,13 +595,19 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut found = None;
     while Instant::now() < until {
-        if let Some((in_place, _)) = place("agent:h/s/im-1") {
-            assert!(!in_place, "an implementer still gets a worktree");
+        if let Some(p) = place("agent:h/s/im-1") {
+            found = Some(p);
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(
+        !found.expect("no spawn for im-1").0,
+        "an implementer still gets a worktree"
+    );
     // And --dry-run says which applies.
     let out = spawn(&["--level", "domain-lead", "--name", "ld-2", "--dry-run"]);
     let says = String::from_utf8_lossy(&out.stdout);
