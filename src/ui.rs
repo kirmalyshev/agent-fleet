@@ -925,6 +925,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                renames: false,
                 ts: now,
                 started: None,
             },

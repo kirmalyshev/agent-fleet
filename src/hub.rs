@@ -128,7 +128,10 @@ impl Hub {
                 duplicate: true,
             });
         }
-        let e = event::parse_strict(raw)?;
+        let mut e = event::parse_strict(raw)?;
+        // An old id a rename replaced, that nothing holds again, is written as the current one:
+        // a tell queued before the rename, a task write, a host that has not folded it (#711).
+        self.state.canonical(&mut e);
         if !scope.may_post(&e.actor) {
             return Err(Reject::Forbidden(format!(
                 "this token may not post as {}",
@@ -138,6 +141,14 @@ impl Hub {
         // Assignment, release and every task-state write move through the same ownership table
         // the fold uses: the sequencer refuses what the table does not list.
         if let Some(why) = self.state.refuses_task_event(&e.clone().into_event()) {
+            return Err(Reject::Conflict(why));
+        }
+        let raw_event = e.clone().into_event();
+        if let Some(why) = self
+            .state
+            .refuses_rename(&raw_event)
+            .or_else(|| self.state.refuses_task_rename(&raw_event))
+        {
             return Err(Reject::Conflict(why));
         }
         // A handoff request is sequenced through its target incarnation's one table too: a
@@ -2493,6 +2504,60 @@ mod tests {
         assert!(same(b"abc", b"abc"));
         assert!(!same(b"abc", b"abd"));
         assert!(!same(b"", b"abc"));
+    }
+
+    #[test]
+    fn after_a_rename_the_old_id_reaches_the_agent_and_a_duplicate_is_refused() {
+        let ev = |actor: &str, body: Value| {
+            let kind = if actor.starts_with("host:") {
+                "host"
+            } else {
+                "agent"
+            };
+            let mut v = body;
+            v["id"] = ulid::Ulid::new().to_string().into();
+            v["v"] = 1.into();
+            v["ts"] = json!(chrono::Utc::now());
+            v["actor"] = json!({ "kind": kind, "id": actor });
+            v["project"] = "p".into();
+            v
+        };
+        let up = |a: &str, pane: &str| {
+            ev(
+                "host:h",
+                json!({ "type": "agent.up", "data": {
+                "agent": a, "host": "h", "state": "idle", "pane": pane } }),
+            )
+        };
+        let rename = |to: &str| {
+            ev(
+                "agent:h/s/old",
+                json!({ "type": "agent.renamed", "data": {
+                "agent": to, "pane": "w1:p1", "from": "agent:h/s/old", "rule": "rename" } }),
+            )
+        };
+        let mut h = hub();
+        h.submit(&ev(
+            "host:h",
+            json!({ "type": "host.health", "data": {
+            "host": "h", "disk_free": 1, "disk_total": 1, "agents": 1, "renames": true } }),
+        ))
+        .unwrap();
+        h.submit(&up("agent:h/s/old", "w1:p1")).unwrap();
+        h.submit(&up("agent:h/s/taken", "w2:p1")).unwrap();
+        assert!(matches!(
+            h.submit(&rename("agent:h/s/taken")),
+            Err(Reject::Conflict(m)) if m.contains("already up")
+        ));
+        h.submit(&rename("agent:h/s/new")).unwrap();
+        let tell = ev(
+            "agent:h/s/taken",
+            json!({ "type": "msg.sent", "data": {
+            "to": "agent:h/s/old", "kind": "NOTE", "ref": "r", "text": "hi" } }),
+        );
+        h.submit(&tell).unwrap();
+        let to: Vec<&str> = h.state.mail.values().map(|m| m.msg.to.as_str()).collect();
+        assert_eq!(to, ["agent:h/s/new"]);
     }
 
     #[test]

@@ -76,8 +76,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`, `target`, `rotate`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane` and `path` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -125,6 +125,44 @@ pub fn unknown_panes(
                     name.map_or(String::new(), |n| format!(" ({n})"))
                 ),
             )
+        })
+        .collect()
+}
+
+/// `name`: a pane the hub holds under another name than herdr's (#711). The fleet's name is the
+/// one tells, doorbells, lead chains and tasks address, so a herdr-side rename is shown, not
+/// taken over: only `agent-fleet rename` moves those records, after its checks. Left alone, the
+/// host takes herdr's name at its next start as a new agent without the old one's work.
+pub fn name_mismatches(
+    s: &State,
+    host: &str,
+    session: &str,
+    panes: &[(String, Option<String>)],
+) -> Vec<Finding> {
+    let prefix = crate::spawn::agent_prefix(host, session);
+    panes
+        .iter()
+        .filter_map(|(pane, name)| {
+            let name = name.as_deref().filter(|n| !n.is_empty())?;
+            let (id, _) = s
+                .agents
+                .iter()
+                .find(|(id, a)| id.starts_with(&prefix) && a.pane.as_deref() == Some(pane))?;
+            let ours = crate::spawn::short(id);
+            if ours == name {
+                return None;
+            }
+            let detail = if s.renamed_to(&format!("{prefix}{name}")) == Some(id) {
+                format!(
+                    "herdr still calls {pane} {name}, renamed to {ours}; its host renames it in herdr within a tick, and tries again every 5 minutes"
+                )
+            } else {
+                format!(
+                    "herdr calls {pane} {name}, the fleet {ours}; agent-fleet rename {id} {name} \
+                     moves its task, roles and tells, else its host's next start makes {name} a new agent"
+                )
+            };
+            Some(finding("name", format!("{host}:{pane}"), detail))
         })
         .collect()
 }
@@ -1686,6 +1724,47 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_herdr_names_otherwise_is_a_finding_with_the_rename_command() {
+        use crate::event::AgentState;
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/old-1".into(),
+            crate::state::Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: Some("w1:p1".into()),
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        let panes = |n: &str| [("w1:p1".to_string(), Some(n.to_string()))];
+        assert!(name_mismatches(&s, "h", "s", &panes("old-1")).is_empty());
+        let got = name_mismatches(&s, "h", "s", &panes("new-1"));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0]
+                .detail
+                .contains("agent-fleet rename agent:h/s/old-1 new-1 moves"),
+            "{}",
+            got[0].detail
+        );
+        // A rename the fleet made that herdr has not taken yet says so, with no command.
+        s.renamed
+            .insert("agent:h/s/new-1".into(), "agent:h/s/old-1".into());
+        let got = name_mismatches(&s, "h", "s", &panes("new-1"));
+        assert!(
+            got[0].detail.contains("herdr still calls"),
+            "{}",
+            got[0].detail
+        );
+    }
+
+    #[test]
     fn a_herdr_agent_the_hub_lacks_is_a_finding_with_the_adopt_command() {
         use crate::event::AgentState;
         let mut s = State::default();
@@ -2299,6 +2378,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                renames: false,
                 ts: now,
                 started: None,
             },
@@ -2350,6 +2430,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            renames: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
         };
@@ -2421,6 +2502,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            renames: false,
             ts: now,
             started: None,
         };
@@ -2477,6 +2559,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
+                renames: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
             },
@@ -2550,6 +2633,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
+            renames: false,
             ts: now - reported_ago,
             started: None,
         };
@@ -2604,6 +2688,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            renames: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
         };
@@ -3065,6 +3150,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
+                renames: false,
                 ts: now - Duration::minutes(age),
                 started: None,
             };
@@ -3105,6 +3191,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
+                renames: false,
                 ts: now,
                 started: None,
             };
@@ -4351,6 +4438,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                renames: false,
                 ts: now,
                 started: None,
             },

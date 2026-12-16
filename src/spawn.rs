@@ -4935,6 +4935,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut retire_served = crate::retire::Served::load(&host.cfg.data_dir);
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
+    let mut rename_failed = std::collections::HashMap::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
     let mut merge_terminal_seen: HashSet<String> = HashSet::new();
     let mut review_warned: HashSet<String> = HashSet::new();
@@ -4989,6 +4990,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         crate::retire::serve(&host, &mut retire_served).await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
+        host.renamed(state, &mut rename_failed).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
         host.program_screens(state).await;
@@ -5378,6 +5380,7 @@ profile = "devin"
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            renames: false,
             ts: Utc::now(),
             started: None,
         }
@@ -5602,6 +5605,7 @@ digest_sec = 0
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            renames: false,
             ts: Utc::now(),
             started: None,
         };

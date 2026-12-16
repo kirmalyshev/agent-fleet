@@ -420,6 +420,13 @@ impl Agents {
             Presence::LeftUnseen { .. } => None,
         }
     }
+
+    /// `rename` (#711): the presence of `from`, up or away, is `to`'s now.
+    pub(crate) fn rename(&mut self, from: &str, to: &str) {
+        if let Some(p) = self.0.remove(from) {
+            self.0.insert(to.to_string(), p);
+        }
+    }
 }
 
 /// Fixtures only: the product writes through `apply`.
