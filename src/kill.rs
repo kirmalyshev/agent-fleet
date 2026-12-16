@@ -63,7 +63,7 @@ pub type Table = HashMap<u32, Proc>;
 
 /// Programs that are agents wherever they run.
 /// The agent programs: anything running one of these outside a herdr pane is unmanaged.
-pub(crate) const AGENTS: &[&str] = &["claude", "devin", "codex", "agy"];
+pub(crate) const AGENTS: &[&str] = &["claude", "devin", "codex", "agy", "omp"];
 /// Terminal multiplexers whose panes hold agents.
 const MUX: &[&str] = &["herdr"];
 
@@ -1132,7 +1132,7 @@ fn first_arg(w: &[String]) -> Option<&String> {
     w.iter().find(|a| !a.starts_with('-'))
 }
 
-/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex` or `agy` run for a
+/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy` or `omp` run for a
 /// session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
 /// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
 pub fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
@@ -2814,6 +2814,37 @@ mod tests {
         ] {
             assert!(agent_start(line, true).is_some(), "{line}");
         }
+    }
+
+    #[test]
+    fn the_hook_and_the_kill_guard_know_omp() {
+        // A bare omp run is an unmanaged agent outside herdr, like every AGENTS program.
+        let call = |cmd: &str| {
+            hook(
+                &serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd } })
+                    .to_string(),
+            )
+        };
+        assert!(call("omp").unwrap().contains("every agent runs in herdr"));
+        assert!(
+            call("omp --mode x")
+                .unwrap()
+                .contains("Blocked: omp --mode x")
+        );
+        assert!(agent_start("omp", true).is_some());
+        // An omp process is an agent wherever it runs: refused, never a killable leftover.
+        let mut t = fleet();
+        t.insert(
+            600,
+            Proc {
+                ppid: 1,
+                name: "omp".into(),
+                args: None,
+                service: None,
+            },
+        );
+        assert!(is_agent(&t, 600));
+        assert!(never_killable(&t, 600).is_some());
     }
 
     #[test]

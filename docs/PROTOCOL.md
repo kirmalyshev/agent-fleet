@@ -268,7 +268,7 @@ going down and coming back, and only an `agent.role` without `level` removes it.
 reports (`agent-fleet role`, and what keeps a lead from being idle) are only those that are up.
 
 `agent.quota` is the usage quota of one agent program account on one host — each machine is
-logged in to its own accounts, so `kind` (`claude`, `codex`, `devin`, `agy`, or anything new) is
+logged in to its own accounts, so `kind` (`claude`, `codex`, `devin`, `agy`, `omp`, or anything new) is
 scoped per host. A claude profile that exports `CLAUDE_CONFIG_DIR` is a separate account: its
 quota kind is `claude@<the configured value, with non-path characters percent-encoded>` rather than plain `claude`, so routing and `ps`
 never confuse it with the stock account. The raw configured value is the account key, so different
@@ -1520,6 +1520,17 @@ also drops the session's live context size (the last request's input,
 `total_input_tokens` is the session's cumulative input, so neither is read, #458) into `claude-context/<agent>.json` in the instance's data
 dir, keyed by the pane's agent id so a rotation under the same name replaces its own snapshot.
 
+`agent-fleet coordinator` prints the machine's coordinator prompt with its connected repositories
+and the paths of their project rules. With `claude` or `omp` it starts that program in the current
+terminal; `claude --pane <id>` types the start command into that herdr pane's shell prompt instead.
+Both receive the same first message: take the root-coordinator role, list repositories,
+then start the first tick. Claude reads the prompt from `coordinator-prompt.md` and takes the
+machine's `[coordinator] model` when set. Oh My Pi receives the full text as one
+`--append-system-prompt` argument — refused past Linux's 128 KiB cap on one argument — then the
+first message as a positional argument, with no Claude settings; `--pane` is refused for it.
+`coordinator rotate` requires the up role holder's reported kind to be `claude`: it never
+replaces a different program with Claude.
+
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (off
 unless set) and its snapshot is fresh (written in the last 10 minutes) and at or over the
@@ -2234,10 +2245,14 @@ The machine's rules are `fleet.toml` and its brief in the instance's config dire
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
 under it for the others; `AGENT_FLEET_CONFIG_DIR` names the directory outright. `agent-fleet init`
 writes both from `docs/fleet.example.toml` and `docs/brief.example.md`, reduced to the agent
-programs on `PATH` (`claude`, `codex`, `devin`, `agy`; the template verbatim when none is found):
+programs on `PATH` (`claude`, `codex`, `devin`, `agy`, `omp`; the template verbatim when none is found):
 a profile whose program is missing is dropped, and every mention of it — a `fallback`, a rule's
 `profile` — resolves down the fallback chain to the first program that is there, a mention with
-none dropping its rule; it never overwrites a file. It also lists the user-level skills
+none dropping its rule. The standalone `omp` profile is outside the fallback chain. When that
+chain has no installed program and `omp` is present, the default rule targets `omp`; otherwise
+select it with `--profile omp`. The host passes kind `omp` to the mux's `agent.start` unchanged;
+tmux's accepts only claude and codex, and Orca's detection of it is untested.
+`init` never overwrites a file. It also lists the user-level skills
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)
 that name herdr, tmux or cmux, and warns that in a fleet agents message each other with `tell`
 and start agents with `spawn`; it changes nothing about them. A checkout with its own
