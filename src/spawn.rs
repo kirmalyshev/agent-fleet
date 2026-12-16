@@ -3696,30 +3696,38 @@ fn tail_bytes(s: &str, n: usize) -> String {
 }
 
 /// Answers request `id` with a failed `spawn.result`, unless its attempt state is cooling or
-/// terminally refused. The first attempt rings `SPAWN-FAILED <name>: <error>` to whoever asked
+/// terminal. The first attempt rings `SPAWN-FAILED <name>: <error>` to whoever asked
 /// and to the agent's lead (once each): a `--no-wait` requester is not watching. A recipient
 /// outside the fleet tree is never rung on the fleet's own initiative — the coordinator hears
 /// (`State::outcome_recipient`). A retry does not ring again.
 async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
-    let write = {
+    let event = {
         let mut rejects = host.rejects.lock().unwrap();
         rejects.writing_or_begin(id, error, Utc::now())
     };
-    if !write {
+    let Some(event) = event else {
         return;
-    }
+    };
     let ring = host.reject_rings.lock().unwrap().insert(id.to_string());
-    let mv = write_reject(host, id, sp, error, s, ring).await;
+    let mv = write_reject(host, id, sp, error, s, ring, &event).await;
     let refused = match &mv {
         RejectMove::Refused { why, .. } => Some(why.clone()),
         _ => None,
     };
-    let finished = host.rejects.lock().unwrap().finish(id, mv);
+    let (finished, capped) = {
+        let mut rejects = host.rejects.lock().unwrap();
+        let finished = rejects.finish(id, mv);
+        (finished, rejects.capped(id))
+    };
     if !finished {
         eprintln!("agent-fleet host: spawn {id}: reject answer finished with no recorded attempt");
     } else if let Some(why) = refused {
         eprintln!(
             "agent-fleet host: spawn {id}: the hub refused its reject answer permanently: {why}"
+        );
+    } else if capped {
+        eprintln!(
+            "agent-fleet host: spawn {id}: reject answer never folded after {REJECT_RETRY_MAX} attempts; giving up"
         );
     }
 }
@@ -3733,9 +3741,10 @@ async fn write_reject(
     error: &str,
     s: &State,
     ring: bool,
+    event: &str,
 ) -> RejectMove {
     let r = &sp.request;
-    let answer = host
+    let mut answer = host
         .presence(Known::SpawnResult(SpawnResult {
             agent: r.agent.clone(),
             ok: false,
@@ -3744,7 +3753,8 @@ async fn write_reject(
             error: Some(error.to_string()),
         }))
         .re(id);
-    let event = answer.id.clone();
+    answer.id = event.to_string();
+    let event = event.to_string();
     let outcome = host.publish_outcome(answer).await;
     let mv = match outcome {
         crate::host::PublishOutcome::Written => RejectMove::Written { event },
@@ -4746,10 +4756,16 @@ fn reject_retry_after(attempt: u32) -> chrono::Duration {
     chrono::Duration::minutes(minutes)
 }
 
+/// How many times one failed answer is sent before this process stops retrying it. At the
+/// backoff above, the eighth send is one hour after the first; the spool itself still replays
+/// anything it holds, so more copies of the same answer do not help a fold that never took it.
+const REJECT_RETRY_MAX: u32 = 8;
+
 /// One spawn's failed answer. `Ready` is no attempt yet, `Writing` is the publish in this
-/// scan, `Cooling` waits out the backoff after it, and `Refused` is terminal: the hub gave a
-/// verdict retrying cannot change. The answer text lives on the attempt so a later scan can
-/// re-send the same answer rather than reinterpret the request.
+/// scan, `Cooling` waits out the backoff after it, and `Refused` and `Capped` are terminal:
+/// the hub gave a verdict retrying cannot change, or the answer never folded by the cap. The
+/// answer text lives on the attempt so a later scan can re-send the same answer rather than
+/// reinterpret the request.
 #[derive(Debug, Clone, PartialEq)]
 enum RejectPhase {
     Ready,
@@ -4757,6 +4773,7 @@ enum RejectPhase {
         attempt: u32,
         at: DateTime<Utc>,
         error: String,
+        event: String,
     },
     Cooling {
         attempt: u32,
@@ -4769,13 +4786,21 @@ enum RejectPhase {
         event: String,
         why: String,
     },
+    Capped {
+        attempt: u32,
+        event: String,
+    },
 }
 
 /// What happens to one reject answer attempt.
 #[derive(Debug, Clone, PartialEq)]
 enum RejectMove {
-    /// A scan begins an answer at `at`.
-    Begin { at: DateTime<Utc>, error: String },
+    /// A scan begins an answer at `at`, as event `event`.
+    Begin {
+        at: DateTime<Utc>,
+        error: String,
+        event: String,
+    },
     /// Its `spawn.result` reached the hub or the spool.
     Written { event: String },
     /// Its `spawn.result` did not reach the replica, for a reason a retry may repair.
@@ -4785,14 +4810,16 @@ enum RejectMove {
 }
 
 /// The reject-answer transition table. `None` is a move it does not list; no side effects.
+/// A verdict or completion names its event, so one attempt never ends another.
 fn reject_next(phase: &RejectPhase, mv: &RejectMove) -> Option<RejectPhase> {
     use RejectMove as M;
     use RejectPhase as P;
     match (phase, mv) {
-        (P::Ready, M::Begin { at, error }) => Some(P::Writing {
+        (P::Ready, M::Begin { at, error, event }) => Some(P::Writing {
             attempt: 1,
             at: *at,
             error: error.clone(),
+            event: event.clone(),
         }),
         (
             P::Cooling {
@@ -4801,21 +4828,46 @@ fn reject_next(phase: &RejectPhase, mv: &RejectMove) -> Option<RejectPhase> {
                 error,
                 ..
             },
-            M::Begin { at, .. },
-        ) if *at >= *since + reject_retry_after(*attempt) => Some(P::Writing {
-            attempt: attempt + 1,
-            at: *at,
-            error: error.clone(),
-        }),
-        (P::Writing { attempt, at, error }, M::Written { event } | M::Unwritten { event }) => {
-            Some(P::Cooling {
-                attempt: *attempt,
+            M::Begin { at, event, .. },
+        ) if *attempt < REJECT_RETRY_MAX && *at >= *since + reject_retry_after(*attempt) => {
+            Some(P::Writing {
+                attempt: attempt + 1,
                 at: *at,
                 error: error.clone(),
                 event: event.clone(),
             })
         }
-        (P::Writing { attempt, .. }, M::Refused { event, why }) => Some(P::Refused {
+        (
+            P::Writing {
+                attempt,
+                at,
+                error,
+                event: writing,
+            },
+            M::Written { event } | M::Unwritten { event },
+        ) if writing == event => {
+            if *attempt >= REJECT_RETRY_MAX {
+                Some(P::Capped {
+                    attempt: *attempt,
+                    event: event.clone(),
+                })
+            } else {
+                Some(P::Cooling {
+                    attempt: *attempt,
+                    at: *at,
+                    error: error.clone(),
+                    event: event.clone(),
+                })
+            }
+        }
+        (
+            P::Writing {
+                attempt,
+                event: writing,
+                ..
+            },
+            M::Refused { event, why },
+        ) if writing == event => Some(P::Refused {
             attempt: *attempt,
             event: event.clone(),
             why: why.clone(),
@@ -4852,7 +4904,7 @@ pub(crate) struct Rejects {
 
 impl Rejects {
     /// Begin a first answer attempt if the phase table lists the move. False means not due,
-    /// already being written, or terminally refused.
+    /// already being written, or terminal.
     fn begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> bool {
         let phase = self
             .inner
@@ -4863,28 +4915,65 @@ impl Rejects {
             &RejectMove::Begin {
                 at,
                 error: error.into(),
+                event: new_id(),
             },
         )
     }
 
     /// Begin the next attempt of an answer already recorded, keeping its original text. False
-    /// means no such answer, not due, already being written, or terminally refused.
+    /// means no such answer, not due, already being written, or terminal.
     fn begin_retry(&mut self, id: &str, at: DateTime<Utc>) -> bool {
         let Some(error) = self.error(id) else {
             return false;
         };
-        self.inner
-            .get_mut(id)
-            .is_some_and(|phase| reject_apply(phase, &RejectMove::Begin { at, error }))
+        self.inner.get_mut(id).is_some_and(|phase| {
+            reject_apply(
+                phase,
+                &RejectMove::Begin {
+                    at,
+                    error,
+                    event: new_id(),
+                },
+            )
+        })
     }
 
-    /// Whether this id is already in `Writing` (this scan chose it) or a direct writer may
-    /// begin its first attempt now.
-    fn writing_or_begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> bool {
-        if matches!(self.inner.get(id), Some(RejectPhase::Writing { .. })) {
-            return true;
+    /// The event of the attempt already in `Writing` (this scan chose it), or of a first
+    /// attempt a direct writer may begin now. `None` means not due or terminal.
+    fn writing_or_begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> Option<String> {
+        if let Some(RejectPhase::Writing { event, .. }) = self.inner.get(id) {
+            return Some(event.clone());
         }
-        self.begin(id, error, at)
+        let began = if self.contains(id) {
+            self.begin_retry(id, at)
+        } else {
+            self.begin(id, error, at)
+        };
+        if began { self.writing_event(id) } else { None }
+    }
+
+    /// The event of an attempt in flight.
+    fn writing_event(&self, id: &str) -> Option<String> {
+        match self.inner.get(id) {
+            Some(RejectPhase::Writing { event, .. }) => Some(event.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether this answer reached its retry cap without folding.
+    fn capped(&self, id: &str) -> bool {
+        matches!(self.inner.get(id), Some(RejectPhase::Capped { .. }))
+    }
+
+    /// Whether a recorded answer is due for its next attempt now. Pure selection uses this;
+    /// only the writer, after it re-takes the spawn record, applies the `Begin` move.
+    fn retry_due(&self, id: &str, now: DateTime<Utc>) -> bool {
+        match self.inner.get(id) {
+            Some(RejectPhase::Cooling { attempt, at, .. }) => {
+                *attempt < REJECT_RETRY_MAX && now >= *at + reject_retry_after(*attempt)
+            }
+            _ => false,
+        }
     }
 
     /// Whether this request already has a reject attempt, due or not.
@@ -4952,16 +5041,18 @@ fn accepted_replacement(state: &State, id: &str, sp: &Spawn) -> bool {
 /// The unanswered requests for this host/session, split into `expired` (answered "expired",
 /// not executed), `todo`, `lost` (started by an earlier host process — `run` is another — and
 /// answered "host restarted" rather than run again, #503), and `retry` (a failed answer this
-/// process already owes, due again after its backoff). A fresh execution is attempted at most
+/// process already owes, due again after its backoff). Selection is pure: the writer begins
+/// the attempt only after re-taking the spawn record. A fresh execution is attempted at most
 /// once per process. A reject answer is one recorded attempt instead: while no result folds it
-/// is retried after its backoff, and a definitive hub refusal ends the retries.
+/// is retried after its backoff and capped after the eighth send, and a definitive hub refusal
+/// ends the retries.
 fn select(
     state: &State,
     host: &str,
     session: &str,
     run: &str,
     seen: &mut HashSet<String>,
-    rejects: &mut Rejects,
+    rejects: &Rejects,
     now: DateTime<Utc>,
 ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let mut expired = Vec::new();
@@ -4974,7 +5065,7 @@ fn select(
         }
         // A failed answer this process already owes supersedes the request's original class:
         // the retry re-sends that answer, it does not reinterpret the spawn.
-        if rejects.begin_retry(id, now) {
+        if rejects.retry_due(id, now) {
             retry.push(id.clone());
             continue;
         }
@@ -4989,9 +5080,7 @@ fn select(
             // This process began it and has not owed a failed answer for it.
             Some(started) if started.run == run => continue,
             Some(_) => {
-                if rejects.begin(id, "host restarted", now) {
-                    lost.push(id.clone());
-                }
+                lost.push(id.clone());
                 continue;
             }
             None => {}
@@ -5000,9 +5089,7 @@ fn select(
             continue;
         }
         if now - sp.since > REQUEST_MAX_AGE {
-            if rejects.begin(id, SPAWN_EXPIRED, now) {
-                expired.push(id.clone());
-            }
+            expired.push(id.clone());
         } else if seen.insert(id.clone()) {
             todo.push(id.clone());
         }
@@ -5229,7 +5316,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
                 &host.cfg.session,
                 &run,
                 &mut seen,
-                &mut rejects,
+                &rejects,
                 Utc::now(),
             )
         };
@@ -5611,6 +5698,16 @@ profile = "devin"
             kind: ActorKind::Host,
             id: "host:h".into(),
         }
+    }
+
+    /// Finish the answer event whose id the attempt table chose, as `write_reject` does.
+    fn finish_answer(
+        rejects: &mut Rejects,
+        id: &str,
+        outcome: impl FnOnce(String) -> RejectMove,
+    ) -> bool {
+        let event = rejects.writing_event(id).expect("an answer is writing");
+        rejects.finish(id, outcome(event))
     }
 
     fn cfg(src: &str) -> Result<FleetConfig> {
@@ -8918,7 +9015,7 @@ profile = "devin"
                 panic!("the first answer is cooling");
             };
             *at -= chrono::Duration::minutes(2);
-            let (_, _, _, retry) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+            let (_, _, _, retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
             retry
         };
         assert_eq!(retry, ["req1"]);
@@ -11785,13 +11882,11 @@ profile = "devin"
         s.apply(&ev);
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
-        let (ex, todo, lost, _retry) =
-            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert_eq!(todo, [ev.id.as_str()]);
         assert!(ex.is_empty());
-        let (ex, todo, lost, _retry) =
-            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(
             ex.is_empty() && todo.is_empty(),
@@ -11804,15 +11899,34 @@ profile = "devin"
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale))).into_event();
         oe.ts = Utc::now() - chrono::Duration::minutes(20);
         s.apply(&oe);
-        let (ex, todo, lost, _retry) =
-            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert_eq!(ex, [oe.id.as_str()]);
         assert!(todo.is_empty());
-        let (ex, todo, lost, _retry) =
-            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        assert!(rejects.begin(oe.id.as_str(), SPAWN_EXPIRED, Utc::now()));
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty());
+    }
+
+    #[test]
+    fn select_does_not_begin_a_reject_before_the_spawn_record_is_taken() {
+        let mut s = State::default();
+        let mut stale = req(None);
+        stale.name = "old".into();
+        stale.agent = "agent:h/s/old".into();
+        let mut oe =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(stale))).into_event();
+        oe.ts = Utc::now() - chrono::Duration::minutes(20);
+        s.apply(&oe);
+        let mut seen = HashSet::new();
+        let rejects = Rejects::default();
+        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
+        assert_eq!(ex, [oe.id.as_str()]);
+        assert!(
+            !rejects.contains(oe.id.as_str()),
+            "only the writer begins an attempt, after it re-takes the spawn record"
+        );
     }
 
     #[test]
@@ -11828,21 +11942,19 @@ profile = "devin"
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let first = Utc::now();
-        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, first);
+        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &rejects, first);
         assert_eq!(ex, [oe.id.as_str()]);
-        assert!(rejects.finish(
-            oe.id.as_str(),
-            RejectMove::Written {
-                event: "answer".into(),
-            },
-        ));
+        assert!(rejects.begin(oe.id.as_str(), SPAWN_EXPIRED, first));
+        assert!(finish_answer(&mut rejects, oe.id.as_str(), |event| {
+            RejectMove::Written { event }
+        }));
         let (ex, _, _, retry) = select(
             &s,
             "h",
             "s",
             RUN,
             &mut seen,
-            &mut rejects,
+            &rejects,
             first + chrono::Duration::seconds(5),
         );
         assert!(
@@ -11855,7 +11967,7 @@ profile = "devin"
             "s",
             RUN,
             &mut seen,
-            &mut rejects,
+            &rejects,
             first + chrono::Duration::minutes(1),
         );
         assert!(ex.is_empty());
@@ -11864,12 +11976,10 @@ profile = "devin"
             [oe.id.as_str()],
             "an answer that never folded is retried after its backoff"
         );
-        assert!(rejects.finish(
-            oe.id.as_str(),
-            RejectMove::Unwritten {
-                event: "answer2".into(),
-            },
-        ));
+        assert!(rejects.begin_retry(oe.id.as_str(), first + chrono::Duration::minutes(1)));
+        assert!(finish_answer(&mut rejects, oe.id.as_str(), |event| {
+            RejectMove::Unwritten { event }
+        }));
         let second = first + chrono::Duration::minutes(1);
         let (_, _, _, retry) = select(
             &s,
@@ -11877,7 +11987,7 @@ profile = "devin"
             "s",
             RUN,
             &mut seen,
-            &mut rejects,
+            &rejects,
             second + chrono::Duration::seconds(5),
         );
         assert!(
@@ -11890,7 +12000,7 @@ profile = "devin"
             "s",
             RUN,
             &mut seen,
-            &mut rejects,
+            &rejects,
             second + chrono::Duration::minutes(2),
         );
         assert_eq!(retry, [oe.id.as_str()]);
@@ -11915,21 +12025,19 @@ profile = "devin"
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let first = Utc::now();
-        let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, first);
+        let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &rejects, first);
         assert_eq!(lost, [ev.id.as_str()]);
-        assert!(rejects.finish(
-            ev.id.as_str(),
-            RejectMove::Written {
-                event: "answer".into(),
-            },
-        ));
+        assert!(rejects.begin(ev.id.as_str(), "host restarted", first));
+        assert!(finish_answer(&mut rejects, ev.id.as_str(), |event| {
+            RejectMove::Written { event }
+        }));
         let (_, _, lost, retry) = select(
             &s,
             "h",
             "s",
             "new-run",
             &mut seen,
-            &mut rejects,
+            &rejects,
             first + chrono::Duration::seconds(5),
         );
         assert!(
@@ -11942,7 +12050,7 @@ profile = "devin"
             "s",
             "new-run",
             &mut seen,
-            &mut rejects,
+            &rejects,
             first + chrono::Duration::minutes(1),
         );
         assert!(lost.is_empty());
@@ -11966,6 +12074,63 @@ profile = "devin"
     }
 
     #[test]
+    fn a_verdict_for_another_event_does_not_end_a_writing_reject_answer() {
+        let at = Utc::now();
+        let mut rejects = Rejects::default();
+        assert!(rejects.begin("req", "expired", at));
+        let notice = rejects.apply_verdicts(&[crate::client::Verdict {
+            id: "another-answer".into(),
+            status: 409,
+            why: "a second answer".into(),
+        }]);
+        assert!(
+            notice.is_empty(),
+            "a verdict for another event is not this answer's verdict"
+        );
+        assert!(
+            matches!(rejects.inner.get("req"), Some(RejectPhase::Writing { .. })),
+            "the in-flight answer survives it: {:?}",
+            rejects.inner.get("req")
+        );
+    }
+
+    #[test]
+    fn an_unfolded_reject_answer_stops_at_the_retry_cap() {
+        let mut at = Utc::now();
+        let mut rejects = Rejects::default();
+        assert!(rejects.begin("req", "expired", at));
+        for attempt in 1..=REJECT_RETRY_MAX {
+            assert!(finish_answer(&mut rejects, "req", |event| {
+                RejectMove::Written { event }
+            }));
+            let due = at + reject_retry_after(attempt);
+            if attempt < REJECT_RETRY_MAX {
+                assert!(
+                    rejects.begin_retry("req", due),
+                    "attempt {} is still inside the cap",
+                    attempt + 1
+                );
+                at = due;
+            }
+        }
+        assert!(
+            matches!(
+                rejects.inner.get("req"),
+                Some(RejectPhase::Capped {
+                    attempt: REJECT_RETRY_MAX,
+                    ..
+                })
+            ),
+            "the last send closes the retry: {:?}",
+            rejects.inner.get("req")
+        );
+        assert!(
+            !rejects.begin_retry("req", at + chrono::Duration::minutes(15)),
+            "the attempt past the cap never begins"
+        );
+    }
+
+    #[test]
     fn a_folded_result_ends_an_owed_answers_retries() {
         let mut s = State::default();
         let mut stale = req(None);
@@ -11978,14 +12143,12 @@ profile = "devin"
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let first = Utc::now();
-        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, first);
+        let (ex, _, _, _) = select(&s, "h", "s", RUN, &mut seen, &rejects, first);
         assert_eq!(ex, [oe.id.as_str()]);
-        assert!(rejects.finish(
-            oe.id.as_str(),
-            RejectMove::Unwritten {
-                event: "answer".into(),
-            },
-        ));
+        assert!(rejects.begin(oe.id.as_str(), SPAWN_EXPIRED, first));
+        assert!(finish_answer(&mut rejects, oe.id.as_str(), |event| {
+            RejectMove::Unwritten { event }
+        }));
         s.apply(
             &Envelope::new(
                 host_actor(),
@@ -12007,7 +12170,7 @@ profile = "devin"
             "s",
             RUN,
             &mut seen,
-            &mut rejects,
+            &rejects,
             first + chrono::Duration::minutes(1),
         );
         assert!(
@@ -12035,25 +12198,22 @@ profile = "devin"
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let first = Utc::now();
-        let (ex, todo, lost, retry) = select(&s, "h", "s", RUN, &mut seen, &mut rejects, first);
+        let (ex, todo, lost, retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, first);
         assert!(
             ex.is_empty() && todo.is_empty() && lost.is_empty() && retry.is_empty(),
             "this run's start is still its own execution until a failure answer is owed"
         );
         assert!(rejects.begin(ev.id.as_str(), "boom", first));
-        assert!(rejects.finish(
-            ev.id.as_str(),
-            RejectMove::Unwritten {
-                event: "answer".into(),
-            },
-        ));
+        assert!(finish_answer(&mut rejects, ev.id.as_str(), |event| {
+            RejectMove::Unwritten { event }
+        }));
         let (_, _, _, retry) = select(
             &s,
             "h",
             "s",
             RUN,
             &mut seen,
-            &mut rejects,
+            &rejects,
             first + chrono::Duration::minutes(1),
         );
         assert_eq!(retry, [ev.id.as_str()]);
@@ -12069,6 +12229,7 @@ profile = "devin"
                 attempt: 2,
                 at,
                 error: "expired".into(),
+                event: "e1".into(),
             },
             RejectPhase::Cooling {
                 attempt: 2,
@@ -12081,11 +12242,16 @@ profile = "devin"
                 event: "e1".into(),
                 why: "actor mismatch".into(),
             },
+            RejectPhase::Capped {
+                attempt: REJECT_RETRY_MAX,
+                event: "e1".into(),
+            },
         ];
         let moves = [
             RejectMove::Begin {
                 at: at + chrono::Duration::minutes(2),
                 error: "expired".into(),
+                event: "e2".into(),
             },
             RejectMove::Written { event: "e1".into() },
             RejectMove::Unwritten { event: "e1".into() },
@@ -12123,6 +12289,7 @@ profile = "devin"
             &RejectMove::Begin {
                 at,
                 error: "expired".into(),
+                event: "e1".into(),
             }
         ));
         assert!(reject_apply(
@@ -12137,6 +12304,7 @@ profile = "devin"
             &RejectMove::Begin {
                 at: at + chrono::Duration::hours(1),
                 error: "expired".into(),
+                event: "e2".into(),
             },
         ));
 
@@ -12170,14 +12338,15 @@ profile = "devin"
         let at = Utc::now();
         let mut rejects = Rejects::default();
         assert!(rejects.begin("req", "expired", at));
-        assert!(rejects.finish(
-            "req",
-            RejectMove::Written {
-                event: "answer".into(),
-            },
-        ));
+        assert!(finish_answer(&mut rejects, "req", |event| {
+            RejectMove::Written { event }
+        }));
+        let Some(RejectPhase::Cooling { event: answer, .. }) = rejects.inner.get("req") else {
+            panic!("the written answer is cooling");
+        };
+        let answer = answer.clone();
         let notice = rejects.apply_verdicts(&[crate::client::Verdict {
-            id: "answer".into(),
+            id: answer.clone(),
             status: 409,
             why: "a second answer".into(),
         }]);
@@ -12185,7 +12354,7 @@ profile = "devin"
         assert!(
             rejects
                 .apply_verdicts(&[crate::client::Verdict {
-                    id: "answer".into(),
+                    id: answer,
                     status: 409,
                     why: "a second answer".into(),
                 }])
@@ -12223,22 +12392,20 @@ profile = "devin"
         let mut seen = HashSet::new();
         let mut rejects = Rejects::default();
         let (ex, todo, lost, _retry) =
-            select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
+            select(&s, "h", "s", "new-run", &mut seen, &rejects, Utc::now());
         assert!(ex.is_empty() && todo.is_empty());
         assert_eq!(lost, [ev.id.as_str()], "the old run's start is lost");
-        assert!(rejects.finish(
-            ev.id.as_str(),
-            RejectMove::Written {
-                event: "answer".into(),
-            },
-        ));
-        let (_, _, again, _) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
+        assert!(rejects.begin(ev.id.as_str(), "host restarted", Utc::now()));
+        assert!(finish_answer(&mut rejects, ev.id.as_str(), |event| {
+            RejectMove::Written { event }
+        }));
+        let (_, _, again, _) = select(&s, "h", "s", "new-run", &mut seen, &rejects, Utc::now());
         assert!(
             again.is_empty(),
             "a lost answer backs off after its first attempt"
         );
         // This run's own start is in flight, not lost.
-        let (_, _, lost, _) = select(&s, "h", "s", "old-run", &mut seen, &mut rejects, Utc::now());
+        let (_, _, lost, _) = select(&s, "h", "s", "old-run", &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
     }
 
@@ -12272,8 +12439,8 @@ profile = "devin"
         assert!(adoptable(&s, "other", "s", "new-run").is_empty());
         assert!(adoptable(&s, "h", "other", "new-run").is_empty());
         let mut seen = HashSet::new();
-        let mut rejects = Rejects::default();
-        let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &mut rejects, Utc::now());
+        let rejects = Rejects::default();
+        let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty(), "an up agent is proof the start finished");
         s.agents.remove("agent:h/s/dv-7");
         assert!(adoptable(&s, "h", "s", "new-run").is_empty());
@@ -15141,9 +15308,8 @@ profile = "devin"
             },
         );
         let mut seen = HashSet::new();
-        let mut rejects = Rejects::default();
-        let (ex, todo, lost, _retry) =
-            select(&s, "h", "s", RUN, &mut seen, &mut rejects, Utc::now());
+        let rejects = Rejects::default();
+        let (ex, todo, lost, _retry) = select(&s, "h", "s", RUN, &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty());
         assert!(ex.is_empty() && todo.is_empty(), "the request already ran");
     }
