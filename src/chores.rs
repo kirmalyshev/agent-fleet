@@ -1093,7 +1093,8 @@ fn record_url(url: &str) -> Option<Record> {
 /// `gh api graphql` asking after all of `recs` at once: `i<i>` and `p<i>` aliases keep the
 /// caller's indexing.
 fn records_query(recs: &[(RecordKind, u64)]) -> String {
-    let mut q = String::from("query($o:String!,$n:String!){repository(owner:$o,name:$n){");
+    let mut q =
+        String::from("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){");
     for (i, (kind, n)) in recs.iter().enumerate() {
         let (a, f) = match kind {
             RecordKind::Issue => (
@@ -1976,7 +1977,7 @@ mod tests {
         ]);
         assert_eq!(
             q,
-            "query($o:String!,$n:String!){repository(owner:$o,name:$n){\
+            "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){\
              i0:issue(number:3){state stateReason}\
              p1:pullRequest(number:7){state merged}\
              i2:issue(number:8){state stateReason}}}"

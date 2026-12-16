@@ -1491,9 +1491,10 @@ pub fn issue_of(task: &str) -> Option<(&str, u64)> {
 }
 
 /// Whether the task names the repository: its project is the repository's name, or its url
-/// points into it. The match the serving host's close and `repo rm`'s sweep share (#785).
+/// points into it. The match `repo rm`'s sweep uses (#785).
 pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
-    task_project(repo) == project || url.is_some_and(|u| u.contains(&format!("github.com/{repo}/")))
+    task_project(repo) == project
+        || url.is_some_and(|u| u.starts_with(&format!("https://github.com/{repo}/")))
 }
 
 /// The task an ok spawn assigns to its agent: the issue's, or a `--title` spawn's own. A handoff

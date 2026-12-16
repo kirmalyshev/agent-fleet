@@ -1636,15 +1636,6 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
         .state()
         .await
         .context("read the hub's state for the migration")?;
-    let me = ctx.me().await?;
-    if apply
-        && !state
-            .roles
-            .get(&me.id)
-            .is_some_and(|r| r.level == Level::RootCoordinator)
-    {
-        bail!("run migrate --apply as the root coordinator");
-    }
     let now = Utc::now();
     // The repositories a live host reported serving, plus this machine's own connections:
     // record resolution reads the slugs alone, so the checkout paths may be empty.
@@ -1691,18 +1682,23 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
                         0 => repo_gone.push(id.clone()),
                         _ => stay += 1,
                     }
-                } else if !connected
-                    .keys()
-                    .any(|r| spawn::task_project(r) == t.project)
-                {
-                    repo_gone.push(id.clone());
-                } else if match t.owner() {
-                    Some(owner) => !state.agents.contains_key(owner),
-                    None => t.state() != TaskState::Submitted,
-                } {
-                    no_issue.push(id.clone());
                 } else {
-                    stay += 1;
+                    // Live work and queued intent stay even where the project names no
+                    // connected repository — only an ownerless task's missing repo is gone.
+                    let owner_gone = match t.owner() {
+                        Some(owner) => !state.agents.contains_key(owner),
+                        None => t.state() != TaskState::Submitted,
+                    };
+                    if !owner_gone {
+                        stay += 1;
+                    } else if !connected
+                        .keys()
+                        .any(|r| spawn::task_project(r) == t.project)
+                    {
+                        repo_gone.push(id.clone());
+                    } else {
+                        no_issue.push(id.clone());
+                    }
                 }
             }
         }
@@ -1746,6 +1742,14 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
     if !apply {
         println!("dry run; rerun with --apply to write these ends");
         return Ok(());
+    }
+    let me = ctx.me().await?;
+    if !state
+        .roles
+        .get(&me.id)
+        .is_some_and(|r| r.level == Level::RootCoordinator)
+    {
+        bail!("run migrate --apply as the root coordinator");
     }
     let ends: Vec<(String, TaskState)> = closed
         .into_iter()
@@ -7086,6 +7090,9 @@ mod tests {
         seed.write_exclusive(&assign("task:z/9", "z", "agent:h/s/dead"))
             .await
             .unwrap();
+        seed.write_exclusive(&assign("task:y/adhoc", "y", "agent:h/s/live"))
+            .await
+            .unwrap();
         let cli = Cli::try_parse_from(vec![
             "agent-fleet".into(),
             "--hub".into(),
@@ -7124,6 +7131,51 @@ mod tests {
         assert_eq!(s.tasks["task:z/9"].state(), TaskState::Canceled);
         assert_eq!(s.tasks["task:p/3"].state(), TaskState::Working);
         assert_eq!(s.tasks["task:p/live"].state(), TaskState::Working);
+        assert_eq!(
+            s.tasks["task:y/adhoc"].state(),
+            TaskState::Working,
+            "live work stays even where the project names no connected repository"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn migrate_apply_is_the_root_coordinators_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            "agent:h/s/lead".into(),
+            "--instance".into(),
+            "m785".into(),
+            "migrate".into(),
+            "--apply".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        let err = migrate_tasks(&ctx, "true", true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("root coordinator"),
+            "migrate --apply is the root coordinator's: {err:#}"
+        );
         server.abort();
     }
 

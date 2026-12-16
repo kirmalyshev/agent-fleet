@@ -3937,10 +3937,11 @@ impl State {
                 .is_some_and(|r| r.level == Level::RootCoordinator)
     }
 
-    /// Whether `actor` is `host:<h>` where `h` reports serving a repository the task's record
-    /// names: the task's project is the repository's name, or the task's url points into the
-    /// repository. The right reaches `completed` and `canceled` only — the host ends the task
-    /// when the record says the work is over, it never reports progress for it.
+    /// Whether `actor` is `host:<h>` where `h` reports serving the repository the task's record
+    /// resolves to — the same resolution `close_ended` makes before it writes, against every
+    /// connected repo. The fold trusts each host's last reported repo list; a stale write is
+    /// still refused on `re`. The right reaches `completed` and `canceled` only — the host ends
+    /// the task when the record says the work is over, it never reports progress for it.
     fn host_serves_task(&self, actor: &str, task: &str) -> bool {
         let (Some(h), Some(t)) = (
             actor.strip_prefix("host:").and_then(|h| self.hosts.get(h)),
@@ -3948,9 +3949,17 @@ impl State {
         ) else {
             return false;
         };
-        h.repos
-            .iter()
-            .any(|r| crate::spawn::names_repo(r, &t.project, t.url.as_deref()))
+        let connected: BTreeMap<String, std::path::PathBuf> = self
+            .hosts
+            .values()
+            .flat_map(|h| {
+                h.repos
+                    .iter()
+                    .map(|r| (r.clone(), std::path::PathBuf::new()))
+            })
+            .collect();
+        crate::chores::record_of(task, t.url.as_deref(), &connected)
+            .is_some_and(|rec| h.repos.contains(&rec.repo))
     }
 
     /// Whether a state or release event names the task's current ownership attempt. Events from
@@ -3998,10 +4007,23 @@ impl State {
                             last_owner: Some(owner.clone()),
                             by: agent.into(),
                             assignment: Some(assignment.clone()),
-                            terminal: None,
+                            // A bare task has no closing `task.state`; a reclaim names the
+                            // assignment it reopens instead.
+                            terminal: Some(assignment.clone()),
                         }
                     }
                 }
+                TaskPhase::Orphaned {
+                    last_owner,
+                    assignment,
+                    ..
+                } if !record && last_owner == agent => TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    last_owner: Some(last_owner.clone()),
+                    by: agent.into(),
+                    assignment: Some(assignment.clone()),
+                    terminal: Some(assignment.clone()),
+                },
                 _ => current.clone(),
             });
         }
@@ -8310,14 +8332,14 @@ impl State {
         respawned(&self.spawns, agent, since)
     }
 
-    /// Release every open task `agent` owns and resolve the blockers open on those tasks. A
-    /// task that names no GitHub record ends instead: with the record gone from the question
-    /// there is nothing left to wait on (#785).
+    /// Release every open task `agent` owns or last owned and resolve the blockers open on
+    /// those tasks. A task that names no GitHub record ends instead: with the record gone from
+    /// the question there is nothing left to wait on (#785).
     fn release_tasks_of(&mut self, agent: &str, at: DateTime<Utc>) {
         let releases: Vec<(String, TaskPhase)> = self
             .tasks
             .iter()
-            .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(agent))
+            .filter(|(_, t)| !t.state().is_terminal() && t.owner_or_last_owner() == Some(agent))
             .filter_map(|(id, t)| {
                 let record = crate::chores::names_record(id, t.url.as_deref());
                 self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at, record))
@@ -17098,7 +17120,7 @@ mod tests {
                 "finished/failed",
                 "finished/canceled",
                 "orphaned/input-required",
-                "orphaned/input-required",
+                "finished/canceled",
             ],
             [
                 "owned/working",
@@ -17553,6 +17575,34 @@ mod tests {
         assert!(s.refuses_task_event(&close).is_none());
         s.apply(&close);
         assert_eq!(s.tasks["task:x/review-fix"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_serving_host_does_not_close_a_task_the_record_does_not_name() {
+        // A bare task is nobody's record to end: matching the project's name is not enough.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: a.into(),
+            lead: None,
+        }))
+        .task("task:p/fix")
+        .into_event();
+        s.apply(&assigned);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task("task:p/fix")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_some());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Working);
     }
 
     #[test]
@@ -18277,6 +18327,121 @@ mod tests {
             Some(a),
             "the close remembers who it ended with"
         );
+    }
+
+    #[test]
+    fn a_released_bare_task_still_ends_with_its_owner() {
+        // Already orphaned when the owner went is still bare: nothing to wait on (#785).
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        let bare = assign("task:p/fix");
+        let issue = assign("task:p/2");
+        s.apply(&bare);
+        s.apply(&issue);
+        for t in [&bare, &issue] {
+            s.apply(
+                &agent_ev(Known::TaskUnassigned(TaskUnassigned { reason: None }))
+                    .task(t.task.clone().unwrap())
+                    .re(&t.id)
+                    .into_event(),
+            );
+        }
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(
+            matches!(
+                s.tasks["task:p/fix"].phase,
+                TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    ..
+                }
+            ),
+            "a released bare task ends with its last owner"
+        );
+        assert!(
+            matches!(s.tasks["task:p/2"].phase, TaskPhase::Orphaned { .. }),
+            "a record still waits on its close"
+        );
+    }
+
+    #[test]
+    fn an_owner_ended_bare_task_reopens_naming_the_assignment() {
+        // No closing `task.state` exists to name: the reclaim names the ended assignment.
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assigned = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&assigned);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        let claim = |re: Option<&str>| {
+            let mut e = assign_ev(b, b).task("task:p/fix");
+            if let Some(re) = re {
+                e = e.re(re);
+            }
+            e.into_event()
+        };
+        assert_eq!(
+            s.refuses_task_event(&claim(None)).as_deref(),
+            Some("the reclaim must name the terminal state it reopens")
+        );
+        assert_eq!(s.refuses_task_event(&claim(Some(&assigned.id))), None);
     }
 
     #[test]
