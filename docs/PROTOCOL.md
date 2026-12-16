@@ -813,8 +813,9 @@ agent's last session), are moved directly. Ids are matched whole, never inside t
 [<new-slug>] [--title <text>]` writes it.
 
 The agent's host moves its own record of the pane, its saved session, its incarnation counters
-and the tells it is ringing to the new id in place, then renames the herdr pane; a herdr rename
-that fails is tried again 5 minutes later. A re-listing of a pane the hub holds under the new id
+and the tells it is ringing to the new id in place, then renames the herdr pane (on Orca the
+terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the pane id kept); a
+herdr rename that fails is tried again 5 minutes later. A re-listing of a pane the hub holds under the new id
 keeps it (and its counters), even while herdr still says the old name. An inventory that read the
 hub before a rename does not take the old id down while the pane holds its session under the new
 id. The worktree, the branch and the scratch dir keep their names; the disk sweep takes the

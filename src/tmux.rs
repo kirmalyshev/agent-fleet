@@ -668,9 +668,14 @@ impl Tmux {
                 Ok(json!({ "agent": Self::info(&r, &pane) }))
             }
             "agent.rename" => {
+                // The pane keeps its id, so the host's record of it stays (#711); the window a
+                // person attaching sees is named after the agent, as a spawn named it.
                 let (r, _) = self.pane(&s("target")).await?;
                 self.run(&["set-option", "-p", "-t", &r.id, OPT_NAME, &s("name")])
                     .await?;
+                self.run(&["rename-window", "-t", &r.window, &s("name")])
+                    .await
+                    .map_err(acted)?;
                 Ok(json!({}))
             }
             "pane.process_info" => {
@@ -1287,6 +1292,20 @@ mod tests {
             .unwrap();
         let listed = t.call("agent.list", json!({})).await.unwrap();
         assert_eq!(listed["agents"][0]["name"], "w-9", "{listed}");
+        // The same pane, renamed in place: the host's record of `pane` holds (#711).
+        assert_eq!(listed["agents"][0]["pane_id"], pane, "{listed}");
+        let rows = t.rows().await.unwrap();
+        let names = t
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &rows[0].window,
+                "#{window_name}",
+            ])
+            .await
+            .unwrap();
+        assert_eq!(names.trim(), "w-9", "the window a person attaching sees");
         let e = t
             .call("agent.get", json!({ "target": "nobody" }))
             .await
