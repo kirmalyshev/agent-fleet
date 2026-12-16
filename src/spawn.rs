@@ -5600,6 +5600,22 @@ pub async fn spawn_loop(host: Arc<Host>) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_task_names_its_repo_by_project_or_url_never_by_prefix() {
+        // #785: `repo rm`'s sweep — the project match is the repository's name exactly, the
+        // url match needs the path boundary so `o/app` does not take `o/app-x`'s tasks.
+        let n = super::names_repo;
+        assert!(n("o/app", "app", None));
+        assert!(n("o/app", "p", Some("https://github.com/o/app/issues/3")));
+        assert!(!n("o/app", "app-x", None), "a name is not a prefix");
+        assert!(
+            !n("o/app", "p", Some("https://github.com/o/app-x/issues/3")),
+            "a url match needs the /"
+        );
+        assert!(!n("o/app", "p", Some("https://gitlab.com/o/app/issues/3")));
+        assert!(!n("o/app", "p", None));
+    }
+
+    #[test]
     fn a_name_herdr_would_refuse_is_refused_with_the_rule_and_an_example() {
         for ok in ["r-1154", "s-294", "a", "dv_303", &"x".repeat(32)] {
             assert_eq!(super::name_problem(ok), None, "{ok}");

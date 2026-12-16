@@ -7530,7 +7530,7 @@ impl State {
                             r.answer(&e.actor.id, d, respawned) && r.removed()
                         });
                 if release {
-                    self.release_tasks_of(&d.agent, ts);
+                    self.release_tasks_of(&d.agent, ts, true);
                     let keys: Vec<String> = self
                         .proofs
                         .iter()
@@ -8322,7 +8322,9 @@ impl State {
     /// survives the pane, and the lead comes back under the same id.
     fn release_tasks_of_gone(&mut self, agent: &str, at: DateTime<Utc>) {
         if !self.lead_task_owner(agent) {
-            self.release_tasks_of(agent, at);
+            // An `agent.down` — even `gone from herdr` — is a listing gap the agent may come
+            // back from: its tasks orphan, none of them ends (#785).
+            self.release_tasks_of(agent, at, false);
         }
     }
 
@@ -8333,17 +8335,19 @@ impl State {
     }
 
     /// Release every open task `agent` owns or last owned and resolve the blockers open on
-    /// those tasks. A task that names no GitHub record ends instead: with the record gone from
-    /// the question there is nothing left to wait on (#785).
-    fn release_tasks_of(&mut self, agent: &str, at: DateTime<Utc>) {
+    /// the tasks that changed. `gone` is the difference between a retire and a down: a retire
+    /// ends a task that names no GitHub record — with the record gone from the question there
+    /// is nothing left to wait on — while a down orphans it like the rest (#785).
+    fn release_tasks_of(&mut self, agent: &str, at: DateTime<Utc>, gone: bool) {
         let releases: Vec<(String, TaskPhase)> = self
             .tasks
             .iter()
             .filter(|(_, t)| !t.state().is_terminal() && t.owner_or_last_owner() == Some(agent))
             .filter_map(|(id, t)| {
-                let record = crate::chores::names_record(id, t.url.as_deref());
+                let record = crate::chores::names_record(id, t.url.as_deref()) || !gone;
                 self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at, record))
                     .ok()
+                    .filter(|next| *next != t.phase)
                     .map(|phase| (id.clone(), phase))
             })
             .collect();
@@ -18261,9 +18265,10 @@ mod tests {
     }
 
     #[test]
-    fn a_task_with_no_record_ends_with_its_owner() {
-        // #785: GitHub is the record — a task that names one outlives its owner and waits
-        // for the record's close as an orphan; a bare task ends when the owner does.
+    fn a_down_orphans_what_only_a_retire_ends() {
+        // #785: GitHub is the record — a record's task waits for its close as an orphan. A
+        // down is a gap the agent may come back from: every task waits. A retire ends the
+        // bare ones.
         let a = "agent:h/s/a";
         let mut s = State::default();
         s.apply(
@@ -18298,19 +18303,43 @@ mod tests {
                 ActorKind::Host,
                 Known::AgentDown(AgentDown {
                     agent: a.into(),
-                    reason: None,
+                    reason: Some("gone from herdr".into()),
                     session: None,
                 }),
             )
             .into_event(),
         );
-        assert!(
-            matches!(s.tasks["task:p/1"].phase, TaskPhase::Orphaned { .. }),
-            "an issue task waits on its record"
-        );
-        assert!(
-            matches!(s.tasks["task:x/review"].phase, TaskPhase::Orphaned { .. }),
-            "a url-named record keeps the task waiting too"
+        for id in ["task:p/1", "task:p/fix", "task:x/review"] {
+            assert!(
+                matches!(s.tasks[id].phase, TaskPhase::Orphaned { .. }),
+                "{id} orphans on a down, record or not"
+            );
+        }
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: a.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
         );
         assert!(
             matches!(
@@ -18320,7 +18349,15 @@ mod tests {
                     ..
                 }
             ),
-            "a bare task ends canceled"
+            "a bare task ends canceled with the retire"
+        );
+        assert!(
+            matches!(s.tasks["task:p/1"].phase, TaskPhase::Orphaned { .. }),
+            "an issue task still waits on its record"
+        );
+        assert!(
+            matches!(s.tasks["task:x/review"].phase, TaskPhase::Orphaned { .. }),
+            "a url-named record keeps the task waiting too"
         );
         assert_eq!(
             s.tasks["task:p/fix"].owner_or_last_owner(),
@@ -18330,8 +18367,75 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_task_waited_through_a_down_reopens_when_the_owner_comes_back() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assigned = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&assigned);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: Some("gone from herdr".into()),
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Working,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let reclaim = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&reclaim);
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Owned { .. }
+        ));
+        s.apply(
+            &task_ev(
+                a,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task("task:p/fix")
+            .re(&reclaim.id)
+            .into_event(),
+        );
+        assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Completed);
+    }
+
+    #[test]
     fn a_released_bare_task_still_ends_with_its_owner() {
-        // Already orphaned when the owner went is still bare: nothing to wait on (#785).
+        // Already orphaned when the owner retires is still bare: nothing to wait on (#785).
         let a = "agent:h/s/a";
         let mut s = State::default();
         s.apply(
@@ -18372,15 +18476,30 @@ mod tests {
             s.tasks["task:p/fix"].phase,
             TaskPhase::Orphaned { .. }
         ));
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
         s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::AgentDown(AgentDown {
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
                     agent: a.into(),
-                    reason: None,
-                    session: None,
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
                 }),
             )
+            .re(&re)
             .into_event(),
         );
         assert!(
@@ -18391,7 +18510,7 @@ mod tests {
                     ..
                 }
             ),
-            "a released bare task ends with its last owner"
+            "a released bare task ends with its last owner's retire"
         );
         assert!(
             matches!(s.tasks["task:p/2"].phase, TaskPhase::Orphaned { .. }),
@@ -18419,15 +18538,30 @@ mod tests {
         );
         let assigned = assign_ev(a, a).task("task:p/fix").into_event();
         s.apply(&assigned);
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
         s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::AgentDown(AgentDown {
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
                     agent: a.into(),
-                    reason: None,
-                    session: None,
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
                 }),
             )
+            .re(&re)
             .into_event(),
         );
         let claim = |re: Option<&str>| {

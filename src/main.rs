@@ -1559,6 +1559,23 @@ async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
     let mut refused: Vec<String> = Vec::new();
     for task in &tasks {
         let project = ctx.project_of(task);
+        let attempt = state.tasks.get(task).and_then(|t| t.attempt());
+        let mut cancel = Envelope::new(
+            me.clone(),
+            project.clone(),
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task(task.clone());
+        if let Some(attempt) = attempt {
+            cancel = cancel.re(attempt);
+        }
+        // Refuse first: the task's blockers resolve only where its end would land.
+        if let Some(why) = state.refuses_task_event(&cancel.clone().into_event()) {
+            refused.push(format!("{task}: {why}"));
+            continue;
+        }
         let blockers: Vec<String> = state
             .blockers
             .iter()
@@ -1581,22 +1598,10 @@ async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
             }
             resolved += 1;
         }
-        let attempt = state.tasks.get(task).and_then(|t| t.attempt());
-        if refusal.is_none() {
-            let mut cancel = Envelope::new(
-                me.clone(),
-                project.clone(),
-                Known::TaskState(TaskStateChanged {
-                    state: TaskState::Canceled,
-                }),
-            )
-            .task(task.clone());
-            if let Some(attempt) = attempt {
-                cancel = cancel.re(attempt);
-            }
-            if let Err(err) = client.write_unspooled(&cancel).await {
-                refusal = Some(format!("{task}: {err:#}"));
-            }
+        if refusal.is_none()
+            && let Err(err) = client.write_unspooled(&cancel).await
+        {
+            refusal = Some(format!("{task}: {err:#}"));
         }
         match refusal {
             Some(why) => refused.push(why),
@@ -1636,15 +1641,11 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
         .state()
         .await
         .context("read the hub's state for the migration")?;
-    let now = Utc::now();
-    // The repositories a live host reported serving, plus this machine's own connections:
-    // record resolution reads the slugs alone, so the checkout paths may be empty.
+    // The repositories a host's latest report serves — silence is not disconnection — plus
+    // this machine's own fleet.toml. A repository is gone only when no config and no host
+    // ever named it (or it was `repo rm`'d), never because a host went quiet.
     let mut connected: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for (_, h) in state
-        .hosts
-        .iter()
-        .filter(|(_, h)| now - h.ts < chrono::Duration::minutes(5))
-    {
+    for h in state.hosts.values() {
         for repo in &h.repos {
             connected.entry(repo.clone()).or_default();
         }
@@ -1662,6 +1663,12 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
         if t.state().is_terminal() {
             continue;
         }
+        // Live work and queued intent stay whatever the record says: a task ends only when
+        // no live owner holds it.
+        let owner_gone = match t.owner() {
+            Some(owner) => !state.agents.contains_key(owner),
+            None => t.state() != TaskState::Submitted,
+        };
         match chores::record_of(id, t.url.as_deref(), &connected) {
             Some(rec) if connected.contains_key(&rec.repo) => {
                 by_repo
@@ -1669,7 +1676,13 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
                     .or_default()
                     .push((id.clone(), rec));
             }
-            Some(_) => repo_gone.push(id.clone()),
+            Some(_) => {
+                if owner_gone {
+                    repo_gone.push(id.clone());
+                } else {
+                    stay += 1;
+                }
+            }
             None => {
                 if let Some((p, _)) = spawn::issue_of(id) {
                     // A record no connected repository resolves: gone, or ambiguous between
@@ -1679,38 +1692,29 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
                         .filter(|r| spawn::task_project(r) == p)
                         .count()
                     {
-                        0 => repo_gone.push(id.clone()),
+                        0 if owner_gone => repo_gone.push(id.clone()),
                         _ => stay += 1,
                     }
+                } else if !owner_gone {
+                    stay += 1;
+                } else if !connected
+                    .keys()
+                    .any(|r| spawn::task_project(r) == t.project)
+                {
+                    repo_gone.push(id.clone());
                 } else {
-                    // Live work and queued intent stay even where the project names no
-                    // connected repository — only an ownerless task's missing repo is gone.
-                    let owner_gone = match t.owner() {
-                        Some(owner) => !state.agents.contains_key(owner),
-                        None => t.state() != TaskState::Submitted,
-                    };
-                    if !owner_gone {
-                        stay += 1;
-                    } else if !connected
-                        .keys()
-                        .any(|r| spawn::task_project(r) == t.project)
-                    {
-                        repo_gone.push(id.clone());
-                    } else {
-                        no_issue.push(id.clone());
-                    }
+                    no_issue.push(id.clone());
                 }
             }
         }
     }
     let mut closed: Vec<(String, TaskState)> = Vec::new();
     for (repo, want) in by_repo {
-        let recs: Vec<(chores::RecordKind, u64)> =
-            want.iter().map(|(_, r)| (r.kind, r.n)).collect();
+        let recs: Vec<u64> = want.iter().map(|(_, r)| r.n).collect();
         match chores::record_states(gh, &repo, &recs).await {
             Ok(got) => {
                 for (id, rec) in want {
-                    match got.get(&(rec.kind, rec.n)) {
+                    match got.get(&rec.n) {
                         Some(&state) => closed.push((id, state)),
                         None => stay += 1,
                     }
@@ -1761,6 +1765,21 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
     let mut refused: Vec<String> = Vec::new();
     for (task, outcome) in &ends {
         let project = ctx.project_of(task);
+        let attempt = state.tasks.get(task).and_then(|t| t.attempt());
+        let mut end = Envelope::new(
+            me.clone(),
+            project.clone(),
+            Known::TaskState(TaskStateChanged { state: *outcome }),
+        )
+        .task(task.clone());
+        if let Some(attempt) = attempt {
+            end = end.re(attempt);
+        }
+        // Refuse first: the task's blockers resolve only where its end would land.
+        if let Some(why) = state.refuses_task_event(&end.clone().into_event()) {
+            refused.push(format!("{task}: {why}"));
+            continue;
+        }
         let blockers: Vec<String> = state
             .blockers
             .iter()
@@ -1783,20 +1802,10 @@ async fn migrate_tasks(ctx: &Ctx, gh: &str, apply: bool) -> Result<()> {
             }
             resolved += 1;
         }
-        let attempt = state.tasks.get(task).and_then(|t| t.attempt());
-        if refusal.is_none() {
-            let mut end = Envelope::new(
-                me.clone(),
-                project.clone(),
-                Known::TaskState(TaskStateChanged { state: *outcome }),
-            )
-            .task(task.clone());
-            if let Some(attempt) = attempt {
-                end = end.re(attempt);
-            }
-            if let Err(err) = client.write_unspooled(&end).await {
-                refusal = Some(format!("{task}: {err:#}"));
-            }
+        if refusal.is_none()
+            && let Err(err) = client.write_unspooled(&end).await
+        {
+            refusal = Some(format!("{task}: {err:#}"));
         }
         match refusal {
             Some(why) => refused.push(why),
@@ -6991,9 +7000,9 @@ mod tests {
             &gh,
             concat!(
                 "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
-                "\"i0\":{\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
-                "\"i1\":{\"state\":\"OPEN\",\"stateReason\":null},",
-                "\"p2\":{\"state\":\"MERGED\",\"merged\":true}}}}'\n"
+                "\"r0\":{\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r1\":{\"state\":\"OPEN\",\"stateReason\":null},",
+                "\"r2\":{\"state\":\"MERGED\",\"merged\":true}}}}'\n"
             ),
         );
         let seed = Client::new(&base, "tok".into(), data.join("spool"));

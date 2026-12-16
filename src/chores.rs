@@ -3,18 +3,21 @@
 //! sweep command. The decisions are pure (`classify`, `Nudger::step`, `parse_queue`,
 //! `pick`); `serve` runs them against herdr and the log.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration as Wait;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::event::{AgentState, Envelope, Known, MsgSent, TaskState, TaskStateChanged};
+use crate::event::{
+    AgentState, BlockerResolved, Envelope, Known, MsgSent, TaskState, TaskStateChanged,
+};
 use crate::host::{Host, herdr_call, short};
 use crate::state::State;
 
@@ -687,6 +690,9 @@ pub struct Seen {
     swept: HashMap<String, DateTime<Utc>>,
     warned: HashSet<String>,
     sweeping: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Held by the records check while it runs: a hung `gh` must not stack passes — or hold
+    /// the host's loop, which is why the pass runs detached like the sweep.
+    checking: Arc<std::sync::atomic::AtomicBool>,
     /// Each queue file's slots, the working copy: the file beside it only restores them after
     /// a restart, so a failed write loses no cooldown.
     slots: HashMap<PathBuf, Slots>,
@@ -1090,56 +1096,48 @@ fn record_url(url: &str) -> Option<Record> {
     })
 }
 
-/// `gh api graphql` asking after all of `recs` at once: `i<i>` and `p<i>` aliases keep the
-/// caller's indexing.
-fn records_query(recs: &[(RecordKind, u64)]) -> String {
+/// `gh api graphql` asking after all of `recs` at once: `r<i>` aliases keep the caller's
+/// indexing. `issueOrPullRequest` covers a task's number either way the record was made.
+fn records_query(recs: &[u64]) -> String {
     let mut q =
         String::from("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){");
-    for (i, (kind, n)) in recs.iter().enumerate() {
-        let (a, f) = match kind {
-            RecordKind::Issue => (
-                format!("i{i}"),
-                format!("issue(number:{n}){{state stateReason}}"),
-            ),
-            RecordKind::Pull => (
-                format!("p{i}"),
-                format!("pullRequest(number:{n}){{state merged}}"),
-            ),
-        };
-        q.push_str(&format!("{a}:{f}"));
+    for (i, n) in recs.iter().enumerate() {
+        q.push_str(&format!(
+            "r{i}:issueOrPullRequest(number:{n}){{state ... on Issue{{stateReason}} ... on PullRequest{{merged}}}}"
+        ));
     }
     q.push_str("}}");
     q
 }
 
-/// The terminal state `node`'s record gives the task: a completed issue or a merged pull
-/// request completes it, anything else closed cancels it, and open — or missing — is no
-/// verdict.
-fn verdict(kind: RecordKind, node: &serde_json::Value) -> Option<TaskState> {
-    match kind {
-        RecordKind::Issue => match node["state"].as_str()? {
-            "CLOSED" if node["stateReason"].as_str() == Some("COMPLETED") => {
-                Some(TaskState::Completed)
-            }
-            "CLOSED" => Some(TaskState::Canceled),
-            _ => None,
-        },
-        RecordKind::Pull => match node["state"].as_str()? {
-            "MERGED" => Some(TaskState::Completed),
-            "CLOSED" => Some(TaskState::Canceled),
-            _ => None,
-        },
+/// The terminal state `node`'s record gives the task: a merged pull request or an issue
+/// closed as completed completes it, anything else closed cancels it, and open — or a
+/// missing or errored node — is no verdict.
+fn verdict(node: &serde_json::Value) -> Option<TaskState> {
+    match node["state"].as_str()? {
+        "MERGED" => Some(TaskState::Completed),
+        "CLOSED" => Some(
+            if node["merged"].as_bool() == Some(true)
+                || node["stateReason"].as_str() == Some("COMPLETED")
+            {
+                TaskState::Completed
+            } else {
+                TaskState::Canceled
+            },
+        ),
+        _ => None,
     }
 }
 
-/// What `repo`'s records ended as, asked of `gh` (`AGENT_FLEET_GH` names it) in batches:
-/// the answer holds only the records GitHub closed — an open or unknown one leaves its
-/// task alone.
+/// What `repo`'s records ended as, asked of `gh` (`AGENT_FLEET_GH` names it) in batches.
+/// The answer holds only the records GitHub closed — an open or unknown one leaves its
+/// task alone, and one alias's error answers for that record alone, never for the batch.
+/// `-f` keeps `owner`/`name` strings: a numeric name must not become an Int variable.
 pub(crate) async fn record_states(
     gh: &str,
     repo: &str,
-    recs: &[(RecordKind, u64)],
-) -> Result<BTreeMap<(RecordKind, u64), TaskState>> {
+    recs: &[u64],
+) -> Result<BTreeMap<u64, TaskState>> {
     let (o, n) = repo.split_once('/').context("repo is owner/name")?;
     let mut out = BTreeMap::new();
     for chunk in recs.chunks(50) {
@@ -1147,25 +1145,22 @@ pub(crate) async fn record_states(
         let name = format!("name={n}");
         let query = format!("query={}", records_query(chunk));
         let mut c = tokio::process::Command::new(gh);
-        c.args(["api", "graphql", "-F", &owner, "-F", &name, "-f", &query]);
+        c.args(["api", "graphql", "-f", &owner, "-f", &name, "-f", &query]);
         let got = crate::kill::limited(c, Wait::from_secs(30))
             .await
             .with_context(|| format!("gh api graphql for {repo}"))?;
-        if !got.status.success() {
-            bail!(
+        // `gh` prints the response — partial `errors` and all — even when it then exits
+        // nonzero; a record that errored answers null and is left alone, only an answer
+        // that is no json at all fails the batch.
+        let v: serde_json::Value = serde_json::from_slice(&got.stdout).with_context(|| {
+            format!(
                 "gh api graphql for {repo}: {}",
                 String::from_utf8_lossy(&got.stderr).trim()
-            );
-        }
-        let v: serde_json::Value = serde_json::from_slice(&got.stdout)
-            .with_context(|| format!("gh api graphql for {repo} answered no json"))?;
-        for (i, (kind, n)) in chunk.iter().enumerate() {
-            let a = match kind {
-                RecordKind::Issue => format!("i{i}"),
-                RecordKind::Pull => format!("p{i}"),
-            };
-            if let Some(s) = verdict(*kind, &v["data"]["repository"][&a]) {
-                out.insert((*kind, *n), s);
+            )
+        })?;
+        for (i, n) in chunk.iter().enumerate() {
+            if let Some(s) = verdict(&v["data"]["repository"][format!("r{i}")]) {
+                out.insert(*n, s);
             }
         }
     }
@@ -1174,7 +1169,9 @@ pub(crate) async fn record_states(
 
 /// The one live host that ends `repo`'s record-closed tasks: the first by name of those
 /// that reported serving it within the last five minutes. A stale report names a writer
-/// that is gone, so it is skipped; two serving hosts then cost no refused write.
+/// that is gone, so it is skipped; two serving hosts then cost no refused write. A skewed
+/// clock can pick a second writer — the close names the attempt, so the loser's write is
+/// refused on `re`, never applied twice.
 fn ends_repo(s: &State, host: &str, repo: &str, now: DateTime<Utc>) -> bool {
     s.hosts
         .iter()
@@ -1187,7 +1184,9 @@ fn ends_repo(s: &State, host: &str, repo: &str, now: DateTime<Utc>) -> bool {
 /// The pass that makes GitHub the record: for every open task of a repository this host
 /// serves, ask what the issue or pull request ended as and write `task.state` for it — a
 /// completed issue or merged pull request completes the task, any other close cancels it.
-/// The write names the current attempt, so a task reassigned meanwhile is left alone.
+/// The write names the current attempt, so a task reassigned meanwhile is left alone. A
+/// task the hub would refuse the close of is left untouched — its blockers and people
+/// hear of an end that stands, never of a write that failed.
 async fn close_ended(
     host: &Arc<Host>,
     s: &State,
@@ -1212,7 +1211,7 @@ async fn close_ended(
         }
     }
     for (repo, want) in by_repo {
-        let recs: Vec<(RecordKind, u64)> = want.iter().map(|(_, _, r)| (r.kind, r.n)).collect();
+        let recs: Vec<u64> = want.iter().map(|(_, _, r)| r.n).collect();
         let got = match record_states(gh, &repo, &recs).await {
             Ok(g) => g,
             Err(e) => {
@@ -1221,7 +1220,7 @@ async fn close_ended(
             }
         };
         for (id, t, rec) in want {
-            let Some(state) = got.get(&(rec.kind, rec.n)).copied() else {
+            let Some(state) = got.get(&rec.n).copied() else {
                 continue;
             };
             let mut e = Envelope::new(
@@ -1233,8 +1232,52 @@ async fn close_ended(
             if let Some(re) = t.attempt() {
                 e = e.re(re);
             }
+            if let Some(why) = s.refuses_task_event(&e.clone().into_event()) {
+                eprintln!("agent-fleet host: {id} stays open ({why})");
+                continue;
+            }
+            // The task's own open blockers resolve with it, as they do for a repo's
+            // disconnect and a migrate end.
+            for (blocker, _) in s
+                .blockers
+                .iter()
+                .filter(|(_, b)| b.task.as_deref() == Some(id.as_str()))
+            {
+                let resolve = Envelope::new(
+                    host.actor(),
+                    t.project.clone(),
+                    Known::BlockerResolved(BlockerResolved {
+                        note: Some(format!("{id} ended by its record")),
+                    }),
+                )
+                .re(blocker.clone());
+                host.publish(resolve).await;
+            }
             if host.publish(e).await {
                 eprintln!("agent-fleet host: {id} ended by its record ({state:?})");
+                // The owner and its lead hear the end once: the task is terminal now, so
+                // the next pass never sees it again.
+                let mut to = BTreeSet::new();
+                to.extend(t.owner_or_last_owner().map(str::to_string));
+                to.extend(t.lead.clone().or_else(|| {
+                    t.owner_or_last_owner()
+                        .and_then(|o| s.roles.get(o).and_then(|r| r.lead.clone()))
+                }));
+                for who in to {
+                    let tell = Envelope::new(
+                        host.actor(),
+                        t.project.clone(),
+                        Known::MsgSent(MsgSent {
+                            to: who,
+                            kind: "FYI".into(),
+                            reference: id.clone(),
+                            text: format!("{id} ended by its record ({state:?})"),
+                            closes: Vec::new(),
+                            group: None,
+                        }),
+                    );
+                    host.publish(tell).await;
+                }
             }
         }
     }
@@ -1271,8 +1314,20 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             return;
         }
     };
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    close_ended(host, s, &checkouts, &gh, now).await;
+    // The records check talks to GitHub and the hub: off the loop, one pass at a time.
+    if seen
+        .checking
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let flag = seen.checking.clone();
+        let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
+        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        tokio::spawn(async move {
+            close_ended(&h, &s2, &co, &gh, now).await;
+            flag.store(false, Ordering::SeqCst);
+        });
+    }
     for (repo, dir) in checkouts {
         let fc = match crate::spawn::load_in(&dir, host.cfg.config_dir.as_deref()) {
             Ok((fc, _)) => fc,
@@ -1970,17 +2025,13 @@ mod tests {
 
     #[test]
     fn a_records_query_asks_every_record_of_one_repository() {
-        let q = records_query(&[
-            (RecordKind::Issue, 3),
-            (RecordKind::Pull, 7),
-            (RecordKind::Issue, 8),
-        ]);
+        let q = records_query(&[3, 7, 8]);
         assert_eq!(
             q,
             "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){\
-             i0:issue(number:3){state stateReason}\
-             p1:pullRequest(number:7){state merged}\
-             i2:issue(number:8){state stateReason}}}"
+             r0:issueOrPullRequest(number:3){state ... on Issue{stateReason} ... on PullRequest{merged}}\
+             r1:issueOrPullRequest(number:7){state ... on Issue{stateReason} ... on PullRequest{merged}}\
+             r2:issueOrPullRequest(number:8){state ... on Issue{stateReason} ... on PullRequest{merged}}}}"
         );
     }
 
@@ -1988,45 +2039,57 @@ mod tests {
     fn a_closed_record_is_completed_when_it_says_done_and_canceled_else() {
         let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
         assert_eq!(
-            verdict(
-                RecordKind::Issue,
-                &v(r#"{"state":"CLOSED","stateReason":"COMPLETED"}"#)
-            ),
+            verdict(&v(r#"{"state":"CLOSED","stateReason":"COMPLETED"}"#)),
             Some(TaskState::Completed)
         );
         for reason in ["\"NOT_PLANNED\"", "\"DUPLICATE\"", "\"REOPENED\"", "null"] {
             assert_eq!(
-                verdict(
-                    RecordKind::Issue,
-                    &v(&format!(r#"{{"state":"CLOSED","stateReason":{reason}}}"#))
-                ),
+                verdict(&v(&format!(
+                    r#"{{"state":"CLOSED","stateReason":{reason}}}"#
+                ))),
                 Some(TaskState::Canceled),
                 "{reason}"
             );
         }
+        assert_eq!(verdict(&v(r#"{"state":"OPEN","stateReason":null}"#)), None);
         assert_eq!(
-            verdict(
-                RecordKind::Issue,
-                &v(r#"{"state":"OPEN","stateReason":null}"#)
-            ),
-            None
-        );
-        assert_eq!(
-            verdict(RecordKind::Pull, &v(r#"{"state":"MERGED","merged":true}"#)),
+            verdict(&v(r#"{"state":"MERGED","merged":true}"#)),
             Some(TaskState::Completed)
         );
         assert_eq!(
-            verdict(RecordKind::Pull, &v(r#"{"state":"CLOSED","merged":false}"#)),
+            verdict(&v(r#"{"state":"CLOSED","merged":false}"#)),
             Some(TaskState::Canceled)
         );
-        assert_eq!(
-            verdict(RecordKind::Pull, &v(r#"{"state":"OPEN","merged":false}"#)),
-            None
+        assert_eq!(verdict(&v(r#"{"state":"OPEN","merged":false}"#)), None);
+        assert_eq!(verdict(&v("null")), None, "a record GitHub does not know");
+    }
+
+    #[tokio::test]
+    async fn one_bad_record_fails_only_itself() {
+        // `gh` exits nonzero over a per-field `errors` list yet still prints the data that
+        // answered: the good alias's verdict lands, the bad one is left alone (#785).
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        crate::write_script(
+            &gh,
+            concat!(
+                "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
+                "\"r0\":{\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r1\":null}},",
+                "\"errors\":[{\"message\":\"Could not resolve\"}]}'\nexit 1\n"
+            ),
         );
-        assert_eq!(
-            verdict(RecordKind::Issue, &v("null")),
-            None,
-            "a record GitHub does not know"
+        let got = record_states(gh.to_str().unwrap(), "o/p", &[1, 2])
+            .await
+            .unwrap();
+        assert_eq!(got.get(&1), Some(&TaskState::Completed));
+        assert_eq!(got.get(&2), None);
+        let bad = dir.path().join("gh-bad");
+        crate::write_script(&bad, "#!/bin/sh\necho 'boom' >&2\nexit 1\n");
+        assert!(
+            record_states(bad.to_str().unwrap(), "o/p", &[1])
+                .await
+                .is_err()
         );
     }
 
@@ -2060,5 +2123,133 @@ mod tests {
         );
         assert!(ends_repo(&s, "d", "o/q", now));
         assert!(!ends_repo(&s, "d", "o/r", now), "does not serve it");
+    }
+
+    /// The check end to end: a closed record ends the task, its open blocker resolves, and
+    /// the owner and its lead are told once (#785).
+    #[tokio::test]
+    async fn the_serving_host_ends_what_the_record_closed_and_tells_the_owners() {
+        use crate::event::{AgentUp, BlockerRaised, HostHealth, TaskAssigned};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(
+            crate::hub::Hub::new(crate::store::Store::open(&dir.path().join("hub.db")).unwrap())
+                .unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let seed = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
+        let actor = |id: &str, kind: crate::event::ActorKind| crate::event::Actor {
+            kind,
+            id: id.into(),
+        };
+        let agent = "agent:h/s/w";
+        let lead = "agent:h/s/lead";
+        seed.write(&Envelope::new(
+            actor("host:h", crate::event::ActorKind::Host),
+            "p",
+            Known::HostHealth(Box::new(HostHealth {
+                host: "h".into(),
+                disk_free: 0,
+                disk_total: 0,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: vec!["o/p".into()],
+                claude_untrusted: None,
+                stats: None,
+                commit: None,
+                behind_since: None,
+                renames: None,
+            })),
+        ))
+        .await
+        .unwrap();
+        for a in [agent, lead] {
+            seed.write(&Envelope::new(
+                actor("host:h", crate::event::ActorKind::Host),
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        }
+        seed.write_exclusive(
+            &Envelope::new(
+                actor(agent, crate::event::ActorKind::Agent),
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: agent.into(),
+                    lead: Some(lead.into()),
+                }),
+            )
+            .task("task:p/1"),
+        )
+        .await
+        .unwrap();
+        seed.write(
+            &Envelope::new(
+                actor(agent, crate::event::ActorKind::Agent),
+                "p",
+                Known::BlockerRaised(BlockerRaised {
+                    what: "waiting on a review".into(),
+                    owner: None,
+                    unblocks_when: None,
+                    pid: None,
+                    started: None,
+                }),
+            )
+            .task("task:p/1"),
+        )
+        .await
+        .unwrap();
+        let gh = dir.path().join("gh");
+        crate::write_script(
+            &gh,
+            concat!(
+                "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
+                "\"r0\":{\"state\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}'\n"
+            ),
+        );
+        let cfg = crate::host::Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: vec!["o/p".into()],
+            checkouts: BTreeMap::new(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let host = Arc::new(Host::new(
+            cfg,
+            crate::client::Client::new(&base, "tok".into(), dir.path().join("hspool")),
+            crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let s = seed.state().await.unwrap();
+        let checkouts = BTreeMap::from([("o/p".to_string(), dir.path().to_path_buf())]);
+        close_ended(&host, &s, &checkouts, gh.to_str().unwrap(), Utc::now()).await;
+        let s = seed.state().await.unwrap();
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert!(s.blockers.is_empty(), "its open blocker resolved");
+        let told: BTreeSet<&str> = s.msgs().values().map(|m| m.to.as_str()).collect();
+        assert_eq!(
+            told,
+            BTreeSet::from([agent, lead]),
+            "the owner and its lead heard the end once"
+        );
+        server.abort();
     }
 }
