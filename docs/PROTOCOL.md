@@ -295,20 +295,22 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `task.unassigned` or finish the task to free it. Claiming a finished task is an explicit
   reclaim naming the terminal `task.state` it reopens in `re`: it reopens the task (`working`),
   so it is exclusive again. A bare `task.state` never reopens one. A handoff is the one takeover
-  (#474): the host of a `spawn.requested` with `replaces` may assign the replaced agent's task to
-  that spawn's agent; nobody else may, and not to another agent, and never a finished task (#477):
-  only the lead or a plain claim reopens one. The takeover names the assignment it acts on in
-  `re`. `task.state` and `task.unassigned` go through the same table: they must name the current
-  assignment in `re` and come from the owner, its lead chain or the root coordinator, or the
-  write is `409`. The fold applies the same table to what is already in the log, except that
+  (#474): once the replacement's successful `spawn.result` has folded the target incarnation's
+  handoff to `replaced`, the host of that spawn may assign the replaced agent's task to that
+  spawn's agent; a requested, failed or expired replacement is no authority (#553). Nobody else
+  may, and not to another agent, and never a finished task (#477): only the lead or a plain
+  claim reopens one. The takeover names the assignment it acts on in `re`. `task.state` and
+  `task.unassigned` go through the same table: they must name the current assignment in `re`
+  and come from the owner, its lead chain or the root coordinator, or the write is `409`.
+  The fold applies the same table to what is already in the log, except that
   pre-attempt writes are kept in their historical order, and leaves a refused move unchanged.
 - **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host assigns
-  the replaced agent's open tasks as they stand once the spawn is done (one it finished or
-  released before that read stays so), and the spawn's own task when it is open and unowned then
-  (even one released meanwhile: it is the spawn's), to the new agent, so they stay owned after
-  the old one's `agent.down`. Each takeover names the attempt it acts on. When the hub refuses
-  that attempt as stale, the host re-reads the hub and retries once against the authoritative
-  attempt if the task is still the replaced agent's open work (or an orphan whose last owner is
+  the replaced agent's open tasks as they stand once the spawn is done: those it still owns, and
+  those now orphaned with it as their last owner, so work its `agent.down` released while the
+  replacement spawned still moves (#545). One it finished stays so. The spawn's own task moves
+  when it is open and unowned then (even one released meanwhile: it is the spawn's). Each
+  takeover names the attempt it acts on. When the hub refuses that attempt as stale, the host
+  re-reads the hub and retries once against the authoritative attempt if the task is still the replaced agent's open work (or an orphan whose last owner is
   the replaced agent). A task that still cannot move is named in the lead's `HANDOFF` tell
   (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host cannot read the
   task list, no task moves and the tell says so. The replaced agent's pane and workspace are
@@ -322,13 +324,14 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `handoff::next`. `replaces` is read as that spawn's request id or the agent id, and `handoff`
   as who asked (`quota`, `worn`, `manual`; absent reads as `manual`). Writers still send the
   agent id and no `handoff`, so an older peer takes the event; the new shape ships later.
-  A request is never spooled: the hub
-  answers `409` to a second one while one is open or done. A host asks nothing on its own after
-  `HANDOFF?`. A failed or expired spawn allows a retry.
-  The PR lifecycle's implementer binding moves at that successful spawn too — never at a mere `agent.up` a failed
-  handoff may have reached first — so even the replaced worker's late `READY` binds the
-  replacement; the predecessor remains an implementer of the same work for verdict independence.
-  If the replacement is still that work's active reviewer, the move is refused for independence
+  A request is never spooled: the hub answers `409` to a second one while one is open or
+  done. A host asks nothing on its own after
+  `HANDOFF?`. A failed or expired spawn allows a retry. Task takeover authority and the
+  replacement's work list read this state too: only `replaced` counts, never a bare
+  `spawn.requested` scan. The PR lifecycle's implementer binding moves at that successful
+  spawn too — never at a mere `agent.up` a failed handoff may have reached first — so even the
+  replaced worker's late `READY` binds the replacement; the predecessor remains an implementer
+  of the same work for verdict independence. If the replacement is still that work's active reviewer, the move is refused for independence
   and the same successful-spawn evidence is re-offered when the review finishes or its reviewer is
   replaced. A replacement's `READY` that folded before the successful handoff is kept as durable
   evidence and replayed through the same transition when the handoff lands, with the handoff's

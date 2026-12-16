@@ -3813,13 +3813,38 @@ impl State {
         self.replaced_by(agent, by).any(|r| r == old)
     }
 
-    /// The agents a spawn of `agent` whose host is `by` replaces (#474).
+    /// The agents a successful handoff to `agent` replaces, when the host of that replacement
+    /// spawn is `by` (#474). The handoff state on the replaced incarnation's own spawn record
+    /// is the authority: a replacement request that failed or expired is no proof (#553).
     pub fn replaced_by<'a>(&'a self, agent: &'a str, by: &'a str) -> impl Iterator<Item = &'a str> {
         self.spawns.values().filter_map(move |s| {
-            (s.request.agent == agent && by == format!("host:{}", s.request.host))
-                .then_some(s.request.replaces.as_deref())
-                .flatten()
-                .map(|r| self.replaced_agent(r))
+            if s.request.agent != agent
+                || by != format!("host:{}", s.request.host)
+                || !s.result().is_some_and(|answer| answer.ok)
+            {
+                return None;
+            }
+            let replaces = s.request.replaces.as_deref()?;
+            let target = if let Some(target) = self.spawns.get(replaces) {
+                Some(target)
+            } else {
+                // Legacy handoffs name the replaced agent id, not its incarnation's spawn id:
+                // read the incarnation whose handoff this replacement actually closed, even
+                // when a newer incarnation of the same agent has appeared since.
+                self.spawns.values().find(|target| {
+                    target.request.agent == replaces
+                        && matches!(
+                            &target.handoff,
+                            crate::handoff::Handoff::Replaced { by, .. } if by == agent
+                        )
+                })
+            }?;
+            match &target.handoff {
+                crate::handoff::Handoff::Replaced {
+                    by: replacement, ..
+                } if replacement == agent => Some(target.request.agent.as_str()),
+                _ => None,
+            }
         })
     }
 
@@ -11836,7 +11861,29 @@ mod tests {
             }),
         )
         .into_event();
-        let mut s = State::fold([&up(a), &ready, &req(Some(a), a2), &up(a2), &role]);
+        let target_req = spawn_req_ev(a, None);
+        let replacement_req = req(Some(a), a2);
+        let replacement_answer = ev(
+            ActorKind::Host,
+            Known::SpawnResult(SpawnResult {
+                agent: a2.into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&replacement_req.id)
+        .into_event();
+        let mut s = State::fold([
+            &target_req,
+            &up(a),
+            &ready,
+            &replacement_req,
+            &replacement_answer,
+            &up(a2),
+            &role,
+        ]);
         assert_eq!(s.delivered.get(a2), s.delivered.get(a));
         assert!(s.delivered.contains_key(a2));
         assert!(
@@ -15822,14 +15869,54 @@ mod tests {
         )
     }
 
-    fn handoff_req_ev(agent: &str, replaces: &str) -> Event {
+    fn spawn_req_ev(agent: &str, replaces: Option<&str>) -> Event {
+        let name = agent.rsplit('/').next().unwrap_or(agent);
         let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
-            "name": "a-2", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "name": name, "agent": agent, "host": "h", "session": "s", "repo": "o/r",
             "branch": "b", "profile": "p", "brief": "x", "why": "t"
         }))
         .unwrap();
-        r.replaces = Some(replaces.into());
+        r.replaces = replaces.map(str::to_string);
         ev(ActorKind::Host, Known::SpawnRequested(Box::new(r))).into_event()
+    }
+
+    fn handoff_req_ev(agent: &str, replaces: &str) -> Event {
+        spawn_req_ev(agent, Some(replaces))
+    }
+
+    fn spawn_result_ev(re: &Event, agent: &str, ok: bool, error: Option<&str>) -> Event {
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: agent.into(),
+                ok,
+                pane: None,
+                worktree: None,
+                error: error.map(str::to_string),
+            }),
+        )
+        .re(&re.id)
+        .into_event()
+    }
+
+    /// The replaced agent's own spawn, then the replacement request and its answer when one is
+    /// given: the evidence the handoff state machine folds (#640).
+    fn handoff_evidence(
+        agent: &str,
+        replaces: &str,
+        result: Option<(bool, Option<&str>)>,
+    ) -> Vec<Event> {
+        let old = spawn_req_ev(replaces, None);
+        let replacement = handoff_req_ev(agent, replaces);
+        let mut out = vec![old, replacement.clone()];
+        if let Some((ok, error)) = result {
+            out.push(spawn_result_ev(&replacement, agent, ok, error));
+        }
+        out
     }
 
     #[test]
@@ -15878,6 +15965,66 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_or_expired_replacement_spawn_has_no_takeover_authority() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        for error in [Some("brief did not start"), Some(SPAWN_EXPIRED)] {
+            let first = assign_ev(a, a).into_event();
+            let takeover = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: b.into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/1")
+            .re(&first.id)
+            .into_event();
+            let mut events = handoff_evidence(b, a, Some((false, error)));
+            events.extend([first, takeover]);
+            let s = State::fold(&events);
+            assert_eq!(
+                s.owner_of("task:p/1"),
+                Some(a),
+                "a replacement answered {error:?} is not a live handoff"
+            );
+        }
+    }
+
+    #[test]
+    fn a_legacy_handoff_names_the_incarnation_it_replaced_not_a_later_one() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let mut events = vec![first];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        // A legacy `replaces` names the agent id. A later incarnation of that id must not
+        // make the authority look at its empty handoff instead of the replaced one.
+        events.push(spawn_req_ev(a, None));
+        events.push(takeover);
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
+    }
+
+    #[test]
     fn a_stale_takeover_does_not_steal_a_reclaimed_task() {
         let (a, b) = ("agent:h/s/a", "agent:h/s/b");
         let first = assign_ev(a, a).into_event();
@@ -15900,8 +16047,10 @@ mod tests {
         .task("task:p/1")
         .re(&first.id)
         .into_event();
-        let handoff = handoff_req_ev(b, a);
-        let s = State::fold(&[handoff, first, release, reclaim, takeover]);
+        let mut events = vec![first, release, reclaim];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(takeover);
+        let s = State::fold(&events);
         assert_eq!(s.owner_of("task:p/1"), Some(a));
     }
 
@@ -15932,8 +16081,10 @@ mod tests {
         .task("task:p/1")
         .re(&first.id)
         .into_event();
-        let handoff = handoff_req_ev(b, a);
-        let s = State::fold(&[handoff, first, release, reclaim, release_again, takeover]);
+        let mut events = vec![first, release, reclaim, release_again];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(takeover);
+        let s = State::fold(&events);
         assert_eq!(s.owner_of("task:p/1"), None);
         assert_eq!(s.tasks["task:p/1"].attempt(), Some(reclaim_id.as_str()));
     }
@@ -15957,8 +16108,10 @@ mod tests {
         .task("task:p/1")
         .re(&first.id)
         .into_event();
-        let handoff = handoff_req_ev(b, a);
-        let s = State::fold(&[handoff, first, takeover]);
+        let mut events = vec![first];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(takeover);
+        let s = State::fold(&events);
         assert_eq!(s.owner_of("task:p/1"), Some(b));
     }
 
@@ -16210,7 +16363,10 @@ mod tests {
         .re(&first.id)
         .into_event();
         let done_id = done.id.clone();
-        let s = State::fold(&[handoff_req_ev(b, a), first, done]);
+        let mut events = vec![first];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(done);
+        let s = State::fold(&events);
         let takeover = assign_ev("host:h", b).re(&done_id);
         let mut takeover = takeover.into_event();
         takeover.actor.kind = ActorKind::Host;
@@ -16228,7 +16384,10 @@ mod tests {
         let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
             .re(&first.id)
             .into_event();
-        let s = State::fold(&[handoff_req_ev(b, a), first, release]);
+        let mut events = vec![first];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(release);
+        let s = State::fold(&events);
         let takeover = |re: Option<&str>| {
             let e = assign_ev("host:h", b);
             let mut e = match re {
@@ -16478,8 +16637,9 @@ mod tests {
     fn a_pre_attempt_takeover_without_re_still_folds_as_written() {
         let old = "agent:h/s/a";
         let new = "agent:h/s/a-2";
-        let spawn = handoff_req_ev(new, old);
         let first = assign_ev(old, old).into_event();
+        let mut events = vec![first.clone()];
+        events.extend(handoff_evidence(new, old, Some((true, None))));
         let takeover = Envelope::new(
             Actor {
                 kind: ActorKind::Host,
@@ -16494,7 +16654,8 @@ mod tests {
         )
         .task("task:p/1")
         .into_event();
-        let s = State::fold(&[spawn, first, takeover]);
+        events.push(takeover);
+        let s = State::fold(&events);
         assert_eq!(s.owner_of("task:p/1"), Some(new));
     }
 
@@ -19825,11 +19986,24 @@ mod tests {
             "replaces": first, "why": "handoff"
         }))
         .unwrap();
+        let replacement_req = ev(
+            ActorKind::Host,
+            Known::SpawnRequested(Box::new(replacement)),
+        );
+        let replacement_id = replacement_req.id.clone();
+        s.apply(&replacement_req.into_event());
         s.apply(
             &ev(
                 ActorKind::Host,
-                Known::SpawnRequested(Box::new(replacement)),
+                Known::SpawnResult(SpawnResult {
+                    agent: next.into(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
             )
+            .re(&replacement_id)
             .into_event(),
         );
         // A handoff writes the task move before the replacement is up. The review must not
@@ -20444,7 +20618,23 @@ mod tests {
             "replaces": first, "why": "handoff"
         }))
         .unwrap();
-        s.apply(&ev(ActorKind::Host, Known::SpawnRequested(Box::new(request))).into_event());
+        let request_ev = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        let request_id = request_ev.id.clone();
+        s.apply(&request_ev.into_event());
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::SpawnResult(SpawnResult {
+                    agent: next.into(),
+                    ok: true,
+                    pane: None,
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&request_id)
+            .into_event(),
+        );
         s.apply(&assign());
         let ReviewState::Running { reviewer, .. } = &s.open_pr("o/r", 7).unwrap().review else {
             panic!("not running")
