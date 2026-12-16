@@ -2033,6 +2033,14 @@ pub fn handoff_tree(
             req.worktree = Some(p.clone());
         }
         Tree::Fresh => {
+            if let Some(p) = fresh_path(&recorded, &req.name)
+                .filter(|p| scanned_tree(state, &old.host, p).is_some())
+            {
+                bail!(
+                    "--fresh: {p}, where the new tree goes, is a live tree on {}",
+                    old.host
+                );
+            }
             let checkout = checkout_of(state, &old.host, &old.repo);
             if let Some(w) = state.worktrees.values().find(|w| {
                 w.state.host == old.host
@@ -2266,7 +2274,12 @@ fn fresh_handoff_path(target: &Spawn, r: &SpawnRequested) -> Option<String> {
         .result()
         .and_then(|x| x.worktree.as_deref())
         .or(target.request.worktree.as_deref())?;
-    let path = Path::new(gone).parent()?.join(&r.name);
+    fresh_path(gone, &r.name)
+}
+
+/// `name`'s tree beside the gone tree `gone`.
+fn fresh_path(gone: &str, name: &str) -> Option<String> {
+    let path = Path::new(gone).parent()?.join(name);
     Some(path.to_string_lossy().into_owned())
 }
 
@@ -3398,6 +3411,10 @@ async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
             bail!("{what} must not start with '-': {v:?}");
         }
     }
+    // A fresh handoff's tree is named for it (#779): a `/` or `..` would put it elsewhere.
+    if let Some(why) = name_problem(&r.name) {
+        bail!("name {:?}: {why}", r.name);
+    }
     git(checkout, &["check-ref-format", "--branch", &r.branch])
         .await
         .with_context(|| format!("branch {:?} is not a valid ref", r.branch))?;
@@ -3569,6 +3586,11 @@ async fn run_spawn(
                 replaced_tree_gone(t)?;
             }
             let path = target.and_then(|t| fresh_handoff_path(t, r));
+            if let Some(p) = &path
+                && (Path::new(p).exists() || scanned_tree(state, &host.cfg.host, p).is_some())
+            {
+                bail!("{p}, where a fresh handoff makes its tree, is taken");
+            }
             if handoff {
                 let _ = git(&checkout, &["worktree", "prune"]).await;
             }
@@ -9559,6 +9581,63 @@ profile = "devin"
                 );
             }
         }
+    }
+
+    /// #779: a fresh handoff's path beside the gone tree must be free: a kept earlier
+    /// replacement's tree there is refused from the fold before the request, and on the host
+    /// before any create.
+    #[tokio::test]
+    async fn a_fresh_handoff_refuses_a_taken_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, _live, gone, sp, mut s) = gone_tree(dir.path());
+        let kept = gone.parent().unwrap().join("s-7");
+        let r = replacement(&s, &sp, Tree::Fresh);
+        // The fold: the scan lists a tree at that path.
+        let mut scanned_there = s.clone();
+        scanned(&mut scanned_there, &co, &kept, "s-7-old", 0);
+        let mut q = handed(&scanned_there, &sp);
+        let e = handoff_tree(&scanned_there, &sp, &mut q, &Tree::Fresh, false).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("where the new tree goes, is a live tree"),
+            "{e:#}"
+        );
+        // The host: the path is on disk, though the fold does not know it yet.
+        std::fs::create_dir(&kept).unwrap();
+        s.worktrees
+            .retain(|_, w| w.state.path != kept.to_string_lossy());
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(kept.to_str().unwrap())])],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+        let res = result(&host).unwrap();
+        let e = res.error.clone().unwrap_or_default();
+        assert!(
+            e.contains("where a fresh handoff makes its tree, is taken"),
+            "{res:?}"
+        );
+        assert!(stub.calls.lock().unwrap().is_empty(), "no create");
+    }
+
+    /// #779: the host refuses a name herdr would, so a `/` or `..` cannot place a handoff's tree.
+    #[tokio::test]
+    async fn the_host_refuses_a_name_that_would_place_a_tree_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path());
+        let (host, stub) = run(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.name = "../s-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let res = result(&host).unwrap();
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("name \"../s-7\""),
+            "{res:?}"
+        );
+        assert!(stub.calls.lock().unwrap().is_empty());
     }
 
     /// #779 minor: the host refuses `--worktree` and `--fresh` while the replaced agent's own

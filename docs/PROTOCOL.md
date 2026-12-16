@@ -2366,7 +2366,10 @@ git's entries for gone trees, makes a branch only origin has local, refuses a br
 in a live tree, and never reclaims for a handoff, so the agent's branch is never rebuilt from the
 base. It creates the tree at an explicit `path` beside the gone one, named for the replacement:
 herdr answers a create at its default path for the branch (the gone tree's own) with the
-workspace still open there, the replaced agent's. The host refuses either flag while the replaced
+workspace still open there, the replaced agent's. The path must be free, on disk and in the
+host's scan, and `name` passes the same check as at the CLI, so it cannot place the tree
+elsewhere. tmux takes `path` as given; Orca ignores it and names the tree itself, so there only
+the pane guard below applies. The host refuses either flag while the replaced
 agent's own tree is on disk. A create that answers with a pane another up agent holds, or the
 replaced agent's recorded pane, fails the spawn and leaves that pane alone. With
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
