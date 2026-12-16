@@ -2078,8 +2078,9 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
 }
 
 /// #457: the one tell that asks `id`'s lead to hand it to a fresh session, saying `why` the
-/// host does not: no `--stuck-act`, or its own handoff failed.
-pub fn handoff_suggestion(s: &State, id: &str, why: &str) -> MsgSent {
+/// host does not: no `--stuck-act`, or its own handoff failed. `cmd` is the handoff command,
+/// named only when the host proved it builds (#743); without one, `why` says what stands in the way.
+pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> MsgSent {
     let name = crate::host::short(id);
     let n = s.compactions.get(id).map_or(0, |c| c.count);
     MsgSent {
@@ -2089,7 +2090,8 @@ pub fn handoff_suggestion(s: &State, id: &str, why: &str) -> MsgSent {
         kind: "HANDOFF?".into(),
         reference: id.to_string(),
         text: format!(
-            "{name} compacted its context {n} times on one PR: hand it to a fresh session (`agent-fleet handoff {name} --to <its profile>`); {why}"
+            "{name} compacted its context {n} times on one PR: hand it to a fresh session{}; {why}",
+            cmd.map_or_else(String::new, |c| format!(" (`{c}`)"))
         ),
         closes: Vec::new(),
         group: None,
@@ -2583,12 +2585,26 @@ profile = "work"
         );
         // Without --stuck-act its lead is asked, once per compaction.
         let st = State::fold(&log);
-        let m = handoff_suggestion(&st, a, "no --stuck-act");
+        let m = handoff_suggestion(
+            &st,
+            a,
+            Some("agent-fleet handoff a --to p"),
+            "no --stuck-act",
+        );
         assert_eq!(
             (m.to.as_str(), m.kind.as_str(), m.reference.as_str()),
             (c, "HANDOFF?", a)
         );
         assert!(m.text.contains("3 times"), "{}", m.text);
+        assert!(
+            m.text.contains("(`agent-fleet handoff a --to p`)"),
+            "{}",
+            m.text
+        );
+        // #743: no command it could not prove, only why.
+        let none = handoff_suggestion(&st, a, None, "it has no spawn record");
+        assert!(!none.text.contains("agent-fleet handoff"), "{}", none.text);
+        assert!(!none.text.contains("<its profile>"), "{}", none.text);
         log.push(ev(5, "host:h", Known::MsgSent(m)));
         assert!(worn(&log).is_empty(), "asked");
         log.push(compact(6, a));
