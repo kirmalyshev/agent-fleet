@@ -70,6 +70,12 @@ pub enum Input {
     Suggest {
         at: DateTime<Utc>,
     },
+    /// Nobody will answer the replacement request `spawn`: never started within the window a
+    /// host picks a request up in, or its record pruned (#503). The fold offers it at prune.
+    Lapsed {
+        spawn: String,
+        at: DateTime<Utc>,
+    },
 }
 
 impl Handoff {
@@ -163,6 +169,14 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
         (H::Suggested { at: since }, I::Suggest { at }) if at > since => {
             Some(H::Suggested { at: *at })
         }
+        // An unanswered replacement is not open forever: the agent is free for a retry (#503).
+        (H::Requested { spawn: open, .. }, I::Lapsed { spawn, at }) if spawn == open => {
+            Some(H::Failed {
+                spawn: spawn.clone(),
+                why: "nobody answered the replacement spawn".into(),
+                at: *at,
+            })
+        }
         _ => None,
     }
 }
@@ -250,6 +264,10 @@ mod tests {
             },
             Input::OldClosed,
             Input::Suggest { at: t },
+            Input::Lapsed {
+                spawn: "sp1".into(),
+                at: t,
+            },
         ];
         let legal = [
             (0, 0),
@@ -263,6 +281,7 @@ mod tests {
             (2, 4),
             (0, 5),
             (4, 5),
+            (1, 6),
         ];
         for (si, s) in states.iter().enumerate() {
             for (ii, i) in inputs.iter().enumerate() {

@@ -14578,6 +14578,63 @@ profile = "devin"
         assert!(replacement_open(&s, "agent:h/s/dv-7"));
     }
 
+    /// #503: a replacement no host ever starts does not hold the handoff open forever. It
+    /// lapses once no host would still begin it; a late ok for the same request still lands.
+    #[test]
+    fn an_unanswered_replacement_lapses_and_frees_the_agent_for_retry() {
+        let mut s = State::default();
+        for e in spawned_old("agent:h/s/dv-7") {
+            s.apply(&e);
+        }
+        let mut r = req(None);
+        r.agent = "agent:h/s/dv-7-2".into();
+        r.replaces = Some("agent:h/s/dv-7".into());
+        let ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        s.apply(&ev);
+        let later = |min: i64| {
+            let mut e = Envelope::new(
+                actor(),
+                "p",
+                Known::MsgSent(crate::event::MsgSent {
+                    to: "agent:h/s/x".into(),
+                    kind: "NOTE".into(),
+                    reference: "r".into(),
+                    text: "t".into(),
+                    closes: vec![],
+                    group: None,
+                }),
+            )
+            .into_event();
+            e.ts = ev.ts + chrono::Duration::minutes(min);
+            e
+        };
+        s.apply(&later(10));
+        assert!(replacement_open(&s, "agent:h/s/dv-7"), "still within the window");
+        s.apply(&later(16));
+        assert!(!replacement_open(&s, "agent:h/s/dv-7"), "nobody began it");
+        let old = s.spawn_of("agent:h/s/dv-7").unwrap();
+        assert!(crate::handoff::may_request(
+            &old.handoff,
+            crate::handoff::Why::Worn
+        ));
+        let mut ok = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-7-2".into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&ev.id)
+        .into_event();
+        ok.ts = ev.ts + chrono::Duration::minutes(17);
+        s.apply(&ok);
+        assert!(replacement_open(&s, "agent:h/s/dv-7"), "the late ok replaces");
+    }
+
     #[test]
     fn a_replacement_is_accepted_on_the_incarnation_that_named_it() {
         let old = "agent:h/s/dv-7";

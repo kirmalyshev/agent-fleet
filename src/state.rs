@@ -7743,6 +7743,7 @@ impl State {
         });
         self.spawn_started
             .retain(|id, _| self.spawns.contains_key(id));
+        self.lapse_handoffs(e.ts);
         // `Left` is the queue's proof of the outcome — a refused request, a won drop — for
         // SPAWN_KEPT after it closed; open entries stay (their `MAX_WAIT` is `due`'s business).
         self.queued.retain(|_, q| match &q.phase {
@@ -7753,6 +7754,40 @@ impl State {
             evs.retain(|ev| e.ts - ev.at <= SPAWN_KEPT);
             !evs.is_empty()
         });
+    }
+
+    /// #503: a replacement request nobody will answer stops holding its agent's handoff open.
+    /// It lapses once its record is pruned, or while it was never started past the window a
+    /// host still begins a request in, its agent not up. A late answer still lands through the
+    /// table (`Failed -> Replaced` for the same spawn).
+    fn lapse_handoffs(&mut self, now: DateTime<Utc>) {
+        let lapsed: Vec<(String, String)> = self
+            .spawns
+            .iter()
+            .filter_map(|(id, sp)| match &sp.handoff {
+                crate::handoff::Handoff::Requested { spawn, .. } => {
+                    let dead = match self.spawns.get(spawn) {
+                        None => true,
+                        Some(r) => {
+                            r.start().is_none()
+                                && r.result().is_none()
+                                && now - r.since > crate::spawn::REQUEST_MAX_AGE
+                                && !self.agents.contains_key(&r.request.agent)
+                        }
+                    };
+                    dead.then(|| (id.clone(), spawn.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, spawn) in lapsed {
+            let input = crate::handoff::Input::Lapsed { spawn, at: now };
+            if let Some(sp) = self.spawns.get_mut(&id)
+                && let Some(next) = crate::handoff::next(&sp.handoff, &input)
+            {
+                sp.handoff = next;
+            }
+        }
     }
 
     /// The (repo, worktree, issue) to retire when `agent`'s last pane on `host` closes: the worktree of
