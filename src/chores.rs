@@ -1067,6 +1067,13 @@ pub(crate) fn record_of(
     }
 }
 
+/// Whether a task names a GitHub record at all — by its `task:<project>/<n>` id or by its
+/// url. The rule the owner's end and `repo rm` share: a record's task outlives its owner, a
+/// bare one does not (#785).
+pub(crate) fn names_record(id: &str, url: Option<&str>) -> bool {
+    crate::spawn::issue_of(id).is_some() || url.is_some_and(|u| record_url(u).is_some())
+}
+
 /// `https://github.com/<owner>/<repo>/issues|pull/<n>`; anything else is no record.
 fn record_url(url: &str) -> Option<Record> {
     let mut it = url.strip_prefix("https://github.com/")?.split('/');

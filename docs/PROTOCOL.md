@@ -233,8 +233,10 @@ attempts new writers must name. A hub-first upgrade makes old writers unable to 
 tasks those writers already own and is not a supported order.
 
 Ownership is tied to a live implementer or implementation-lead pane, not to a pane that has
-already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold and
-resolves the blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
+already gone: an `agent.down` moves that owner's open tasks to `orphaned` in the fold — or,
+when the task names no GitHub record (no `task:<project>/<n>` id, no url into an issue or pull
+request), ends it `canceled`, because with no record to wait on the owner's end is the work's
+end (#785) — and resolves the blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
 because that role survives the restart and its holder comes back under the same id. An explicit
 retire is different: a `retire.result` of `retired`, `stashed` or `gone` releases the owner's open
 tasks and drops its process keeps whatever level it holds; `kept`, `refused` and `expired` release
@@ -2277,7 +2279,10 @@ git toplevel of `<dir>` (default: the current directory); it refuses a directory
 checkout and a checkout whose `origin` is not a GitHub remote of `<owner/repo>` (compared
 case-insensitively), because the host would create that other repository's worktrees and
 branches. It edits that one line and keeps every comment; adding the same checkout again changes
-nothing. `repo rm <owner/repo>` removes the line, `repo ls` lists the table. `repo add` lists the
+nothing. `repo rm <owner/repo>` removes the line, and — the record now out of that machine's
+sight — ends the repository's open tasks `canceled` (unless another live host still serves it;
+and only what the caller's identity may end: run it as the coordinator for all of them).
+`repo ls` lists the table. `repo add` lists the
 checkout's project-level skills that name a terminal multiplexer the same way, from
 `.claude/skills` and `.codex/skills`. `repo add` needs
 `init` first.

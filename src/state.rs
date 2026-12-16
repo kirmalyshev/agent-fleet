@@ -1259,7 +1259,9 @@ pub(crate) fn task_for_test(
 /// successful retire do not write fields behind its back.
 enum TaskMove<'a> {
     Event(&'a Event),
-    OwnerEnded(&'a str, DateTime<Utc>),
+    /// `agent` ended (down, retire): `record` is whether the task names a GitHub record —
+    /// a record's task orphans and waits for its close; a bare task ends with the owner.
+    OwnerEnded(&'a str, DateTime<Utc>, bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -3946,12 +3948,9 @@ impl State {
         ) else {
             return false;
         };
-        h.repos.iter().any(|r| {
-            crate::spawn::task_project(r) == t.project
-                || t.url
-                    .as_deref()
-                    .is_some_and(|u| u.contains(&format!("github.com/{r}/")))
-        })
+        h.repos
+            .iter()
+            .any(|r| crate::spawn::names_repo(r, &t.project, t.url.as_deref()))
     }
 
     /// Whether a state or release event names the task's current ownership attempt. Events from
@@ -3978,19 +3977,31 @@ impl State {
         mv: TaskMove<'_>,
         strict_attempts: bool,
     ) -> Result<TaskPhase, String> {
-        if let TaskMove::OwnerEnded(agent, at) = mv {
+        if let TaskMove::OwnerEnded(agent, at, record) = mv {
             return Ok(match current {
                 TaskPhase::Owned {
                     owner,
                     assignment,
                     sub,
                     ..
-                } if owner == agent => TaskPhase::Orphaned {
-                    last_owner: owner.clone(),
-                    assignment: assignment.clone(),
-                    released_at: at,
-                    sub: *sub,
-                },
+                } if owner == agent => {
+                    if record {
+                        TaskPhase::Orphaned {
+                            last_owner: owner.clone(),
+                            assignment: assignment.clone(),
+                            released_at: at,
+                            sub: *sub,
+                        }
+                    } else {
+                        TaskPhase::Finished {
+                            outcome: TaskOutcome::Canceled,
+                            last_owner: Some(owner.clone()),
+                            by: agent.into(),
+                            assignment: Some(assignment.clone()),
+                            terminal: None,
+                        }
+                    }
+                }
                 _ => current.clone(),
             });
         }
@@ -8299,14 +8310,17 @@ impl State {
         respawned(&self.spawns, agent, since)
     }
 
-    /// Release every open task `agent` owns and resolve the blockers open on those tasks.
+    /// Release every open task `agent` owns and resolve the blockers open on those tasks. A
+    /// task that names no GitHub record ends instead: with the record gone from the question
+    /// there is nothing left to wait on (#785).
     fn release_tasks_of(&mut self, agent: &str, at: DateTime<Utc>) {
         let releases: Vec<(String, TaskPhase)> = self
             .tasks
             .iter()
             .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(agent))
             .filter_map(|(id, t)| {
-                self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at))
+                let record = crate::chores::names_record(id, t.url.as_deref());
+                self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at, record))
                     .ok()
                     .map(|phase| (id.clone(), phase))
             })
@@ -8314,7 +8328,11 @@ impl State {
         let released: BTreeSet<String> = releases.iter().map(|(id, _)| id.clone()).collect();
         for (id, phase) in releases {
             if let Some(t) = self.tasks.get_mut(&id) {
+                let before = t.state();
                 t.phase = phase;
+                if t.state() != before {
+                    t.since = at;
+                }
             }
         }
         if !released.is_empty() {
@@ -17038,6 +17056,7 @@ mod tests {
             "failed",
             "canceled",
             "owner-ended",
+            "owner-ended-bare",
         ];
         // Rows are the phases above, columns the moves, each written by the owner naming the
         // current attempt (a reclaim names the terminal state), with no handoff in the context.
@@ -17055,6 +17074,7 @@ mod tests {
                 "finished/failed",
                 "finished/canceled",
                 "queued",
+                "queued",
             ],
             [
                 "-",
@@ -17066,6 +17086,7 @@ mod tests {
                 "finished/failed",
                 "finished/canceled",
                 "orphaned/input-required",
+                "finished/canceled",
             ],
             [
                 "owned/input-required",
@@ -17077,6 +17098,7 @@ mod tests {
                 "finished/failed",
                 "finished/canceled",
                 "orphaned/input-required",
+                "orphaned/input-required",
             ],
             [
                 "owned/working",
@@ -17087,6 +17109,7 @@ mod tests {
                 "-",
                 "-",
                 "-",
+                "finished/completed",
                 "finished/completed",
             ],
         ];
@@ -17107,12 +17130,12 @@ mod tests {
             for (col, mv) in moves.iter().enumerate() {
                 let state = |state| Known::TaskState(TaskStateChanged { state });
                 let body = match *mv {
-                    "owner-ended" => {
+                    "owner-ended" | "owner-ended-bare" => {
                         for strict in [false, true] {
                             assert_eq!(
                                 shape(s.next_task_mode(
                                     phase,
-                                    TaskMove::OwnerEnded(owner, at),
+                                    TaskMove::OwnerEnded(owner, at, *mv == "owner-ended"),
                                     strict
                                 )),
                                 table[row][col],
@@ -18185,6 +18208,129 @@ mod tests {
             s.orphaned_tasks().is_empty(),
             "a submitted task that never had an owner is queued work, not orphaned"
         );
+    }
+
+    #[test]
+    fn a_task_with_no_record_ends_with_its_owner() {
+        // #785: GitHub is the record — a task that names one outlives its owner and waits
+        // for the record's close as an orphan; a bare task ends when the owner does.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        s.apply(&assign("task:p/1"));
+        s.apply(&assign("task:p/fix"));
+        s.apply(&assign("task:x/review"));
+        s.tasks.get_mut("task:x/review").unwrap().url =
+            Some("https://github.com/o/p/issues/7".into());
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(
+            matches!(s.tasks["task:p/1"].phase, TaskPhase::Orphaned { .. }),
+            "an issue task waits on its record"
+        );
+        assert!(
+            matches!(s.tasks["task:x/review"].phase, TaskPhase::Orphaned { .. }),
+            "a url-named record keeps the task waiting too"
+        );
+        assert!(
+            matches!(
+                s.tasks["task:p/fix"].phase,
+                TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    ..
+                }
+            ),
+            "a bare task ends canceled"
+        );
+        assert_eq!(
+            s.tasks["task:p/fix"].owner_or_last_owner(),
+            Some(a),
+            "the close remembers who it ended with"
+        );
+    }
+
+    #[test]
+    fn a_retire_ends_the_retiring_agents_bare_tasks() {
+        let b = "agent:h/s/b";
+        let mut s = State::default();
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        s.apply(&assign("task:p/3"));
+        s.apply(&assign("task:p/fix"));
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: b.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: b.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.tasks["task:p/3"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Finished {
+                outcome: TaskOutcome::Canceled,
+                ..
+            }
+        ));
     }
 
     #[test]
