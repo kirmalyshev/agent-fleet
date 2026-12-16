@@ -311,12 +311,14 @@ fn diff(old: &Panes, new: &Panes, wants: &[Want]) -> Vec<String> {
                 }
             }
             Want::Status(h) => {
+                // A pane gone is `pane_closed`'s news, not its agent leaving it: its feed ends
+                // (`Feed::next`), as herdr's does (#730).
+                let Some(p) = new.get(h) else { continue };
                 let was = old.get(h).map(|p| (&p.kind, p.status));
-                let now = new.get(h).map(|p| (&p.kind, p.status));
-                if was != now {
-                    let (agent, status) = match new.get(h) {
-                        Some(p) if p.kind.is_some() => (json!(p.kind), p.status),
-                        _ => (Value::Null, "unknown"),
+                if was != Some((&p.kind, p.status)) {
+                    let (agent, status) = match &p.kind {
+                        Some(k) => (json!(k), p.status),
+                        None => (Value::Null, "unknown"),
                     };
                     out.push(
                         json!({ "event": "pane.agent_status_changed", "data": {
@@ -337,6 +339,8 @@ pub struct Feed {
     prev: Arc<Panes>,
     wants: Vec<Want>,
     queue: VecDeque<String>,
+    /// The pane a per-pane subscription watches is gone: it ends once its queue is told.
+    ended: bool,
 }
 
 impl Feed {
@@ -344,6 +348,9 @@ impl Feed {
         loop {
             if let Some(l) = self.queue.pop_front() {
                 return Some(l);
+            }
+            if self.ended {
+                return None;
             }
             self.rx.changed().await.ok()?;
             let shot = self.rx.borrow_and_update().clone();
@@ -355,6 +362,10 @@ impl Feed {
                 }
             };
             self.queue.extend(diff(&self.prev, &new, &self.wants));
+            self.ended = self
+                .wants
+                .iter()
+                .any(|w| matches!(w, Want::Status(h) if !new.contains_key(h)));
             self.prev = new;
         }
     }
@@ -393,6 +404,7 @@ where
         prev,
         wants: wants_of(subs),
         queue: VecDeque::new(),
+        ended: false,
     }
 }
 
@@ -1432,6 +1444,47 @@ pub(crate) mod tests {
                 .await
                 .is_err(),
             "no second pane_closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_pane_ends_its_status_feed_and_is_told_only_as_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let o = stub(d.path());
+        three(d.path());
+        let mut one = o
+            .subscribe(&json!([{ "type": "pane.agent_status_changed", "pane_id": "term_busy" }]))
+            .await
+            .unwrap();
+        let mut all = o
+            .subscribe(&json!([{ "type": "pane.closed" }]))
+            .await
+            .unwrap();
+        // w-2's terminal is closed with its agent in it (#730).
+        answer(
+            d.path(),
+            "terminal-list",
+            json!({ "terminals": [
+                terminal("term_own", "~", "/home", "t0"),
+                terminal("term_idle", "fleet:w-1", "/trees/w-1", "t1"),
+            ]}),
+        );
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            tokio::time::timeout(wait, one.next()).await.unwrap(),
+            None,
+            "no `agent: null` (an agent leaving a pane that stays): the feed ends"
+        );
+        let closed: Value = serde_json::from_str(
+            &tokio::time::timeout(wait, all.next())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            closed,
+            json!({ "event": "pane_closed", "data": { "pane_id": "term_busy" } })
         );
     }
 
