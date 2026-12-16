@@ -3490,8 +3490,18 @@ pub(crate) mod tests {
     fn a_kept_subtree_drops_a_live_tree_proof_whatever_the_descendants_cwd() {
         let now = Utc::now();
         let started = now - chrono::Duration::hours(1);
-        let mut t = procs(&[(60, 1, 60, "bash"), (61, 60, 60, "sh"), (62, 61, 62, "sh")]);
-        for (pid, cwd) in [(60, "/wt/live"), (61, "/wt/live"), (62, "/")] {
+        let mut t = procs(&[
+            (60, 1, 60, "bash"),
+            (61, 60, 60, "sh"),
+            (62, 61, 62, "sh"),
+            (70, 1, 70, "unrelated"),
+        ]);
+        for (pid, cwd) in [
+            (60, "/wt/live"),
+            (61, "/wt/live"),
+            (62, "/"),
+            (70, "/wt/live"),
+        ] {
             let p = t.0.get_mut(&pid).unwrap();
             p.started = Some(started + chrono::Duration::minutes(1));
             p.cwd = Some(cwd.into());
@@ -3519,18 +3529,32 @@ pub(crate) mod tests {
         descendants(&t, &mut proved);
         assert_eq!(
             proved.keys().copied().collect::<BTreeSet<_>>(),
-            [60, 61, 62].into_iter().collect()
+            [60, 61, 62, 70].into_iter().collect()
         );
         spare_kept(&s, &t, "h", &mut proved, now);
-        assert!(proved.is_empty(), "kept subtree: {proved:?}");
+        assert_eq!(
+            proved.keys().copied().collect::<BTreeSet<_>>(),
+            [70].into_iter().collect(),
+            "only the unrelated stray keeps its proof: {proved:?}"
+        );
     }
 
     #[test]
     fn a_kept_subtree_drops_an_unheld_tree_proof_whatever_the_descendants_cwd() {
         let now = Utc::now();
         let started = now - chrono::Duration::hours(1);
-        let mut t = procs(&[(60, 1, 60, "bash"), (61, 60, 60, "sh"), (62, 61, 62, "sh")]);
-        for (pid, cwd) in [(60, "/wt/free"), (61, "/wt/free"), (62, "/")] {
+        let mut t = procs(&[
+            (60, 1, 60, "bash"),
+            (61, 60, 60, "sh"),
+            (62, 61, 62, "sh"),
+            (70, 1, 70, "unrelated"),
+        ]);
+        for (pid, cwd) in [
+            (60, "/wt/free"),
+            (61, "/wt/free"),
+            (62, "/"),
+            (70, "/wt/free"),
+        ] {
             let p = t.0.get_mut(&pid).unwrap();
             p.started = Some(started + chrono::Duration::minutes(1));
             p.cwd = Some(cwd.into());
@@ -3558,10 +3582,52 @@ pub(crate) mod tests {
         descendants(&t, &mut proved);
         assert_eq!(
             proved.keys().copied().collect::<BTreeSet<_>>(),
-            [60, 61, 62].into_iter().collect()
+            [60, 61, 62, 70].into_iter().collect()
         );
         spare_kept(&s, &t, "h", &mut proved, now);
-        assert!(proved.is_empty(), "kept subtree: {proved:?}");
+        assert_eq!(
+            proved.keys().copied().collect::<BTreeSet<_>>(),
+            [70].into_iter().collect(),
+            "only the unrelated stray keeps its proof: {proved:?}"
+        );
+    }
+
+    #[test]
+    fn an_until_less_keep_of_a_down_owner_still_spares_automatic_proof() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[(60, 1, 60, "server"), (61, 60, 60, "worker")]);
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        let child = t.0.get_mut(&61).unwrap();
+        child.started = Some(started + chrono::Duration::minutes(1));
+        child.cwd = Some("/".into());
+        let mut s = crate::state::State::default();
+        s.agents.insert_away(
+            "agent:h/s/a".into(),
+            now - crate::state::KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
+        );
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: None,
+            started,
+            cwd: Some("/wt/free".into()),
+            since: started,
+        });
+        assert!(
+            !keep_covers(&s, &t, "h", 61, now),
+            "an owner down past the grace lapses the keep itself"
+        );
+        assert!(
+            keep_covers_for_automation(&s, &t, "h", 61, now),
+            "automation does not use the owner being down as license"
+        );
+        let mut proved = HashMap::from([(61, "stray in an unheld worktree".to_string())]);
+        spare_kept(&s, &t, "h", &mut proved, now);
+        assert!(proved.is_empty(), "automation cover: {proved:?}");
     }
 
     #[test]
