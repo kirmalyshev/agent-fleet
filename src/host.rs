@@ -13313,7 +13313,17 @@ profile = "work"
             .set_meta("cursor", "01J00000000000000000000000")
             .unwrap();
         let host = Host::new(cfg, client, replica);
-        let _ = tokio::time::timeout(Duration::from_secs(1), host.sync_once()).await;
+        // `sync_once` follows the stream forever: stop it once both events are in, or at a
+        // deadline a loaded runner cannot reach (#770).
+        let synced = async {
+            while host.replica.lock().unwrap().len().unwrap() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! { _ = host.sync_once() => {}, () = synced => {} }
+        })
+        .await;
         assert_eq!(host.replica.lock().unwrap().len().unwrap(), 2);
     }
 
