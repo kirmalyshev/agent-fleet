@@ -1739,12 +1739,19 @@ agents are all down and that nothing claims — not assigned, not a spawn in fli
 request or the marker's agent name), not a landing agent's — or a recorded worktree like it
 gone from disk while its repo still answers `worktree list` — is an orphan once it
 used no CPU between the scan's two samples or it is two minutes old. The same reparented,
-idle-or-old proof inside a linked worktree under herdr's worktree directory, whether or not
-its repo is served, is an orphan too when no live agent is assigned the tree and no spawn in
+idle-or-old proof inside a linked worktree under herdr's worktree directory, of a served repo
+(marked by this instance or not marked at all) or one this instance's spawn marked, is an
+orphan too when no live agent is assigned the tree and no spawn in
 flight claims it (`stray in an unheld worktree`), but only once it is ten minutes old, idle
 or not (a job someone made by hand may still run there and wait on the network; an unknown
 start time proves nothing); the fleet need not
-have made that tree, because the reparented process itself is the leak proof. A repository's
+have made that tree, because the reparented process itself is the leak proof. Instances on
+one machine share herdr's worktree directory, and a host knows only its own instance's agents:
+a tree another instance's spawn marked is never this host's orphan ground, served or not,
+unless this host recorded it (#721). A marker is this instance's when its agent id has this
+host and session's prefix and this instance's log still holds that agent (a spawn record or a
+presence): two instances may use the same session name. Only a herdr host reads herdr's
+worktree directory at all; an Orca host's ground is its served repos' trees. A repository's
 main checkout, a live agent's own worktree, a linked worktree outside herdr's directory (the
 operator's own, or one a tool makes inside a checkout), a tree a spawn in flight claims, a
 tree a live agent on this host made for itself (its directory named `<name>`, `<name>-…` or
