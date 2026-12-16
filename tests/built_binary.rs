@@ -665,23 +665,53 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("notes.txt");
     std::fs::write(&file, "<svg onload=alert(1)>").unwrap();
-    let out = run(
-        home.path(),
-        &[
+    // Hermetic: this test's own data dir, and nothing from the caller's fleet environment.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
+        cmd.env_remove(k);
+    }
+    let out = cmd
+        .args([
             "--hub",
             "http://127.0.0.1:9",
+            "--as",
+            "agent:laptop/s/lead",
             "ask",
             "task:p/1",
             "which one?",
             "--image",
             file.to_str().unwrap(),
-        ],
-    );
+        ])
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path().join("data"))
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("AGENT_FLEET_HOME", home.path().join("fleet"))
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("not a PNG, JPEG, GIF or WebP picture"),
         "{err}"
     );
-    assert!(!home.path().join("data").exists(), "nothing spooled");
+    // Nowhere under this test's own home (data dir included, wherever the platform puts it) is
+    // there a spool: nothing was queued for a later replay.
+    fn spools(d: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    spools(&p)
+                } else if p.file_name().is_some_and(|n| n == "spool.jsonl") {
+                    vec![p]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+    assert_eq!(spools(home.path()), Vec::<std::path::PathBuf>::new());
 }

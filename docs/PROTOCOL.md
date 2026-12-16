@@ -154,16 +154,21 @@ question text it applies to. Only asks from a `root-coordinator`, `domain-lead` 
 An ask can carry pictures (`agent-fleet ask --image <file>`, repeatable). They are not in the
 event: the client sends the ask unspooled, then uploads each picture to `POST
 /asks/<ask>/images`, and the hub keeps them in `ask-images/<ask>/` beside its log, numbered in
-upload order. The hub takes a picture only for an ask that is still open, only from a token that
-may post as the asker, only as PNG, JPEG, GIF or WebP by its first bytes (never SVG or HTML), at
-most 5 MiB each and 8 per ask; it keeps them after the ask closes. The board shows an open ask's
+upload order. The hub takes a picture only for an ask that is still open and in the Inbox, only
+from a token that may post as the asker, only as PNG, JPEG, GIF or WebP by its first bytes (never
+SVG or HTML), at most 5 MiB each, 8 per ask and 512 MiB for all asks together; it keeps them after
+the ask closes. Only the canonical (upper-case) spelling of an ask id names a directory. The hub
+decides under its lock and writes and reads the files outside it. The board shows an open ask's
 pictures on its card, fetched with the token. A note typed with an option goes out in the one
 `answer` as `<option> — <note>`.
 
 The hub prints the Inbox address (`/#tab=inbox` on every address it listens on) for each ask
 that lands there. With `[hub] open_asks = true` in the hub machine's fleet.toml (off by default),
-it also opens the signed-in board on that tab in the machine's browser (`$BROWSER`, else `open`
-on macOS and `xdg-open` elsewhere).
+it also opens the board on that tab in the machine's browser (`$BROWSER`, else `open` on macOS
+and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
+local user: the browser has it from `agent-fleet ui`, or the page asks for it. The board page is
+served with a Content-Security-Policy that allows only its own inline script and refuses framing
+(`frame-ancestors 'none'`); a picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
 superseded the gate, the human answered in chat — without deciding anything, so it is not
@@ -483,7 +488,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
 | `GET` | `/board` | the state, `doctor`'s findings, the worktree each agent is in, the Inbox, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads |
 | `POST` | `/board/answer` | `{ask, answer, approve?}`: the operator answers an Inbox ask; shared token only |
-| `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open ask; `200 {"name"}`, `400` (not a picture, too large, no such ask), `403` (a token that may not post as the asker), `409` (closed, or already 8), `413` (over 5 MiB) |
+| `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open Inbox ask; `200 {"name"}`, `400` (not a picture, not a canonical ask id, no such ask), `403` (a token that may not post as the asker, or an ask outside the Inbox), `409` (closed, already 8, or all pictures at 512 MiB), `413` (a body over 5 MiB) |
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |

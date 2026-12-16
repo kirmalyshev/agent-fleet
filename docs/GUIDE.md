@@ -591,7 +591,9 @@ and tasks, and the Inbox where you answer agents' questions. An Inbox card shows
 context, the options with the recommended one marked, and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick. The
 hub prints the Inbox address for each new ask, and with `[hub] open_asks = true` in its machine's
-fleet.toml it opens the page in that machine's browser.
+fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
+binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
+remove the table before you roll a machine back.
 
 ## Configuration
 

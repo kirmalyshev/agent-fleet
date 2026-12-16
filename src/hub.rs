@@ -67,6 +67,102 @@ pub fn image_kind(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The most bytes all asks' pictures together may take; past it the hub refuses another (#767
+/// prunes them).
+pub const MAX_IMAGES_TOTAL: u64 = 512 << 20;
+
+/// The pictures in one ask's directory, by number: only `<n>.<ext>` names the hub writes.
+fn list_images(dir: &Path) -> Vec<String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            eprintln!("agent-fleet hub: read {}: {e}", dir.display());
+            return Vec::new();
+        }
+    };
+    let mut names: Vec<(u32, String)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (n, ext) = name.split_once('.')?;
+            let n = n
+                .parse()
+                .ok()
+                .filter(|_| n.bytes().all(|b| b.is_ascii_digit()))?;
+            ["png", "jpg", "gif", "webp"]
+                .contains(&ext)
+                .then_some((n, name))
+        })
+        .collect();
+    names.sort();
+    names.into_iter().map(|(_, name)| name).collect()
+}
+
+fn read_image(dir: &Path, ask: &str, name: &str) -> Result<(Vec<u8>, &'static str), Reject> {
+    if !list_images(dir).iter().any(|n| n == name) {
+        return Err(Reject::BadRequest(format!("no picture {name} on {ask}")));
+    }
+    let bytes = std::fs::read(dir.join(name)).map_err(|e| Reject::Internal(e.to_string()))?;
+    Ok((bytes, image_type(name)))
+}
+
+/// The bytes every ask's pictures take, summed over the picture root.
+fn images_total(root: &Path) -> u64 {
+    let files = |d: std::fs::DirEntry| std::fs::read_dir(d.path()).into_iter().flatten().flatten();
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(files)
+        .filter_map(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Writes a checked picture into `dir` (an ask's, under the picture root): the count and the
+/// total cap, then a number after the highest one there. Runs outside the hub lock.
+// ponytail: two uploads at once can both pass the caps; one more picture than the cap at worst.
+fn store_image(dir: &Path, ask: &str, bytes: &[u8]) -> Result<String, Reject> {
+    let ext = image_kind(bytes).ok_or_else(|| Reject::BadRequest("not a picture".into()))?;
+    let have = list_images(dir);
+    if have.len() >= MAX_ASK_IMAGES {
+        return Err(Reject::Conflict(format!(
+            "{ask} already has {MAX_ASK_IMAGES} pictures"
+        )));
+    }
+    let total = dir.parent().map(images_total).unwrap_or(0);
+    if total + bytes.len() as u64 > MAX_IMAGES_TOTAL {
+        return Err(Reject::Conflict(format!(
+            "the hub's pictures already take {} of {} MiB",
+            total >> 20,
+            MAX_IMAGES_TOTAL >> 20
+        )));
+    }
+    // After the highest number, not the count: a picture removed by hand frees no number.
+    let last = have
+        .iter()
+        .filter_map(|n| n.split_once('.')?.0.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    let name = format!("{}.{ext}", last + 1);
+    let internal = |e: std::io::Error| Reject::Internal(e.to_string());
+    std::fs::create_dir_all(dir).map_err(internal)?;
+    // Written aside and linked in, so a listing never names half a picture and nothing that
+    // is there already is replaced; the part file goes either way.
+    let part = dir.join(format!(".{name}.{}.part", std::process::id()));
+    let stored =
+        std::fs::write(&part, bytes).and_then(|()| std::fs::hard_link(&part, dir.join(&name)));
+    let _ = std::fs::remove_file(&part);
+    match stored {
+        Ok(()) => Ok(name),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Reject::Conflict(format!(
+            "another picture for {ask} went up at the same time; send it again"
+        ))),
+        Err(e) => Err(internal(e)),
+    }
+}
+
 /// Whether `id` is a ULID in its one canonical spelling (upper case), the only form that names a
 /// picture directory.
 fn canonical(id: &str) -> bool {
@@ -153,52 +249,38 @@ impl Hub {
     }
 
     /// The names of the ask's pictures, in the order they were attached.
+    #[cfg(test)]
     pub fn images_of(&self, ask: &str) -> Vec<String> {
-        let Some(dir) = self.ask_dir(ask) else {
-            return Vec::new();
-        };
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-            Err(e) => {
-                eprintln!("agent-fleet hub: read {}: {e}", dir.display());
-                return Vec::new();
-            }
-        };
-        let mut names: Vec<(u32, String)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let (n, ext) = name.split_once('.')?;
-                let n = n.parse().ok()?;
-                ["png", "jpg", "gif", "webp"]
-                    .contains(&ext)
-                    .then_some((n, name))
-            })
-            .collect();
-        names.sort();
-        names.into_iter().map(|(_, name)| name).collect()
+        self.ask_dir(ask)
+            .map(|d| list_images(&d))
+            .unwrap_or_default()
     }
 
+    #[cfg(test)]
     /// One stored picture and its content type; only a name `images_of` lists is read.
     pub fn image(&self, ask: &str, name: &str) -> Result<(Vec<u8>, &'static str), Reject> {
-        let missing = || Reject::BadRequest(format!("no picture {name} on {ask}"));
-        if !self.images_of(ask).iter().any(|n| n == name) {
-            return Err(missing());
-        }
-        let dir = self.ask_dir(ask).ok_or_else(missing)?;
-        let bytes = std::fs::read(dir.join(name)).map_err(|e| Reject::Internal(e.to_string()))?;
-        Ok((bytes, image_type(name)))
+        let dir = self
+            .ask_dir(ask)
+            .ok_or_else(|| Reject::BadRequest(format!("no picture {name} on {ask}")))?;
+        read_image(&dir, ask, name)
     }
 
-    /// Stores a picture for the open ask `ask`, posted with a token of `scope`: one that may post
-    /// as the asker. Returns the picture's name.
+    #[cfg(test)]
+    /// Stores a picture for the open Inbox ask `ask`, posted with a token of `scope`: one that
+    /// may post as the asker. Returns the picture's name.
     pub fn attach_image(
         &mut self,
         ask: &str,
         bytes: &[u8],
         scope: &Scope,
     ) -> Result<String, Reject> {
+        let dir = self.image_slot(ask, bytes, scope)?;
+        store_image(&dir, ask, bytes)
+    }
+
+    /// Everything that decides whether the picture may go up, read off the state alone (no
+    /// I/O, so it runs under the hub lock): the directory it goes in.
+    fn image_slot(&self, ask: &str, bytes: &[u8], scope: &Scope) -> Result<PathBuf, Reject> {
         if !canonical(ask) {
             return Err(Reject::BadRequest(format!("{ask:?} is not an ask id")));
         }
@@ -221,43 +303,26 @@ impl Hub {
                 asker.id
             )));
         }
+        // Only the operator looks at pictures, and only in the Inbox: an implementer's ask
+        // goes to its lead, who reads text.
+        if !self.state.inbox().iter().any(|i| i.id == ask) {
+            return Err(Reject::Forbidden(format!(
+                "{ask} is not in the board's Inbox; pictures go only on asks the operator answers"
+            )));
+        }
         if bytes.len() > MAX_IMAGE_BYTES {
             return Err(Reject::BadRequest(format!(
                 "a picture is at most {} MiB",
                 MAX_IMAGE_BYTES >> 20
             )));
         }
-        let Some(ext) = image_kind(bytes) else {
+        if image_kind(bytes).is_none() {
             return Err(Reject::BadRequest(
                 "not a PNG, JPEG, GIF or WebP picture".into(),
             ));
-        };
-        let Some(dir) = self.ask_dir(ask) else {
-            return Err(Reject::Internal("this hub keeps no pictures".into()));
-        };
-        let have = self.images_of(ask);
-        if have.len() >= MAX_ASK_IMAGES {
-            return Err(Reject::Conflict(format!(
-                "{ask} already has {MAX_ASK_IMAGES} pictures"
-            )));
         }
-        // After the highest number, not the count: a picture removed by hand frees no number.
-        let last = have
-            .iter()
-            .filter_map(|n| n.split_once('.')?.0.parse::<u32>().ok())
-            .max()
-            .unwrap_or(0);
-        let name = format!("{}.{ext}", last + 1);
-        let internal = |e: std::io::Error| Reject::Internal(e.to_string());
-        std::fs::create_dir_all(&dir).map_err(internal)?;
-        // Written aside and linked in, so a listing never names half a picture and nothing that
-        // is there already is replaced; the part file goes either way.
-        let part = dir.join(format!(".{name}.part"));
-        let stored =
-            std::fs::write(&part, bytes).and_then(|()| std::fs::hard_link(&part, dir.join(&name)));
-        let _ = std::fs::remove_file(&part);
-        stored.map_err(internal)?;
-        Ok(name)
+        self.ask_dir(ask)
+            .ok_or_else(|| Reject::Internal("this hub keeps no pictures".into()))
     }
 
     fn record(&mut self, outcome: &'static str, started: Instant) {
@@ -871,7 +936,9 @@ pub async fn serve(
     std::fs::write(hub_file, format!("http://{}\n", hub_file_addr(&bound)?))?;
     let shared: Shared = Arc::new(Mutex::new(hub));
     let local = format!("http://{}", hub_file_addr(&bound)?);
-    let opener = open_asks.then(|| format!("{local}/#tab=inbox&token={}", tokens.shared));
+    // No token in the URL: it would sit in the opener's argv, which every local user can read.
+    // The browser has it from `agent-fleet ui`; without it the page asks for it.
+    let opener = open_asks.then(|| format!("{local}/#tab=inbox"));
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     let app = router_shared(shared.clone(), tokens);
     match exe {
@@ -1020,37 +1087,53 @@ async fn board_page() -> Response {
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, BOARD_CSP),
         ],
         BOARD,
     )
         .into_response()
 }
 
+/// The board page loads nothing from elsewhere, runs only its own inline script, and is never
+/// framed by another page.
+const BOARD_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 /// What the board shows: the state, `doctor`'s findings, and which worktree each agent is in.
 async fn get_board(AxState(hub): AxState<Shared>) -> Response {
-    let hub = hub.lock().unwrap();
+    let (mut board, dirs) = board_json(&hub.lock().unwrap());
+    // The picture directories are read after the lock is let go.
+    let images: BTreeMap<String, Vec<String>> = dirs
+        .into_iter()
+        .map(|(id, dir)| (id, list_images(&dir)))
+        .filter(|(_, names)| !names.is_empty())
+        .collect();
+    board["images"] = json!(images);
+    Json(board).into_response()
+}
+
+/// `/board` without its pictures, and the picture directory of each open Inbox ask.
+fn board_json(hub: &Hub) -> (Value, Vec<(String, PathBuf)>) {
     let (s, now) = (&hub.state, chrono::Utc::now());
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
         .iter()
         .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
         .collect();
-    Json(json!({
+    let board = json!({
         "now": now,
         "state": s,
         "findings": crate::doctor::findings(s, now),
         "worktree_of": worktree_of,
         "inbox": s.inbox(),
-        "images": s
-            .inbox()
-            .into_iter()
-            .filter(|i| i.answer.is_none())
-            .map(|i| (hub.images_of(&i.id), i.id))
-            .filter(|(names, _)| !names.is_empty())
-            .map(|(names, id)| (id, names))
-            .collect::<BTreeMap<_, _>>(),
-    }))
-    .into_response()
+    });
+    let dirs = s
+        .inbox()
+        .into_iter()
+        .filter(|i| i.answer.is_none())
+        .filter_map(|i| Some((hub.ask_dir(&i.id)?, i.id)))
+        .map(|(dir, id)| (id, dir))
+        .collect();
+    (board, dirs)
 }
 
 fn reject(r: Reject) -> Response {
@@ -1069,7 +1152,9 @@ async fn post_image(
     AxPath(ask): AxPath<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    match hub.lock().unwrap().attach_image(&ask, &body, &scope) {
+    // Decided under the lock, written outside it: the disk does not hold up every other write.
+    let slot = hub.lock().unwrap().image_slot(&ask, &body, &scope);
+    match slot.and_then(|dir| store_image(&dir, &ask, &body)) {
         Ok(name) => Json(json!({ "name": name })).into_response(),
         Err(r) => reject(r),
     }
@@ -1080,11 +1165,19 @@ async fn get_image(
     AxState(hub): AxState<Shared>,
     AxPath((ask, name)): AxPath<(String, String)>,
 ) -> Response {
-    match hub.lock().unwrap().image(&ask, &name) {
+    let dir = hub.lock().unwrap().ask_dir(&ask);
+    let read = dir
+        .ok_or_else(|| Reject::BadRequest(format!("no picture {name} on {ask}")))
+        .and_then(|dir| read_image(&dir, &ask, &name));
+    match read {
         Ok((bytes, ty)) => (
             [
                 (header::CONTENT_TYPE, ty),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; sandbox",
+                ),
                 (header::CACHE_CONTROL, "private, max-age=86400"),
             ],
             bytes,
@@ -3048,6 +3141,35 @@ mod tests {
         ));
         assert_eq!(h.attach_image(&by_host, PNG, &own).unwrap(), "1.png");
 
+        // An ask outside the Inbox (an implementer's, which its lead answers) takes none.
+        let implementer = lead_asks(&mut h, "agent:h/s/impl", Level::Implementer);
+        assert!(matches!(
+            h.attach_image(&implementer, PNG, &own),
+            Err(Reject::Forbidden(_))
+        ));
+        assert!(h.images_of(&implementer).is_empty());
+
+        // A file the hub did not write is never listed or served, whatever its name says.
+        let dir = dir.path().join("ask-images").join(&by_host);
+        for planted in [
+            "<img src=x onerror=alert(1)>.png",
+            "1.png.html",
+            "+2.png",
+            "x.png",
+        ] {
+            std::fs::write(dir.join(planted), PNG).unwrap();
+            assert!(h.image(&by_host, planted).is_err(), "{planted}");
+        }
+        assert_eq!(h.images_of(&by_host), ["1.png"]);
+
+        // Past the total for every ask together, the next picture is refused.
+        let filler = std::fs::File::create(dir.join("filler")).unwrap();
+        filler.set_len(MAX_IMAGES_TOTAL).unwrap();
+        assert!(matches!(
+            h.attach_image(&by_host, PNG, &own),
+            Err(Reject::Conflict(m)) if m.contains("MiB")
+        ));
+
         // A hub with nowhere to keep pictures says so.
         let mut bare = hub();
         let ask = lead_asks(&mut bare, "agent:h/s/lead", Level::DomainLead);
@@ -3122,6 +3244,18 @@ mod tests {
         assert!(err.to_string().contains("413"), "{err:#}");
 
         let http = reqwest::Client::new();
+        let anon = http
+            .post(format!("{base}/asks/{ask}/images"))
+            .body(PNG.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anon.status(), 401);
+        let page = http.get(format!("{base}/")).send().await.unwrap();
+        let csp = page.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
         let board: Value = http
             .get(format!("{base}/board"))
             .bearer_auth("tok")
@@ -3152,7 +3286,16 @@ mod tests {
     /// token (an `<img src>` cannot send one), and opens on the tab a link names.
     #[test]
     fn the_board_shows_an_asks_pictures_and_opens_on_a_named_tab() {
-        for needle in ["data.images", "/images/", "createObjectURL", "\"tab\""] {
+        // Every text an asker or the hub supplies goes through `esc`.
+        for needle in [
+            "data.images",
+            "/images/",
+            "createObjectURL",
+            "revokeObjectURL",
+            "\"tab\"",
+            "alt=\"${esc(n)}\"",
+            "${esc(a.question)}",
+        ] {
             assert!(super::BOARD.contains(needle), "{needle}");
         }
     }

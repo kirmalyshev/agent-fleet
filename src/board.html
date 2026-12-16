@@ -289,6 +289,13 @@ async function refresh() {
   if (!token) return render();
   try {
     data = await get("/board");
+    // A picture whose ask left the Inbox frees its blob.
+    for (const key of Object.keys(pics)) {
+      const [ask, name] = key.split("/");
+      if ((data.images?.[ask] || []).includes(name)) continue;
+      if (typeof pics[key] === "string") URL.revokeObjectURL(pics[key]);
+      delete pics[key];
+    }
     if (Date.now() - statsAt > 30000) { stats = await get("/stats?since=86400"); statsAt = Date.now(); }
     err = null; loadedAt = Date.now();
   } catch (e) { err = e.message || "The hub is unreachable."; }
