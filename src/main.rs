@@ -1017,14 +1017,14 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
     }
     let pane = a.pane.as_deref().ok_or("its pane is unknown")?;
     let session = agent.split('/').nth(1).unwrap_or_default();
-    match std::env::var("HERDR_SESSION") {
-        Ok(here) if here == session => {}
-        Ok(here) => return Err(format!("it runs in herdr session {session}, not {here}")),
-        Err(_) => return Err("this is no herdr pane: HERDR_SESSION is unset".into()),
-    }
     let sock = std::env::var_os("HERDR_SOCKET_PATH")
         .map(mux::Mux::herdr)
-        .ok_or("HERDR_SOCKET_PATH is unset")?;
+        .ok_or("this is no herdr pane: HERDR_SOCKET_PATH is unset")?;
+    // Without HERDR_SESSION the caller is in herdr's default session, as `kill` reads it (#762).
+    let here = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+    if here != session {
+        return Err(format!("it runs in herdr session {session}, not {here}"));
+    }
     let info = host::herdr_call(&sock, "pane.process_info", json!({ "pane_id": pane }))
         .await
         .map_err(|e| format!("{e:#}"))?;

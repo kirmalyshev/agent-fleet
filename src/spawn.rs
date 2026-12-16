@@ -4103,16 +4103,17 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             .map_or(replaces, |v| v.state.replaced_agent(replaces));
         // The old agent's sub-agents: each one left out of the repoint below is named to the
         // lead (#743).
-        let mut unmoved: Vec<(String, Level)> = view.as_ref().map_or_else(Vec::new, |v| {
-            v.state
-                .roles
-                .iter()
-                .filter(|(id, role)| {
-                    role.lead.as_deref() == Some(old_agent) && id.as_str() != r.agent
-                })
-                .map(|(id, role)| (id.clone(), role.level))
-                .collect()
-        });
+        let mut unmoved: Vec<(String, crate::state::Role)> =
+            view.as_ref().map_or_else(Vec::new, |v| {
+                v.state
+                    .roles
+                    .iter()
+                    .filter(|(id, role)| {
+                        role.lead.as_deref() == Some(old_agent) && id.as_str() != r.agent
+                    })
+                    .map(|(id, role)| (id.clone(), role.clone()))
+                    .collect()
+            });
         if landed && tasks_known && untransferred.is_empty() {
             match view
                 .as_ref()
@@ -4123,21 +4124,17 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 Some((_, old)) => {
                     // Its sub-agents report to the replacement from now on (#743).
                     let mut kept = Vec::new();
-                    for (sub, level) in std::mem::take(&mut unmoved) {
-                        let domain = view
-                            .as_ref()
-                            .and_then(|v| v.state.roles.get(&sub))
-                            .and_then(|role| role.domain.clone());
+                    for (sub, role) in std::mem::take(&mut unmoved) {
                         let written = host
                             .publish(host.presence(Known::AgentRole(AgentRole {
                                 agent: sub.clone(),
-                                level: Some(level),
+                                level: Some(role.level),
                                 lead: Some(r.agent.clone()),
-                                domain,
+                                domain: role.domain.clone(),
                             })))
                             .await;
                         if !written {
-                            kept.push((sub, level));
+                            kept.push((sub, role));
                         }
                     }
                     unmoved = kept;
@@ -4160,6 +4157,24 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 ),
             }
         }
+        // Only a sub-agent that may still work needs moving by hand (#762).
+        let now = Utc::now();
+        unmoved.retain(|(sub, _)| {
+            !view.as_ref().is_some_and(|v| {
+                matches!(
+                    v.state.life(sub, now),
+                    crate::presence::Life::Down { .. }
+                        | crate::presence::Life::Gone { .. }
+                        | crate::presence::Life::Retired
+                )
+            })
+        });
+        if !unmoved.is_empty() {
+            eprintln!(
+                "agent-fleet host: handoff of {old_agent}: its sub-agents were not repointed at {}",
+                r.agent
+            );
+        }
         if let Some(mut m) = lead.as_deref().and_then(|l| {
             handoff_tell_result(
                 r,
@@ -4179,15 +4194,9 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 ));
             }
             if !unmoved.is_empty() {
-                eprintln!(
-                    "agent-fleet host: handoff of {old_agent}: its sub-agents were not repointed at {}",
-                    r.agent
-                );
                 let cmds: Vec<String> = unmoved
                     .iter()
-                    .map(|(sub, level)| {
-                        format!("`agent-fleet role {sub} {level} --lead {}`", r.agent)
-                    })
+                    .map(|(sub, role)| repoint_command(sub, role, &r.agent))
                     .collect();
                 m.text.push_str(&format!(
                     " Its sub-agents still report to {old_agent}; {} points them at {}.",
@@ -4198,6 +4207,19 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
+}
+
+/// The `agent-fleet role` command that points `sub` at `lead`, keeping its level and domain:
+/// `role` without `--domain` clears it (#762).
+fn repoint_command(sub: &str, role: &crate::state::Role, lead: &str) -> String {
+    let domain = role
+        .domain
+        .as_deref()
+        .map_or_else(String::new, |d| format!(" --domain {d}"));
+    format!(
+        "`agent-fleet role {sub} {} --lead {lead}{domain}`",
+        role.level
+    )
 }
 
 /// `retire_owns` with the request's tree canonical, as a retire keys its claim: a path through
@@ -4329,7 +4351,9 @@ pub fn replacement_open(state: &State, agent: &str) -> bool {
 /// The tasks `sp`'s agent works on, the one its brief names first: its spawn's own task while
 /// it still owns it open, then every other open task it owns in id order (#743: the operator
 /// may have given a `--title` agent other work), else its spawn's task. A replacement has no
-/// spawn task of its own (#722): it owns the ones it took over.
+/// spawn task of its own (#722): it owns the ones it took over. So an issue agent whose issue
+/// task is done but which owns another open task hands off with REF the issue and TASK that
+/// other task.
 pub fn current_tasks(state: &State, sp: &Spawn) -> Vec<String> {
     let mut owned: Vec<String> = state
         .tasks
@@ -4360,7 +4384,12 @@ pub fn background_shells(procs: &crate::scan::Procs, shell: u32) -> Vec<String> 
     }
     let mut todo: Vec<u32> = children.get(&shell).cloned().unwrap_or_default();
     let mut out = Vec::new();
+    // `ps` is no atomic snapshot: a pid reused mid-read can close a parent cycle (#762).
+    let mut seen = HashSet::from([shell]);
     while let Some(pid) = todo.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
         let Some(p) = procs.0.get(&pid) else { continue };
         if crate::watch::is_mcp(p) {
             continue;
@@ -7688,6 +7717,17 @@ profile = "devin"
             background_shells(&procs, 30),
             ["bash(33) bash -lc make test"]
         );
+        // #762: pids reused mid-read close a parent cycle through the pane shell; the walk ends.
+        let cycle = crate::scan::Procs(
+            [
+                (40, p(42, "zsh", "-zsh")),
+                (41, p(40, "claude", "claude")),
+                (42, p(41, "node", "node x.js")),
+                (43, p(42, "bash", "bash -c job")),
+            ]
+            .into(),
+        );
+        assert_eq!(background_shells(&cycle, 40), ["bash(43) bash -c job"]);
         assert!(background_shells(&procs, 99).is_empty());
     }
 
@@ -10816,10 +10856,54 @@ profile = "devin"
             }),
         )
         .into_event();
-        for e in old_spawn
-            .into_iter()
-            .chain([asked.clone(), answered.clone(), sub])
-        {
+        // #762: a domain lead keeps its domain in the printed command; a sub-agent that is
+        // down needs no moving.
+        let role = |agent: &str, level, domain: Option<&str>| {
+            Envelope::new(
+                host_actor(),
+                "p",
+                Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: Some(old.into()),
+                    domain: domain.map(Into::into),
+                }),
+            )
+            .into_event()
+        };
+        let domain_sub = role("agent:h/s/d-sub", Level::DomainLead, Some("payments"));
+        let gone_sub = role("agent:h/s/gone-sub", Level::Implementer, None);
+        let up = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/gone-sub".into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        let down = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: "agent:h/s/gone-sub".into(),
+                reason: None,
+                session: None,
+            }),
+        )
+        .into_event();
+        for e in old_spawn.into_iter().chain([
+            asked.clone(),
+            answered.clone(),
+            sub,
+            domain_sub,
+            gone_sub,
+            up,
+            down,
+        ]) {
             write_replayed(&host, &e).await;
             host.replica.lock().unwrap().append(&e).unwrap();
         }
@@ -10852,6 +10936,11 @@ profile = "devin"
             tell.contains("Its sub-agents still report to agent:h/s/dv-7; `agent-fleet role agent:h/s/c-sub implementer --lead agent:h/s/dv-7-2`"),
             "{tell}"
         );
+        assert!(
+            tell.contains("`agent-fleet role agent:h/s/d-sub domain-lead --lead agent:h/s/dv-7-2 --domain payments`"),
+            "{tell}"
+        );
+        assert!(!tell.contains("gone-sub"), "{tell}");
     }
 
     #[tokio::test]

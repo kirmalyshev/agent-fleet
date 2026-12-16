@@ -2392,13 +2392,14 @@ move with it. Unlike `spawn`, `--set` and `[vars]` win over REF and TASK; the to
 sets itself (NAME, KIND, LEAD, HANDOFF and the rest) stay its own. A token nothing gives fails the
 handoff, naming `--set`. Its lead is the one its `agent.role` names now. Before it writes the
 request the CLI warns about the agent's sub-agents that are up (roles whose lead it is) and, on
-the agent's own host inside its herdr session, lists the shells anywhere under its program in
+the agent's own host inside its herdr session (no `HERDR_SESSION` is herdr's default one), lists the shells anywhere under its program in
 the pane (tool calls and background jobs, not MCP servers), which closing the pane stops, or says
 it found none; the list goes in the note too. Elsewhere (another host or session, orca, tmux) it
 says the shells are unknown. Once the handoff lands with the work moved, before the old pane
 closes, the host writes `agent.role` for each sub-agent with the new agent as lead; when it does
-not (the old agent stays up, or a write fails), the lead's `HANDOFF` tell names each one left
-and the `agent-fleet role` command that moves it. The host's notices about an agent (at its
+not (the old agent stays up, or a write fails), the host logs it and the lead's `HANDOFF` tell
+names each one left that is not down, gone or retired, with the `agent-fleet role` command that
+moves it and keeps its level and domain. The host's notices about an agent (at its
 shell, a refused retire, sweep and retire reports) go to its role's lead before its spawn's. A
 `HANDOFF?` tell names `agent-fleet handoff <name> --to <its profile>` only when its host built
 that request itself and a manual handoff may start now; else it says why the command would fail.
