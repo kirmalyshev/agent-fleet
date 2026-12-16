@@ -31,7 +31,8 @@ agent-fleet spawn owner/repo#123       # prints: agent:<host>/<session>/<name> i
 
 To run an agent in the repository's own checkout, with a brief you wrote (a release agent, say),
 add `--in-place --brief <file>`: no worktree is made, and `retire` closes the pane and leaves the
-checkout alone.
+checkout alone. A `domain-lead` or `root-coordinator` spawn runs there by default — it writes no
+code — with `--branch` the opt-out.
 
 Start more, then see the fleet:
 
@@ -376,9 +377,12 @@ identical command once, but a differently spelled one (a full path) twice, and t
 show each tell twice.
 
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
-  kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`) and a
+  kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`), a
   `herdr pane send-text|send-keys|run` or `herdr agent prompt|send-keys` into another agent's
-  pane (use `agent-fleet tell`).
+  pane (use `agent-fleet tell`), and — in an agent pane whose working directory is a
+  repository's own checkout — a command that moves its HEAD: `git checkout <ref>`,
+  `git checkout -b/-B`, `git switch`, `gh pr checkout`, `git reset --hard <ref>` or `git rebase`
+  (use a worktree or `gh pr diff`; `git checkout -- <path>` passes).
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
 - `hook unread` hands a Claude Code agent its unread tells at its next tool call, whatever the

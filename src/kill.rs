@@ -1,5 +1,6 @@
-//! `agent-fleet kill`, and `hook bash`, which refuses raw kills, agents started outside herdr and
-//! herdr writes into another agent's pane. A process is killed only when it
+//! `agent-fleet kill`, and `hook bash`, which refuses raw kills, agents started outside herdr,
+//! herdr writes into another agent's pane and — in an agent pane whose cwd is a repository's own
+//! checkout — commands that move that checkout's HEAD. A process is killed only when it
 //! is the caller's own, an orphan doctor proved, or a process the watch reported hung and `kill`'s
 //! own sample finds idle; never an agent, a multiplexer pane, the fleet's own daemons, or anything
 //! above one of them.
@@ -1151,6 +1152,156 @@ pub fn hook(stdin: &str) -> Option<String> {
     }
     let hit = agent_start(line, std::env::var("HERDR_ENV").is_ok_and(|v| v == "1"))?;
     Some(format!("{UNMANAGED_REFUSAL}\nBlocked: {hit}"))
+}
+
+/// A shell command that moves the branch or commit a checkout's HEAD is on: the directories
+/// `git -C` aims it at (each relative to the one before it; empty means the pane's own cwd)
+/// and the argv as written.
+#[derive(Debug, PartialEq)]
+pub struct CheckoutMove {
+    pub dir: Vec<String>,
+    pub cmd: String,
+}
+
+/// Every command in a shell line that moves a checkout's HEAD — `git checkout <ref>` (but not
+/// `git checkout -- <path>`), `git checkout -b/-B`, `git switch`, `gh pr checkout`,
+/// `git reset --hard <ref>` or `git rebase` — wherever `scan_cmds` finds it. One sent to another
+/// machine (`ssh <host> …`) moves no local checkout.
+pub fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
+    let found = std::cell::RefCell::new(Vec::new());
+    scan_cmds(line, 0, false, &|w: &[String], remote| {
+        if !remote && let Some(mv) = head_move(w) {
+            found.borrow_mut().push(mv);
+        }
+        None::<()>
+    });
+    found.into_inner()
+}
+
+/// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone. git's
+/// own options sit before the subcommand; `-C` names where it runs.
+fn head_move(w: &[String]) -> Option<CheckoutMove> {
+    match base(&w[0]) {
+        "gh" => {
+            let mut i = 1;
+            while let Some(a) = w.get(i) {
+                match a.as_str() {
+                    "-R" | "--repo" => i += 2,
+                    a if a.starts_with('-') => i += 1,
+                    _ => break,
+                }
+            }
+            matches!(
+                (
+                    w.get(i).map(String::as_str),
+                    w.get(i + 1).map(String::as_str)
+                ),
+                (Some("pr"), Some("checkout"))
+            )
+            .then(|| CheckoutMove {
+                dir: Vec::new(),
+                cmd: w.join(" "),
+            })
+        }
+        "git" => {
+            let mut dir = Vec::new();
+            let mut i = 1;
+            while let Some(a) = w.get(i) {
+                match a.as_str() {
+                    "-C" => {
+                        dir.push(w.get(i + 1)?.clone());
+                        i += 2;
+                    }
+                    "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => i += 2,
+                    _ if a.starts_with('-') => i += 1,
+                    _ => break,
+                }
+            }
+            let sub = w.get(i)?;
+            let moves = match sub.as_str() {
+                "switch" | "rebase" => true,
+                // Words before `--` are flags or a ref; a ref — or a switching flag — moves
+                // HEAD. What follows `--` is pathspecs, which never do.
+                "checkout" => {
+                    let mut switches = false;
+                    let mut j = 0;
+                    while let Some(a) = w.get(i + 1 + j) {
+                        if a == "--" {
+                            break;
+                        }
+                        match a.as_str() {
+                            "-b" | "-B" | "-d" | "--detach" | "--orphan" | "-" => {
+                                switches = true;
+                                break;
+                            }
+                            "--conflict" | "--pathspec-from-file" => j += 1,
+                            a if !a.starts_with('-') => {
+                                switches = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    switches
+                }
+                "reset" => {
+                    let mut hard = false;
+                    let mut has_ref = false;
+                    for a in w[i + 1..].iter().take_while(|a| a.as_str() != "--") {
+                        if a.as_str() == "--hard" {
+                            hard = true;
+                        } else if !a.starts_with('-') {
+                            has_ref = true;
+                        }
+                    }
+                    hard && has_ref
+                }
+                _ => false,
+            };
+            moves.then(|| CheckoutMove {
+                dir,
+                cmd: w.join(" "),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `dir`'s enclosing checkout is a repository's own: the first `.git` walking up is a directory,
+/// where a linked worktree's is a file.
+fn main_checkout(dir: &std::path::Path) -> bool {
+    dir.ancestors()
+        .find_map(|d| std::fs::metadata(d.join(".git")).ok())
+        .is_some_and(|m| m.is_dir())
+}
+
+pub const CHECKOUT_REFUSAL: &str = "agent-fleet: a pane in the repository's own checkout never \
+moves its HEAD — the deployed binary and every in-place agent share it. Work in a worktree \
+(`git worktree add`, or `agent-fleet spawn` one) or read the change with `gh pr diff` — \
+`git checkout -- <path>` and the reads pass.";
+
+/// The `hook bash` shared-checkout guard: a `Bash`/`exec` `command` that moves the HEAD of the
+/// repository's own checkout — refused (the message names the worktree and `gh pr diff` way)
+/// when the caller is an agent's pane (`in_pane`) and the move runs where a `.git` is a
+/// directory: the payload's `cwd`, else the hook's own; `git -C` may name another. A linked
+/// worktree's `.git` is a file, and anything the guard cannot read passes.
+pub fn checkout_guard(stdin: &str, in_pane: bool) -> Option<String> {
+    if !in_pane {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
+        return None;
+    }
+    let cwd: std::path::PathBuf = v["cwd"]
+        .as_str()
+        .map(Into::into)
+        .or_else(|| std::env::current_dir().ok())?;
+    let mv = checkout_moves(v["tool_input"]["command"].as_str()?)
+        .into_iter()
+        .find(|mv| main_checkout(&mv.dir.iter().fold(cwd.clone(), |d, c| d.join(c))))?;
+    Some(format!("{CHECKOUT_REFUSAL}\nBlocked: {}", mv.cmd))
 }
 
 /// A herdr command that types into a pane: `pane send-text|send-keys|run` or
@@ -2865,5 +3016,73 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_head_move_in_an_agent_panes_main_checkout_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        // A repository's own checkout has a .git directory; a linked worktree's is a file.
+        let main = root.path().join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /somewhere/worktrees/wt").unwrap();
+        let bare = root.path().join("elsewhere");
+        std::fs::create_dir(&bare).unwrap();
+        let call = |cmd: &str, cwd: &std::path::Path, pane: bool| {
+            checkout_guard(
+                &json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": cwd })
+                    .to_string(),
+                pane,
+            )
+        };
+        for cmd in [
+            "git checkout main",
+            "git checkout -b x",
+            "git checkout -B x",
+            "git checkout --detach v1",
+            "git checkout -",
+            "git switch other",
+            "git switch -",
+            "git rebase main",
+            "git reset --hard origin/main",
+            "gh pr checkout 7",
+            "gh -R o/r pr checkout 7",
+            "sudo git checkout main",
+            "sh -c 'git switch x'",
+            "cd src && git checkout x",
+            "git -C src checkout x",
+        ] {
+            let Some(msg) = call(cmd, &main, true) else {
+                panic!("{cmd} passes in a main checkout");
+            };
+            assert!(msg.contains("worktree"), "{cmd}: {msg}");
+        }
+        // A `git -C` into a linked worktree works on it, not on the shared checkout.
+        assert_eq!(
+            call(&format!("git -C {} checkout x", wt.display()), &main, true),
+            None
+        );
+        for cmd in ["git checkout main", "git switch x", "git rebase main"] {
+            assert_eq!(call(cmd, &wt, true), None, "a linked worktree: {cmd}");
+            assert_eq!(call(cmd, &main, false), None, "no agent pane: {cmd}");
+            assert_eq!(call(cmd, &bare, true), None, "no checkout: {cmd}");
+        }
+        for cmd in [
+            "git checkout -- file",
+            "git checkout -q -- file",
+            "git checkout --conflict merge -- file",
+            "git checkout",
+            "git status",
+            "git log",
+            "git reset --hard",
+            "git reset -- file",
+            "gh pr view 7",
+            "gh pr diff 7",
+        ] {
+            for (cwd, pane) in [(&main, true), (&main, false), (&wt, true)] {
+                assert_eq!(call(cmd, cwd, pane), None, "{cmd}");
+            }
+        }
     }
 }

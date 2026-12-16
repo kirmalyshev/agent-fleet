@@ -372,7 +372,8 @@ enum Cmd {
         #[arg(long, conflicts_with = "in_place")]
         branch: Option<String>,
         /// Run in the host's own checkout of the repo: no worktree, no branch. Retire closes the
-        /// pane and never touches the checkout.
+        /// pane and never touches the checkout. The default for a domain-lead or root-coordinator;
+        /// --branch opts out.
         #[arg(long)]
         in_place: bool,
         /// Send this file as the brief, as written, instead of rendering `.agent-fleet/brief.md`.
@@ -1879,6 +1880,15 @@ async fn main() -> Result<()> {
                 let mut input = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
                 if let Some(msg) = kill::hook(&input) {
+                    eprintln!("{msg}");
+                    std::process::exit(2);
+                }
+                // A pane in the repository's own checkout — a lead's, by default — shares it
+                // with the deployed binary and every in-place agent: nothing in it moves HEAD.
+                let in_agent_pane = std::env::var("AGENT_FLEET_AGENT").is_ok()
+                    || (std::env::var("HERDR_ENV").is_ok_and(|v| v == "1")
+                        && std::env::var("HERDR_PANE_ID").is_ok());
+                if let Some(msg) = kill::checkout_guard(&input, in_agent_pane) {
                     eprintln!("{msg}");
                     std::process::exit(2);
                 }
@@ -3822,6 +3832,13 @@ async fn main() -> Result<()> {
                 Err(e) => return Err(e),
             };
             let prof = &cfg.profiles[&d.profile];
+            // A lead writes no code — it reads, routes and merges — so it runs in the host's
+            // own checkout of the repo: --in-place asks for that outright, and --branch (which
+            // conflicts with it) is a lead's opt-out back to a worktree.
+            let in_place_flag = *in_place;
+            let in_place = in_place_flag
+                || (branch.is_none()
+                    && matches!(d.level, Level::DomainLead | Level::RootCoordinator));
             let name = name.clone().unwrap_or_else(|| match issue_n {
                 Some(n) => format!("{}{n}", prof.prefix),
                 // herdr caps an agent name at 32 characters.
@@ -3834,6 +3851,7 @@ async fn main() -> Result<()> {
             if let Some(why) = spawn::name_problem(&name) {
                 bail!("{why}");
             }
+            let branch_given = branch.is_some();
             let branch = branch.clone().unwrap_or_else(|| name.clone());
             let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
             if state.agents.contains_key(&agent) {
@@ -3903,7 +3921,16 @@ async fn main() -> Result<()> {
                 println!("host      {}", d.host);
                 println!("session   {}", cfg.session);
                 println!("name      {name}");
-                println!("branch    {branch}");
+                let place = if in_place_flag {
+                    "the host's own checkout (--in-place)".to_string()
+                } else if in_place {
+                    format!("the host's own checkout (a {} writes no code)", d.level)
+                } else if branch_given {
+                    format!("a worktree on {branch} (--branch)")
+                } else {
+                    format!("a worktree on {branch}")
+                };
+                println!("place     {place}");
                 println!("level     {}", d.level);
                 println!("lead      {lead}");
                 println!("task      {task}");
@@ -3967,7 +3994,7 @@ async fn main() -> Result<()> {
                 worktree: None,
                 replaces: None,
                 handoff: None,
-                in_place: *in_place,
+                in_place,
                 expect: Some(expect),
                 why: d.why.clone(),
             };

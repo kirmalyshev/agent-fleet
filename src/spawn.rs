@@ -10771,6 +10771,39 @@ profile = "devin"
     }
 
     #[test]
+    fn a_lead_spawned_in_place_by_default_hands_off_in_place() {
+        // The request's `in_place` is what the level default (#702) writes: no flag was passed.
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "implementer brief").unwrap();
+        let mut r = req(None);
+        r.in_place = true;
+        r.level = Some(Level::DomainLead);
+        let mut sp = spawn_of(r);
+        sp.set_result_for_test(Some(SpawnResult {
+            agent: sp.request.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: Some("/main".into()),
+            error: None,
+        }));
+        let out = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "sonnet",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(out.in_place, "a default in-place lead stays in place");
+        assert_eq!(out.worktree.as_deref(), Some("/main"));
+        assert_eq!(out.level, Some(Level::DomainLead));
+    }
+
+    #[test]
     fn lead_renders_coordinator_for_the_root_coordinator_and_the_id_otherwise() {
         let c = cfg(CFG).unwrap();
         let dir = tempfile::tempdir().unwrap();

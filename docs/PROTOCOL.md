@@ -1546,7 +1546,14 @@ passes, and so does a `send-keys` of named keys only (`enter`, `return`, `esc`, 
 `backspace`, `up`, `down`, `left`, `right`), which repairs an agent's input and types no text, a
 pane no agent holds, a write to another machine (`--machine`, `--remote`,
 `ssh <host> herdr …`) and any write the hook cannot check (no `HERDR_SOCKET_PATH`, no answer, a
-target in a shell variable). A spawn's first prompt comes from the host, not from Bash. It
+target in a shell variable). A spawn's first prompt comes from the host, not from Bash. In an
+agent's pane (a herdr pane's `HERDR_*` env, or an Orca pane's `AGENT_FLEET_AGENT`) whose working
+directory — the payload's `cwd`, else the hook's own — is a repository's own checkout (a `.git`
+directory; a linked worktree's is a file), it also refuses a command that moves that checkout's
+HEAD: `git checkout <ref>` (not `git checkout -- <path>`), `git checkout -b/-B`, `git switch`,
+`gh pr checkout`, `git reset --hard <ref>` or `git rebase` — the repository's own checkout is
+shared with the deployed binary and every in-place agent, so the refusal points at a worktree
+(`git worktree add`) or `gh pr diff`. It
 guards against a slip, not against an agent set on evading it.
 
 ```json
@@ -2065,7 +2072,11 @@ checkout's project-level skills that name a terminal multiplexer the same way, f
 `init` first.
 
 `agent-fleet spawn <owner/repo>#<issue>` reads the issue with `gh issue view` (`AGENT_FLEET_GH`
-names the binary), picks the rule — `--profile`, `--host` and `--level` override it. The target
+names the binary), picks the rule — `--profile`, `--host` and `--level` override it. The decided
+level also picks the agent's home: a `domain-lead` or `root-coordinator` writes no code, so its
+request carries `in_place` and it runs in the host's own checkout of the repository — a worktree
+only when `--branch` asks for one (`--branch` conflicts with `--in-place`, so a branch named
+with a lead level is the opt-out), and `--dry-run` prints which applies and why. The target
 host must also be under its machine-pressure limits before the request is written: the 5-minute
 load per online core of its last `host.health` at or below fleet.toml `max_load_per_core` (default
 2.0), statvfs free bytes on the worktree volume at or above `min_disk_free_gb` (default 5),
