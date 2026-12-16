@@ -1374,16 +1374,19 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let ev: Vec<Value> = [a, b]
+        // The two answers are two files: a poll between their writes splits the move into two
+        // diffs, either way round. One diff's order (closes first) is tested on its own.
+        let mut ev: Vec<String> = [a, b]
             .iter()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap().to_string())
             .collect();
+        ev.sort();
         assert_eq!(
             ev,
             [
-                // Closes first, whatever the subscription's order (an id given again, I2).
-                json!({ "event": "pane_closed", "data": { "pane_id": "term_own" } }),
-                json!({ "event": "pane_agent_detected", "data": { "pane_id": "term_idle" } }),
+                json!({ "event": "pane_agent_detected", "data": { "pane_id": "term_idle" } })
+                    .to_string(),
+                json!({ "event": "pane_closed", "data": { "pane_id": "term_own" } }).to_string(),
             ]
         );
         let s: Value = serde_json::from_str(
