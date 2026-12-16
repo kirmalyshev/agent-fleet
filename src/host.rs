@@ -2274,6 +2274,30 @@ impl Host {
         self.watch_pane(pane.to_string(), epoch);
     }
 
+    /// The renamed agent's own workspace takes its new name (#795): a herdr workspace with this
+    /// one pane, still labelled with the old name, is the one its spawn made for it. A shared
+    /// workspace, or one someone relabelled, keeps its label. Orca and tmux have no workspace
+    /// label to keep in step.
+    async fn relabel_workspace(&self, pane: &str, old: &str, new: &str) -> Result<()> {
+        let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (&self.cfg.mux, pane.split_once(':'))
+        else {
+            return Ok(());
+        };
+        let get = json!({ "workspace_id": ws });
+        let info = match herdr_call(&self.cfg.mux, "workspace.get", get).await {
+            Ok(info) => info,
+            // No such workspace: nothing to keep in step.
+            Err(e) if mux_gone(&e, &["workspace_not_found"]) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let w = &info["workspace"];
+        if w["pane_count"].as_u64() == Some(1) && w["label"].as_str() == Some(old) {
+            let params = json!({ "workspace_id": ws, "label": new });
+            herdr_call(&self.cfg.mux, "workspace.rename", params).await?;
+        }
+        Ok(())
+    }
+
     /// `agent-fleet rename` renamed an agent of this host (#711): its pane record takes the new
     /// id, in place, so its session and counters go on, and its herdr pane the new name. A herdr
     /// rename that failed is tried again `RENAME_RETRY` later (`failed`: pane -> when).
@@ -2307,8 +2331,13 @@ impl Host {
             failed.remove(&pane);
             {
                 let params = json!({ "target": pane, "name": name });
+                let old_name = crate::spawn::short(old);
+                // The pane and then its own workspace (#795): a failure of either is retried.
+                let call = async {
+                    herdr_call(&self.cfg.mux, "agent.rename", params).await?;
+                    self.relabel_workspace(&pane, old_name, name).await
+                };
                 // Timed: this runs under the one pane write permit.
-                let call = herdr_call(&self.cfg.mux, "agent.rename", params);
                 match tokio::time::timeout(Duration::from_secs(10), call)
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
@@ -8344,6 +8373,10 @@ pub(crate) mod tests {
         keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
         refuse_rename: Mutex<bool>,
+        /// `workspace.get`: id -> (label, pane count); absent answers `workspace_not_found`.
+        workspaces: Mutex<HashMap<String, (String, u64)>>,
+        /// The `(workspace_id, label)` of each `workspace.rename`.
+        ws_renames: Mutex<Vec<(String, String)>>,
         /// What `agent.list` lists.
         list: Mutex<Vec<Value>>,
         /// How long `agent.list` takes to answer, in ms; its rows are already chosen.
@@ -8475,6 +8508,33 @@ pub(crate) mod tests {
                                 reply(json!({ "type": "ok" }))
                             };
                             wr.write_all(answer.as_bytes()).await.unwrap();
+                        }
+                        "workspace.get" => {
+                            let id = req["params"]["workspace_id"].as_str().unwrap_or("");
+                            let got = fake.workspaces.lock().unwrap().get(id).cloned();
+                            let answer = match got {
+                                Some((label, panes)) => reply(json!({
+                                    "type": "workspace_info",
+                                    "workspace": { "workspace_id": id, "label": label, "pane_count": panes }
+                                })),
+                                None => format!(
+                                    "{}\n",
+                                    json!({ "id": req["id"], "error": { "code": "workspace_not_found", "message": "no" } })
+                                ),
+                            };
+                            wr.write_all(answer.as_bytes()).await.unwrap();
+                        }
+                        "workspace.rename" => {
+                            let p = &req["params"];
+                            let id = p["workspace_id"].as_str().unwrap().to_string();
+                            let label = p["label"].as_str().unwrap().to_string();
+                            if let Some(w) = fake.workspaces.lock().unwrap().get_mut(&id) {
+                                w.0 = label.clone();
+                            }
+                            fake.ws_renames.lock().unwrap().push((id, label));
+                            wr.write_all(reply(json!({ "type": "workspace_info" })).as_bytes())
+                                .await
+                                .unwrap();
                         }
                         "agent.list" => {
                             *fake.list_calls.lock().unwrap() += 1;
@@ -10767,6 +10827,67 @@ pub(crate) mod tests {
         assert!(failed.is_empty());
         assert_eq!(running(&host), ("agent:h/s/new".to_string(), session));
         assert!(!types(&host).contains(&"agent.down".to_string()));
+    }
+
+    /// #795: the agent's own workspace (one pane, still labelled with the old name) takes the new
+    /// name with the pane; a shared or hand-relabelled workspace keeps its label.
+    #[tokio::test]
+    async fn a_rename_relabels_the_agents_own_workspace_only() {
+        for (label, panes, relabelled) in [("a", 1, true), ("a", 2, false), ("mine", 1, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+            fake.workspaces
+                .lock()
+                .unwrap()
+                .insert("w".into(), (label.into(), panes));
+            let ev = |actor: &str, kind, body| {
+                Envelope::new(
+                    Actor {
+                        kind,
+                        id: actor.into(),
+                    },
+                    "p",
+                    body,
+                )
+                .into_event()
+            };
+            let mut state = State::default();
+            state.apply(&ev(
+                "host:h",
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/a".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            ));
+            state.follows_renames("h");
+            state.apply(&ev(
+                "agent:h/s/a",
+                ActorKind::Agent,
+                Known::AgentRenamed(AgentRenamed {
+                    agent: "agent:h/s/new".into(),
+                    pane: "w:1".into(),
+                    from: Some("agent:h/s/a".into()),
+                    rule: crate::state::RENAME.into(),
+                }),
+            ));
+            let mut failed = HashMap::new();
+            host.renamed(&state, &mut failed).await;
+            let want: Vec<(String, String)> = if relabelled {
+                vec![("w".into(), "new".into())]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                *fake.ws_renames.lock().unwrap(),
+                want,
+                "{label} with {panes} pane(s)"
+            );
+            assert!(failed.is_empty());
+        }
     }
 
     /// A rename in one pane takes down that pane's incarnation of the old name, not a newer one.
