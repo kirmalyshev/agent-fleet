@@ -232,9 +232,11 @@ host running this build sees its closes refused — logged, retried — until th
 
 `agent-fleet migrate` is the one-shot pass that folds the backlog accumulated before that
 check into the same rules: run as the root coordinator, it asks GitHub about every open
-task's record and ends the task when the record closed, when the task names no record and
-its owner is gone, or when its repository is one no fleet.toml and no host's report names —
-a host gone quiet is not a repository gone — and only ever for a task no live owner holds.
+task's record and ends the task when the record closed, when the task names no record, or
+when its repository is one no fleet.toml and no host's report names — a host gone quiet is
+not a repository gone — and only ever for a task whose owner is gone for good: a
+`retire.result` that removed it. A merely-away owner's task stays, whatever its record says,
+for the host check and a coming-back owner to finish.
 A dry run counts `closed`, `no-issue`, `repo gone` and `stay` until `--apply` writes the ends.
 
 Attempts are a rolling-upgrade migration, not a second ordering system. Writers that read the
@@ -253,7 +255,9 @@ because that role survives the restart and its holder comes back under the same 
 retire is different: a `retire.result` of `retired`, `stashed` or `gone` releases the owner's open
 tasks and drops its process keeps whatever level it holds — and a released task that names no
 GitHub record (no `task:<project>/<n>` id, no url into an issue or pull request) ends `canceled`,
-because with the owner gone for good and no record to wait on, the owner's end is the work's end; `kept`, `refused` and `expired` release
+because with the owner gone for good and no record to wait on, the owner's end is the work's end;
+that end is a consequence of the fold, so a refold shows `canceled` written by no `task.state`
+event. `kept`, `refused` and `expired` release
 nothing. A request is `requested` until its one answer closes it with that outcome. It pins the
 agent's life (the `agent.up` that began it; a re-up in the same pane keeps it) at the moment it was
 asked: a newer life, or for `idle.auto_retire` new work since, is refused by the host, and a late
