@@ -225,7 +225,11 @@ pub fn due(
         // A role lead goes through `escalate`, which passes a dead one up its chain.
         let lead = lead_of(s, owner, t);
         // An owner — and an escalation — outside the fleet tree is never rung.
-        let recipients = [Some(owner), lead, s.coordinator()].map(|o| o.filter(|t| s.in_tree(t)));
+        // An owner that waits on someone else is not the one who is slow (#456): its lead and
+        // the root still hear on their rungs.
+        let owner_rung = waiting_on(s, owner, t).is_none().then_some(owner);
+        let recipients =
+            [owner_rung, lead, s.coordinator()].map(|o| o.filter(|t| s.in_tree(t)));
         let text = text(s, owner, assigned_at, expect, now);
         let mut seen = std::collections::BTreeSet::new();
         for to in recipients
@@ -251,6 +255,32 @@ pub fn due(
         }
     }
     out
+}
+
+/// What an open task's owner waits on from someone else, if anything (#456): its task asks
+/// for input, a blocker or ask it raised is open, or a PR it sent `READY` for waits on its
+/// review, verdict or merge.
+pub fn waiting_on(s: &State, owner: &str, t: &crate::state::Task) -> Option<String> {
+    if t.state() == crate::event::TaskState::InputRequired {
+        return Some("input from its lead".into());
+    }
+    if let Some(b) = s.blockers.values().find(|b| b.by == owner) {
+        return Some(format!("its blocker: {}", b.what));
+    }
+    if s.asks
+        .values()
+        .any(|a| matches!(a, crate::state::AskState::Open(a) if a.by == owner))
+    {
+        return Some("an answer to its ask".into());
+    }
+    s.prs.iter().find_map(|(key, p)| match p {
+        crate::pr_lifecycle::PrLifecycle::Open(open)
+            if open.ready.as_ref().is_some_and(|r| r.worker == owner) =>
+        {
+            Some(format!("the review and merge of {key}"))
+        }
+        _ => None,
+    })
 }
 
 /// A task owner's lead: a role lead goes through `escalate`, which passes a dead one up its
@@ -1282,6 +1312,58 @@ mod tests {
             let s = fold(&events);
             assert!(due_at(&s, &events, 121).is_empty(), "{level:?}");
         }
+    }
+
+    /// #456: no SLOW to an owner that waits on someone else; its lead's rung still goes.
+    #[test]
+    fn an_owner_waiting_on_someone_else_gets_no_slow() {
+        let s = fold(&fixture());
+        let to_owner = |s: &State, mins| {
+            due_at(s, &[], mins)
+                .iter()
+                .filter(|n| n.to == WORKER)
+                .count()
+        };
+        assert_eq!(to_owner(&s, 121), 1, "a plain slow task rings its owner");
+        let mut events = fixture();
+        let mut input = Envelope::new(
+            actor(),
+            "r",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::InputRequired,
+            }),
+        )
+        .task(TASK);
+        input.ts = at(1);
+        let mut input = input.into_event();
+        input.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        input.re = Some("assign".into());
+        events.push(input);
+        let s = fold(&events);
+        assert!(waiting_on(&s, WORKER, &s.tasks[TASK]).is_some());
+        assert_eq!(to_owner(&s, 121), 0);
+        assert!(
+            due_at(&s, &events, 10_000).iter().any(|n| n.to == LEAD),
+            "the lead still hears"
+        );
+        // A READY for an open PR: it waits on the review and the merge.
+        let mut events = fixture();
+        let mut ready = report("ready", 2, WORKER, "READY");
+        if let Body::Known(Known::MsgSent(m)) = &mut ready.body {
+            m.reference = "o/r#7".into();
+            m.text = "gates green at 0123456789abcdef0123456789abcdef01234567".into();
+        }
+        events.push(ready);
+        let s = fold(&events);
+        assert!(
+            waiting_on(&s, WORKER, &s.tasks[TASK]).is_some_and(|w| w.contains("o/r#7")),
+            "{:?}",
+            s.prs
+        );
+        assert_eq!(to_owner(&s, 121), 0);
     }
 
     #[test]
