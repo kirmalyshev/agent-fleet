@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -649,15 +649,9 @@ fn restart_command(exe: &Path) -> std::process::Command {
 }
 
 /// Names the listening sockets a restarting hub hands to the binary that replaces it (#789):
-/// `<addr>=<fd>,…`.
+/// `<addr>=<fd>,…`. This build only reads it; handing over comes in a later build, once every
+/// hub reads it (the wire rule: a binary that does not read it would fail to bind).
 const HANDED_FDS: &str = "AGENT_FLEET_HUB_FDS";
-
-fn handed_spec(fds: &[(SocketAddr, RawFd)]) -> String {
-    fds.iter()
-        .map(|(a, fd)| format!("{a}={fd}"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
 
 /// The sockets in a `HANDED_FDS` value. A malformed entry is skipped.
 fn handed(spec: &str) -> HashMap<SocketAddr, RawFd> {
@@ -680,43 +674,61 @@ async fn listener(
         // SAFETY: the fd came from our predecessor through `HANDED_FDS`; `ManuallyDrop` leaves
         // it open whenever it is not the socket we expect.
         let l = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
-        if l.local_addr().is_ok_and(|got| got == a) {
+        if listening_stream(fd) && l.local_addr().is_ok_and(|got| got == a) {
             let l = std::mem::ManuallyDrop::into_inner(l);
-            set_cloexec(fd, true);
-            l.set_nonblocking(true)?;
-            return tokio::net::TcpListener::from_std(l);
+            set_cloexec(fd);
+            // A handed socket that cannot be taken is closed, and the address bound afresh.
+            if l.set_nonblocking(true).is_ok()
+                && let Ok(l) = tokio::net::TcpListener::from_std(l)
+            {
+                return Ok(l);
+            }
         }
     }
     tokio::net::TcpListener::bind(a).await
 }
 
-fn set_cloexec(fd: RawFd, on: bool) {
+/// Whether `fd` is an unconnected TCP socket: a UDP socket or a connected stream on the same
+/// address is not one to accept on. (`SO_ACCEPTCONN` would say "listening" directly, but macOS
+/// refuses it with ENOPROTOOPT.)
+fn listening_stream(fd: RawFd) -> bool {
+    let mut ty: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `ty`; a non-socket fd returns -1.
+    let stream = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut ty).cast(),
+            &raw mut len,
+        )
+    } == 0
+        && ty == libc::SOCK_STREAM;
+    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut plen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: getpeername writes at most `plen` bytes into `peer`; it fails on an unconnected socket.
+    let connected = unsafe { libc::getpeername(fd, (&raw mut peer).cast(), &raw mut plen) } == 0;
+    stream && !connected
+}
+
+/// Marks a taken-over socket close-on-exec again, so the hub's own children never inherit it.
+fn set_cloexec(fd: RawFd) {
     // SAFETY: F_GETFD/F_SETFD on an fd this process holds; a failure leaves the flag as it was.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
         if flags >= 0 {
-            let flags = if on {
-                flags | libc::FD_CLOEXEC
-            } else {
-                flags & !libc::FD_CLOEXEC
-            };
-            libc::fcntl(fd, libc::F_SETFD, flags);
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
         }
     }
 }
 
 /// Replaces this process with the new binary: same pid, so a supervisor sees no exit, and with
-/// none nothing is lost. The listening sockets in `keep` stay open across the exec and are
-/// handed over (`HANDED_FDS`), so a client waits through the new hub's log load instead of
-/// being refused (#789). If the exec fails, exit 75 and let a supervisor start it.
-fn restart_in_place(exe: &Path, keep: &[(SocketAddr, RawFd)]) -> ! {
+/// none nothing is lost. Its sockets are close-on-exec, so the new hub binds them again, before
+/// it loads the log (#789). If the exec fails, exit 75 and let a supervisor start it.
+fn restart_in_place(exe: &Path) -> ! {
     use std::os::unix::process::CommandExt;
-    for (_, fd) in keep {
-        set_cloexec(*fd, false);
-    }
-    let err = restart_command(exe)
-        .env(HANDED_FDS, handed_spec(keep))
-        .exec();
+    let err = restart_command(exe).exec();
     eprintln!(
         "agent-fleet hub: cannot start {}: {err}; exiting",
         exe.display()
@@ -1016,10 +1028,6 @@ pub async fn serve(
             drop(std::mem::ManuallyDrop::into_inner(l));
         }
     }
-    let keep: Vec<(SocketAddr, RawFd)> = listeners
-        .iter()
-        .filter_map(|l| Some((l.local_addr().ok()?, l.as_raw_fd())))
-        .collect();
     // Pictures live beside the log, one directory per ask (#761).
     let images = db.with_file_name("ask-images");
     let hub = Hub::new(Store::open(db)?)?.with_images(images);
@@ -1059,7 +1067,7 @@ pub async fn serve(
                     // Between requests: one that writes twice (an answer) is not cut in half.
                     let _held = shared.lock().unwrap_or_else(|e| e.into_inner());
                     eprintln!("agent-fleet hub: binary replaced; starting the new one");
-                    restart_in_place(&at, &keep)
+                    restart_in_place(&at)
                 },
             ));
         }
@@ -1899,8 +1907,10 @@ mod tests {
     fn handed_sockets_read_back_as_written() {
         let a: SocketAddr = "127.0.0.1:7710".parse().unwrap();
         let b: SocketAddr = "[::1]:7711".parse().unwrap();
-        let spec = handed_spec(&[(a, 3), (b, 4)]);
-        assert_eq!(handed(&spec), HashMap::from([(a, 3), (b, 4)]));
+        assert_eq!(
+            handed("127.0.0.1:7710=3,[::1]:7711=4"),
+            HashMap::from([(a, 3), (b, 4)])
+        );
         // A malformed entry is skipped, never guessed.
         assert_eq!(handed("x=3,127.0.0.1:1=y,,"), HashMap::new());
     }
@@ -1922,6 +1932,18 @@ mod tests {
         assert!(from.is_empty());
         let (_, peer) = l.accept().await.unwrap();
         assert_eq!(peer, early.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_handed_socket_that_is_not_listening_is_not_taken() {
+        use std::os::fd::AsRawFd;
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let a = udp.local_addr().unwrap();
+        let mut from = HashMap::from([(a, udp.as_raw_fd())]);
+        // TCP and UDP ports are separate, so the fresh TCP bind on the same address succeeds.
+        let l = listener(a, &mut from).await.unwrap();
+        assert_eq!(l.local_addr().unwrap(), a);
+        assert!(udp.local_addr().is_ok(), "the UDP socket is left open");
     }
 
     #[tokio::test]
