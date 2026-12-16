@@ -1019,15 +1019,6 @@ pub async fn serve(
             }
         }
     }
-    // A handed socket for an address this hub no longer serves is closed, once it is proved ours.
-    for (a, fd) in from.drain() {
-        use std::os::fd::FromRawFd;
-        // SAFETY: as in `listener`: taken only when it is a listening socket on `a`.
-        let l = std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
-        if l.local_addr().is_ok_and(|got| got == a) {
-            drop(std::mem::ManuallyDrop::into_inner(l));
-        }
-    }
     // Pictures live beside the log, one directory per ask (#761).
     let images = db.with_file_name("ask-images");
     let hub = Hub::new(Store::open(db)?)?.with_images(images);
@@ -1904,7 +1895,7 @@ mod tests {
     }
 
     #[test]
-    fn handed_sockets_read_back_as_written() {
+    fn a_handed_spec_is_parsed() {
         let a: SocketAddr = "127.0.0.1:7710".parse().unwrap();
         let b: SocketAddr = "[::1]:7711".parse().unwrap();
         assert_eq!(
