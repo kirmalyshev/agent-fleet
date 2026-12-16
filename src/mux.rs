@@ -827,13 +827,13 @@ async fn main_checkout(tree: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A stub `orca` in `dir`: it logs its argv (one call a line, args split by \x1f) to
     /// `calls` and answers `<cmd>-<sub>.json` (else `<cmd>.json`), or a refusal when there is
     /// none. A `<file>.then.json` next to it replaces the answer once it was given.
-    fn stub(dir: &Path) -> Arc<Orca> {
+    pub(crate) fn stub(dir: &Path) -> Arc<Orca> {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("orca");
         std::fs::write(

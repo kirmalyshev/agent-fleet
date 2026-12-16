@@ -90,10 +90,15 @@ pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
         .filter(|a| a.get("agent").is_some_and(|k| !k.is_null()))
 }
 
-/// A mux `*_not_found` answer (`pane`, `workspace`, `agent`, `terminal`, `selector`): the
-/// named thing is already gone. On a close it is the goal met, never a failure to report.
-pub(crate) fn mux_gone(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("not_found")
+/// Whether the mux refused `e`'s call with one of `codes` — the exact `*_not_found` the call
+/// may answer (`pane_not_found`, Orca's `terminal_not_found`, `workspace_not_found`,
+/// `agent_not_found`): the named thing is already gone, which on a close is the goal met.
+/// Only the refusing error itself is asked — a `not_found` inside any other failure's text
+/// (`method_not_found`, a message quoting a code) is a real error, never "gone".
+pub(crate) fn mux_gone(e: &anyhow::Error, codes: &[&str]) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<NotTaken>())
+        .any(|n| codes.iter().any(|c| n.0.contains(*c)))
 }
 
 /// One call in herdr's vocabulary, answered by `mux`.

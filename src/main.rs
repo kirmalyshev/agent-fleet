@@ -4138,11 +4138,7 @@ async fn main() -> Result<()> {
             let target_host = req.host.clone();
             // A handoff-replaced incarnation is not the standing lead — the role moved with
             // the work; its pane close needs no --replace-lead (#699).
-            let standing = state.superseded(&target_agent).is_none()
-                && matches!(
-                    state.roles.get(&target_agent).map(|r| r.level),
-                    Some(event::Level::DomainLead | event::Level::RootCoordinator)
-                );
+            let standing = retire::standing_lead(&state, &target_agent);
             let body = Known::RetireRequested(req);
             if standing && replace_lead.is_none() {
                 // The answer is the standing-lead refusal, and the host's `retire.result`

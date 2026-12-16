@@ -316,12 +316,16 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   task list, no task moves and the tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent. A pane or workspace already gone counts closed — herdr removes a
-  workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). When
-  the pane verifiably stays open the tell names the fleet way to close it:
-  `agent-fleet retire <old> --pane-only`, which only an agent a handoff replaced may take — its
-  host closes the pane and nothing else; a downed agent's recorded pane is verified by name
-  first (herdr reuses pane ids), and a pane another agent took is left alone. The replaced
-  incarnation holds the tree
+  workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). Only
+  the call's own gone codes count — `pane_not_found`/`terminal_not_found` on a pane close,
+  `workspace_not_found` on a workspace close; another refusal is a real failure. A workspace's
+  close counts its panes only on herdr, where it takes them with it — Orca's is a no-op that
+  proves nothing about the pane. When the pane verifiably stays open the tell names the fleet
+  way to close it: `agent-fleet retire <old> --pane-only`, which only an agent a handoff
+  replaced may take — its host closes the pane and nothing else; a downed agent's recorded
+  pane is closed only on a positive name match (herdr reuses pane ids) — a pane another agent
+  took, an unnamed holder, and an `agent_not_found` answer leave it open and say so. The
+  replaced incarnation holds the tree
   no longer either way: it went to the replacement, so its own `retire` closes only its pane,
   and the `retire` of the chain's last agent closes it with its own before the tree
   goes — never removed under it, never refused as another agent's tree.
