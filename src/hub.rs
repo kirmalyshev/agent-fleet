@@ -149,11 +149,20 @@ fn store_image(dir: &Path, ask: &str, bytes: &[u8]) -> Result<String, Reject> {
     let internal = |e: std::io::Error| Reject::Internal(e.to_string());
     std::fs::create_dir_all(dir).map_err(internal)?;
     // Written aside and linked in, so a listing never names half a picture and nothing that
-    // is there already is replaced; the part file goes either way.
-    let part = dir.join(format!(".{name}.{}.part", std::process::id()));
-    let stored =
-        std::fs::write(&part, bytes).and_then(|()| std::fs::hard_link(&part, dir.join(&name)));
-    let _ = std::fs::remove_file(&part);
+    // is there already is replaced. The part file is this upload's alone (a fresh name, made
+    // with `create_new`), and goes once it was made, linked or not.
+    let part = part_path(dir, &name);
+    let stored = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .and_then(|mut f| {
+            let linked = f
+                .write_all(bytes)
+                .and_then(|()| std::fs::hard_link(&part, dir.join(&name)));
+            let _ = std::fs::remove_file(&part);
+            linked
+        });
     match stored {
         Ok(()) => Ok(name),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Reject::Conflict(format!(
@@ -161,6 +170,14 @@ fn store_image(dir: &Path, ask: &str, bytes: &[u8]) -> Result<String, Reject> {
         ))),
         Err(e) => Err(internal(e)),
     }
+}
+
+/// A part-file path for one upload of `name` into `dir`: never the same twice in this process,
+/// so two uploads at once never write into one file.
+fn part_path(dir: &Path, name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(".{name}.{}.{n}.part", std::process::id()))
 }
 
 /// Whether `id` is a ULID in its one canonical spelling (upper case), the only form that names a
@@ -3178,6 +3195,40 @@ mod tests {
             Err(Reject::Internal(_))
         ));
         assert!(bare.images_of(&ask).is_empty());
+    }
+
+    /// Two uploads of the same name at once each write their own part file, and a part file
+    /// that is there already is never written through.
+    #[test]
+    fn every_upload_writes_its_own_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            part_path(dir.path(), "1.png"),
+            part_path(dir.path(), "1.png"),
+        );
+        assert_ne!(a, b);
+        let ask = dir.path().join("ask");
+        std::fs::create_dir(&ask).unwrap();
+        // Many at once: every one is a whole picture or a clean refusal, and no part file stays.
+        let pictures: Vec<Vec<u8>> = (0..16u8)
+            .map(|i| [PNG, &vec![i; 64 << 10]].concat())
+            .collect();
+        std::thread::scope(|s| {
+            for p in &pictures {
+                let ask = &ask;
+                s.spawn(move || store_image(ask, "a", p));
+            }
+        });
+        for name in list_images(&ask) {
+            let got = std::fs::read(ask.join(&name)).unwrap();
+            assert!(pictures.contains(&got), "{name} is a whole picture");
+        }
+        let left: Vec<_> = std::fs::read_dir(&ask)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
