@@ -1491,9 +1491,11 @@ pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
 pub struct HandoffMoves {
     /// Open work proved to be the replaced incarnation's, plus the spawn's own unowned task.
     pub tasks: Vec<String>,
-    /// Open orphans whose last owner is the replaced agent, but whose release time does not
-    /// prove they were released by this incarnation (writer clock skew, or a pre-`released_at`
-    /// state file). They fail closed: the old agent stays up and the lead is told their names.
+    /// Open orphans whose last owner is the replaced agent, but whose release time neither
+    /// proves they were released by this incarnation nor rules that out (writer clock skew
+    /// inside the skew window, or a pre-`released_at` state file). They fail closed: the old
+    /// agent stays up and the lead is told their names. Older orphans are provably earlier
+    /// same-id work and neither move nor hold the old agent open.
     pub unknown: Vec<String>,
 }
 
@@ -1501,8 +1503,8 @@ pub struct HandoffMoves {
 /// done (a spawn takes minutes; a task finished meanwhile stays so): the open tasks the
 /// replaced agent owns or last owned as an orphan during this incarnation, and the spawn's own
 /// task when it is open and unowned. The handoff state proves this spawn succeeded (#553). An
-/// orphan that names the replaced agent but falls outside the incarnation window is unknown,
-/// never silently absent.
+/// orphan that names the replaced agent but falls just outside the incarnation window is
+/// unknown, never silently absent; one provably released before it neither moves nor blocks.
 pub fn handoff_moves(s: &State, r: &SpawnRequested) -> HandoffMoves {
     if r.replaces.is_none() {
         return HandoffMoves::default();
@@ -1522,15 +1524,26 @@ pub fn handoff_moves(s: &State, r: &SpawnRequested) -> HandoffMoves {
             && t.owner_or_last_owner() == Some(old)
             && !t.orphaned_during(old, target.since)
         {
-            out.unknown.push(id.clone());
+            let skew_start = target.since - chrono::Duration::minutes(5);
+            let unknown = t.orphan_released_at(old).is_some_and(|released_at| {
+                released_at == DateTime::<Utc>::default() || released_at >= skew_start
+            });
+            if unknown {
+                out.unknown.push(id.clone());
+            }
         }
     }
     if let Some(own) = spawn_task(r)
         && !out.tasks.contains(&own)
         && !out.unknown.contains(&own)
-        && s.tasks
-            .get(&own)
-            .is_some_and(|t| !t.state().is_terminal() && t.owner().is_none())
+        && s.tasks.get(&own).is_some_and(|t| {
+            !t.state().is_terminal()
+                && t.owner().is_none()
+                // A handoff usually carries the old issue, so the spawn's own id can also be
+                // an earlier same-id incarnation's orphan. That history is not this handoff's
+                // work merely because the issue id is the same.
+                && !(t.owner_or_last_owner() == Some(old) && !t.orphaned_during(old, target.since))
+        })
     {
         out.tasks.push(own);
     }
@@ -10572,6 +10585,53 @@ profile = "devin"
         );
         let tell = handoff_tell(&host);
         assert!(tell.text.contains(task), "{}", tell.text);
+    }
+
+    #[tokio::test]
+    async fn an_orphan_released_days_before_the_replaced_incarnation_does_not_block_the_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let old = "agent:h/s/dv-7";
+        let task = "task:r/7";
+        let t0 = Utc::now();
+        let mut old_spawn = spawned_old(old);
+        old_spawn[0].ts = t0;
+        old_spawn[1].ts = t0 + chrono::Duration::seconds(1);
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        let asked = replacement_asked(&r, &ulid::Ulid::new().to_string());
+        let answered = replacement_answered(&asked, &r);
+        let mut held = task_assign(old, task).into_event();
+        held.ts = t0 - chrono::Duration::days(2) - chrono::Duration::seconds(1);
+        let mut released = task_release(old, task, &held.id).into_event();
+        released.ts = t0 - chrono::Duration::days(2);
+        for e in old_spawn
+            .into_iter()
+            .chain([held, released, asked.clone(), answered.clone()])
+        {
+            write_replayed(&host, &e).await;
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+
+        finish_up(&host, &spawn_of(r), true).await;
+
+        let fresh = host.client.state().await.unwrap();
+        let orphan = &fresh.tasks[task];
+        assert_eq!(orphan.owner(), None);
+        assert_eq!(
+            orphan.owner_or_last_owner(),
+            Some(old),
+            "provably earlier work stays where it is rather than moving to the replacement"
+        );
+        assert!(
+            stub.calls().contains(&"pane.close".into()),
+            "provably earlier work does not keep the replaced agent up: {:?}",
+            stub.calls()
+        );
     }
 
     #[tokio::test]

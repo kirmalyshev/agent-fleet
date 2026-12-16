@@ -311,15 +311,19 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   the spawn is done: those it still owns, and those now orphaned with it as their last owner,
   so work its `agent.down` released while the replacement spawned still moves (#545). One it
   finished stays so. The spawn's own task moves when it is open and unowned then (even one
-  released meanwhile: it is the spawn's). Each takeover names the attempt it acts on. When the
+  released meanwhile: it is the spawn's), except when it is provably an earlier same-id
+  incarnation's orphan. Each takeover names the attempt it acts on. When the
   hub refuses that attempt as stale, the host re-reads the hub and retries once against the
   authoritative attempt if the task is still the replaced agent's open work (or an orphan whose
-  last owner is the replaced agent), or is the spawn's own open unowned task. A task that still
+  last owner is the replaced agent), or is the spawn's own open unowned task, with the same
+  earlier-orphan exception. A task that still
   cannot move is named in the lead's `HANDOFF` tell (`ref` the new name):
   `<old> → <new>, profile <profile> (<why>)`. An open orphan whose last owner is the replaced
-  agent but whose release time does not prove this incarnation — writer clock skew, or no
-  release time in an old state document — is unknown work: the tell names it and the replaced
-  agent stays up. If the host cannot read the task list or the handoff state proving its
+  agent, whose release time is absent in an old state document or falls within five minutes
+  before this incarnation's spawn request (the writer clock-skew window), is unknown work:
+  the tell names it and the replaced agent stays up. One released before that window is
+  provably earlier same-id work: it neither moves nor keeps the replaced agent up. If the
+  host cannot read the task list or the handoff state proving its
   success, no task moves and the tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent. A pane or workspace already gone counts closed — herdr removes a
@@ -350,9 +354,11 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   `spawn.requested` scan. A legacy agent-id `replaces` is bound to the incarnation whose
   handoff the request opened, and every takeover read ends when that agent id is spawned
   again; an orphan counts only when its release is at or after the replaced incarnation's
-  spawn request. One outside that window — writer clock skew, or a pre-#545 state document
-  that has no release time — is unknown work, so the handoff does not close the replaced agent
-  and the lead's tell names it.
+  spawn request. One released in the five minutes before that request may be writer clock
+  skew, and a pre-#545 state document has no release time; both are unknown work, so the
+  handoff does not close the replaced agent and the lead's tell names it. An orphan released
+  before the skew window is provably earlier same-id work: it neither moves nor blocks the
+  close.
   The same proven link is the only way a replacement inherits the predecessor's delivered
   `READY`, worktree home, or borrowed reviewer tree. The PR lifecycle's implementer binding moves at that successful
   spawn too — never at a mere `agent.up` a failed handoff may have reached first — so even the

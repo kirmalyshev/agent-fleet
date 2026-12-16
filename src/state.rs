@@ -1133,17 +1133,23 @@ impl Task {
         }
     }
 
-    /// Whether this is an orphan `owner` released at or after spawn time `since`: work of
-    /// that incarnation, not of an earlier same-id one.
-    pub(crate) fn orphaned_during(&self, owner: &str, since: DateTime<Utc>) -> bool {
-        matches!(
-            &self.phase,
+    /// When `owner` released this orphan, if it is that owner's orphan.
+    pub(crate) fn orphan_released_at(&self, owner: &str) -> Option<DateTime<Utc>> {
+        match &self.phase {
             TaskPhase::Orphaned {
                 last_owner,
                 released_at,
                 ..
-            } if last_owner == owner && *released_at >= since
-        )
+            } if last_owner == owner => Some(*released_at),
+            _ => None,
+        }
+    }
+
+    /// Whether this is an orphan `owner` released at or after spawn time `since`: work of
+    /// that incarnation, not of an earlier same-id one.
+    pub(crate) fn orphaned_during(&self, owner: &str, since: DateTime<Utc>) -> bool {
+        self.orphan_released_at(owner)
+            .is_some_and(|released_at| released_at >= since)
     }
 
     /// The assignment attempt a state or release event must name in `re`. A task read from a
