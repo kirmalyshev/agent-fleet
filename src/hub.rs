@@ -51,7 +51,20 @@ pub struct Hub {
     /// `state` as `/board` serves it, dropped the moment an event lands: a poll can never be
     /// served a fold older than the state at its own arrival.
     board_state: Option<Arc<Vec<u8>>>,
+    /// One `/stats` fold at a time: the in-flight flag and the result every waiter shares.
+    stats_gate: Arc<StatsGate>,
 }
+
+/// `GET /stats` dedup: the lock is held for one whole fold, so a second caller waits — never
+/// doubles the whole-log read — and takes the cached result on the way in (#774).
+pub struct StatsGate {
+    /// `Some` once a fold has landed: when it did, the window it used, and what it found.
+    last: tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>,
+}
+
+/// How long a `/stats` answer may be served again: the page polls every 30 s, so a 25 s
+/// answer is never older than one poll.
+const STATS_FRESH: Duration = Duration::from_secs(25);
 
 /// The most pictures one ask carries, and the largest picture the hub keeps (#761).
 pub const MAX_ASK_IMAGES: usize = 8;
@@ -258,6 +271,9 @@ impl Hub {
             images: None,
             db,
             board_state: None,
+            stats_gate: Arc::new(StatsGate {
+                last: tokio::sync::Mutex::new(None),
+            }),
         })
     }
 
@@ -1447,11 +1463,26 @@ struct Window {
 
 async fn get_stats(AxState(hub): AxState<Shared>, Query(q): Query<Window>) -> Response {
     let window = chrono::Duration::seconds(q.since.unwrap_or(86_400));
+    let gate = hub.lock().unwrap().stats_gate.clone();
+    // One fold at a time: callers that arrive while it runs queue here and all take the
+    // fresh result the first one produced, instead of each loading the whole log (#774).
+    let mut last = gate.last.lock().await;
+    if let Some((at, w, v)) = &*last
+        && at.elapsed() < STATS_FRESH
+        && *w == window.num_seconds()
+    {
+        return Json((**v).clone()).into_response();
+    }
     // The window fold deserializes every row of the log — seconds on a fleet's log. It runs on
     // a blocking thread and, for a file-backed hub, on a read-only twin of the log, so it
-    // holds neither a worker nor the hub lock: a write or a board poll never waits on it (#774).
-    match tokio::task::spawn_blocking(move || stats_report(&hub, window)).await {
-        Ok(Ok(v)) => Json(v).into_response(),
+    // holds neither a worker nor the hub lock: a write or a board poll never waits on it.
+    let hub2 = hub.clone();
+    match tokio::task::spawn_blocking(move || stats_report(&hub2, window)).await {
+        Ok(Ok(v)) => {
+            let v = Arc::new(v);
+            *last = Some((Instant::now(), window.num_seconds(), v.clone()));
+            Json((*v).clone()).into_response()
+        }
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -2754,7 +2785,7 @@ mod tests {
 
     /// #774: `/stats` folds the whole log; on a fleet's log that is seconds, all of it spent
     /// holding the hub lock if the fold reads the live store. A board poll must not wait on it.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_board_poll_does_not_wait_for_the_stats_fold() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("hub.db")).unwrap();
@@ -2762,6 +2793,7 @@ mod tests {
             .bulk(&(0..60_000).map(task_event).collect::<Vec<_>>())
             .unwrap();
         let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let gate = shared.lock().unwrap().stats_gate.clone();
         let app = router_shared(shared.clone(), Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2782,11 +2814,14 @@ mod tests {
                 t.elapsed()
             }
         });
-        // The fold is under way when the poll lands: wait until the lock is seen taken (the
-        // fold holding it — or, once it is off the lock, any instant of it) capped at 250ms,
-        // which is still early inside a seconds-long fold.
+        // The poll fires only once the fold is really running: the gate is held for the fold's
+        // whole run, so the first moment it cannot be taken is the fold's start signal.
         let t = Instant::now();
-        while shared.try_lock().is_ok() && t.elapsed() < Duration::from_millis(250) {
+        while gate.last.try_lock().is_ok() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the stats fold never started"
+            );
             std::thread::yield_now();
         }
         let board = {
@@ -2811,6 +2846,65 @@ mod tests {
         assert!(
             lead > Duration::from_millis(300),
             "the board waited on the stats fold: board {board:?} answered, stats still {stats_took:?} (lead {lead:?})"
+        );
+    }
+
+    /// #774: `/board` keeps the state's bytes between polls; a write must still show on the
+    /// very next read — the cache is dropped on every append, never served stale.
+    #[tokio::test]
+    async fn a_write_is_on_the_board_one_poll_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let app = router(Hub::new(store).unwrap(), "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let board = |base: &str| {
+            let (http, base) = (http.clone(), base.to_string());
+            async move {
+                http.get(format!("{base}/board"))
+                    .bearer_auth("tok")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(
+            board(&base).await["state"]["tasks"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        let e = Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: "t".into(),
+                url: None,
+            }),
+        )
+        .task("task:p/9")
+        .into_event();
+        let r = http
+            .post(format!("{base}/events"))
+            .bearer_auth("tok")
+            .json(&serde_json::to_value(&e).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let board = board(&base).await;
+        assert!(
+            board["state"]["tasks"]
+                .as_object()
+                .unwrap()
+                .contains_key("task:p/9"),
+            "the write did not reach the next board: {}",
+            board["state"]["tasks"]
         );
     }
 
