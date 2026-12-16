@@ -3560,7 +3560,9 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>)
 /// The replaced agent's pane and workspace close once the new agent has its brief; its
 /// worktree is the new agent's now — never removed. The pane is the one its own spawn result
 /// named: never a short name, which a later agent may already have taken (#640). Returns false
-/// when a close failed; `old_closed` turns true on the `agent.down` of that pane.
+/// only when the pane verifiably stays open as the replaced agent's — a pane another agent
+/// took is not a failed close, there is nothing of the replaced agent left in it. `old_closed`
+/// turns true on the `agent.down` of that pane.
 async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
     let sock = &host.cfg.mux;
     let agent = &old.request.agent;
@@ -3576,7 +3578,7 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
             let name = agent.rsplit('/').next().unwrap_or(agent);
             if let Some(other) = info["agent"]["name"].as_str().filter(|n| *n != name) {
                 eprintln!("agent-fleet host: pane {pane} holds {other} now, not {agent}");
-                return false;
+                return true;
             }
             info["agent"]["workspace_id"].as_str().map(str::to_string)
         }
@@ -3585,21 +3587,33 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
             None
         }
     };
-    let mut ok = true;
-    if let Err(e) = herdr_call(sock, "pane.close", json!({ "pane_id": pane })).await {
-        eprintln!("agent-fleet host: close replaced pane {pane} of {agent}: {e:#}");
-        ok = false;
-    }
-    if let Some(ws) = workspace {
-        if let Err(e) = herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await {
-            eprintln!("agent-fleet host: close replaced workspace {ws} of {agent}: {e:#}");
-            ok = false;
+    // A `*_not_found` answer means the close already landed — herdr removes a workspace when
+    // its last pane goes (#699: that is what the false "close it by hand" reports were), so
+    // these count the pane closed instead of retrying what can never land. Only the call's
+    // own gone codes count: another refusal is a real failure.
+    let mut closed = match herdr_call(sock, "pane.close", json!({ "pane_id": pane })).await {
+        Ok(_) => true,
+        Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => true,
+        Err(e) => {
+            eprintln!("agent-fleet host: close replaced pane {pane} of {agent}: {e:#}");
+            false
         }
-    } else {
-        // Without the workspace id the close is incomplete even when the pane close worked.
-        ok = false;
+    };
+    if let Some(ws) = workspace {
+        match herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await {
+            // A closed — or already gone — workspace took its panes with it, so even a pane
+            // that refused its own close is gone. Only herdr's does that: Orca's
+            // `workspace.close` is a no-op and counts nothing (#700). A real workspace
+            // error leaves an empty tab at worst: the pane is what `old_closed` tracks.
+            Ok(_) if matches!(sock, crate::mux::Mux::Herdr(_)) => closed = true,
+            Ok(_) => {}
+            Err(e) if crate::host::mux_gone(&e, &["workspace_not_found"]) => closed = true,
+            Err(e) => {
+                eprintln!("agent-fleet host: close replaced workspace {ws} of {agent}: {e:#}")
+            }
+        }
     }
-    ok
+    closed
 }
 
 /// The last 4 KiB of `s`, on a char boundary: herdr or script spew stays a one-line finding.
@@ -3956,8 +3970,11 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             .and_then(|l| handoff_tell_result(r, l, &untransferred, tasks_known, landed, old_agent))
         {
             if left_open {
-                m.text
-                    .push_str(" Closing the old agent's pane failed: close it by hand.");
+                // #699: a lead has no pane to close by hand — the fleet way is a pane-only
+                // retire of the replaced agent, which its host closes and nothing else.
+                m.text.push_str(&format!(
+                    " Closing the old agent's pane failed: `agent-fleet retire {old_agent} --pane-only` closes it without its worktree."
+                ));
             }
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
@@ -9406,7 +9423,10 @@ profile = "devin"
     }
 
     #[tokio::test]
-    async fn a_pane_another_agent_took_is_not_closed() {
+    async fn a_pane_another_agent_took_is_not_closed_nor_reported_failed() {
+        // herdr reuses pane ids: a pane another agent holds is not the replaced agent's to
+        // close — and not a failed close: nothing of the replaced agent is left in it, so
+        // there is nothing to report the lead to `retire --pane-only` for.
         let dir = tempfile::tempdir().unwrap();
         let other = json!({"result": {"agent":
             {"name": "other", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
@@ -9415,8 +9435,198 @@ profile = "devin"
         let mut s = State::default();
         s.apply(&asked);
         s.apply(&answered);
-        assert!(!close_replaced(&host, &s.spawns[&asked.id], None).await);
+        assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
         assert!(!stub.calls().contains(&"pane.close".into()));
+    }
+
+    #[tokio::test]
+    async fn a_workspace_gone_with_the_closed_pane_counts_the_replaced_closed() {
+        // #699: herdr removes a workspace when its last pane goes, so `workspace.close` after
+        // a landed `pane.close` answers `workspace_not_found` — the goal met, not a failure
+        // the lead must close by hand. This is what every named handoff reported.
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("agent.get", vec![got]),
+                ("workspace.close", vec![err("workspace_not_found")]),
+            ],
+        )
+        .await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+        let calls = stub.calls();
+        assert!(calls.contains(&"pane.close".into()) && calls.contains(&"workspace.close".into()));
+    }
+
+    #[tokio::test]
+    async fn a_pane_already_gone_counts_the_replaced_closed() {
+        // #699: the pane died between the spawn landing and the close — `agent.get` and
+        // `pane.close` both answer `*_not_found`; reporting failure retries a close that
+        // can never land on a dead pane.
+        let dir = tempfile::tempdir().unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("agent.get", vec![err("agent_not_found")]),
+                ("pane.close", vec![err("pane_not_found")]),
+            ],
+        )
+        .await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+        assert_eq!(stub.calls(), ["agent.get", "pane.close"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_pane_that_closes_counts_the_replaced_closed() {
+        // #699: `agent.get` failing (pane at its shell) hides the workspace id; a `pane.close`
+        // that lands still closed the pane, and herdr takes the now-empty workspace with it.
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = run(dir.path(), &[("agent.get", vec![err("agent_not_found")])]).await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_close_counts_the_pane_it_took_with_it() {
+        // #699: a pane that refuses its own close goes with its workspace's — herdr closes
+        // the workspace's panes with it.
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, _) = run(
+            dir.path(),
+            &[
+                ("agent.get", vec![got]),
+                ("pane.close", vec![err("pane_wedged")]),
+            ],
+        )
+        .await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+    }
+
+    #[tokio::test]
+    async fn a_pane_and_workspace_that_both_refuse_report_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, _) = run(
+            dir.path(),
+            &[
+                ("agent.get", vec![got]),
+                ("pane.close", vec![err("pane_wedged")]),
+                ("workspace.close", vec![err("workspace_wedged")]),
+            ],
+        )
+        .await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(!close_replaced(&host, &s.spawns[&asked.id], None).await);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_gone_before_a_refused_pane_close_counts_the_replaced_closed() {
+        // #699: the pane wedged on its own close but its workspace is already gone — herdr
+        // cannot drop a workspace while a pane of it lives, so the pane went with it.
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("agent.get", vec![got]),
+                ("pane.close", vec![err("pane_wedged")]),
+                ("workspace.close", vec![err("workspace_not_found")]),
+            ],
+        )
+        .await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(close_replaced(&host, &s.spawns[&asked.id], None).await);
+        assert_eq!(stub.calls(), ["agent.get", "pane.close", "workspace.close"]);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_is_not_the_gone_code_is_not_a_close() {
+        // #700: only the call's own `*_not_found` counts as already gone — another refusal
+        // whose text happens to carry "not_found" (`method_not_found` here) is a real failure.
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, _) = run(
+            dir.path(),
+            &[
+                ("agent.get", vec![got]),
+                ("pane.close", vec![err("method_not_found")]),
+                ("workspace.close", vec![err("workspace_wedged")]),
+            ],
+        )
+        .await;
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(!close_replaced(&host, &s.spawns[&asked.id], None).await);
+    }
+
+    /// A `Mux::Orca` host on `mux.rs`'s `orca` shell stub; `files` are its `<cmd>-<sub>.json`
+    /// (or `<cmd>.json`) replies in `dir`.
+    fn orca_host(dir: &Path, files: &[(&str, &str)]) -> Arc<Host> {
+        for (name, body) in files {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let mut cfg = host_cfg(dir, dir.join("herdr.sock"), false);
+        cfg.mux = crate::mux::Mux::Orca(crate::mux::tests::stub(dir));
+        host_of(dir, cfg)
+    }
+
+    #[tokio::test]
+    async fn a_noop_workspace_close_on_orca_cannot_count_the_pane_it_never_took() {
+        // #700: on Orca `workspace.close` is a no-op (`mux.rs`: its workspace is its tree's
+        // terminals) — a refused `pane.close` stays refused, no matter what the workspace
+        // close answers.
+        let dir = tempfile::tempdir().unwrap();
+        let host = orca_host(
+            dir.path(),
+            &[
+                (
+                    "terminal-list.json",
+                    r#"{"ok":true,"result":{"terminals":[{"handle":"w9:p1","tabId":"a","leafId":"l","title":"fleet:dv-7","worktreePath":"/w"}]}}"#,
+                ),
+                ("agent-list.json", r#"{"ok":true,"result":{"agents":[]}}"#),
+                (
+                    "terminal-close.json",
+                    r#"{"ok":false,"error":{"code":"runtime_unavailable","message":"wedged"}}"#,
+                ),
+            ],
+        );
+        let [asked, answered] = spawned_old("agent:h/s/dv-7");
+        let mut s = State::default();
+        s.apply(&asked);
+        s.apply(&answered);
+        assert!(!close_replaced(&host, &s.spawns[&asked.id], None).await);
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        assert!(calls.contains("terminal"), "{calls}");
     }
 
     #[tokio::test]
@@ -9466,6 +9676,51 @@ profile = "devin"
         assert_eq!(pane_close["pane_id"], "w9:p1");
         assert_eq!(ws_close["workspace_id"], "ws9");
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_handoff_that_cannot_close_the_replaced_pane_names_the_fleet_way() {
+        // #699: "close it by hand" sent leads to a pane they had no fleet way to close. The
+        // tell names `retire --pane-only`, which closes a replaced agent's pane and nothing
+        // else — the lead or the coordinator can run it.
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let (host, _) = run(
+            dir.path(),
+            &[
+                ("agent.get", vec![got]),
+                ("pane.close", vec![err("pane_wedged")]),
+                ("workspace.close", vec![err("workspace_wedged")]),
+            ],
+        )
+        .await;
+        for e in spawned_old("agent:h/s/dv-7") {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let mut r = req(None);
+        r.replaces = Some("agent:h/s/dv-7".into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        finish_up(&host, &spawn_of(r), true).await;
+        let texts: Vec<String> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("retire agent:h/s/dv-7 --pane-only")),
+            "{texts:?}"
+        );
     }
 
     #[tokio::test]

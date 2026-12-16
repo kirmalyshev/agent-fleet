@@ -1539,6 +1539,40 @@ async fn close_pane(agent: &str, pane: Option<&str>, sock: Option<&Mux>) -> Resu
     Ok(())
 }
 
+/// `agent` is down but its spawn result recorded `pane`, which may still be open at a shell —
+/// the leftover a handoff could not close (#699). herdr reuses pane ids, so only a pane
+/// `agent.get` still names for `agent` is closed: a pane another agent took, a holder it
+/// cannot name, and one answered `agent_not_found` are left open and said so; a pane already
+/// gone answers `*_not_found`, which is the goal met. The text for the retire's answer.
+async fn close_leftover(agent: &str, pane: &str, sock: &Mux) -> Result<String> {
+    let name = crate::spawn::short(agent);
+    match crate::host::herdr_call(sock, "agent.get", serde_json::json!({ "target": pane })).await {
+        Ok(info) => match info["agent"]["name"].as_str() {
+            Some(n) if n == name => {}
+            Some(other) => return Ok(format!("pane {pane} holds {other} now, left open")),
+            None => return Ok(format!("pane {pane} names no agent, left open")),
+        },
+        // The pane itself is gone — the goal met, whether or not a holder was named.
+        Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
+            return Ok("no pane to close".into());
+        }
+        // `agent_not_found` names no holder: the id may be a reused pane's shell, so nothing
+        // here proves it is still the agent's to close.
+        Err(e) if crate::host::mux_gone(&e, &["agent_not_found"]) => {
+            return Ok(format!("pane {pane} is not an agent's, left open"));
+        }
+        Err(e) => return Err(e),
+    }
+    match crate::host::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": pane })).await
+    {
+        Ok(_) => Ok("pane closed".into()),
+        Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
+            Ok("no pane to close".into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn refused_by(recheck: Option<Recheck<'_>>) -> Option<Done> {
     recheck
         .and_then(|f| f())
@@ -1577,10 +1611,11 @@ pub async fn run_here(h: &Here<'_>) -> Done {
 async fn try_here(h: &Here<'_>) -> Result<Done> {
     let sp = h.sp;
     let agent = crate::spawn::short(&sp.request.agent);
-    let standing = matches!(
-        h.state.roles.get(&sp.request.agent).map(|r| r.level),
-        Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
-    );
+    // A replaced incarnation owns no tree and no role: the handoff moved both to the
+    // replacement. Its retire is the pane close the handoff could not land (#652, #699) —
+    // also of a lead, which needs no --replace-lead for a close of what is no longer its own.
+    let replaced = h.state.superseded(&sp.request.agent);
+    let standing = standing_lead(h.state, &sp.request.agent);
     if standing && h.replace_lead.is_none() {
         return Ok(done(
             RetireOutcome::Refused,
@@ -1597,10 +1632,6 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             format!("{agent}: its spawn is not answered yet; nothing closed, retire it once it is"),
         ));
     }
-    // A replaced incarnation owns no tree: the handoff moved it to the replacement, whose
-    // own retire is the tree's. Its retire is the pane close the handoff could not land
-    // (#652) — the same shape as an in-place agent's.
-    let replaced = h.state.superseded(&sp.request.agent);
     if (sp.request.in_place || borrowed || replaced.is_some()) && sp.request.host == h.host {
         let up = h.state.agents.contains_key(&sp.request.agent);
         // For a replaced incarnation the live presence pane answers first: the spawn
@@ -1617,17 +1648,25 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
-        let closed = if step.is_some() && h.decide != Some(Decide::Keep) {
-            "pane closed"
-        } else {
-            "no pane to close"
-        };
+        let mut closed = "no pane to close".to_string();
         if h.decide != Some(Decide::Keep) {
             if let Some(d) = refused_by(h.recheck) {
                 return Ok(d);
             }
             if let Some((p, s)) = step {
                 crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+                    .await
+                    .with_context(|| format!("{agent}: pane {p} did not close"))?;
+                closed = "pane closed".into();
+            } else if !up
+                // A `returning` (left its pane, due back) non-replaced agent's pane is not
+                // closed under a restart; a replaced one can never come back.
+                && (replaced.is_some() || !h.state.agents.returning(&sp.request.agent))
+                && let (Some(p), Some(s)) = (pane.as_deref(), h.sock.as_ref())
+            {
+                // #699: a downed agent's recorded pane may still be open at a shell — the
+                // same leftover a handoff could not close.
+                closed = close_leftover(&sp.request.agent, p, s)
                     .await
                     .with_context(|| format!("{agent}: pane {p} did not close"))?;
             }
@@ -1977,6 +2016,7 @@ pub fn request(
     here: &str,
     decide: Option<Decide>,
     replace_lead: Option<&str>,
+    pane_only: bool,
     fallback_project: &str,
 ) -> Result<(String, crate::event::RetireRequested)> {
     let decide = decide.map(|d| d.to_string());
@@ -1999,6 +2039,13 @@ pub fn request(
                 same.join(", ")
             );
         }
+        // `--pane-only` is the close a handoff could not land (#699): only an agent a handoff
+        // replaced may take it — its worktree is the replacement's, nothing else may go.
+        if pane_only && state.superseded(&sp.request.agent).is_none() {
+            bail!(
+                "{name}: --pane-only is for an agent a handoff replaced; a plain `agent-fleet retire {name}` retires its worktree too"
+            );
+        }
         return Ok((
             sp.project.clone(),
             crate::event::RetireRequested {
@@ -2009,6 +2056,13 @@ pub fn request(
                 replace_lead,
             },
         ));
+    }
+    // `--pane-only` needs the spawn record that proves a handoff replaced the agent (#699);
+    // with it gone nothing shows the worktree is a replacement's.
+    if pane_only {
+        bail!(
+            "{name} has no spawn record that shows a handoff replaced it; nothing retires --pane-only"
+        );
     }
     // The record aged out (#390): an up agent here whose first cwd is a tree the fleet made for
     // it still retires by name. The host proves it again when it serves the request.
@@ -2027,6 +2081,17 @@ pub fn request(
             replace_lead,
         },
     ))
+}
+
+/// Whether `agent` is the standing lead a retire refuses without `--replace-lead`: a
+/// handoff-replaced incarnation is not it — the role moved with the work (#699). The CLI's
+/// early answer and the host's `try_here` both ask this.
+pub fn standing_lead(state: &crate::state::State, agent: &str) -> bool {
+    state.superseded(agent).is_none()
+        && matches!(
+            state.roles.get(agent).map(|r| r.level),
+            Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
+        )
 }
 
 /// Why `retire <name>` must not ask `host` now: only its host agent can answer, and it has sent
@@ -3595,19 +3660,376 @@ mod tests {
             old_closed: false,
         };
         add_up(&mut s, "agent:h/s/s-1", f.wt());
-        let (sock, calls) = herdr(f.co.parent().unwrap());
+        // `agent.get` names the pane's holder for the down-agent verify: a `dv` pane is his.
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"dv","pane_id":"p1"}}}"#,
+        );
         let d = run_here(&here_with(&f, &s, &dv, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert!(d.text.contains("replaced"), "{}", d.text);
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
         assert!(f.wt.exists(), "the tree is the replacement's");
-        // A down predecessor's retire answers the same without touching anything.
+        // A down predecessor's recorded pane is verified, then closed the same way: its
+        // spawn result's pane may still sit at a shell (#699).
         let mut down = s.clone();
         down.agents.remove(id);
         down.agents.insert_away(id.into(), chrono::Utc::now());
+        calls.lock().unwrap().clear();
         let d = run_here(&here_with(&f, &down, &dv, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(d.text.contains("pane closed"), "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+        // `returning` exempts no replaced agent's pane: it can never come back (#699).
+        let mut left = s.clone();
+        left_pane(&mut left, id);
+        calls.lock().unwrap().clear();
+        let d = run_here(&here_with(&f, &left, &dv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(d.text.contains("pane closed"), "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+    }
+
+    #[tokio::test]
+    async fn retire_of_a_downed_replaced_agent_leaves_a_pane_another_agent_took() {
+        // #699: herdr reuses pane ids — a pane `agent.get` names for another agent is not
+        // the replaced agent's to close.
+        let f = fx();
+        let id = "agent:h/s/dv";
+        f.mark(id);
+        let (mut s, dv) = spawned_in(&f, id);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/s-1", id, "p2"));
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/s-1".into(),
+            old_closed: false,
+        };
+        s.agents.remove(id);
+        s.agents.insert_away(id.into(), chrono::Utc::now());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"other","pane_id":"p1"}}}"#,
+        );
+        let d = run_here(&here_with(&f, &s, &dv, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(d.text.contains("holds other"), "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
+    }
+
+    #[tokio::test]
+    async fn retire_of_a_downed_replaced_agent_whose_pane_is_gone_touches_nothing() {
+        // #699: the leftover the coordinator asks after may already be gone — `agent.get`
+        // answering the pane's `*_not_found` is the goal met, not a failure.
+        let f = fx();
+        let id = "agent:h/s/dv";
+        f.mark(id);
+        let (mut s, dv) = spawned_in(&f, id);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/s-1", id, "p2"));
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/s-1".into(),
+            old_closed: false,
+        };
+        s.agents.remove(id);
+        s.agents.insert_away(id.into(), chrono::Utc::now());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","error":{"code":"pane_not_found","message":"x"}}"#,
+        );
+        let d = run_here(&here_with(&f, &s, &dv, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert!(d.text.contains("no pane to close"), "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
+    }
+
+    /// `s` with `id` away having left its pane (`agent.down` "agent left the pane"): a
+    /// `returning` agent a restart may bring back into the pane.
+    fn left_pane(s: &mut crate::state::State, id: &str) {
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Host,
+            id: "host:h".into(),
+        };
+        s.apply(
+            &Envelope::new(
+                actor,
+                "p",
+                crate::event::Known::AgentDown(crate::event::AgentDown {
+                    agent: id.into(),
+                    reason: Some("agent left the pane".into()),
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_downed_in_place_agent_due_back_keeps_its_pane() {
+        // #699: a non-replaced agent that left its pane may re-enter it on restart — its
+        // retire closes nothing.
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (mut s, mut sp) = spawned_in(&f, id);
+        sp.request.in_place = true;
+        s.spawns.insert("e1".into(), sp.clone());
+        left_pane(&mut s, id);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(
+            d.text.contains("runs in place: no pane to close"),
+            "{}",
+            d.text
+        );
+        assert_eq!(*calls.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_downed_in_place_agents_leftover_pane_is_verified_and_closed() {
+        // #699: down and not due back, an in-place agent's recorded pane may sit at a shell:
+        // verified by name, then closed.
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (mut s, mut sp) = spawned_in(&f, id);
+        sp.request.in_place = true;
+        s.spawns.insert("e1".into(), sp.clone());
+        s.agents.remove(id);
+        s.agents.insert_away(id.into(), chrono::Utc::now());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"t-1","pane_id":"p1"}}}"#,
+        );
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(d.text.contains("runs in place: pane closed"), "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+    }
+
+    #[tokio::test]
+    async fn a_downed_borrowed_reviewers_leftover_pane_is_verified_and_closed() {
+        // #699: a downed reviewer that borrowed its author's tree retires the same way —
+        // leftover pane closed, the tree left alone.
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        f.mark(id);
+        let (mut s, _) = spawned_in(&f, id);
+        let mut rv = s.spawns["e1"].clone();
+        rv.request.agent = "agent:h/s/s-rv1-01234567".into();
+        rv.request.replaces = None;
+        rv.request.worktree = Some(f.wt().into());
+        rv.request.why = format!("{id} READY o/r#1 at 01234567; profile p has review = \"sonnet\"");
+        rv.by = "host:h".into();
+        rv.since += chrono::Duration::seconds(5);
+        rv.set_answered_for_test(Some(rv.since));
+        assert!(crate::review::borrowed(&s, &rv));
+        s.spawns.insert("rv".into(), rv.clone());
+        s.agents
+            .insert_away("agent:h/s/s-rv1-01234567".into(), chrono::Utc::now());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"name":"s-rv1-01234567","pane_id":"p1"}}}"#,
+        );
+        let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(
+            d.text
+                .contains("reviewed in its author's tree: pane closed"),
+            "{}",
+            d.text
+        );
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+        assert!(f.wt.exists(), "the tree is the author's");
+    }
+
+    /// `e1` of `spawned_in(f, id)` marked `Replaced` by `by` — a handoff-replaced spawn.
+    fn marked_replaced(s: &mut crate::state::State, by: &str) {
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: by.into(),
+            old_closed: false,
+        };
+    }
+
+    #[tokio::test]
+    async fn a_leftover_pane_that_is_no_agents_is_left_open() {
+        // #700: only a pane `agent.get` still names for the agent is closed — `agent_not_found`
+        // names no holder (a reused id's shell), so the pane is left open and said so.
+        let f = fx();
+        let id = "agent:h/s/dv";
+        f.mark(id);
+        let (mut s, dv) = spawned_in(&f, id);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/s-1", id, "p2"));
+        marked_replaced(&mut s, "agent:h/s/s-1");
+        s.agents.remove(id);
+        s.agents.insert_away(id.into(), chrono::Utc::now());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","error":{"code":"agent_not_found","message":"x"}}"#,
+        );
+        let d = run_here(&here_with(&f, &s, &dv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(d.text.contains("left open"), "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
+    }
+
+    #[tokio::test]
+    async fn a_leftover_pane_naming_nobody_is_left_open() {
+        // #700: an unnamed holder cannot be shown to be the agent's — left open, said so.
+        let f = fx();
+        let id = "agent:h/s/dv";
+        f.mark(id);
+        let (mut s, dv) = spawned_in(&f, id);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/s-1", id, "p2"));
+        marked_replaced(&mut s, "agent:h/s/s-1");
+        s.agents.remove(id);
+        s.agents.insert_away(id.into(), chrono::Utc::now());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","result":{"agent":{"pane_id":"p1"}}}"#,
+        );
+        let d = run_here(&here_with(&f, &s, &dv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(d.text.contains("left open"), "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
+    }
+
+    #[tokio::test]
+    async fn a_leftover_pane_that_cannot_be_verified_refuses_the_retire() {
+        // #700: an `agent.get` failure that is no `*_not_found` answers nothing — refuse.
+        let f = fx();
+        let id = "agent:h/s/dv";
+        f.mark(id);
+        let (mut s, dv) = spawned_in(&f, id);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/s-1", id, "p2"));
+        marked_replaced(&mut s, "agent:h/s/s-1");
+        s.agents.remove(id);
+        s.agents.insert_away(id.into(), chrono::Utc::now());
+        let (sock, calls) = herdr_replying(
+            f.co.parent().unwrap(),
+            r#"{"id":"fleet","error":{"code":"mux_wedged","message":"x"}}"#,
+        );
+        let d = run_here(&here_with(&f, &s, &dv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
+    }
+
+    #[tokio::test]
+    async fn a_leftover_pane_that_refuses_its_close_refuses_the_retire() {
+        // #700: verified ours, then a `pane.close` failure that is not the gone code is a
+        // real error — refuse, not "left open".
+        let f = fx();
+        let id = "agent:h/s/dv";
+        f.mark(id);
+        let (mut s, dv) = spawned_in(&f, id);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/s-1", id, "p2"));
+        marked_replaced(&mut s, "agent:h/s/s-1");
+        s.agents.remove(id);
+        s.agents.insert_away(id.into(), chrono::Utc::now());
+        let (sock, calls) = herdr_script(
+            f.co.parent().unwrap(),
+            &[
+                (
+                    "agent.get",
+                    r#"{"id":"fleet","result":{"agent":{"name":"dv","pane_id":"p1"}}}"#,
+                ),
+                (
+                    "pane.close",
+                    r#"{"id":"fleet","error":{"code":"pane_wedged","message":"x"}}"#,
+                ),
+            ],
+        );
+        let d = run_here(&here_with(&f, &s, &dv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_leads_pane_close_needs_no_replace_lead() {
+        // #699: a handoff-replaced lead is not the standing lead — the role and the tree
+        // moved to the replacement. Its pane close asks no reason.
+        let f = fx();
+        let id = "agent:h/s/lead";
+        f.mark(id);
+        let (mut s, sp) = spawned_in(&f, id);
+        s.roles.insert(
+            id.into(),
+            crate::state::Role {
+                level: crate::event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/me".into(),
+                since: chrono::Utc::now(),
+            },
+        );
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/lead-2", id, "p2"));
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/lead-2".into(),
+            old_closed: false,
+        };
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+    }
+
+    #[test]
+    fn a_handoff_replaced_lead_is_not_the_standing_lead() {
+        // #699: the check the CLI and the host share — a replaced incarnation of a lead is
+        // retired without `--replace-lead`, a standing one never is.
+        let f = fx();
+        let id = "agent:h/s/lead";
+        let (mut s, _) = spawned_in(&f, id);
+        s.roles.insert(
+            id.into(),
+            crate::state::Role {
+                level: crate::event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/me".into(),
+                since: chrono::Utc::now(),
+            },
+        );
+        assert!(standing_lead(&s, id));
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/lead-2", id, "p2"));
+        marked_replaced(&mut s, "agent:h/s/lead-2");
+        assert!(!standing_lead(&s, id));
+    }
+
+    #[test]
+    fn pane_only_is_only_for_an_agent_a_handoff_replaced() {
+        // #699: `retire --pane-only` is the close the handoff could not land — the worktree
+        // is the replacement's, so an agent no handoff replaced is refused before it is asked.
+        let f = fx();
+        let id = "agent:h/s/dv";
+        let (mut s, _) = spawned_in(&f, id);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, "agent:h/s/dv-2", id, "p2"));
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/dv-2".into(),
+            old_closed: false,
+        };
+        let (_, req) = request(&s, "dv", "h", None, None, true, "fallback").unwrap();
+        assert_eq!(req.agent, id);
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::None;
+        let e = request(&s, "dv", "h", None, None, true, "fallback").unwrap_err();
+        assert!(format!("{e:#}").contains("replaced"), "{e:#}");
+        // No spawn record at all: nothing proves the tree belongs to a replacement.
+        let e = request(
+            &crate::state::State::default(),
+            "dv",
+            "h",
+            None,
+            None,
+            true,
+            "fallback",
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("replaced"), "{e:#}");
     }
 
     #[tokio::test]
@@ -4226,7 +4648,7 @@ profile = "p"
     fn a_local_recorded_retire_is_a_host_request_not_a_local_run() {
         let f = fx();
         let (s, _) = spawned_in(&f, "agent:h/s/t-1");
-        let (project, req) = request(&s, "t-1", "h", None, None, "fallback").unwrap();
+        let (project, req) = request(&s, "t-1", "h", None, None, false, "fallback").unwrap();
         assert_eq!(project, "p");
         assert_eq!(req.agent, "agent:h/s/t-1");
         assert_eq!(req.host, "h");
@@ -4238,7 +4660,7 @@ profile = "p"
         let id = "agent:h/s/t-1";
         f.mark(id);
         let s = up_in(id, f.wt());
-        let (project, req) = request(&s, "t-1", "h", None, None, "fallback").unwrap();
+        let (project, req) = request(&s, "t-1", "h", None, None, false, "fallback").unwrap();
         assert_eq!(project, "fallback");
         assert_eq!(req.agent, id);
         assert_eq!(req.host, "h");
@@ -5301,6 +5723,35 @@ profile = "p"
     /// A herdr that answers every call ok.
     fn herdr(dir: &Path) -> (Mux, Calls) {
         herdr_replying(dir, r#"{"id":"fleet","result":{}}"#)
+    }
+
+    /// `herdr_replying` with a per-method script: each `replies` entry is the reply for one
+    /// method; anything unlisted answers `{"id":"fleet","result":{}}`.
+    fn herdr_script(dir: &Path, replies: &[(&'static str, &'static str)]) -> (Mux, Calls) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = dir.join("herdr.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        let calls = Calls::default();
+        let log = calls.clone();
+        let replies: std::collections::HashMap<&'static str, &'static str> =
+            replies.iter().copied().collect();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let (rd, mut wr) = c.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let m = v["method"].as_str().unwrap().to_string();
+                    log.lock().unwrap().push(m.clone());
+                    let reply = replies
+                        .get(m.as_str())
+                        .copied()
+                        .unwrap_or(r#"{"id":"fleet","result":{}}"#);
+                    let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+                }
+            }
+        });
+        (Mux::herdr(sock), calls)
     }
 
     /// `run_unrecorded` of `name` in `s`, against `f`'s tree, with no `--replace-lead`.
