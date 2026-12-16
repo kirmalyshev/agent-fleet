@@ -1593,7 +1593,12 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
         for act in crate::orphanpr::acts(orphans, &view.state, &view.events, now) {
             match act {
                 crate::orphanpr::Act::Close(o) => {
-                    let note = crate::orphanpr::close_note(&gh, &view.state, &o).await;
+                    // `view` is the scan's; the close re-reads live branches on a
+                    // state folded now — an agent that took the branch since refuses it.
+                    let note = match host.view() {
+                        Ok(fresh) => crate::orphanpr::close_note(&gh, &fresh.state, &o).await,
+                        Err(e) => format!("; left open: state unreadable: {e:#}"),
+                    };
                     eprintln!("agent-fleet host: orphan PR {}#{}{note}", o.repo, o.number);
                 }
                 crate::orphanpr::Act::Tell { to, key, text } => {

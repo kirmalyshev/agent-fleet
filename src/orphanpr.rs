@@ -358,7 +358,8 @@ fn close_gate(
 /// view` must still name the snapshot's `snap_sha` and the PR must still be open, and
 /// `live_branches(s)` — live agents, spawns in flight, agents briefly down — must still
 /// find no owner, else the close is refused: the comment claims "no live agent owns this
-/// branch" only while that still holds.
+/// branch" only while that still holds. `s` is folded fresh by the caller — the scan's
+/// state is stale by the time the close runs.
 pub async fn close(
     bin: &str,
     repo: &str,

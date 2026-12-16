@@ -454,6 +454,65 @@ fn bump(c: &AtomicU64) {
 /// How often the host reads the locks it watches.
 const LOCKS_EVERY: Duration = Duration::from_secs(5);
 
+/// A hold or queue seat on the wire: `started` stays `None` until every deployed
+/// binary reads it (events are `deny_unknown_fields`); #698's phase 2 writes it.
+fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
+    ResourceHold {
+        host: host.to_string(),
+        resource: resource.to_string(),
+        pid: h.pid(),
+        started: None,
+        cwd: h
+            .cwd()
+            .map(str::to_string)
+            .or_else(|| scan::cwd_of(h.pid())),
+        scope: h.scope().map(str::to_string),
+        since: h.since(),
+    }
+}
+
+/// The wire form of one `lock_changes` move. A release names only its pid (the seat's
+/// `started`/`since` stay `None` for the same phase-1 reason), which is why
+/// `lock_changes` re-announces a pid's surviving seats right behind it.
+pub(crate) fn lock_change_event(host: &str, resource: &str, c: &scan::LockChange<'_>) -> Known {
+    match c {
+        scan::LockChange::ReleasedAll => Known::ResourceReleased(ResourceReleased {
+            host: host.to_string(),
+            resource: resource.to_string(),
+            pid: None,
+            started: None,
+            since: None,
+        }),
+        scan::LockChange::Released(s) => Known::ResourceReleased(ResourceReleased {
+            host: host.to_string(),
+            resource: resource.to_string(),
+            pid: Some(s.pid()),
+            started: None,
+            since: None,
+        }),
+        scan::LockChange::Taken(h) => Known::ResourceTaken(hold_wire(host, resource, h)),
+        scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold_wire(host, resource, h)),
+    }
+}
+
+/// `agent.unmanaged` on the wire, set or clear: `started` stays `None` for phase 1.
+fn unmanaged_wire(
+    host: &str,
+    pid: u32,
+    program: Option<String>,
+    cwd: Option<String>,
+    since: Option<DateTime<Utc>>,
+) -> AgentUnmanaged {
+    AgentUnmanaged {
+        host: host.to_string(),
+        pid,
+        program,
+        cwd,
+        since,
+        started: None,
+    }
+}
+
 /// How often the host samples agents' processes and the worktrees.
 const SCAN_EVERY: Duration = Duration::from_secs(300);
 
@@ -4939,29 +4998,25 @@ impl Host {
             let key = format!("{}:{pid}", self.cfg.host);
             let known = state.unmanaged.get(&key);
             if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd) {
-                // `started` stays None on the wire until every deployed binary accepts it
-                // (events are deny_unknown_fields); phase 2 writes it.
-                self.publish(self.presence(Known::AgentUnmanaged(AgentUnmanaged {
-                    host: self.cfg.host.clone(),
+                self.publish(self.presence(Known::AgentUnmanaged(unmanaged_wire(
+                    &self.cfg.host,
                     pid,
-                    program: Some(p.name.clone()),
-                    cwd: p.cwd.clone(),
-                    since: Some(chrono::Utc::now()),
-                    started: None,
-                })))
+                    Some(p.name.clone()),
+                    p.cwd.clone(),
+                    Some(chrono::Utc::now()),
+                ))))
                 .await;
             }
         }
         for u in state.unmanaged.values() {
             if u.host == self.cfg.host && !seen.contains(&u.pid) {
-                self.publish(self.presence(Known::AgentUnmanaged(AgentUnmanaged {
-                    host: self.cfg.host.clone(),
-                    pid: u.pid,
-                    program: None,
-                    cwd: None,
-                    since: None,
-                    started: None,
-                })))
+                self.publish(self.presence(Known::AgentUnmanaged(unmanaged_wire(
+                    &self.cfg.host,
+                    u.pid,
+                    None,
+                    None,
+                    None,
+                ))))
                 .await;
             }
         }
@@ -5543,41 +5598,19 @@ impl Host {
             tick.tick().await;
             for (name, dir) in &self.cfg.locks {
                 let now = scan::read_lock(dir);
+                let had: BTreeSet<_> = seen
+                    .get(name)
+                    .map(|b| b.holder.iter().chain(&b.waiting).map(|s| s.key()).collect())
+                    .unwrap_or_default();
                 let mut ok = true;
                 let mut grants = Vec::new();
                 for c in scan::lock_changes(seen.get(name), &now) {
-                    // `started`/`since` on a release stay None on the wire until every
-                    // deployed binary accepts them (events are deny_unknown_fields);
-                    // the seat's identity is host-local until phase 2 writes it.
-                    let hold = |h: &scan::Seat| ResourceHold {
-                        host: self.cfg.host.clone(),
-                        resource: name.clone(),
-                        pid: h.pid(),
-                        started: None,
-                        cwd: h
-                            .cwd()
-                            .map(str::to_string)
-                            .or_else(|| scan::cwd_of(h.pid())),
-                        scope: h.scope().map(str::to_string),
-                        since: h.since(),
-                    };
-                    let released = |pid| {
-                        Known::ResourceReleased(ResourceReleased {
-                            host: self.cfg.host.clone(),
-                            resource: name.clone(),
-                            pid,
-                            started: None,
-                            since: None,
-                        })
-                    };
-                    let body = match c {
-                        scan::LockChange::ReleasedAll => released(None),
-                        scan::LockChange::Released(s) => released(Some(s.pid())),
-                        scan::LockChange::Taken(h) => Known::ResourceTaken(hold(h)),
-                        scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold(h)),
-                    };
+                    let body = lock_change_event(&self.cfg.host, name, &c);
+                    // A re-announced standing seat (`key` already seen) is no grant.
                     let taken = match &c {
-                        scan::LockChange::Taken(h) => Some(hold(h)),
+                        scan::LockChange::Taken(h) if !had.contains(&h.key()) => {
+                            Some(hold_wire(&self.cfg.host, name, h))
+                        }
                         _ => None,
                     };
                     ok &= self.publish(self.presence(body)).await;
@@ -7229,6 +7262,50 @@ pub(crate) mod tests {
             matches!(out, Ok(2)),
             "the refused spawn never replaced the job"
         );
+    }
+
+    /// Phase 1 of the seat fields: the writers' serialized events carry no `started`,
+    /// and a release no `since` — byte-identical to what an old binary reads.
+    #[test]
+    fn lock_and_unmanaged_writers_send_none_of_the_seat_fields() {
+        let seat = scan::Seat::Holding {
+            pid: 5,
+            started: Some(Utc::now()),
+            cwd: Some("/w".into()),
+            scope: None,
+            since: Utc::now(),
+        };
+        for c in [
+            scan::LockChange::Taken(&seat),
+            scan::LockChange::Waiting(&seat),
+        ] {
+            let v = serde_json::to_value(lock_change_event("h", "sim", &c)).unwrap();
+            let d = &v["data"];
+            assert!(d.get("started").is_none(), "{v}");
+            assert!(d.get("since").is_some(), "the old field stays: {v}");
+        }
+        for c in [
+            scan::LockChange::ReleasedAll,
+            scan::LockChange::Released(&seat),
+        ] {
+            let v = serde_json::to_value(lock_change_event("h", "sim", &c)).unwrap();
+            let d = &v["data"];
+            assert!(
+                d.get("started").is_none() && d.get("since").is_none(),
+                "{v}"
+            );
+        }
+        let v = serde_json::to_value(unmanaged_wire(
+            "h",
+            5,
+            Some("claude".into()),
+            Some("/w".into()),
+            Some(Utc::now()),
+        ))
+        .unwrap();
+        assert!(v.get("started").is_none(), "{v}");
+        let v = serde_json::to_value(unmanaged_wire("h", 5, None, None, None)).unwrap();
+        assert!(v.get("started").is_none(), "{v}");
     }
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.

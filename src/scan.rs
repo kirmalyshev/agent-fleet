@@ -721,7 +721,7 @@ impl Seat {
 
     /// What `lock_changes` diffs on: a different process under one pid, or the same
     /// process taking the lock again, is a different seat.
-    fn key(&self) -> (u32, Option<DateTime<Utc>>, DateTime<Utc>) {
+    pub(crate) fn key(&self) -> (u32, Option<DateTime<Utc>>, DateTime<Utc>) {
         (self.pid(), self.started(), self.since())
     }
 }
@@ -1247,19 +1247,39 @@ pub fn lock_changes<'a>(before: Option<&'a Lock>, now: &'a Lock) -> Vec<LockChan
             .filter(|(k, _)| !has.contains(k))
             .map(|(_, &s)| LockChange::Released(s)),
     );
+    let released: BTreeSet<u32> = out
+        .iter()
+        .filter_map(|c| match c {
+            LockChange::Released(s) => Some(s.pid()),
+            _ => None,
+        })
+        .collect();
+    let mut announced: BTreeSet<_> = BTreeSet::new();
     if let Some(h) = &now.holder
         && before.and_then(|b| b.holder.as_ref().map(|s| s.key())) != Some(h.key())
     {
+        announced.insert(h.key());
         out.push(LockChange::Taken(h));
     }
     let queued: BTreeSet<_> = before
         .map(|b| b.waiting.iter().map(|s| s.key()).collect())
         .unwrap_or_default();
+    for w in now.waiting.iter().filter(|w| !queued.contains(&w.key())) {
+        announced.insert(w.key());
+        out.push(LockChange::Waiting(w));
+    }
+    // A release names only its pid on the wire and clears every seat of it, so a
+    // pid that kept a seat gets that seat announced again right behind the release;
+    // a re-announce of a standing seat is no grant (`key` is unchanged).
     out.extend(
-        now.waiting
+        now.holder
             .iter()
-            .filter(|w| !queued.contains(&w.key()))
-            .map(LockChange::Waiting),
+            .chain(&now.waiting)
+            .filter(|s| released.contains(&s.pid()) && !announced.contains(&s.key()))
+            .map(|s| match s {
+                Seat::Holding { .. } => LockChange::Taken(s),
+                Seat::Waiting { .. } => LockChange::Waiting(s),
+            }),
     );
     out
 }
@@ -3730,7 +3750,10 @@ mod tests {
             c,
             vec![
                 LockChange::Released(before.holder.as_ref().unwrap()),
-                LockChange::Taken(now.holder.as_ref().unwrap())
+                LockChange::Taken(now.holder.as_ref().unwrap()),
+                // The wire release is pid-only and clears this waiter too: it is
+                // announced again right after the release.
+                LockChange::Waiting(now.waiting.first().unwrap())
             ],
             "a different start under one pid is a different seat"
         );
@@ -3763,9 +3786,31 @@ mod tests {
             c,
             vec![
                 LockChange::Released(prev.waiting.first().unwrap()),
-                LockChange::Waiting(next.waiting.first().unwrap())
+                LockChange::Waiting(next.waiting.first().unwrap()),
+                // The same release would clear the standing holder on the wire.
+                LockChange::Taken(next.holder.as_ref().unwrap()),
             ],
             "a re-queued waiter left its old seat and joined again"
+        );
+        // The holder's own leftover waiter file vanished under a standing holder: the
+        // pid-only release would free the hold, so the surviving seat is announced
+        // again right behind it.
+        let prev = Lock {
+            holder: Some(holding(30, 50)),
+            waiting: vec![waiting(30, 45)],
+        };
+        let next = Lock {
+            holder: Some(holding(30, 50)),
+            waiting: vec![],
+        };
+        let c = lock_changes(Some(&prev), &next);
+        assert_eq!(
+            c,
+            vec![
+                LockChange::Released(prev.waiting.first().unwrap()),
+                LockChange::Taken(next.holder.as_ref().unwrap()),
+            ],
+            "a pid that still has a seat is re-announced after its release"
         );
     }
 

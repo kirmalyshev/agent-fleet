@@ -394,9 +394,6 @@ fn restart_in_place(exe: &Path) -> ! {
     std::process::exit(crate::update::RESTART_STATUS)
 }
 
-/// Watches a file's identity. A replacement counts once the same new identity is seen on two
-/// polls in a row: a copy still being written (`cargo install` over a running binary, a hand
-/// `cp`) changes it more than once.
 /// A file's identity: enough to tell one binary from its replacement.
 type FileId = (u64, u64);
 

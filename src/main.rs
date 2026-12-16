@@ -2913,7 +2913,9 @@ async fn main() -> Result<()> {
                 if *apply {
                     detail += &match &o.action {
                         orphanpr::OrphanPr::Closing { .. } => {
-                            orphanpr::close_note(&gh, &state, o).await
+                            // The scan's `state` is stale by the close; it re-reads
+                            // live branches on a fresh fold.
+                            orphanpr::close_note(&gh, &ctx.state().await?, o).await
                         }
                         orphanpr::OrphanPr::Reported(why) => {
                             format!("; {why}{}", tell_root(&ctx, &state, &key, &o.detail).await)

@@ -15532,6 +15532,58 @@ mod tests {
         assert!(s.resources.is_empty());
     }
 
+    /// The scan→wire→fold path for a seat that vanished under a standing holder of the
+    /// same pid: the pid-only release is followed by the surviving seat's re-announce,
+    /// and the lock stays held.
+    #[test]
+    fn a_release_while_the_pid_still_holds_reannounces_the_seat() {
+        let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
+        let seat = |waiting: bool, since: i64| {
+            if waiting {
+                crate::scan::Seat::Waiting {
+                    pid: 5,
+                    started: None,
+                    cwd: Some("/w".into()),
+                    scope: None,
+                    since: at(since),
+                }
+            } else {
+                crate::scan::Seat::Holding {
+                    pid: 5,
+                    started: None,
+                    cwd: Some("/w".into()),
+                    scope: None,
+                    since: at(since),
+                }
+            }
+        };
+        let prev = crate::scan::Lock {
+            holder: Some(seat(false, 20)),
+            waiting: vec![seat(true, 10)],
+        };
+        let now = crate::scan::Lock {
+            holder: Some(seat(false, 20)),
+            waiting: vec![],
+        };
+        let bodies: Vec<Known> = crate::scan::lock_changes(None, &prev)
+            .iter()
+            .chain(crate::scan::lock_changes(Some(&prev), &now).iter())
+            .map(|c| crate::host::lock_change_event("h", "sim", c))
+            .collect();
+        let events: Vec<Event> = bodies
+            .into_iter()
+            .map(|b| ev(ActorKind::Host, b).into_event())
+            .collect();
+        let s = State::fold(&events);
+        let r = &s.resources["h:sim"];
+        assert_eq!(
+            r.holder.as_ref().map(|h| h.pid),
+            Some(5),
+            "the standing seat survives the release of its sibling"
+        );
+        assert!(r.waiting.is_empty());
+    }
+
     #[test]
     fn refused_kills_keep_the_latest() {
         let events: Vec<Event> = (0..MAX_REFUSED as u32 + 3)
