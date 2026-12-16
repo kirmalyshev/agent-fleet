@@ -101,6 +101,18 @@ pub(crate) fn mux_gone(e: &anyhow::Error, codes: &[&str]) -> bool {
         .any(|n| codes.iter().any(|c| n.0.contains(*c)))
 }
 
+/// The workspace label a rename from `old` to `new` gives `label`, when the spawn made it: the
+/// bare name, or the name and its issue (`spawn::label_of`: `name #12`), which keeps its suffix.
+/// Any other label is someone's choice and stays (#795).
+fn relabelled(label: &str, old: &str, new: &str) -> Option<String> {
+    let rest = label.strip_prefix(old)?;
+    let spawned = rest.is_empty()
+        || rest
+            .strip_prefix(" #")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    spawned.then(|| format!("{new}{rest}"))
+}
+
 /// One call in herdr's vocabulary, answered by `mux`.
 pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value> {
     match mux {
@@ -2291,8 +2303,9 @@ impl Host {
             Err(e) => return Err(e),
         };
         let w = &info["workspace"];
-        if w["pane_count"].as_u64() == Some(1) && w["label"].as_str() == Some(old) {
-            let params = json!({ "workspace_id": ws, "label": new });
+        let label = w["label"].as_str().unwrap_or_default();
+        if let (Some(1), Some(relabel)) = (w["pane_count"].as_u64(), relabelled(label, old, new)) {
+            let params = json!({ "workspace_id": ws, "label": relabel });
             herdr_call(&self.cfg.mux, "workspace.rename", params).await?;
         }
         Ok(())
@@ -2332,10 +2345,15 @@ impl Host {
             {
                 let params = json!({ "target": pane, "name": name });
                 let old_name = crate::spawn::short(old);
-                // The pane and then its own workspace (#795): a failure of either is retried.
+                // The pane and then its own workspace (#795).
                 let call = async {
                     herdr_call(&self.cfg.mux, "agent.rename", params).await?;
-                    self.relabel_workspace(&pane, old_name, name).await
+                    // ponytail: the label is cosmetic, so a failed relabel is logged, not
+                    // retried; retry it on its own if labels are seen to stay stale.
+                    if let Err(e) = self.relabel_workspace(&pane, old_name, name).await {
+                        eprintln!("agent-fleet host: relabel the workspace of {pane}: {e:#}");
+                    }
+                    anyhow::Ok(())
                 };
                 // Timed: this runs under the one pane write permit.
                 match tokio::time::timeout(Duration::from_secs(10), call)
@@ -10833,7 +10851,12 @@ pub(crate) mod tests {
     /// name with the pane; a shared or hand-relabelled workspace keeps its label.
     #[tokio::test]
     async fn a_rename_relabels_the_agents_own_workspace_only() {
-        for (label, panes, relabelled) in [("a", 1, true), ("a", 2, false), ("mine", 1, false)] {
+        for (label, panes, want) in [
+            ("a", 1, Some("new")),
+            ("a #12", 1, Some("new #12")),
+            ("a", 2, None),
+            ("mine", 1, None),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
             fake.workspaces
@@ -10876,11 +10899,10 @@ pub(crate) mod tests {
             ));
             let mut failed = HashMap::new();
             host.renamed(&state, &mut failed).await;
-            let want: Vec<(String, String)> = if relabelled {
-                vec![("w".into(), "new".into())]
-            } else {
-                Vec::new()
-            };
+            let want: Vec<(String, String)> = want
+                .map(|l| ("w".to_string(), l.to_string()))
+                .into_iter()
+                .collect();
             assert_eq!(
                 *fake.ws_renames.lock().unwrap(),
                 want,
@@ -10888,6 +10910,16 @@ pub(crate) mod tests {
             );
             assert!(failed.is_empty());
         }
+    }
+
+    #[test]
+    fn only_a_spawn_made_label_follows_a_rename() {
+        assert_eq!(relabelled("a", "a", "b").as_deref(), Some("b"));
+        assert_eq!(relabelled("a #7", "a", "b").as_deref(), Some("b #7"));
+        assert_eq!(relabelled("a #", "a", "b"), None);
+        assert_eq!(relabelled("a #x", "a", "b"), None);
+        assert_eq!(relabelled("ab", "a", "b"), None);
+        assert_eq!(relabelled("my a", "a", "b"), None);
     }
 
     /// A rename in one pane takes down that pane's incarnation of the old name, not a newer one.
