@@ -207,7 +207,9 @@ asked: a newer life, or for `idle.auto_retire` new work since, is refused by the
 answer releases nothing of a newer life. The host answers a request older than 15 min `expired`; a session that does not run the agent does so only after 30 min. If the retire ran all the same, its `retired`, `stashed` or `gone` replaces that `expired` and releases as above. This release is part of the
 fold, not a synthetic event appended behind anyone's back. A domain-lead or root-coordinator is a
 standing lead: `agent-fleet retire` refuses one (`standing lead; leads are not retired`) wherever
-the command runs, unless `--replace-lead <reason>` says why the lead is being replaced. Every retire
+the command runs, unless `--replace-lead <reason>` says why the lead is being replaced — an
+incarnation a handoff replaced stands no longer; the role went with the work, so its retire is
+only the pane close and needs no reason (#699). Every retire
 by agent name goes through the hub, even on the agent's own host: the hub's append order is the
 order whose fold pins the agent's life, and only the host may write a retire's result. For a
 standing lead the refused `retire.result` is the logged refusal, and the request carries the
@@ -313,9 +315,15 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host cannot read the
   task list, no task moves and the tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
-  go to the right agent. When that close could not land the replaced incarnation stays up in
-  the tree but holds it no longer: it went to the replacement, so its own `retire` closes only
-  its pane, and the `retire` of the chain's last agent closes it with its own before the tree
+  go to the right agent. A pane or workspace already gone counts closed — herdr removes a
+  workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). When
+  the pane verifiably stays open the tell names the fleet way to close it:
+  `agent-fleet retire <old> --pane-only`, which only an agent a handoff replaced may take — its
+  host closes the pane and nothing else; a downed agent's recorded pane is verified by name
+  first (herdr reuses pane ids), and a pane another agent took is left alone. The replaced
+  incarnation holds the tree
+  no longer either way: it went to the replacement, so its own `retire` closes only its pane,
+  and the `retire` of the chain's last agent closes it with its own before the tree
   goes — never removed under it, never refused as another agent's tree.
 - **One handoff state per incarnation (#640).** The state is on the replaced agent's own spawn:
   `none`, `requested`, `replaced` (`old_closed`), `failed`, `suggested`; the table is

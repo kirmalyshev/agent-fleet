@@ -435,6 +435,8 @@ enum Cmd {
     /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
     /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
     /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
+    /// `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover
+    /// the handoff could not close; the worktree is the replacement's.
     Retire {
         /// The agent: a name or full id with a spawn record.
         #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
@@ -450,6 +452,10 @@ enum Cmd {
         /// Replace a standing lead (domain-lead or root-coordinator); the reason is logged.
         #[arg(long, value_name = "REASON", conflicts_with = "worktree")]
         replace_lead: Option<String>,
+        /// Only of an agent a handoff replaced: close its pane — the leftover the handoff or a
+        /// lead could not close — and nothing else; the worktree is the replacement's.
+        #[arg(long, conflicts_with_all = ["worktree", "decide", "replace_lead"])]
+        pane_only: bool,
     },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
@@ -4090,6 +4096,7 @@ async fn main() -> Result<()> {
             worktree,
             decide,
             replace_lead,
+            pane_only,
         } => {
             if let Some(wt) = worktree {
                 let state = ctx.state().await?;
@@ -4124,14 +4131,18 @@ async fn main() -> Result<()> {
                 &host,
                 *decide,
                 replace_lead.as_deref(),
+                *pane_only,
                 &ctx.cli.project,
             )?;
             let target_agent = req.agent.clone();
             let target_host = req.host.clone();
-            let standing = matches!(
-                state.roles.get(&target_agent).map(|r| r.level),
-                Some(event::Level::DomainLead | event::Level::RootCoordinator)
-            );
+            // A handoff-replaced incarnation is not the standing lead — the role moved with
+            // the work; its pane close needs no --replace-lead (#699).
+            let standing = state.superseded(&target_agent).is_none()
+                && matches!(
+                    state.roles.get(&target_agent).map(|r| r.level),
+                    Some(event::Level::DomainLead | event::Level::RootCoordinator)
+                );
             let body = Known::RetireRequested(req);
             if standing && replace_lead.is_none() {
                 // The answer is the standing-lead refusal, and the host's `retire.result`

@@ -90,6 +90,12 @@ pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
         .filter(|a| a.get("agent").is_some_and(|k| !k.is_null()))
 }
 
+/// A mux `*_not_found` answer (`pane`, `workspace`, `agent`, `terminal`, `selector`): the
+/// named thing is already gone. On a close it is the goal met, never a failure to report.
+pub(crate) fn mux_gone(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("not_found")
+}
+
 /// One call in herdr's vocabulary, answered by `mux`.
 pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value> {
     match mux {
