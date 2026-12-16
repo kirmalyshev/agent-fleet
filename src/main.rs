@@ -437,12 +437,14 @@ enum Cmd {
         /// and the other tokens the handoff sets itself stay its own. Repeatable.
         #[arg(long = "set", value_parser = parse_set)]
         set: Vec<(String, String)>,
-        /// Hand over this live tree of the agent's repo instead of its recorded worktree, for
-        /// example the one it works in now.
+        /// Once its recorded worktree is gone: hand over this tree instead, for example the one
+        /// it works in now. It must be a live worktree a fleet spawn of the repo made, that no
+        /// other agent works in or a newer spawn holds, and clean unless the agent works in it.
         #[arg(long, conflicts_with = "fresh")]
         worktree: Option<String>,
-        /// Hand over a new worktree on the agent's branch (from the base if the branch is
-        /// gone), as `spawn` makes one, instead of its recorded worktree.
+        /// Once its recorded worktree is gone: hand over a new worktree on the agent's branch
+        /// (origin's if only origin has it, else from the base), as `spawn` makes one. Refused
+        /// while the branch is checked out in a live tree.
         #[arg(long)]
         fresh: bool,
     },
@@ -1029,6 +1031,15 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
         .as_u64()
         .ok_or("herdr named no shell pid")?;
     Ok(spawn::background_shells(&scan::Procs::read(), shell as u32))
+}
+
+/// The tree `handoff --worktree`/`--fresh` asks for (#779); clap refuses both together.
+fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> spawn::Tree {
+    match (worktree, fresh) {
+        (Some(p), _) => spawn::Tree::At(p.to_string()),
+        (None, true) => spawn::Tree::Fresh,
+        (None, false) => spawn::Tree::Recorded,
+    }
 }
 
 fn parse_set(s: &str) -> Result<(String, String), String> {
@@ -4329,14 +4340,10 @@ async fn main() -> Result<()> {
                 spawn::machine_dir(&ctx.cli.instance).as_deref(),
             )?;
             spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
-            let tree = match (worktree, fresh) {
-                (Some(p), _) => spawn::Tree::At(p.clone()),
-                (None, true) => spawn::Tree::Fresh,
-                (None, false) => spawn::Tree::Recorded,
-            };
-            // Only the agent's host can see its tree; elsewhere the host's spawn checks it.
+            let tree = handoff_tree_of(worktree.as_deref(), *fresh);
+            // On the agent's host the disk answers for its tree; elsewhere the host's scan does.
             let local = req.host == ctx.host_name();
-            spawn::handoff_tree(&state, &mut req, &tree, local)?;
+            spawn::handoff_tree(&state, &sp, &mut req, &tree, local)?;
             if state.agents.contains_key(&req.agent) {
                 bail!("{} is already up", req.agent);
             }
@@ -6206,6 +6213,30 @@ mod tests {
         ]);
         assert!(force && text == ["all", "done"]);
         assert!(!f(&["agent-fleet", "tell", "lead", "DONE", "r", "t"]).0);
+    }
+
+    /// #779: `handoff`'s tree flags, and clap refuses both at once.
+    #[test]
+    fn handoff_worktree_and_fresh_pick_the_tree() {
+        let f = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Cmd::Handoff {
+                worktree, fresh, ..
+            } => handoff_tree_of(worktree.as_deref(), fresh),
+            _ => panic!("not handoff"),
+        };
+        assert_eq!(f(&["agent-fleet", "handoff", "a"]), spawn::Tree::Recorded);
+        assert_eq!(
+            f(&["agent-fleet", "handoff", "a", "--fresh"]),
+            spawn::Tree::Fresh
+        );
+        assert_eq!(
+            f(&["agent-fleet", "handoff", "a", "--worktree", "/w/t"]),
+            spawn::Tree::At("/w/t".into())
+        );
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "handoff", "a", "--fresh", "--worktree", "/w"])
+                .is_err()
+        );
     }
 
     #[test]

@@ -2354,11 +2354,18 @@ marker (`agent-fleet`, naming the agent) in its git admin dir — `…/.git/work
 where `git status` never looks: the durable proof the fleet made the tree, which outlives the
 spawn record's day and even an `rm -rf` of the tree itself. With `worktree` set on the request (a
 handoff), it opens a `workspace.create` there instead and never removes the worktree. A
-handoff written on the tree's host (the host's own, or `agent-fleet handoff` run there) checks
-the tree first: a gone one is refused before `spawn.requested`, naming `--worktree <path>` (another
-live tree of the repo; the replaced agent's pane's own, if it has one) and `--fresh` (#779).
-`--fresh` leaves `worktree` unset: the host prunes git's entries for gone trees, so the agent's
-branch is free, and makes a new worktree on it as for any spawn. With
+handoff checks its tree before `spawn.requested` (#779): on the agent's host the disk says
+whether the recorded tree is live, elsewhere the host's scan in the fold does (once two scans ran
+since the spawn landed). A gone tree is refused, naming `--worktree <path>` (and the pane's own
+tree when it may go) and `--fresh`; both flags are refused while the recorded tree is live.
+`--worktree` takes only a live tree, by absolute path, that a fleet spawn of the repo made (so
+the replacement can retire it), that no other agent works in or a newer spawn holds, and that is
+clean unless the agent works in it; the host checks it again and also that it is a linked
+worktree of its own checkout of the repo. `--fresh` leaves `worktree` unset: the host prunes
+git's entries for gone trees, makes a branch only origin has local, refuses a branch checked out
+in a live tree, and never reclaims for a handoff, so the agent's branch is never rebuilt from the
+base. A create that answers with a pane another agent holds fails the spawn and leaves that pane
+alone. With
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
 refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the
