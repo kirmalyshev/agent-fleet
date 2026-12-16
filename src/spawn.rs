@@ -129,6 +129,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub mux: crate::setup::MuxKind,
+    /// `core_socket`: the herdr-core socket of a machine whose `mux` is `herdr-app`. Machine-only
+    /// like `mux`; accepted here so that machine file stays a valid `FleetConfig`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub core_socket: Option<String>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
@@ -5666,7 +5671,14 @@ mod tests {
             ])
         );
         // A tmux pane has no HERDR_* env either.
-        let tmux = crate::mux::for_host(crate::setup::MuxKind::Tmux, None, "inst", "s").unwrap();
+        let tmux = crate::mux::for_host(
+            crate::setup::MuxKind::Tmux,
+            None,
+            "inst",
+            "s",
+            Path::new("/d"),
+        )
+        .unwrap();
         assert_eq!(
             pane_identity(&tmux, "agent:h/s/w-1"),
             pane_identity(&orca, "agent:h/s/w-1")
@@ -6100,6 +6112,13 @@ digest_sec = 0
     #[test]
     fn config_validation_names_the_wrong_line() {
         assert!(cfg(CFG).is_ok());
+        assert!(
+            cfg(&format!(
+                "mux = \"herdr-app\"\ncore_socket = \"/run/core.sock\"\n{CFG}"
+            ))
+            .is_ok(),
+            "the machine-only Herdr App keys stay a valid fleet.toml"
+        );
         let e = cfg(&CFG.replace("profile = \"opus\"", "profile = \"nope\""))
             .unwrap_err()
             .to_string();

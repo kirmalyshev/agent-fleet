@@ -669,6 +669,9 @@ pub enum MuxKind {
     Herdr,
     Orca,
     Tmux,
+    /// Herdr App's herdr-core, behind the same mux port.
+    #[serde(rename = "herdr-app")]
+    HerdrApp,
 }
 
 /// `mux` in the machine's `fleet.toml` in `dir`: herdr when there is no file, no key, or a file
@@ -691,6 +694,33 @@ pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
     match table.get("mux") {
         None => Ok(MuxKind::Herdr),
         Some(v) => MuxKind::deserialize(v.clone()).with_context(|| format!("{}: mux", p.display())),
+    }
+}
+
+/// `core_socket` in the machine's `fleet.toml` in `dir`: the herdr-core socket a `herdr-app`
+/// host talks to. It is machine-local config, exactly like `mux`; a file that does not parse
+/// says nothing, as it does for `mux_kind`.
+pub fn core_socket(dir: &Path) -> Result<Option<PathBuf>> {
+    let p = dir.join("fleet.toml");
+    let table = match std::fs::read_to_string(&p).map(|s| s.parse::<toml::Table>()) {
+        Ok(Ok(t)) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            eprintln!("agent-fleet: read {}: {e}; no core socket", p.display());
+            return Ok(None);
+        }
+        Ok(Err(e)) => {
+            eprintln!("agent-fleet: {}: {e}; no core socket", p.display());
+            return Ok(None);
+        }
+    };
+    match table.get("core_socket") {
+        None => Ok(None),
+        Some(toml::Value::String(s)) if !s.is_empty() => Ok(Some(PathBuf::from(s))),
+        Some(v) => bail!(
+            "{}: core_socket must be a socket path string, got {v}",
+            p.display()
+        ),
     }
 }
 
@@ -1076,6 +1106,16 @@ mod tests {
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Orca);
         std::fs::write(&f, "mux = \"tmux\"\n").unwrap();
         assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::Tmux);
+        std::fs::write(
+            &f,
+            "mux = \"herdr-app\"\ncore_socket = \"/run/core.sock\"\n",
+        )
+        .unwrap();
+        assert_eq!(mux_kind(d.path()).unwrap(), MuxKind::HerdrApp);
+        assert_eq!(
+            core_socket(d.path()).unwrap(),
+            Some(PathBuf::from("/run/core.sock"))
+        );
         std::fs::write(&f, "mux = \"orca\"\n[sweep]\nno_such_key = 1\n").unwrap();
         assert_eq!(
             mux_kind(d.path()).unwrap(),
