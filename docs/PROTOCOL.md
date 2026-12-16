@@ -683,7 +683,9 @@ machine's fleet.toml; default 120 seconds) the host writes one `msg.sent` to `co
 kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:` and one line each, `- <sender>
 <TYPE> <ref>: <text> (event <id>)`, oldest first. An urgent kind — `BLOCKED`, `READY`,
 `DEADLETTER` or anything not in the calm list — joins the same digest and flushes it at the next
-delivery pass inside the window. A lone urgent tell to an idle coordinator goes direct. A
+delivery pass inside the window. A lone urgent tell to an idle coordinator goes direct, and a
+batch that is still one tell when it would flush is never wrapped: that tell rings as itself
+(#456). A
 human's message, a forced tell (the `[forced past …]` text above), a standing lead's
 `ASK` or `BUG` and the scheduler's `TICK` wake are never held, and a digest never nests.
 The digest's `closes` lists every tell it represents; the fold moves those tells to `digested`,

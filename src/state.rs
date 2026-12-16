@@ -3355,6 +3355,11 @@ impl State {
         if !urgent && oldest.is_none_or(|since| now - since < window) {
             return plan;
         }
+        // A digest of one tell is that tell in another envelope (#456): it goes direct.
+        if batch.len() == 1 {
+            plan.held.clear();
+            return plan;
+        }
         let n = batch.len();
         let mut text = format!("{n} relayed tell{}:", if n == 1 { "" } else { "s" });
         for (id, m) in &batch {
@@ -15274,6 +15279,20 @@ mod tests {
     fn a_relayed_tell_already_unread_joins_the_digest_instead_of_ringing_again() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
+        // Alone it is never wrapped (#456): it rings as itself.
+        let (id, m) = relay(
+            "u0",
+            "agent:h/s/worker",
+            "INFO",
+            "alone",
+            now - chrono::Duration::minutes(3),
+        );
+        s.mail.insert(
+            id,
+            crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(2), 1),
+        );
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
+        assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
         let (id, m) = relay(
             "u1",
             "agent:h/s/worker",
@@ -15286,8 +15305,9 @@ mod tests {
             crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(2), 1),
         );
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        let (ids, _) = plan.digest.expect("the unread relay batches");
-        assert_eq!(ids, vec!["u1"]);
+        let (ids, digest) = plan.digest.expect("the unread relay batches");
+        assert_eq!(ids, vec!["u0", "u1"]);
+        assert!(digest.text.starts_with("2 relayed tells:"), "{}", digest.text);
     }
 
     #[test]
@@ -15392,10 +15412,9 @@ mod tests {
         let plan = s.tell_digest("h", now, window);
         assert_eq!(plan.held, BTreeSet::from(["one".to_string()]));
         assert!(plan.digest.is_none(), "inside the window");
+        // The window is up and it is still alone: it rings as itself, never wrapped (#456).
         let plan = s.tell_digest("h", now + chrono::Duration::seconds(111), window);
-        let (ids, digest) = plan.digest.expect("the window is up");
-        assert_eq!(ids, vec!["one"]);
-        assert!(digest.text.starts_with("1 relayed tell:"), "{digest:?}");
+        assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
     }
 
     #[test]
@@ -15425,11 +15444,9 @@ mod tests {
             now - chrono::Duration::seconds(10),
         );
         s.mail.insert(id, crate::tell::Mail::sent(m));
+        // A busy coordinator gets it now too, as itself: a lone tell is never wrapped (#456).
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
-        let (ids, _) = plan
-            .digest
-            .expect("a busy coordinator gets it as a digest now");
-        assert_eq!(ids, vec!["one"]);
+        assert!(plan.digest.is_none() && plan.held.is_empty(), "{plan:?}");
     }
 
     /// #504: only the recipient's host reports a ring; a batched tell can be read on its own.
