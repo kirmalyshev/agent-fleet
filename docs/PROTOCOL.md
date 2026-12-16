@@ -1500,7 +1500,8 @@ any host; or, with neither, a tree whose directory name `retire` attributes to t
 an agent it leads (full or compact name, below), so a gate an agent ran here over ssh from another
 host is its and its lead's to stop. It also kills a process marked for the caller by a
 fleet-issued mark — `AGENT_FLEET_JOB` in its environment or an ancestor's, or a
-`proc.detached` group the caller recorded, or the pane's `HERDR_SESSION`/`HERDR_PANE_ID`
+`proc.detached` group the caller recorded, or the pane's `HERDR_SESSION`/`HERDR_PANE_ID` (on
+Orca its `ORCA_TERMINAL_HANDLE` in the session of its `AGENT_FLEET_AGENT`)
 where the reparented root's working directory sits in a tree the caller ran — wherever
 it runs: a detached job or a reparented leftover may run in no recorded worktree at all. A
 named pid whose own environment carries the caller's `AGENT_FLEET_JOB` is the caller's even
@@ -1737,8 +1738,9 @@ a live agent's assigned worktree is reported too (`stray in a live worktree`) bu
 never proves it killable — the tree's own agent can still `kill` the stray itself.
 And a process attributed to a live agent — it or an ancestor carrying the agent's mark
 (`AGENT_FLEET_JOB` in its environment, or the `HERDR_SESSION` and `HERDR_PANE_ID` of the
-agent's pane record; `AGENT_FLEET_AGENT` is a CLI identity (the human's, or an Orca pane's) and attributes
-nobody; an environment the scan cannot read is unknown, never proof of
+agent's pane record, or on Orca its `ORCA_TERMINAL_HANDLE` with the session its
+`AGENT_FLEET_AGENT` names (#727); `AGENT_FLEET_AGENT` alone is a CLI identity (the human's, or
+an Orca pane's) and attributes nobody; an environment the scan cannot read is unknown, never proof of
 non-ownership), or it or an ancestor rooted in the agent's own worktree (its spawn's record
 or marker, or the scratch tree its directory name proves), or a member of a `proc.detached`
 group that names it — is proved its work, wherever it runs: never an orphan, never a kill
@@ -2157,7 +2159,9 @@ passes to its `fallback`, unless `--profile` named it: an explicit profile is st
 or refused. Every step lands in `why`. The brief renders in one pass over the template: tokens
 NAME, KIND (the profile name), PROGRAM (the kind), SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST,
 LEVEL, LEAD (`coordinator` when the lead is the root coordinator, else the lead's agent id),
-HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a value is
+HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a handoff's TITLE is its
+task's: the issue's, else the `--title` spawn's own task, else the open task the replaced agent
+owns (#722); a value is
 never re-expanded and a placeholder with no value refuses the spawn. `--dry-run` prints the
 decision and the brief and writes nothing; otherwise `spawn.requested` is written and the CLI
 follows the hub until `spawn.result` arrives (10 min, `--no-wait` skips the wait). Before

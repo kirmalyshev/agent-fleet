@@ -645,7 +645,8 @@ pushes no events, so the host polls it. A spawned agent's pane gets `AGENT_FLEET
 `AGENT_FLEET_INSTANCE`, since Orca has no `HERDR_*` env for the CLI to ask.
 
 Spawn, presence and `ps`, tells, screen reads and retire work on Orca. Still herdr only: `hook`
-commands (so no mailbox doorbells: a tell to a busy agent waits until it is at its prompt),
+commands (so no mailbox doorbells: a busy claude agent still gets a tell typed, as claude
+queues typed input, but a busy agent of another program waits until it is at its prompt),
 `adopt`, `coordinator rotate`, `tui` focus, and the sweep's worktree labels. Orca lists no shell
 pid, so the host knows one only for terminals it made since it started: after a host restart,
 the watch cannot attribute an older Orca pane's processes. The issue,

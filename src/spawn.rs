@@ -4115,9 +4115,18 @@ pub fn replacement_open(state: &State, agent: &str) -> bool {
 }
 
 /// The agent's task's title, read from the state or the issue itself.
-async fn task_title(state: &State, sp: &Spawn) -> String {
+pub(crate) async fn task_title(state: &State, sp: &Spawn) -> String {
     let issue = sp.request.issue;
-    let task = issue.map(|i| task_id(&sp.request.repo, i));
+    // With no issue (#722): a `--title` spawn's own task, else (a replacement, which has none)
+    // an open task the agent owns: the one it took over.
+    let task = spawn_task(&sp.request).or_else(|| {
+        state
+            .tasks
+            .iter()
+            .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(&sp.request.agent))
+            .map(|(id, _)| id.clone())
+            .min()
+    });
     let title = task
         .as_ref()
         .and_then(|t| state.tasks.get(t))
@@ -6904,6 +6913,45 @@ profile = "devin"
             in_place: false,
             why: "t".into(),
         }
+    }
+
+    /// #722: a `--title` agent has no issue to read a title from; its handoff's brief takes the
+    /// title of its own task, and a replacement's next handoff that of the task it took over.
+    #[tokio::test]
+    async fn a_title_agents_handoff_keeps_its_task_title() {
+        let mut s = State::default();
+        let mut r = req(None);
+        r.issue = None;
+        r.name = "h-beta".into();
+        r.agent = "agent:h/s/h-beta".into();
+        let own = title_task_id(&r.repo, &r.name);
+        s.tasks.insert(
+            own.clone(),
+            crate::state::task_for_test(
+                "r",
+                "make BETA.txt",
+                crate::event::TaskState::Working,
+                Some(r.agent.clone()),
+                Utc::now(),
+            ),
+        );
+        assert_eq!(task_title(&s, &spawn_of(r.clone())).await, "make BETA.txt");
+        // The replacement has no issue and no task of its own, but owns h-beta's now.
+        let mut next = r;
+        next.name = "s-beta".into();
+        next.agent = "agent:h/s/s-beta".into();
+        next.replaces = Some("01OLD".into());
+        s.tasks.insert(
+            own,
+            crate::state::task_for_test(
+                "r",
+                "make BETA.txt",
+                crate::event::TaskState::Working,
+                Some(next.agent.clone()),
+                Utc::now(),
+            ),
+        );
+        assert_eq!(task_title(&s, &spawn_of(next)).await, "make BETA.txt");
     }
 
     /// #474: a handoff's replacement takes over the replaced agent's open tasks, also one an
