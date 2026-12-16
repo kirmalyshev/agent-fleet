@@ -3512,9 +3512,9 @@ fn handoff_transferable(s: &State, r: &SpawnRequested, task: &str, by: &str) -> 
     }
 }
 
-/// `task.assigned` for the spawned agent's task. A handoff takeover computed from the host's
-/// replica can name an attempt the old owner has since replaced; on that conflict, re-read the
-/// hub and retry once against the attempt it actually has. Other assignment refusals are
+/// `task.assigned` for the spawned agent's task. A handoff takeover can name an attempt the
+/// old owner has since replaced; on that conflict, re-read the hub and retry once against the
+/// attempt it actually has. Other assignment refusals are
 /// returned to the caller: the agent already has its brief, but a handoff must not report a
 /// transfer that did not happen.
 async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>) -> Result<()> {
@@ -3893,7 +3893,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                     reject(host, id, sp, "a retire owns the tree", state).await;
                     return;
                 }
-                // Unverified: the new agent gets its work, the old one is not closed.
+                // Unverified: only work the hub itself proves may move; the old one is not closed.
                 None => false,
             };
             finish_up(host, sp, landed).await;
@@ -3924,27 +3924,31 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
         })))
         .await;
     }
-    // A handoff moves what the old agent still owns now, not at the request.
-    let (tasks, mut tasks_known): (Vec<(String, Option<String>)>, bool) = match (
-        &r.replaces,
-        host.view(),
-    ) {
-        (None, _) => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
-        (Some(_), Ok(v)) => {
-            if v.state.current_handoff_target_of_request(r).is_some() {
-                (handoff_attempts(&v.state, r), true)
-            } else {
+    // A handoff moves what the old agent still owns now, not at the request. Its proof and
+    // task list are authoritative hub reads: a faster replica can carry a spooled or soon
+    // refused success, and ownerless work would otherwise move before the close-time gate.
+    let (tasks, mut tasks_known): (Vec<(String, Option<String>)>, bool) = match &r.replaces {
+        None => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
+        Some(_) => match host.client.state().await {
+            Ok(fresh) => {
+                if fresh.current_handoff_target_of_request(r).is_some() {
+                    (handoff_attempts(&fresh, r), true)
+                } else {
+                    eprintln!(
+                        "agent-fleet host: handoff of {}: the hub's handoff state does not prove its success",
+                        r.agent
+                    );
+                    (Vec::new(), false)
+                }
+            }
+            Err(e) => {
                 eprintln!(
-                    "agent-fleet host: handoff of {}: its successful result has not folded into the handoff state",
+                    "agent-fleet host: handoff of {}: the hub's task list could not be read: {e:#}",
                     r.agent
                 );
                 (Vec::new(), false)
             }
-        }
-        (Some(_), Err(e)) => {
-            eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
-            (Vec::new(), false)
-        }
+        },
     };
     let mut untransferred = Vec::new();
     for (task, attempt) in &tasks {
@@ -3955,9 +3959,9 @@ async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             }
         }
     }
-    // The replica the first pass read can lag the hub: another assignment to the replaced
-    // agent lands only in the authoritative state. Re-read it before the close and move what
-    // the first pass could not see; a read or proof that is missing keeps the old agent up.
+    // Work can reach the replaced agent after the first authoritative read. Re-read it before
+    // the close and move what the first pass could not see; a read or proof that is missing
+    // keeps the old agent up.
     if r.replaces.is_some() && landed && tasks_known && untransferred.is_empty() {
         match host.client.state().await {
             Ok(fresh) => {
@@ -10211,7 +10215,7 @@ profile = "devin"
     }
 
     #[tokio::test]
-    async fn a_handoff_close_rechecks_the_hub_for_work_the_replica_missed() {
+    async fn a_handoff_reads_the_hub_for_work_the_replica_missed() {
         let dir = tempfile::tempdir().unwrap();
         let got = json!({"result": {"agent":
             {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
@@ -10227,7 +10231,7 @@ profile = "devin"
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
         let answered = replacement_answered(&asked, &r);
         // Both logs prove the handoff, but only the hub has the task assignment: the replica
-        // is behind, exactly the lag the close must not read as "nothing left to move".
+        // is behind, exactly the lag the first move pass must not read as "nothing left to move".
         for e in old_spawn
             .into_iter()
             .chain([asked.clone(), answered.clone()])
@@ -10256,7 +10260,7 @@ profile = "devin"
         assert_eq!(
             fresh.owner_of(task),
             Some("agent:h/s/dv-7-2"),
-            "the close-time hub pass moves what the replica had not seen"
+            "the authoritative hub pass moves what the replica had not seen"
         );
         assert!(
             stub.calls().contains(&"pane.close".into()),
@@ -10287,6 +10291,35 @@ profile = "devin"
             host.replica.lock().unwrap().append(&e).unwrap();
         }
         host.replica.lock().unwrap().append(&answered).unwrap();
+        let orphan = "task:r/orphan";
+        let held = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: old.into(),
+            },
+            "r",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: old.into(),
+                lead: None,
+            }),
+        )
+        .task(orphan)
+        .into_event();
+        let released = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: old.into(),
+            },
+            "r",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .task(orphan)
+        .re(&held.id)
+        .into_event();
+        for e in [held, released] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
         let debug_state = &host.view().unwrap().state;
         assert!(
             debug_state.current_handoff_target_of_request(&r).is_some(),
@@ -10310,6 +10343,11 @@ profile = "devin"
             !stub.calls().contains(&"pane.close".into()),
             "replica-only proof does not close the replaced pane: {:?}",
             stub.calls()
+        );
+        let fresh = host.client.state().await.unwrap();
+        assert!(
+            !fresh.tasks.contains_key(orphan),
+            "replica-only proof must not move even ownerless work into the replacement"
         );
         let texts: Vec<String> = host
             .replica
@@ -10499,7 +10537,7 @@ profile = "devin"
         let _co = checkout(dir.path());
         let wt = dir.path().join("existing");
         std::fs::create_dir(&wt).unwrap();
-        let (host, stub) = run(
+        let (_, stub) = run(
             dir.path(),
             &[("workspace.create", vec![ws_created(wt.to_str().unwrap())])],
         )
@@ -10520,25 +10558,63 @@ profile = "devin"
         )
         .task(task)
         .into_event();
-        let old_spawn = spawned_old(old);
-        for e in &old_spawn {
-            host.replica.lock().unwrap().append(e).unwrap();
-        }
-        host.replica.lock().unwrap().append(&owned).unwrap();
         let mut r = req(Some(wt.to_str().unwrap().into()));
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
-        let mut asked =
-            Envelope::new(actor(), "r", Known::SpawnRequested(Box::new(r.clone()))).into_event();
-        asked.id = "req1".into();
-        host.replica.lock().unwrap().append(&asked).unwrap();
-        let mut state = State::default();
-        for e in &old_spawn {
-            state.apply(e);
+        let old_spawn = spawned_old(old);
+        let asked = replacement_asked(&r, "req1");
+        let answered = replacement_answered(&asked, &r);
+        let mut hub_state = State::default();
+        for e in old_spawn.iter().chain([&asked, &answered, &owned]) {
+            hub_state.apply(e);
         }
-        state.apply(&asked);
-        execute(&host, "req1", &spawn_of(r), &state, busy(&host)).await;
+        assert!(
+            hub_state.current_handoff_target_of_request(&r).is_some(),
+            "fixture handoff proof: {:?}",
+            hub_state
+                .spawns
+                .iter()
+                .map(|(id, sp)| (id.clone(), sp.handoff.clone(), sp.result().map(|r| r.ok)))
+                .collect::<Vec<_>>()
+        );
+        let state_json = serde_json::to_value(&hub_state).unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/state",
+                axum::routing::get(move || {
+                    let state_json = state_json.clone();
+                    async move { axum::Json(state_json) }
+                }),
+            )
+            .route(
+                "/events",
+                axum::routing::post(|axum::Json(raw): axum::Json<Value>| async move {
+                    if raw["type"] == "task.assigned" {
+                        (
+                            axum::http::StatusCode::CONFLICT,
+                            axum::Json(json!({"error": "wedged"})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({"duplicate": false})),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), dir.path().join("herdr.sock"), false),
+            Client::new(&base, "t".into(), dir.path().join("spool.jsonl")),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        for e in old_spawn.iter().chain([&asked, &answered, &owned]) {
+            host.replica.lock().unwrap().append(e).unwrap();
+        }
+        finish_up(&host, &spawn_of(r), true).await;
 
         let calls = stub.calls();
         assert!(

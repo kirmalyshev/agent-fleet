@@ -306,16 +306,17 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   and come from the owner, its lead chain or the root coordinator, or the write is `409`.
   The fold applies the same table to what is already in the log, except that
   pre-attempt writes are kept in their historical order, and leaves a refused move unchanged.
-- **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host assigns
-  the replaced agent's open tasks as they stand once the spawn is done: those it still owns, and
-  those now orphaned with it as their last owner, so work its `agent.down` released while the
-  replacement spawned still moves (#545). One it finished stays so. The spawn's own task moves
-  when it is open and unowned then (even one released meanwhile: it is the spawn's). Each
-  takeover names the attempt it acts on. When the hub refuses that attempt as stale, the host
-  re-reads the hub and retries once against the authoritative attempt if the task is still
-  the replaced agent's open work (or an orphan whose last owner is the replaced agent), or is
-  the spawn's own open unowned task. A task that still cannot move is named in the lead's
-  `HANDOFF` tell (`ref` the new name): `<old> → <new>, profile <profile> (<why>)`. If the host
+- **A handoff moves the work (#474).** Once a spawn with `replaces` succeeds, its host reads
+  the hub's authoritative state and assigns the replaced agent's open tasks as they stand once
+  the spawn is done: those it still owns, and those now orphaned with it as their last owner,
+  so work its `agent.down` released while the replacement spawned still moves (#545). One it
+  finished stays so. The spawn's own task moves when it is open and unowned then (even one
+  released meanwhile: it is the spawn's). Each takeover names the attempt it acts on. When the
+  hub refuses that attempt as stale, the host re-reads the hub and retries once against the
+  authoritative attempt if the task is still the replaced agent's open work (or an orphan whose
+  last owner is the replaced agent), or is the spawn's own open unowned task. A task that still
+  cannot move is named in the lead's `HANDOFF` tell (`ref` the new name):
+  `<old> → <new>, profile <profile> (<why>)`. If the host
   cannot read the task list or the handoff state proving its success, no task moves and the
   tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
@@ -2244,9 +2245,10 @@ writes `agent.role` (level, lead from the request) and `task.assigned` for the s
 no issue. An ordinary spawn's assignment conflict is not a failure: the agent already has its
 brief. A handoff's failed takeover is retried once against the hub's authoritative attempt, and
 when it still does not move the task the `HANDOFF` tell says so and the replaced agent stays up.
-Before the close the host re-reads the hub's authoritative state, moves work its lagging replica
-could not see, and leaves the replaced agent up when that read or the handoff proof is missing;
-then it closes a fully replaced agent's pane and workspace — never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
+Before the close the host re-reads the hub's authoritative state, moves work that reached the
+replaced agent after the first read, and leaves the replaced agent up when that read or the
+handoff proof is missing; then it closes a fully replaced agent's pane and workspace — never its
+worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
 the agent's lead (the coordinator when neither is an agent). An agent that never reaches `working`
 tracks its lifecycle in `state.never_started` (`waiting` -> `quota_told` | `requester_told` |
 `lead_told` -> `reported`, or terminal `started` once it reaches `working`, keyed by full agent id
