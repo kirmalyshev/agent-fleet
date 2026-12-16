@@ -4904,6 +4904,7 @@ async fn main() -> Result<()> {
 }
 
 /// Kinds that report the work finished: the lead must not get one from an agent that skipped its mail.
+#[cfg(test)]
 const REPORT_KINDS: [&str; 4] = ["DONE", "MERGED", "READY", "REPORT"];
 
 /// The text of a report-kind tell `me` sends. With unread tells it is refused (`Err` holds them,
@@ -4917,11 +4918,7 @@ fn report_text(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String, String> {
     let mail = s.unread_for(me, now);
-    if !REPORT_KINDS
-        .iter()
-        .any(|k| k.eq_ignore_ascii_case(kind.trim()))
-        || mail.is_empty()
-    {
+    if !TellKind::parse(&kind.trim().to_ascii_uppercase()).is_report() || mail.is_empty() {
         return Ok(text);
     }
     if !force {

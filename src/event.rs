@@ -354,6 +354,128 @@ pub enum Known {
     PrState(PrState),
 }
 
+/// #456 point 8: the tell kinds the fleet writes or classifies, in one list. Reader half:
+/// `msg.sent` `kind` stays a free string on the wire, and a kind this list lacks parses as
+/// `Other`, which reads exactly as before; a later PR has `tell` refuse it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TellKind {
+    Ready,
+    Done,
+    Merged,
+    Report,
+    Retire,
+    Open,
+    Fix,
+    Ack,
+    Info,
+    Fyi,
+    Note,
+    Ask,
+    Answer,
+    Decide,
+    Decision,
+    Blocked,
+    Handoff,
+    HandoffAsk,
+    Continue,
+    Resume,
+    Idle,
+    Slow,
+    Stalled,
+    Hung,
+    Orphan,
+    Unread,
+    StillWaiting,
+    Deadletter,
+    TellDigest,
+    Tick,
+    Rotate,
+    Account,
+    Quota,
+    RateLimit,
+    SpawnFailed,
+    NeverStarted,
+    Escalated,
+    Update,
+    Held,
+    Unmanaged,
+    Review,
+    Other,
+}
+
+impl TellKind {
+    /// Every named kind and its wire spelling.
+    pub const NAMED: [(TellKind, &'static str); 41] = [
+        (Self::Ready, "READY"),
+        (Self::Done, "DONE"),
+        (Self::Merged, "MERGED"),
+        (Self::Report, "REPORT"),
+        (Self::Retire, "RETIRE"),
+        (Self::Open, "OPEN"),
+        (Self::Fix, "FIX"),
+        (Self::Ack, "ACK"),
+        (Self::Info, "INFO"),
+        (Self::Fyi, "FYI"),
+        (Self::Note, "NOTE"),
+        (Self::Ask, "ASK"),
+        (Self::Answer, "ANSWER"),
+        (Self::Decide, "DECIDE"),
+        (Self::Decision, "DECISION"),
+        (Self::Blocked, "BLOCKED"),
+        (Self::Handoff, "HANDOFF"),
+        (Self::HandoffAsk, "HANDOFF?"),
+        (Self::Continue, "CONTINUE"),
+        (Self::Resume, "RESUME"),
+        (Self::Idle, "IDLE"),
+        (Self::Slow, "SLOW"),
+        (Self::Stalled, "STALLED"),
+        (Self::Hung, "HUNG"),
+        (Self::Orphan, "ORPHAN"),
+        (Self::Unread, "UNREAD"),
+        (Self::StillWaiting, "STILL-WAITING"),
+        (Self::Deadletter, "DEADLETTER"),
+        (Self::TellDigest, "TELL-DIGEST"),
+        (Self::Tick, "TICK"),
+        (Self::Rotate, "ROTATE"),
+        (Self::Account, "ACCOUNT"),
+        (Self::Quota, "QUOTA"),
+        (Self::RateLimit, "RATE_LIMIT"),
+        (Self::SpawnFailed, "SPAWN-FAILED"),
+        (Self::NeverStarted, "NEVER_STARTED"),
+        (Self::Escalated, "ESCALATED"),
+        (Self::Update, "UPDATE"),
+        (Self::Held, "HELD"),
+        (Self::Unmanaged, "UNMANAGED"),
+        (Self::Review, "REVIEW"),
+    ];
+
+    /// The kind a wire string names; exact, as the fold compares kinds.
+    pub fn parse(kind: &str) -> Self {
+        Self::NAMED
+            .iter()
+            .find(|(_, k)| *k == kind)
+            .map_or(Self::Other, |(t, _)| *t)
+    }
+
+    /// A status report: nothing for the recipient to act on now, nor for its sender if unread.
+    pub fn is_status(self) -> bool {
+        matches!(
+            self,
+            Self::Merged | Self::Done | Self::Retire | Self::Open | Self::Fix
+        )
+    }
+
+    /// Informational: nothing for the recipient to act on, nor for its sender if unread.
+    pub fn is_informational(self) -> bool {
+        matches!(self, Self::Ack | Self::Info | Self::Fyi)
+    }
+
+    /// Reports the work finished: refused from an agent that skipped its mail.
+    pub fn is_report(self) -> bool {
+        matches!(self, Self::Done | Self::Merged | Self::Ready | Self::Report)
+    }
+}
+
 /// #456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can
 /// wake on a state transition instead of a text diff. Reader half: the hub and every host fold
 /// it; no writer sends it yet (the tick switches in a later PR).
@@ -2189,6 +2311,30 @@ pub fn api_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #456 point 8: every named kind reads back as itself, no spelling is listed twice, and a
+    /// free-form kind still reads, as `Other`, classified as nothing.
+    #[test]
+    fn tell_kinds_parse_from_their_wire_spelling_and_an_unknown_one_still_reads() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (k, wire) in TellKind::NAMED {
+            assert_eq!(TellKind::parse(wire), k, "{wire}");
+            assert!(seen.insert(wire), "{wire} twice");
+        }
+        let other = TellKind::parse("SOMETHING-NEW");
+        assert_eq!(other, TellKind::Other);
+        assert!(!other.is_status() && !other.is_informational() && !other.is_report());
+        assert_eq!(
+            TellKind::parse("ready"),
+            TellKind::Other,
+            "exact, as the fold compares"
+        );
+        let m: MsgSent = serde_json::from_value(serde_json::json!({
+            "to": "coordinator", "kind": "SOMETHING-NEW", "ref": "r", "text": "t"
+        }))
+        .unwrap();
+        assert_eq!(m.kind, "SOMETHING-NEW", "the wire keeps a free string");
+    }
 
     #[test]
     fn both_shapes_of_an_update_answer_and_ask_parse_and_the_new_one_is_written() {

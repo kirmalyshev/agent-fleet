@@ -2907,13 +2907,14 @@ impl Msg {
     /// waited out a host reconnect. Questions and instructions (`ASK`, `BLOCKED`, ...) never go
     /// stale; past `MSG_EXPIRE` every tell goes to the coordinator instead (`dead_letters`).
     pub fn stale(&self, now: DateTime<Utc>) -> Option<String> {
-        (STATUS_KINDS.contains(&self.kind.as_str()) && now - self.since > MSG_FRESH).then(|| {
-            format!(
-                "{} sent {}h ago, before this host came back",
-                self.kind,
-                (now - self.since).num_hours()
-            )
-        })
+        (crate::event::TellKind::parse(&self.kind).is_status() && now - self.since > MSG_FRESH)
+            .then(|| {
+                format!(
+                    "{} sent {}h ago, before this host came back",
+                    self.kind,
+                    (now - self.since).num_hours()
+                )
+            })
     }
 }
 
@@ -3018,11 +3019,11 @@ fn hang_next(stored: Option<&ProcessHung>, d: &ProcessHung, ts: DateTime<Utc>) -
 /// A `working` agent with no turn boundary this long is likely hung: unread tells to it go back.
 pub const WORKING_HUNG: chrono::Duration = chrono::Duration::minutes(60);
 
-/// Status reports: nothing for the recipient to act on now, nor for their sender if unread.
-const STATUS_KINDS: [&str; 5] = ["MERGED", "DONE", "RETIRE", "OPEN", "FIX"];
-
-/// Informational tells: nothing for the recipient to act on, nor for their sender if unread.
-const INFORMATIONAL_KINDS: [&str; 3] = ["ACK", "INFO", "FYI"];
+/// A status report or an informational tell: nothing for anyone to act on (#456: `TellKind`).
+fn quiet_kind(kind: &str) -> bool {
+    let k = crate::event::TellKind::parse(kind);
+    k.is_status() || k.is_informational()
+}
 
 /// A tell whose recipient is not up this long after it was sent goes to the coordinator.
 pub const GONE_AFTER: chrono::Duration = chrono::Duration::minutes(10);
@@ -3187,8 +3188,7 @@ impl State {
             .filter(|(id, m, _)| {
                 !self.escalated.contains(*id)
                     && ![DEADLETTER, UNREAD].contains(&m.kind.as_str())
-                    && !STATUS_KINDS.contains(&m.kind.as_str())
-                    && !INFORMATIONAL_KINDS.contains(&m.kind.as_str())
+                    && !quiet_kind(&m.kind)
                     && now - m.since >= UNREAD_ESCALATE
                     && !m.expired(now)
                     && self.agents.contains_key(&m.from)
@@ -3300,8 +3300,7 @@ impl State {
                     && self.recipient(&u.msg.to) == Some(id)
                     && u.msg.from != id
                     && ![DEADLETTER, UNREAD].contains(&u.msg.kind.as_str())
-                    && !STATUS_KINDS.contains(&u.msg.kind.as_str())
-                    && !INFORMATIONAL_KINDS.contains(&u.msg.kind.as_str())
+                    && !quiet_kind(&u.msg.kind)
                     && !u.msg.expired(now)
             })
             .map(|u| u.msg)
@@ -3675,8 +3674,7 @@ impl State {
                 && self.recipient(&u.msg.to) == Some(agent)
                 && u.msg.from != agent
                 && ![DEADLETTER, UNREAD].contains(&u.msg.kind.as_str())
-                && !STATUS_KINDS.contains(&u.msg.kind.as_str())
-                && !INFORMATIONAL_KINDS.contains(&u.msg.kind.as_str())
+                && !quiet_kind(&u.msg.kind)
         })
     }
 
