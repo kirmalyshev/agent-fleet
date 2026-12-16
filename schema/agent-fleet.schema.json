@@ -394,6 +394,23 @@
             "agent": {
               "type": "string"
             },
+            "context_session": {
+              "title": "458: the program's own session id (claude's `session_id`) the context size is of.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "context_tokens": {
+              "description": "Reader half: folded into `State.context`; no writer sends it yet.",
+              "format": "uint64",
+              "minimum": 0,
+              "title": "458: the program's live context size in tokens (claude: the last request's input).",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "cpu_pct": {
               "description": "CPU since the previous sample, in percent of one core.",
               "format": "uint32",
@@ -4448,6 +4465,31 @@
           "required": [
             "count",
             "last"
+          ],
+          "type": "object"
+        },
+        "ContextSize": {
+          "description": "An agent's context size: tokens, the program session they are of, and when it was read.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "session": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "tokens",
+            "at"
           ],
           "type": "object"
         },
@@ -9275,6 +9317,13 @@
           "default": {},
           "description": "`compacting`): how many, and when the latest began. Gone when the agent goes down.",
           "title": "457: each up agent's automatic context compactions this incarnation (`agent.signal`",
+          "type": "object"
+        },
+        "context": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ContextSize"
+          },
+          "title": "458: each up agent's latest context size, from `agent.usage` (`context_tokens`).",
           "type": "object"
         },
         "delivered": {

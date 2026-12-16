@@ -1604,6 +1604,29 @@ pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
     })
 }
 
+/// #458: until `agent.usage` carries `context_tokens`, the fresh local statusline snapshots of
+/// this host's agents stand in for it, so `ps` and `doctor` show a context size today. A size
+/// the wire already has is kept.
+pub fn fill_context(state: &mut State, host: &str, data_dir: &Path, now: DateTime<Utc>) {
+    let local: Vec<(String, ContextSnapshot)> = state
+        .agents
+        .iter()
+        .filter(|(id, a)| a.host == host && !state.context.contains_key(*id))
+        .filter_map(|(id, _)| Some((id.clone(), read_context(data_dir, id)?)))
+        .filter(|(_, c)| now - c.read_at <= SNAPSHOT_FRESH)
+        .collect();
+    for (id, c) in local {
+        state.context.insert(
+            id,
+            crate::state::ContextSize {
+                tokens: c.tokens,
+                session: Some(c.session),
+                at: c.read_at,
+            },
+        );
+    }
+}
+
 /// A rotation the host should nudge: which coordinator, and why.
 pub struct Due {
     pub agent: String,
@@ -3371,6 +3394,27 @@ mod tests {
                 "context_window": { "current_usage": { "cache_read_input_tokens": (pct * 2000.0) as u64 } }
             }),
         );
+    }
+
+    /// #458: `ps` and `doctor` take a fresh local snapshot of this host's agent when the wire
+    /// has no size; a stale one, another host's agent, and a wire size are left alone.
+    #[test]
+    fn a_fresh_local_snapshot_fills_a_missing_context_size() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        snapshot(d.path(), c, "cs1", 80.0);
+        let now = Utc::now();
+        let mut s = coordinator_state("h", Some("claude"));
+        fill_context(&mut s, "other", d.path(), now);
+        assert!(s.context.is_empty(), "another host's agent");
+        fill_context(&mut s, "h", d.path(), now + chrono::Duration::hours(1));
+        assert!(s.context.is_empty(), "a stale snapshot");
+        fill_context(&mut s, "h", d.path(), now);
+        assert_eq!(s.context[c].tokens, 160_000);
+        assert_eq!(s.context[c].session.as_deref(), Some("cs1"));
+        s.context.get_mut(c).unwrap().tokens = 5;
+        fill_context(&mut s, "h", d.path(), now);
+        assert_eq!(s.context[c].tokens, 5, "the wire's size is kept");
     }
 
     /// #458: Claude Code 2.1.346's statusline input for an Opus session with a 1M window, one

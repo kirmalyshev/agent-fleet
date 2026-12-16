@@ -2734,7 +2734,8 @@ async fn main() -> Result<()> {
             let checkouts = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::registered(&d).ok())
                 .unwrap_or_default();
-            let s = ctx.state().await?;
+            let mut s = ctx.state().await?;
+            rotate::fill_context(&mut s, &ctx.host_name(), &ctx.paths.dir, now);
             // Detached jobs beyond the records: the reparented roots this host's
             // attribution gives to a live agent show under their owner too (#449).
             let host = ctx.host_name();
@@ -2955,7 +2956,14 @@ async fn main() -> Result<()> {
             let state = ctx.state().await?;
             // The `worktree.procs` records are already vetted at publish: a pid a live
             // agent still owns was never recorded as killable (#449).
+            let mut state = state;
+            rotate::fill_context(&mut state, &ctx.host_name(), &ctx.paths.dir, now);
             let mut f = doctor::findings(&state, now);
+            if let Some(t) = spawn::machine_dir(&ctx.cli.instance)
+                .and_then(|d| setup::coordinator_rotate_at_tokens(&d).ok().flatten())
+            {
+                f.extend(doctor::context_findings(&state, t));
+            }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }

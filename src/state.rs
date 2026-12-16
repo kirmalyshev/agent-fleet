@@ -203,6 +203,9 @@ pub struct State {
     /// session or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.
     #[serde(default)]
     pub rotations: BTreeMap<String, Rotation>,
+    /// #458: each up agent's latest context size, from `agent.usage` (`context_tokens`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context: BTreeMap<String, ContextSize>,
     /// #456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is
     /// refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2162,6 +2165,15 @@ pub struct Unmanaged {
     /// nothing. Absent in records written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<DateTime<Utc>>,
+}
+
+/// An agent's context size: tokens, the program session they are of, and when it was read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextSize {
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub at: DateTime<Utc>,
 }
 
 /// One `pr.state` observation: what the PR looked like, who read it and when.
@@ -6270,9 +6282,18 @@ impl State {
                         ts,
                     },
                 };
-                if self.agents.apply(&d.agent, usage)
-                    && let Some(a) = self.agents.get(&d.agent)
-                {
+                let took = self.agents.apply(&d.agent, usage);
+                if took && let Some(tokens) = d.context_tokens {
+                    self.context.insert(
+                        d.agent.clone(),
+                        ContextSize {
+                            tokens,
+                            session: d.context_session.clone(),
+                            at: ts,
+                        },
+                    );
+                }
+                if took && let Some(a) = self.agents.get(&d.agent) {
                     // Only the agent's own host fixes where it was first seen.
                     if let Some(cwd) = d.cwd.clone().filter(|_| {
                         e.actor.kind == crate::event::ActorKind::Host
@@ -7791,6 +7812,8 @@ impl State {
                     ))
         });
         self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
+        let up = &self.agents;
+        self.context.retain(|id, _| up.contains_key(id));
         // A merged or closed PR's last observation is kept a day; an open one while it stands.
         self.pr_states.retain(|_, o| {
             matches!(
@@ -9615,6 +9638,62 @@ mod tests {
         );
     }
 
+    /// #458 reader half: `agent.usage` `context_tokens` folds into `State.context`, an old-shape
+    /// usage still reads and folds nothing there, and the size goes with the agent; `ps` and
+    /// `doctor` show it.
+    #[test]
+    fn a_usage_context_size_folds_and_ps_and_doctor_show_it() {
+        let a = "agent:h/s/lead";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        let old: AgentUsage =
+            serde_json::from_value(serde_json::json!({"agent": a, "cwd": "/w"})).unwrap();
+        s.apply(&ev(ActorKind::Host, Known::AgentUsage(old)).into_event());
+        assert!(
+            s.context.is_empty(),
+            "an old writer's usage says nothing of context"
+        );
+        let new: AgentUsage = serde_json::from_value(serde_json::json!({
+            "agent": a, "context_tokens": 160_000, "context_session": "cs1"
+        }))
+        .unwrap();
+        s.apply(&ev(ActorKind::Host, Known::AgentUsage(new)).into_event());
+        assert_eq!(s.context[a].tokens, 160_000);
+        assert_eq!(s.context[a].session.as_deref(), Some("cs1"));
+        let ps = crate::ui::ps(&s, Utc::now(), &Default::default());
+        assert!(
+            ps.contains("CONTEXT") && ps.contains("160000") && ps.contains("cs1"),
+            "{ps}"
+        );
+        let f = crate::doctor::context_findings(&s, 150_000);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(crate::doctor::context_findings(&s, 200_000).is_empty());
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.context.is_empty(), "the size goes with the agent");
+    }
+
     #[test]
     fn a_hand_started_agents_root_is_where_its_host_first_saw_it() {
         let a = "agent:h/s/a".to_string();
@@ -9628,6 +9707,8 @@ mod tests {
                     procs: None,
                     cwd: Some(cwd.into()),
                     session: None,
+                    context_tokens: None,
+                    context_session: None,
                 }),
             )
         };
@@ -21912,7 +21993,11 @@ mod tests {
         s.apply(&obs(10, PrPhase::Open, PrChecks::Pass));
         s.apply(&obs(5, PrPhase::Open, PrChecks::Fail));
         let key = State::verdict_key("o/r", 7);
-        assert_eq!(s.pr_states[&key].state.checks, Some(PrChecks::Pass), "older refused");
+        assert_eq!(
+            s.pr_states[&key].state.checks,
+            Some(PrChecks::Pass),
+            "older refused"
+        );
         s.apply(&obs(20, PrPhase::Merged, PrChecks::Pass));
         assert_eq!(s.pr_states[&key].state.state, PrPhase::Merged);
         let mut later = obs(20 + 25 * 60, PrPhase::Merged, PrChecks::Pass);
@@ -21928,11 +22013,17 @@ mod tests {
         let mut t = State::default();
         t.apply(&obs(20, PrPhase::Closed, PrChecks::Pass));
         t.apply(&later);
-        assert!(!t.pr_states.contains_key(&key), "a closed PR's is pruned a day on");
+        assert!(
+            !t.pr_states.contains_key(&key),
+            "a closed PR's is pruned a day on"
+        );
         let mut snapshot = serde_json::to_value(&s).unwrap();
         snapshot.as_object_mut().unwrap().remove("pr_states");
         let old: State = serde_json::from_value(snapshot).unwrap();
-        assert!(old.pr_states.is_empty(), "a snapshot from before the field loads");
+        assert!(
+            old.pr_states.is_empty(),
+            "a snapshot from before the field loads"
+        );
     }
 
     #[test]

@@ -76,7 +76,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `bug`.
+    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -417,6 +417,25 @@ pub const TARGET_MAX: u64 = 5 << 30;
 /// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
 /// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
 /// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
+/// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
+pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
+    s.context
+        .iter()
+        .filter(|(id, c)| c.tokens >= threshold && s.agents.contains_key(id))
+        .map(|(id, c)| {
+            finding(
+                "context",
+                id.clone(),
+                format!(
+                    "{} tokens of context (session {}), past rotate_at_tokens {threshold}: hand it over (`agent-fleet handoff`) or let it rotate",
+                    c.tokens,
+                    c.session.as_deref().unwrap_or("unknown")
+                ),
+            )
+        })
+        .collect()
+}
+
 pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
     let mut trees: Vec<&str> = s
         .worktrees
@@ -2171,6 +2190,8 @@ mod tests {
                 procs: None,
                 cwd: Some(cwd.into()),
                 session: None,
+                context_tokens: None,
+                context_session: None,
             })
         };
         // First seen elsewhere: the tree is not its home.
@@ -2184,6 +2205,8 @@ mod tests {
                 procs: None,
                 cwd: Some("/w/gone/src".into()),
                 session: None,
+                context_tokens: None,
+                context_session: None,
             }),
         ));
         assert_eq!(
@@ -2201,6 +2224,8 @@ mod tests {
                 procs: None,
                 cwd: Some("/w/other".into()),
                 session: None,
+                context_tokens: None,
+                context_session: None,
             }),
         ));
         assert_eq!(

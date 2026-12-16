@@ -633,6 +633,13 @@ pub struct AgentUsage {
     /// Absent from older writers: then whichever session is up takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// #458: the program's live context size in tokens (claude: the last request's input).
+    /// Reader half: folded into `State.context`; no writer sends it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// #458: the program's own session id (claude's `session_id`) the context size is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_session: Option<String>,
 }
 
 /// An agent's declared level and the lead it reports to. Without `level` the agent's role is

@@ -5150,6 +5150,9 @@ impl Host {
                         procs: None,
                         cwd,
                         session: Some(local.session.clone()),
+                        // #458: the writer half ships once every hub reads the fields.
+                        context_tokens: None,
+                        context_session: None,
                     })))
                     .await;
                 }
@@ -5174,6 +5177,8 @@ impl Host {
                 procs: Some(tree.len() as u32),
                 cwd,
                 session: Some(local.session.clone()),
+                context_tokens: None,
+                context_session: None,
             })))
             .await;
         }

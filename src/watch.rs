@@ -5289,6 +5289,8 @@ esac
                         procs: None,
                         cwd: Some("/w/a/src".into()),
                         session: None,
+                        context_tokens: None,
+                        context_session: None,
                     }),
                 ),
                 Envelope::new(
