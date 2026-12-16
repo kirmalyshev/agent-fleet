@@ -680,8 +680,11 @@ workspace is a window (`@N`, marked `@fleet`; only a marked window or its panes 
 pane a pane (`%N`), its name the pane option `@fleet_name`, its agent the shallowest agent
 program in its process tree, its `agent_status` the screen's verdict or `unknown`, and the
 events the same 2 s poll's diffs. A target tmux cannot find is `pane_not_found`,
-`workspace_not_found` or `session_not_found` (the server exits with its last pane). A method
-with no Orca or tmux equivalent fails as `unknown_method`.
+`workspace_not_found` or `session_not_found` (the server exits with its last pane). On both, a
+terminal or pane gone from the poll is `pane.closed`, and an agent status subscription on it
+ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
+close (the agent's scratch dir goes with a close, #726, #730). A method with no Orca or tmux
+equivalent fails as `unknown_method`.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence
