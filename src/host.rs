@@ -471,14 +471,13 @@ fn bump(c: &AtomicU64) {
 /// How often the host reads the locks it watches.
 const LOCKS_EVERY: Duration = Duration::from_secs(5);
 
-/// A hold or queue seat on the wire: `started` stays `None` until every deployed
-/// binary reads it (events are `deny_unknown_fields`); #698's phase 2 writes it.
+/// A hold or queue seat on the wire, pinned to its process attempt.
 fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     ResourceHold {
         host: host.to_string(),
         resource: resource.to_string(),
         pid: h.pid(),
-        started: None,
+        started: h.started(),
         cwd: h
             .cwd()
             .map(str::to_string)
@@ -488,8 +487,7 @@ fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
     }
 }
 
-/// The wire form of one `lock_changes` move. A release names only its pid (the seat's
-/// `started`/`since` stay `None` for the same phase-1 reason), which is why
+/// The wire form of one `lock_changes` move. A release names its seat, and
 /// `lock_changes` re-announces a pid's surviving seats right behind it.
 pub(crate) fn lock_change_event(host: &str, resource: &str, c: &scan::LockChange<'_>) -> Known {
     match c {
@@ -504,21 +502,22 @@ pub(crate) fn lock_change_event(host: &str, resource: &str, c: &scan::LockChange
             host: host.to_string(),
             resource: resource.to_string(),
             pid: Some(s.pid()),
-            started: None,
-            since: None,
+            started: s.started(),
+            since: Some(s.since()),
         }),
         scan::LockChange::Taken(h) => Known::ResourceTaken(hold_wire(host, resource, h)),
         scan::LockChange::Waiting(h) => Known::ResourceWaiting(hold_wire(host, resource, h)),
     }
 }
 
-/// `agent.unmanaged` on the wire, set or clear: `started` stays `None` for phase 1.
+/// `agent.unmanaged` on the wire, set or clear, pinned to the process attempt.
 fn unmanaged_wire(
     host: &str,
     pid: u32,
     program: Option<String>,
     cwd: Option<String>,
     since: Option<DateTime<Utc>>,
+    started: Option<DateTime<Utc>>,
 ) -> AgentUnmanaged {
     AgentUnmanaged {
         host: host.to_string(),
@@ -526,7 +525,7 @@ fn unmanaged_wire(
         program,
         cwd,
         since,
-        started: None,
+        started,
     }
 }
 
@@ -1198,6 +1197,45 @@ fn worktree_ground(w: &WorktreeState) -> (String, bool) {
     let path = crate::scan::real(&w.path);
     let linked = path != crate::scan::real(&w.repo);
     (path, linked)
+}
+
+/// This instance's orphan ground (#721): `all` (the served repos' trees) plus the linked trees
+/// under herdr's root this instance's spawn marked, less every tree another instance's spawn
+/// marked. Instances on one machine share herdr's worktree dir; a host knows only its own
+/// agents, so another instance's live tree would read as unheld and its processes as strays.
+/// A spawn's mark is its agent id; `ours` says whether it is this instance's
+/// (`instance_agent`). A tree this host recorded stays whatever its mark says. An unmarked
+/// tree of a served repo stays; an unmarked tree of an unserved repo is nobody's proof.
+fn instance_ground(
+    mut all: Vec<(String, bool)>,
+    under_root: &[String],
+    mark: &dyn Fn(&str) -> Option<String>,
+    ours: &dyn Fn(&str) -> bool,
+    recorded: &HashSet<String>,
+) -> Vec<(String, bool)> {
+    for path in under_root {
+        if !all.iter().any(|(p, _)| p == path) && mark(path).is_some_and(|a| ours(&a)) {
+            all.push((path.clone(), true));
+        }
+    }
+    all.retain(|(path, _)| recorded.contains(path) || mark(path).is_none_or(|a| ours(&a)));
+    all
+}
+
+/// Whether a spawn marker's agent is this instance's (#721): it has this host and session's
+/// prefix (`own`, `agent:<host>/<session>/`) and this instance's log still holds it, as a spawn
+/// record or a presence. Two instances on one machine may use the same session name, so the
+/// prefix alone proves nothing. An agent the log has forgotten is out: at worst a missed
+/// orphan, never another instance's live tree.
+fn instance_agent(state: &State, own: &str, agent: &str) -> bool {
+    agent.starts_with(own)
+        && (state.agents.remembers(agent)
+            || state.spawns.values().any(|s| s.request.agent == agent))
+}
+
+/// herdr's worktree dir, when it is this host's ground at all (`Mux::reads_herdr_ground`).
+fn herdr_ground(mux: &Mux) -> Option<PathBuf> {
+    scan::herdr_worktrees().filter(|_| mux.reads_herdr_ground())
 }
 
 /// The linked worktrees under herdr's worktree directory that no live agent holds and no
@@ -4967,7 +5005,7 @@ impl Host {
         // Every linked worktree of a scanned repo, for the name-claiming attribution (#442).
         let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut unanswered: HashSet<String> = HashSet::new();
-        let herdr = scan::herdr_worktrees();
+        let herdr = herdr_ground(&self.cfg.mux);
         for repo in repos {
             let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
             let ours = known
@@ -5037,13 +5075,15 @@ impl Host {
             seen.insert(pid);
             let key = format!("{}:{pid}", self.cfg.host);
             let known = state.unmanaged.get(&key);
-            if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd) {
+            if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd || u.started != p.started)
+            {
                 self.publish(self.presence(Known::AgentUnmanaged(unmanaged_wire(
                     &self.cfg.host,
                     pid,
                     Some(p.name.clone()),
                     p.cwd.clone(),
                     Some(chrono::Utc::now()),
+                    p.started,
                 ))))
                 .await;
             }
@@ -5056,20 +5096,32 @@ impl Host {
                     None,
                     None,
                     None,
+                    u.started,
                 ))))
                 .await;
             }
         }
-        // A linked tree under herdr's worktree directory is orphan ground even when its
-        // repository is not served any more. It joins only here, after `worktree.procs`:
+        // A linked tree under herdr's worktree directory that this instance's spawn made is
+        // orphan ground even when its repository is not served any more, and one another
+        // instance's spawn made never is (#721). It joins only here, after `worktree.procs`:
         // an orphan proof must not make an unserved tree a reported worktree.
-        if let Some(root) = &herdr {
-            for path in scan::linked_worktrees_under(root) {
-                if !all.iter().any(|(p, _)| *p == path) {
-                    all.push((path, true));
-                }
-            }
-        }
+        let under_root = herdr
+            .as_deref()
+            .map(scan::linked_worktrees_under)
+            .unwrap_or_default();
+        let recorded_here: HashSet<String> = known
+            .values()
+            .filter(mine)
+            .map(|k| crate::scan::real(&k.state.path))
+            .collect();
+        let prefix = format!("agent:{}/{}/", self.cfg.host, self.cfg.session);
+        let all = instance_ground(
+            all,
+            &under_root,
+            &scan::marked_agent,
+            &|a| instance_agent(state, &prefix, a),
+            &recorded_here,
+        );
         // Orphans only this host can prove: a reparented device/test tool whose group
         // leader is dead (or, the older proof, whose device is gone), a lock's recorded
         // holder alive under init after its owner died, and every member of the dead
@@ -7304,48 +7356,69 @@ pub(crate) mod tests {
         );
     }
 
-    /// Phase 1 of the seat fields: the writers' serialized events carry no `started`,
-    /// and a release no `since` — byte-identical to what an old binary reads.
+    /// The writers pin their seats on the wire: a reused pid or a re-take is a
+    /// different seat to every reader, not just to the host that read the lock.
     #[test]
-    fn lock_and_unmanaged_writers_send_none_of_the_seat_fields() {
+    fn lock_and_unmanaged_writers_send_the_seat_fields() {
+        let started = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let since = DateTime::from_timestamp(1_700_000_100, 0).unwrap();
         let seat = scan::Seat::Holding {
             pid: 5,
-            started: Some(Utc::now()),
+            started: Some(started),
             cwd: Some("/w".into()),
             scope: None,
-            since: Utc::now(),
+            since,
+        };
+        let waiting = scan::Seat::Waiting {
+            pid: 5,
+            started: Some(started),
+            cwd: Some("/w".into()),
+            scope: None,
+            since,
         };
         for c in [
             scan::LockChange::Taken(&seat),
-            scan::LockChange::Waiting(&seat),
+            scan::LockChange::Waiting(&waiting),
         ] {
             let v = serde_json::to_value(lock_change_event("h", "sim", &c)).unwrap();
             let d = &v["data"];
-            assert!(d.get("started").is_none(), "{v}");
-            assert!(d.get("since").is_some(), "the old field stays: {v}");
+            assert_eq!(d["started"], serde_json::to_value(started).unwrap(), "{v}");
+            assert_eq!(d["since"], serde_json::to_value(since).unwrap(), "{v}");
         }
-        for c in [
-            scan::LockChange::ReleasedAll,
-            scan::LockChange::Released(&seat),
-        ] {
-            let v = serde_json::to_value(lock_change_event("h", "sim", &c)).unwrap();
-            let d = &v["data"];
-            assert!(
-                d.get("started").is_none() && d.get("since").is_none(),
-                "{v}"
-            );
-        }
+        let v = serde_json::to_value(lock_change_event(
+            "h",
+            "sim",
+            &scan::LockChange::Released(&seat),
+        ))
+        .unwrap();
+        let d = &v["data"];
+        assert_eq!(d["started"], serde_json::to_value(started).unwrap(), "{v}");
+        assert_eq!(d["since"], serde_json::to_value(since).unwrap(), "{v}");
+        let v = serde_json::to_value(lock_change_event(
+            "h",
+            "sim",
+            &scan::LockChange::ReleasedAll,
+        ))
+        .unwrap();
+        let d = &v["data"];
+        assert!(
+            d.get("started").is_none() && d.get("since").is_none(),
+            "a full release names no seat: {v}"
+        );
+
         let v = serde_json::to_value(unmanaged_wire(
             "h",
             5,
             Some("claude".into()),
             Some("/w".into()),
-            Some(Utc::now()),
+            Some(since),
+            Some(started),
         ))
         .unwrap();
-        assert!(v.get("started").is_none(), "{v}");
-        let v = serde_json::to_value(unmanaged_wire("h", 5, None, None, None)).unwrap();
-        assert!(v.get("started").is_none(), "{v}");
+        assert_eq!(v["started"], serde_json::to_value(started).unwrap(), "{v}");
+        let v =
+            serde_json::to_value(unmanaged_wire("h", 5, None, None, None, Some(started))).unwrap();
+        assert_eq!(v["started"], serde_json::to_value(started).unwrap(), "{v}");
     }
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.
@@ -13037,6 +13110,124 @@ profile = "work"
             unheld_worktrees(&ground, None).is_empty(),
             "without herdr's root there is no unheld ground"
         );
+    }
+
+    #[test]
+    fn another_instances_tree_under_herdrs_root_is_never_this_hosts_ground() {
+        // #721: two instances share one herdr worktree dir. Each spawn marks its tree with its
+        // agent id, whose session names the instance.
+        let marks = |p: &str| match p {
+            "/herdr/app/mine" => Some("agent:h/s/dv-1".to_string()),
+            "/herdr/app/theirs" | "/herdr/served/theirs" | "/herdr/served/kept" => {
+                Some("agent:h/other/dv-2".to_string())
+            }
+            _ => None,
+        };
+        // The served repo's trees come from its own worktree list; one of them is another
+        // instance's, one this host recorded before that instance's marker could matter.
+        let all = vec![
+            ("/herdr/served".to_string(), false),
+            ("/herdr/served/theirs".to_string(), true),
+            ("/herdr/served/kept".to_string(), true),
+            ("/herdr/served/unmarked".to_string(), true),
+        ];
+        let under_root = [
+            "/herdr/served/theirs",
+            "/herdr/app/mine",
+            "/herdr/app/theirs",
+            "/herdr/app/by-hand",
+        ]
+        .map(String::from);
+        let recorded = HashSet::from(["/herdr/served/kept".to_string()]);
+        let ours = |a: &str| a.starts_with("agent:h/s/");
+        let got = instance_ground(all, &under_root, &marks, &ours, &recorded);
+        let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/herdr/served",
+                "/herdr/served/kept",
+                "/herdr/served/unmarked",
+                "/herdr/app/mine"
+            ],
+            "another session's tree is out, served or not; an unserved tree joins only on this \
+             session's own mark; a recorded tree stays"
+        );
+        assert!(
+            got.iter()
+                .all(|(p, linked)| *linked == (p != "/herdr/served"))
+        );
+    }
+
+    #[test]
+    fn a_tree_another_instance_with_the_same_session_name_marked_is_not_ground() {
+        // #731 review: two instances on one machine, both on herdr session `s`. Their markers
+        // share `agent:h/s/`; only the agent this instance's log holds makes a tree its own.
+        let marks = |p: &str| match p {
+            "/herdr/app/mine" | "/herdr/served/mine" => Some("agent:h/s/dv-1".to_string()),
+            "/herdr/app/twin" | "/herdr/served/twin" => Some("agent:h/s/dv-2".to_string()),
+            _ => None,
+        };
+        let all = vec![
+            ("/herdr/served".to_string(), false),
+            ("/herdr/served/mine".to_string(), true),
+            ("/herdr/served/twin".to_string(), true),
+            ("/herdr/served/by-hand".to_string(), true),
+        ];
+        let under_root =
+            ["/herdr/app/mine", "/herdr/app/twin", "/herdr/app/by-hand"].map(String::from);
+        let ours = |a: &str| a == "agent:h/s/dv-1";
+        let got = instance_ground(all, &under_root, &marks, &ours, &HashSet::new());
+        let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/herdr/served",
+                "/herdr/served/mine",
+                "/herdr/served/by-hand",
+                "/herdr/app/mine"
+            ],
+            "the twin's trees are out, served or not; an unmarked tree of a served repo stays"
+        );
+    }
+
+    #[test]
+    fn a_marker_agent_is_this_instances_only_if_its_log_holds_it() {
+        let mut s = State::default();
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/dv-1".into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        );
+        s.apply(&up.into_event());
+        assert!(instance_agent(&s, "agent:h/s/", "agent:h/s/dv-1"));
+        assert!(
+            !instance_agent(&s, "agent:h/s/", "agent:h/s/dv-2"),
+            "same prefix, another instance's agent"
+        );
+        assert!(!instance_agent(&s, "agent:h/x/", "agent:h/s/dv-1"));
+    }
+
+    #[test]
+    fn only_a_herdr_host_reads_herdrs_worktree_dir_as_ground() {
+        assert!(Mux::herdr("/tmp/herdr.sock").reads_herdr_ground());
+        let orca = Mux::orca("orca-ide", "i");
+        assert!(!orca.reads_herdr_ground());
+        assert_eq!(
+            herdr_ground(&orca),
+            None,
+            "an Orca host scans no herdr root"
+        );
+        assert!(herdr_ground(&Mux::herdr("/tmp/herdr.sock")).is_some());
     }
 
     #[test]
