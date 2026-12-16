@@ -1827,6 +1827,76 @@ pub fn handoff_request(
     })
 }
 
+/// The tree a handoff gives its replacement (#779).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tree {
+    /// The agent's recorded worktree.
+    Recorded,
+    /// Another live tree of the agent's repo (`handoff --worktree`).
+    At(String),
+    /// A new worktree on the agent's branch, as `spawn` makes one (`handoff --fresh`).
+    Fresh,
+}
+
+/// The real top of the git tree `dir` is in, when it is a live checkout of `repo`.
+fn live_tree_of(dir: &str, repo: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", dir, "rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success()
+        && !top.is_empty()
+        && slug_of(Path::new(&top)).is_some_and(|s| s.eq_ignore_ascii_case(repo)))
+    .then(|| crate::scan::real(&top))
+}
+
+/// Points a handoff's `req` at `tree`. On the agent's own host (`local`) the tree is checked
+/// first: a gone recorded tree is refused before any `spawn.requested`, naming `--worktree`
+/// (and the pane's own live tree of the repo, if it has one) and `--fresh` (#779).
+pub fn handoff_tree(
+    state: &State,
+    req: &mut SpawnRequested,
+    tree: &Tree,
+    local: bool,
+) -> Result<()> {
+    match tree {
+        Tree::Fresh => req.worktree = None,
+        Tree::At(p) if local => {
+            req.worktree = Some(
+                live_tree_of(p, &req.repo)
+                    .with_context(|| format!("{p} is no live tree of {}", req.repo))?,
+            )
+        }
+        Tree::At(p) => req.worktree = Some(p.clone()),
+        Tree::Recorded => {
+            let Some(wt) = req
+                .worktree
+                .as_deref()
+                .filter(|w| local && !Path::new(w).is_dir())
+            else {
+                return Ok(());
+            };
+            let old = req.replaces.as_deref().unwrap_or_default();
+            let live = state
+                .agents
+                .get(old)
+                .and_then(|a| a.usage.as_ref()?.cwd.as_deref())
+                .and_then(|c| live_tree_of(c, &req.repo))
+                .map(|t| format!(" (its pane works in {t}: `--worktree {t}`)"))
+                .unwrap_or_default();
+            bail!(
+                "{}'s worktree {wt} is gone, so nothing was requested: pass `--worktree <path>` for another live tree of {}{live}, or `--fresh` for a new worktree on {}",
+                short(old),
+                req.repo,
+                req.branch
+            );
+        }
+    }
+    req.in_place = false;
+    Ok(())
+}
+
 pub(crate) fn short(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
@@ -3247,6 +3317,11 @@ async fn run_spawn(
             .context("workspace.create")?
         }
         None => {
+            // A handoff `--fresh` of an agent whose tree is gone: git still holds the branch
+            // for the missing tree until its admin entry is pruned (#779).
+            if r.replaces.is_some() {
+                let _ = git(&checkout, &["worktree", "prune"]).await;
+            }
             // A stale base still exists when fetch has no network; create fails clearly without it.
             if let Err(e) = git(&checkout, &["fetch", "origin"]).await {
                 eprintln!(
@@ -4524,6 +4599,9 @@ pub async fn host_handoff_request(
         host.cfg.config_dir.as_deref(),
     )?;
     canonicalize_worktree_at_writer(&mut req, &host.cfg.host);
+    // This host holds the tree: a gone one fails here, so the HANDOFF? ring names the way
+    // through instead of a plain `handoff` that would fail (#779).
+    handoff_tree(state, &mut req, &Tree::Recorded, true)?;
     if state.agents.contains_key(&req.agent) {
         bail!("{} is already up", req.agent);
     }
@@ -8679,6 +8757,176 @@ profile = "devin"
             .flatten()
             .unwrap();
         assert_eq!(got, crate::scan::real(&link.to_string_lossy()));
+    }
+
+    /// #779: `o/r`'s checkout with a live linked tree `live` on branch `other`, and the spawn
+    /// of an agent up in that tree whose recorded worktree `gone` (branch `dv-7`) was removed.
+    fn gone_tree(dir: &Path) -> (PathBuf, PathBuf, PathBuf, Spawn, State) {
+        let co = checkout(dir);
+        std::fs::write(co.join(".agent-fleet/b.md"), "do @@NAME@@").unwrap();
+        let (live, gone) = (dir.join("live"), dir.join("gone"));
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["remote", "add", "origin", "https://github.com/o/r"]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            live.to_str().unwrap(),
+        ]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "dv-7",
+            gone.to_str().unwrap(),
+        ]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let old = req(Some(gone.to_string_lossy().into_owned()));
+        let mut sp = spawn_of(old.clone());
+        sp.set_result_for_test(Some(SpawnResult {
+            agent: old.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: old.worktree.clone(),
+            error: None,
+        }));
+        let mut s = State::default();
+        s.agents.insert(
+            old.agent.clone(),
+            crate::state::Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                pane: Some("w:1".into()),
+                state: AgentState::Working,
+                since: Utc::now(),
+                worked: Some(Utc::now()),
+                finished: None,
+                session: String::new(),
+                usage: Some(crate::state::Usage {
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some(live.to_string_lossy().into_owned()),
+                    ts: Utc::now(),
+                }),
+            },
+        );
+        (co, live, gone, sp, s)
+    }
+
+    /// #779: the holding host refuses a handoff to a gone tree before any `spawn.requested`,
+    /// naming `--worktree` (with the pane's live tree) and `--fresh`.
+    #[tokio::test]
+    async fn a_handoff_whose_tree_is_gone_is_refused_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, live, _gone, sp, s) = gone_tree(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+
+        let e = hand_off(
+            &host,
+            &s,
+            OLD_SPAWN,
+            &sp,
+            "sonnet",
+            "",
+            crate::handoff::Why::Manual,
+        )
+        .await
+        .unwrap_err();
+
+        let e = format!("{e:#}");
+        assert!(e.contains("is gone, so nothing was requested"), "{e}");
+        assert!(e.contains("`--fresh`"), "{e}");
+        let live = crate::scan::real(&live.to_string_lossy());
+        assert!(e.contains(&format!("`--worktree {live}`")), "{e}");
+        let requested = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.body, Body::Known(Known::SpawnRequested(_))));
+        assert!(!requested, "no spawn.requested was written");
+    }
+
+    /// #779: `handoff --worktree <live tree>` hands that tree over; a dir that is no tree of
+    /// the repo is refused.
+    #[test]
+    fn a_handoff_to_another_live_tree_hands_that_tree_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_co, live, _gone, sp, s) = gone_tree(dir.path());
+        let c = cfg(CFG).unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(b.path().join("b.md"), "do @@NAME@@").unwrap();
+        let mut r = handoff_request(&s, &c, b.path(), &sp, "sonnet", "", "", None).unwrap();
+        let mut refused = r.clone();
+
+        handoff_tree(&s, &mut r, &Tree::At(live.to_string_lossy().into()), true).unwrap();
+        assert_eq!(r.worktree, Some(crate::scan::real(&live.to_string_lossy())));
+
+        let e = handoff_tree(
+            &s,
+            &mut refused,
+            &Tree::At(b.path().to_string_lossy().into()),
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("is no live tree of o/r"), "{e:#}");
+    }
+
+    /// #779: `handoff --fresh` asks for no tree, and the host makes a new one on the agent's
+    /// branch, which git first frees from the gone tree.
+    #[tokio::test]
+    async fn a_fresh_handoff_gets_a_new_worktree_on_the_agents_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (co, _live, gone, sp, s) = gone_tree(dir.path());
+        let c = cfg(CFG).unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(b.path().join("b.md"), "do @@NAME@@").unwrap();
+        let mut r = handoff_request(&s, &c, b.path(), &sp, "sonnet", "", "", None).unwrap();
+        handoff_tree(&s, &mut r, &Tree::Fresh, true).unwrap();
+        assert_eq!(r.worktree, None);
+
+        let wt = dir.path().join("new");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+
+        let res = result(&host).unwrap();
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.worktree.as_deref(), Some(wt.to_str().unwrap()));
+        let calls = stub.calls.lock().unwrap().clone();
+        let create = &calls
+            .iter()
+            .find(|(m, _)| m == "worktree.create")
+            .unwrap()
+            .1;
+        assert_eq!(create["branch"], "dv-7", "{create}");
+        let list = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&co)
+            .args(["worktree", "list"])
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&list.stdout);
+        assert!(!list.contains(gone.to_str().unwrap()), "pruned: {list}");
     }
 
     #[test]
@@ -14599,7 +14847,7 @@ profile = "devin"
             r.name = "cl-a".into();
             r.profile = "cl".into();
             r.issue = None;
-            r.worktree = Some("/w/a".into());
+            r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
             s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
             s.compactions.insert(
                 "agent:h/s/a".into(),
@@ -14630,7 +14878,10 @@ profile = "devin"
                 // The old wire shape: an old peer refuses a new field or a spawn id (#640).
                 assert_eq!(handed[0].replaces.as_deref(), Some("agent:h/s/a"));
                 assert_eq!(handed[0].handoff, None);
-                assert_eq!(handed[0].worktree.as_deref(), Some("/w/a"));
+                assert_eq!(
+                    handed[0].worktree,
+                    Some(crate::scan::real(&co.to_string_lossy()))
+                );
                 assert!(
                     handed[0].why.contains("compacted 3 times"),
                     "{}",
@@ -14970,7 +15221,7 @@ profile = "devin"
         r.name = "a".into();
         r.profile = "cx".into();
         r.issue = None;
-        r.worktree = Some("/w/a".into());
+        r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
         if let Some(d) = at.quota_signal {
             s.apply(
@@ -15344,7 +15595,7 @@ profile = "devin"
         r.name = "a".into();
         r.profile = "ag".into();
         r.issue = None;
-        r.worktree = Some("/w/a".into());
+        r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let handoffs = host
@@ -16630,7 +16881,7 @@ profile = "devin"
             std::fs::write(co.join(".agent-fleet/fleet.toml"), cfg).unwrap();
             std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
         };
-        let quota_state = || {
+        let quota_state = |dir: &Path| {
             let mut s = stalled_state(Some("agent:h/s/lead"));
             s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("claude".into());
             // The spent window's far reset is what makes the quota cause a handoff.
@@ -16654,7 +16905,8 @@ profile = "devin"
             r.name = "a".into();
             r.profile = "sonnet".into();
             r.issue = None;
-            r.worktree = Some("/w/a".into());
+            // The handoff hands over a live tree (#779).
+            r.worktree = Some(dir.join("co").to_string_lossy().into_owned());
             s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
             s
         };
@@ -16672,7 +16924,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &cfg("haiku", "claude"));
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(reqs(&host), 0, "no handoff onto the same account");
@@ -16686,7 +16938,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &cfg("dv", "devin"));
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(reqs(&host), 1, "the handoff went to the other account");
@@ -16695,7 +16947,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &pinned);
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(
@@ -16707,7 +16959,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &cfg("ag", "agy"));
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert_eq!(
@@ -16719,7 +16971,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         scene(dir.path(), &cfg("ag", "agy"));
         let (host, _stub) = run_act(dir.path(), &[]).await;
-        let mut s = quota_state();
+        let mut s = quota_state(dir.path());
         s.quotas.insert("h:agy".into(), agy_valid("h"));
         signal(&mut s, "agent:h/s/a", "quota", None);
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
@@ -16781,7 +17033,7 @@ profile = "devin"
         r.agent = "agent:h/s/a".into();
         r.name = "a".into();
         r.issue = None;
-        r.worktree = Some("/w/a".into());
+        r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
         let mut stop = crate::state::recorded(
             crate::event::StuckCause::Quota,
@@ -16864,7 +17116,7 @@ profile = "devin"
         r.agent = "agent:h/s/a".into();
         r.name = "a".into();
         r.issue = None;
-        r.worktree = Some("/w/a".into());
+        r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
         let mut res_ev = Envelope::new(
             host_actor(),
@@ -16873,7 +17125,7 @@ profile = "devin"
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("w:1".into()),
-                worktree: Some("/w/a".into()),
+                worktree: Some(co.to_string_lossy().into_owned()),
                 error: None,
             }),
         )

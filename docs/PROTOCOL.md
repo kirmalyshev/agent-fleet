@@ -2353,7 +2353,12 @@ holds no work — no commit the remotes lack, a clean tree. A new worktree also 
 marker (`agent-fleet`, naming the agent) in its git admin dir — `…/.git/worktrees/<name>/`,
 where `git status` never looks: the durable proof the fleet made the tree, which outlives the
 spawn record's day and even an `rm -rf` of the tree itself. With `worktree` set on the request (a
-handoff), it opens a `workspace.create` there instead and never removes the worktree. With
+handoff), it opens a `workspace.create` there instead and never removes the worktree. A
+handoff written on the tree's host (the host's own, or `agent-fleet handoff` run there) checks
+the tree first: a gone one is refused before `spawn.requested`, naming `--worktree <path>` (another
+live tree of the repo; the replaced agent's pane's own, if it has one) and `--fresh` (#779).
+`--fresh` leaves `worktree` unset: the host prunes git's entries for gone trees, so the agent's
+branch is free, and makes a new worktree on it as for any spawn. With
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
 refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the

@@ -437,6 +437,14 @@ enum Cmd {
         /// and the other tokens the handoff sets itself stay its own. Repeatable.
         #[arg(long = "set", value_parser = parse_set)]
         set: Vec<(String, String)>,
+        /// Hand over this live tree of the agent's repo instead of its recorded worktree, for
+        /// example the one it works in now.
+        #[arg(long, conflicts_with = "fresh")]
+        worktree: Option<String>,
+        /// Hand over a new worktree on the agent's branch (from the base if the branch is
+        /// gone), as `spawn` makes one, instead of its recorded worktree.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Close a spawned agent and retire its worktree, locked: real uncommitted changes stop the
     /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
@@ -4236,6 +4244,8 @@ async fn main() -> Result<()> {
             to,
             note,
             set,
+            worktree,
+            fresh,
         } => {
             let state = ctx.state().await?;
             let Some((_, sp)) =
@@ -4319,6 +4329,14 @@ async fn main() -> Result<()> {
                 spawn::machine_dir(&ctx.cli.instance).as_deref(),
             )?;
             spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
+            let tree = match (worktree, fresh) {
+                (Some(p), _) => spawn::Tree::At(p.clone()),
+                (None, true) => spawn::Tree::Fresh,
+                (None, false) => spawn::Tree::Recorded,
+            };
+            // Only the agent's host can see its tree; elsewhere the host's spawn checks it.
+            let local = req.host == ctx.host_name();
+            spawn::handoff_tree(&state, &mut req, &tree, local)?;
             if state.agents.contains_key(&req.agent) {
                 bail!("{} is already up", req.agent);
             }
