@@ -2907,8 +2907,18 @@ async fn brief_send(
                 }
             }
             Brief::Nudged { n } => {
+                // The Enter is a key like the brief: a dialog that came up after the stalled
+                // send would take it as an answer, so the screen is read before it too (#489).
                 if claude {
                     claude_ready_wait(sock, pane).await?;
+                } else {
+                    let screen = screen_text(sock, pane)
+                        .await
+                        .context("cannot read the screen before the Enter")?;
+                    if let Some(cause) = blocking_screen(Some(kind), &screen) {
+                        state = Brief::Blocked { cause };
+                        continue;
+                    }
                 }
                 let _ = herdr_call(
                     sock,
@@ -10987,6 +10997,8 @@ profile = "devin"
                 "agent.start",
                 "agent.wait",
                 "agent.prompt",
+                // the screen is read before the Enter (#489)
+                "pane.read",
                 "agent.send_keys",
                 "agent.wait",
                 "pane.read"
@@ -11003,6 +11015,35 @@ profile = "devin"
             .clone();
         assert_eq!(keys["keys"], json!(["enter"]));
         assert!(result(&host).unwrap().ok);
+    }
+
+    /// #489: a dialog that comes up after the stalled send gets no Enter: the screen is read
+    /// before the Enter as before the brief, and the spawn fails with the dialog's cause.
+    #[tokio::test]
+    async fn a_dialog_after_a_stalled_brief_gets_no_enter() {
+        let (calls, r) = program_spawn(
+            "codex",
+            &[
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                (
+                    "pane.read",
+                    vec![pane_read("› Ask Codex"), pane_read(HOOK_REVIEW)],
+                ),
+            ],
+        )
+        .await;
+        assert!(
+            !calls.iter().any(|(m, _)| m == "agent.send_keys"),
+            "{calls:?}"
+        );
+        assert!(!r.ok);
+        assert!(
+            r.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(HOOK_REVIEW_CAUSE),
+            "{r:?}"
+        );
     }
 
     /// codex's startup screen for a hook it has not reviewed (#368).
@@ -11279,6 +11320,15 @@ profile = "devin"
             e.contains("Select login method"),
             "the screen rides along: {e}"
         );
+        let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!names.contains(&"agent.prompt"), "{names:?}");
+        assert!(!names.contains(&"agent.send_keys"), "{names:?}");
+        // A screen that cannot be read before the brief gets no key either, and says why
+        // (#489).
+        let (calls, r) =
+            program_spawn("claude", &[("pane.read", vec![err("pane_not_found")])]).await;
+        let e = r.error.unwrap();
+        assert!(e.contains("cannot read the screen before the brief"), "{e}");
         let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
         assert!(!names.contains(&"agent.prompt"), "{names:?}");
         assert!(!names.contains(&"agent.send_keys"), "{names:?}");
@@ -11626,7 +11676,7 @@ profile = "devin"
         );
         let e = stalled_with_screen(err("pane_not_found")).await;
         assert!(
-            e.contains("cannot read the screen before the re-send")
+            e.contains("cannot read the screen before the Enter")
                 && e.contains("(unreadable: herdr pane.read"),
             "{e}"
         );
@@ -11646,11 +11696,16 @@ profile = "devin"
         let co = checkout(dir.path());
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
+        // Only claude needs its browser tools left on here (its browser-off args read a config
+        // the test home lacks); codex keeps the browser-off path its profiles run (#489).
+        let browser = if kind == "claude" {
+            "browser = true\n"
+        } else {
+            ""
+        };
         std::fs::write(
             &toml_path,
-            format!(
-                "{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\nbrowser = true\n"
-            ),
+            format!("{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\n{browser}"),
         )
         .unwrap();
         let wt = co.join("wt");
@@ -14643,7 +14698,10 @@ profile = "devin"
             e
         };
         s.apply(&later(10));
-        assert!(replacement_open(&s, "agent:h/s/dv-7"), "still within the window");
+        assert!(
+            replacement_open(&s, "agent:h/s/dv-7"),
+            "still within the window"
+        );
         s.apply(&later(16));
         assert!(!replacement_open(&s, "agent:h/s/dv-7"), "nobody began it");
         let old = s.spawn_of("agent:h/s/dv-7").unwrap();
@@ -14666,7 +14724,10 @@ profile = "devin"
         .into_event();
         ok.ts = ev.ts + chrono::Duration::minutes(17);
         s.apply(&ok);
-        assert!(replacement_open(&s, "agent:h/s/dv-7"), "the late ok replaces");
+        assert!(
+            replacement_open(&s, "agent:h/s/dv-7"),
+            "the late ok replaces"
+        );
     }
 
     #[test]

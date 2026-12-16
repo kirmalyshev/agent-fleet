@@ -2198,8 +2198,7 @@ pub fn account_notices(s: &State, events: &[Event], host: &str, prefix: &str) ->
             continue;
         };
         // A turn of the same login since the stop: fixed, `account_resumes`' business.
-        if s
-            .turns
+        if s.turns
             .get(&format!("{host}:{}", stop.name))
             .is_some_and(|t| *t > stop.since)
         {
@@ -2210,7 +2209,10 @@ pub fn account_notices(s: &State, events: &[Event], host: &str, prefix: &str) ->
             .or_default()
             .push((id, stop.since));
     }
-    let to = s.coordinator().unwrap_or(crate::event::COORDINATOR).to_string();
+    let to = s
+        .coordinator()
+        .unwrap_or(crate::event::COORDINATOR)
+        .to_string();
     stopped
         .into_iter()
         .filter_map(|(program, agents)| {
@@ -2752,12 +2754,7 @@ profile = "work"
                 }),
             )
         };
-        let (a, b, l, c) = (
-            "agent:h/s/a",
-            "agent:h/s/b",
-            "agent:h/s/l",
-            "agent:h/s/c",
-        );
+        let (a, b, l, c) = ("agent:h/s/a", "agent:h/s/b", "agent:h/s/l", "agent:h/s/c");
         let role = |agent: &str, level, lead: Option<&str>| {
             ev(
                 0,
@@ -2813,14 +2810,22 @@ profile = "work"
         };
         assert!(step(&ctx, &cause, ep).is_none());
         // Sent: nothing again for the same agents.
-        log.push(ev(3, (ActorKind::Host, "host:h"), Known::MsgSent(got[0].clone())));
+        log.push(ev(
+            3,
+            (ActorKind::Host, "host:h"),
+            Known::MsgSent(got[0].clone()),
+        ));
         assert!(notices(&log).is_empty());
         // The coordinator itself stops later in the same outage: named once, as "more".
         log.push(sig(4, c, "account"));
         let more = notices(&log);
         assert_eq!(more.len(), 1, "{more:?}");
         assert!(more[0].text.contains("1 more agent: c"), "{}", more[0].text);
-        log.push(ev(5, (ActorKind::Host, "host:h"), Known::MsgSent(more[0].clone())));
+        log.push(ev(
+            5,
+            (ActorKind::Host, "host:h"),
+            Known::MsgSent(more[0].clone()),
+        ));
         assert!(notices(&log).is_empty());
         // A turn of the login fixes the outage: no notice; `account_resumes` takes over.
         log.push(sig(6, "agent:h/s/l", "turn_end"));

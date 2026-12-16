@@ -4551,10 +4551,7 @@ impl Host {
             let agents = self.panes.read().agents().count() as u32;
             let behind_since = self.behind_since();
             let checkouts = self.cfg.checkouts_now().ok();
-            let repos = checkouts
-                .iter()
-                .flat_map(|c| c.keys().cloned())
-                .collect();
+            let repos = checkouts.iter().flat_map(|c| c.keys().cloned()).collect();
             // Unread repositories prove nothing either way: the field stays absent (#489).
             let claude_untrusted = checkouts.as_ref().and_then(|checkouts| {
                 directories::BaseDirs::new().map(|b| {

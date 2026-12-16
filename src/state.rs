@@ -4115,10 +4115,7 @@ impl State {
                 // as it was written.
                 if strict_attempts
                     && d.state == TaskState::Completed
-                    && let Some(sha) = e
-                        .task
-                        .as_deref()
-                        .and_then(|t| self.review_task_unposted(t))
+                    && let Some(sha) = e.task.as_deref().and_then(|t| self.review_task_unposted(t))
                 {
                     return Err(format!(
                         "no REVIEW at {sha} yet: post it and run `agent-fleet review-posted` first, or the lead cancels the task"

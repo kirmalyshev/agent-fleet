@@ -2455,7 +2455,9 @@ checked ctrl-c immediately precedes `agent.start`; before it, a profile with
 2 s apart. The brief goes out the way that
 works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as
 `done`, never `idle`), `agent.prompt` waiting for working|blocked|done (30 s), one Enter and a wait
-for working|blocked (15 s; `done` is where the agent rested before the brief) on a stall, then one
+for working|blocked (15 s; `done` is where the agent rested before the brief) on a stall — the
+screen is read before that Enter as before the brief, and a blocking screen or one that cannot be
+read fails the spawn with no key sent (#489) — then one
 re-send — never twice to an agent that started working. On success the host
 writes `agent.role` (level, lead from the request) and `task.assigned` for the spawn's task —
 `task:<repo name>/<issue>`, or `task:<repo name>/<name>` with no issue; none for a handoff with
