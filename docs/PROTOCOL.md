@@ -113,7 +113,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr, its worktree from the request or the request branch), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. With no agent up it is answered `host restarted`, never run again; one no process started is run | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
-| | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused | re = the `spawn.queued` | host |
+| | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused. The retry runs in the host's session | re = the `spawn.queued` | host |
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
@@ -1516,7 +1516,8 @@ any host; or, with neither, a tree whose directory name `retire` attributes to t
 an agent it leads (full or compact name, below), so a gate an agent ran here over ssh from another
 host is its and its lead's to stop. It also kills a process marked for the caller by a
 fleet-issued mark — `AGENT_FLEET_JOB` in its environment or an ancestor's, or a
-`proc.detached` group the caller recorded, or the pane's `HERDR_SESSION`/`HERDR_PANE_ID`
+`proc.detached` group the caller recorded, or the pane's `HERDR_SESSION`/`HERDR_PANE_ID` (on
+Orca its `ORCA_TERMINAL_HANDLE` in the session of its `AGENT_FLEET_AGENT`)
 where the reparented root's working directory sits in a tree the caller ran — wherever
 it runs: a detached job or a reparented leftover may run in no recorded worktree at all. A
 named pid whose own environment carries the caller's `AGENT_FLEET_JOB` is the caller's even
@@ -1576,8 +1577,30 @@ passes, and so does a `send-keys` of named keys only (`enter`, `return`, `esc`, 
 `backspace`, `up`, `down`, `left`, `right`), which repairs an agent's input and types no text, a
 pane no agent holds, a write to another machine (`--machine`, `--remote`,
 `ssh <host> herdr …`) and any write the hook cannot check (no `HERDR_SOCKET_PATH`, no answer, a
-target in a shell variable). A spawn's first prompt comes from the host, not from Bash. It
-guards against a slip, not against an agent set on evading it.
+target in a shell variable). A spawn's first prompt comes from the host, not from Bash. In an
+agent's pane — one herdr's `agent.get` says a running agent holds (the caller's own
+`HERDR_PANE_ID` on `HERDR_SOCKET_PATH`'s session, asked only when the line already holds a
+move on a main checkout; a pane it names none for, or will not answer for, is a shell and
+passes, and the answer does not tell a fleet agent from one a person started by hand — a
+pane either holds is guarded), or an Orca pane's `AGENT_FLEET_AGENT` together with
+`AGENT_FLEET_INSTANCE` — whose working directory — the payload's `cwd`, else the hook's own,
+or the checkout a literal `cd`/`pushd` or `git -C` in the command aims it at — is a
+repository's own checkout (a `.git` directory; a linked worktree's is a file), it also refuses
+a command that moves that checkout's HEAD: `git checkout <ref>` and its switching forms
+(`-b/-B`, `-d/--detach`, `--orphan`, `-`), `git switch`, `gh pr checkout`, `git reset <ref>`
+or `git rebase`. Restores and recoveries pass: `git checkout [--] <path>` and
+`git checkout <ref> -- <path>`, a bare word that is `.`/`..` or names an existing file (a
+directory that shares a branch's name still refuses — git prefers the ref), `git reset`
+with no commit, `HEAD`/`@` or `-- <path>`, `git rebase
+--abort/--continue/--skip/--quit/--edit-todo/--show-current-patch` — the repository's own
+checkout is shared with the deployed binary and every in-place agent, so the refusal points
+at a worktree (`git worktree add`) or `gh pr diff`. It guards against a slip, not against an
+agent set on evading it, and passes what it cannot cheaply aim: a `cd`/`pushd`/`popd` to a
+`~`, `$VAR`, `-` or missing target or none, `git -C` with `~`, `$VAR` or a directory that does
+not exist yet, and a repo the command redirects with `--git-dir` or a
+`GIT_DIR`/`GIT_WORK_TREE` assignment (`--work-tree` names only where files land, so the
+pane's own repo stays guarded). The HEAD movers it does not match pass too: `pull --rebase`,
+`merge`, `cherry-pick`, `branch -f`, `update-ref`.
 
 ```json
 { "hooks": { "PreToolUse": [ { "matcher": "Bash|exec",
@@ -1731,8 +1754,9 @@ a live agent's assigned worktree is reported too (`stray in a live worktree`) bu
 never proves it killable — the tree's own agent can still `kill` the stray itself.
 And a process attributed to a live agent — it or an ancestor carrying the agent's mark
 (`AGENT_FLEET_JOB` in its environment, or the `HERDR_SESSION` and `HERDR_PANE_ID` of the
-agent's pane record; `AGENT_FLEET_AGENT` is a CLI identity (the human's, or an Orca pane's) and attributes
-nobody; an environment the scan cannot read is unknown, never proof of
+agent's pane record, or on Orca its `ORCA_TERMINAL_HANDLE` with the session its
+`AGENT_FLEET_AGENT` names (#727); `AGENT_FLEET_AGENT` alone is a CLI identity (the human's, or
+an Orca pane's) and attributes nobody; an environment the scan cannot read is unknown, never proof of
 non-ownership), or it or an ancestor rooted in the agent's own worktree (its spawn's record
 or marker, or the scratch tree its directory name proves), or a member of a `proc.detached`
 group that names it — is proved its work, wherever it runs: never an orphan, never a kill
@@ -2095,7 +2119,11 @@ checkout's project-level skills that name a terminal multiplexer the same way, f
 `init` first.
 
 `agent-fleet spawn <owner/repo>#<issue>` reads the issue with `gh issue view` (`AGENT_FLEET_GH`
-names the binary), picks the rule — `--profile`, `--host` and `--level` override it. The target
+names the binary), picks the rule — `--profile`, `--host` and `--level` override it. The decided
+level also picks the agent's home: a `domain-lead` or `root-coordinator` writes no code, so its
+request carries `in_place` and it runs in the host's own checkout of the repository — a worktree
+only when `--branch` asks for one (`--branch` conflicts with `--in-place`, so a branch named
+with a lead level is the opt-out), and `--dry-run` prints which applies and why. The target
 host must also be under its machine-pressure limits before the request is written: the 5-minute
 load per online core of its last `host.health` at or below fleet.toml `max_load_per_core` (default
 2.0), statvfs free bytes on the worktree volume at or above `min_disk_free_gb` (default 5),
@@ -2147,7 +2175,9 @@ passes to its `fallback`, unless `--profile` named it: an explicit profile is st
 or refused. Every step lands in `why`. The brief renders in one pass over the template: tokens
 NAME, KIND (the profile name), PROGRAM (the kind), SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST,
 LEVEL, LEAD (`coordinator` when the lead is the root coordinator, else the lead's agent id),
-HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a value is
+HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a handoff's TITLE is its
+task's: the issue's, else the `--title` spawn's own task, else the open task the replaced agent
+owns (#722); a value is
 never re-expanded and a placeholder with no value refuses the spawn. `--dry-run` prints the
 decision and the brief and writes nothing; otherwise `spawn.requested` is written and the CLI
 follows the hub until `spawn.result` arrives (10 min, `--no-wait` skips the wait). Before

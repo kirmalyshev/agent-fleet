@@ -343,6 +343,13 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+/// Whether the spawn runs in the host's own checkout: `--in-place` asks for it outright, and
+/// a lead — a domain-lead or the root coordinator, which writes no code — runs there by
+/// default; `--branch` is the opt-out.
+pub fn in_place(flag: bool, branch: &Option<String>, level: Level) -> bool {
+    flag || (branch.is_none() && matches!(level, Level::DomainLead | Level::RootCoordinator))
+}
+
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca pane has no such env, so it is told its agent id and the instance.
 fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
@@ -4223,9 +4230,18 @@ pub fn replacement_open(state: &State, agent: &str) -> bool {
 }
 
 /// The agent's task's title, read from the state or the issue itself.
-async fn task_title(state: &State, sp: &Spawn) -> String {
+pub(crate) async fn task_title(state: &State, sp: &Spawn) -> String {
     let issue = sp.request.issue;
-    let task = issue.map(|i| task_id(&sp.request.repo, i));
+    // With no issue (#722): a `--title` spawn's own task, else (a replacement, which has none)
+    // an open task the agent owns: the one it took over.
+    let task = spawn_task(&sp.request).or_else(|| {
+        state
+            .tasks
+            .iter()
+            .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(&sp.request.agent))
+            .map(|(id, _)| id.clone())
+            .min()
+    });
     let title = task
         .as_ref()
         .and_then(|t| state.tasks.get(t))
@@ -7327,6 +7343,45 @@ profile = "devin"
             !handoff_transferable(&s, &r, task, "host:h"),
             "without the handoff's successful proof the orphan is not the replacement's to take"
         );
+    }
+
+    /// #722: a `--title` agent has no issue to read a title from; its handoff's brief takes the
+    /// title of its own task, and a replacement's next handoff that of the task it took over.
+    #[tokio::test]
+    async fn a_title_agents_handoff_keeps_its_task_title() {
+        let mut s = State::default();
+        let mut r = req(None);
+        r.issue = None;
+        r.name = "h-beta".into();
+        r.agent = "agent:h/s/h-beta".into();
+        let own = title_task_id(&r.repo, &r.name);
+        s.tasks.insert(
+            own.clone(),
+            crate::state::task_for_test(
+                "r",
+                "make BETA.txt",
+                crate::event::TaskState::Working,
+                Some(r.agent.clone()),
+                Utc::now(),
+            ),
+        );
+        assert_eq!(task_title(&s, &spawn_of(r.clone())).await, "make BETA.txt");
+        // The replacement has no issue and no task of its own, but owns h-beta's now.
+        let mut next = r;
+        next.name = "s-beta".into();
+        next.agent = "agent:h/s/s-beta".into();
+        next.replaces = Some("01OLD".into());
+        s.tasks.insert(
+            own,
+            crate::state::task_for_test(
+                "r",
+                "make BETA.txt",
+                crate::event::TaskState::Working,
+                Some(next.agent.clone()),
+                Utc::now(),
+            ),
+        );
+        assert_eq!(task_title(&s, &spawn_of(next)).await, "make BETA.txt");
     }
 
     /// #474: a handoff's replacement takes over the replaced agent's open tasks, also one an
@@ -12162,6 +12217,55 @@ profile = "devin"
     }
 
     #[test]
+    fn a_lead_level_defaults_to_in_place_and_branch_or_another_level_to_a_worktree() {
+        for level in [Level::DomainLead, Level::RootCoordinator] {
+            assert!(in_place(false, &None, level), "{level}");
+            assert!(
+                !in_place(false, &Some("b".into()), level),
+                "{level} --branch"
+            );
+        }
+        for level in [Level::ImplementationLead, Level::Implementer] {
+            assert!(!in_place(false, &None, level), "{level}");
+        }
+        assert!(in_place(true, &None, Level::Implementer), "--in-place");
+    }
+
+    #[test]
+    fn a_lead_spawn_handed_off_in_place_keeps_its_level_place_and_checkout() {
+        // The level default (#702) writes `in_place` on the request; the handoff carries it,
+        // the level and the checkout home forward.
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "implementer brief").unwrap();
+        let mut r = req(None);
+        r.in_place = true;
+        r.level = Some(Level::DomainLead);
+        let mut sp = spawn_of(r);
+        sp.set_result_for_test(Some(SpawnResult {
+            agent: sp.request.agent.clone(),
+            ok: true,
+            pane: Some("w:1".into()),
+            worktree: Some("/main".into()),
+            error: None,
+        }));
+        let out = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "sonnet",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(out.in_place, "a default in-place lead stays in place");
+        assert_eq!(out.worktree.as_deref(), Some("/main"));
+        assert_eq!(out.level, Some(Level::DomainLead));
+    }
+
+    #[test]
     fn lead_renders_coordinator_for_the_root_coordinator_and_the_id_otherwise() {
         let c = cfg(CFG).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -15862,6 +15966,43 @@ profile = "devin"
             .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
             .collect();
         assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
+    }
+
+    /// #716: the host service has no pane environment; its retry still runs in the host's
+    /// session, so fleet.toml can default `session` from `HERDR_SESSION` as a pane spawn does.
+    #[tokio::test]
+    async fn a_queue_retry_runs_in_the_hosts_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        crate::write_script(
+            &exe,
+            "#!/bin/sh\nprintf %s \"${HERDR_SESSION-}\" > retry-session\nexit 1\n",
+        );
+        let mut s = State::default();
+        s.queued.insert(
+            "Q1".into(),
+            crate::queued::Queued {
+                request: crate::event::SpawnQueued {
+                    target: "o/r#1".into(),
+                    args: vec!["spawn".into(), "o/r#1".into()],
+                    host: host.cfg.host.clone(),
+                    dir: dir.path().display().to_string(),
+                    reason: "load".into(),
+                },
+                by: "agent:h/s/me".into(),
+                project: "p".into(),
+                since: Utc::now(),
+                phase: crate::queued::Phase::default(),
+                tell_sent: false,
+            },
+        );
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("retry-session")).unwrap(),
+            host.cfg.session
+        );
     }
 
     #[tokio::test]

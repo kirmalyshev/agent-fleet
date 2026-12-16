@@ -418,6 +418,228 @@ fn local_retire(host_heard: bool) {
     assert!(String::from_utf8_lossy(&out.stdout).contains("retired by h"));
 }
 
+/// A lead writes no code: `spawn --level domain-lead` (and `root-coordinator`) asks for the
+/// host's own checkout with `in_place`, `--branch` is the opt-out, and an implementer's spawn
+/// is unchanged (#702).
+#[test]
+fn a_spawn_places_a_lead_in_the_checkout_by_default() {
+    use std::time::{Duration, Instant};
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    // A checkout whose fleet.toml routes any issue to a devin profile.
+    let repo = h.join("repo");
+    std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+    std::fs::write(
+        repo.join(".agent-fleet/fleet.toml"),
+        "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\n[[rules]]\nprofile = \"devin\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".agent-fleet/b.md"), "do @@ISSUE@@").unwrap();
+    let ok = Command::new("git")
+        .args(["init"])
+        .current_dir(&repo)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git init");
+    let bin = h.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let gh = bin.join("gh");
+    write_script(
+        &gh,
+        "#!/bin/sh\nprintf '%s' '{\"title\":\"t\",\"labels\":[]}'\n",
+    );
+    let db = h.join("hub.db");
+    log(&db, &[]);
+    let token = h.join("agent-token");
+    let minted = run(
+        h,
+        &["mint-token", "agent:h", "--out", token.to_str().unwrap()],
+    );
+    assert!(minted.status.success(), "{minted:?}");
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let host_token = h.join("host-token");
+    let _hub = Kill(
+        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args([
+                "--token-file",
+                host_token.to_str().unwrap(),
+                "hub",
+                "--listen",
+                &addr,
+                "--db",
+                db.to_str().unwrap(),
+            ])
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .spawn()
+            .unwrap(),
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::net::TcpStream::connect(&addr).is_err() {
+        assert!(Instant::now() < until, "the hub did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let shared = std::fs::read_to_string(&host_token).unwrap();
+    let hub_url = format!("http://{addr}");
+    let spawn = |args: &[&str]| {
+        let mut a = vec![
+            "--hub",
+            &hub_url,
+            "--token-file",
+            token.to_str().unwrap(),
+            "--host-name",
+            "h",
+            "--as",
+            "agent:h/s/me",
+            "spawn",
+            "o/r#7",
+            "--expect",
+            "1h",
+        ];
+        a.extend_from_slice(args);
+        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args(&a)
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_CONFIG_DIR", h.join("cfg"))
+            .env("AGENT_FLEET_GH", &gh)
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    // The latest spawn.requested's in_place and branch.
+    let place = |agent: &str| -> Option<(bool, String)> {
+        let state = http(&addr, "GET", shared.trim(), "").1;
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        state["spawns"]
+            .as_object()?
+            .values()
+            .filter(|s| s["request"]["agent"].as_str() == Some(agent))
+            .map(|s| {
+                (
+                    s["request"]["in_place"].as_bool().unwrap_or(false),
+                    s["request"]["branch"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .next()
+    };
+    // A domain lead with no flag lands in the host's own checkout.
+    let out = spawn(&["--level", "domain-lead", "--name", "ld-1", "--no-wait"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut found = None;
+    while Instant::now() < until {
+        if let Some(p) = place("agent:h/s/ld-1") {
+            found = Some(p);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        found.expect("no spawn for ld-1").0,
+        "a domain-lead spawn defaults to in_place"
+    );
+    // --branch asks for a worktree anyway.
+    let out = spawn(&[
+        "--level",
+        "domain-lead",
+        "--name",
+        "wt-1",
+        "--branch",
+        "x",
+        "--no-wait",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut found = None;
+    while Instant::now() < until {
+        if let Some(p) = place("agent:h/s/wt-1") {
+            found = Some(p);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (in_place, branch) = found.expect("no spawn for wt-1");
+    assert!(!in_place, "--branch asks for a worktree");
+    assert_eq!(branch, "x");
+    // An implementer is unchanged.
+    let out = spawn(&["--name", "im-1", "--no-wait"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut found = None;
+    while Instant::now() < until {
+        if let Some(p) = place("agent:h/s/im-1") {
+            found = Some(p);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !found.expect("no spawn for im-1").0,
+        "an implementer still gets a worktree"
+    );
+    // A root coordinator lands in the checkout the same way.
+    let out = spawn(&["--level", "root-coordinator", "--name", "rc-1", "--no-wait"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut found = None;
+    while Instant::now() < until {
+        if let Some(p) = place("agent:h/s/rc-1") {
+            found = Some(p);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        found.expect("no spawn for rc-1").0,
+        "a root-coordinator spawn defaults to in_place"
+    );
+    // And --dry-run says which applies.
+    let out = spawn(&["--level", "domain-lead", "--name", "ld-2", "--dry-run"]);
+    let says = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        says.contains("host's own checkout") && says.contains("domain-lead"),
+        "{says}"
+    );
+    let out = spawn(&["--name", "im-2", "--dry-run"]);
+    let says = String::from_utf8_lossy(&out.stdout);
+    assert!(says.contains("worktree"), "{says}");
+}
+
 /// Writes an executable script from a child process: a write descriptor held here would be
 /// inherited by a child another test thread forks, and running the script then fails with
 /// "Text file busy".
