@@ -96,7 +96,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | safety | `kill.refused` | host, pid, name, reason | | agent, host |
 | | `pane.refused` | host, pane, agent, command (the herdr argv found, joined; its first 300 characters) | | agent, host |
 | task | `task.created` | title, url? | task | agent, host |
-| | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
+| | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses it while no host, or not every host that reported in the week before the event, has said `renames: true` (an older replica skips the event and keeps the old slug), a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
 | | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive** | task, `re` = the assignment it reports on (legacy writes may lack it) | agent, host |
@@ -753,13 +753,16 @@ low.
 
 ### Renaming an agent or a task
 
+The commands named here ship with the writers (see the end of this section).
+
 `agent.renamed` with rule `rename` (#711) renames a live agent: `agent` the new id (same host
 and session), `from` the live agent, `pane` its pane. `agent-fleet rename <agent> <new-name>`
 writes it. The hub refuses (`409`) an agent that is not up, a name herdr refuses
 (`[a-z][a-z0-9_-]{0,31}`), a name already up, a name any record still names (an earlier agent's
-role, tells or keeps would merge into the renamed one), a pane that is not the agent's, an agent
-whose host's last `host.health` did not say `renames: true` (an older host would neither rename
-the herdr pane nor ring the new id), and a writer that is not the agent, its lead chain, its own
+role, tells or keeps would merge into the renamed one), a pane that is not the agent's, a rename
+while the agent's host, or any host that reported in the week before the event, has not said
+`renames: true` in `host.health` (an older host would fold it the old way: neither rename the herdr
+pane nor ring the new id, and keep two ids), and a writer that is not the agent, its lead chain, its own
 domain's lead (the same `domain` on both roles) or the root coordinator. No `agent.up` follows:
 the fold moves the live incarnation and every record that names the old id (presence and
 session, roles and the leads that name it, task owners, queued tells, keeps, PR lifecycles,
