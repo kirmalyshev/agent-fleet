@@ -4261,6 +4261,14 @@ async fn main() -> Result<()> {
                     if std::env::var(crate::heavy::ENV)
                         .is_ok_and(|t| crate::heavy::inside(&queue(), &t).unwrap_or(false)) =>
                 {
+                    // Detached, it would outlive its parent's seat: a second heavy job
+                    // running unseen.
+                    if *detach {
+                        bail!(
+                            "agent-fleet run --heavy --detach inside a heavy job: a detached \
+                             job would outlive this job's seat; run it in the foreground"
+                        );
+                    }
                     None
                 }
                 r => r,

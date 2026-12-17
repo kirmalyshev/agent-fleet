@@ -883,6 +883,106 @@ mod tests {
         assert!(matches!(changes[2], crate::scan::LockChange::Waiting(_)));
     }
 
+    /// A pass re-seats `owner` before it decides, so a pass that admits nobody still moves
+    /// the holder off a job that died.
+    #[test]
+    fn a_pass_that_admits_nobody_still_reseats_the_owner_off_a_dead_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w1, w2, w3) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        let (mut a, b) = (Sleeper::new(), Sleeper::new());
+        let take1 = take(
+            root,
+            &rule(),
+            &waiter(w1.pid(), "a", "/w"),
+            &calm,
+            &mut || Ok(a.pid()),
+            &|| at(100),
+        );
+        assert_eq!(take1.unwrap(), Some(a.pid()));
+        let take2 = take(
+            root,
+            &rule(),
+            &waiter(w2.pid(), "b", "/w"),
+            &calm,
+            &mut || Ok(b.pid()),
+            &|| at(200),
+        );
+        assert_eq!(take2.unwrap(), Some(b.pid()));
+        let owner = || std::fs::read_to_string(dir(root).join("owner")).unwrap();
+        assert_eq!(owner().trim(), a.pid().to_string());
+        a.stop();
+        let take3 = take(
+            root,
+            &rule(),
+            &waiter(w3.pid(), "c", "/w"),
+            &busy,
+            &mut not_now(),
+            &|| at(300),
+        );
+        assert_eq!(take3.unwrap(), None);
+        assert_eq!(owner().trim(), b.pid().to_string(), "the live job holds");
+    }
+
+    /// `run --heavy --detach`: the spawn runs inside the admission, the mark names the
+    /// detached session leader, and `release` — a failed `proc.detached` record — drops it.
+    #[test]
+    fn a_detached_job_is_seated_under_its_own_pid_and_release_drops_it() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let w = Sleeper::new();
+        let mut c = Command::new("sleep");
+        c.arg("30");
+        // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = None;
+        let mut spawn_it = || {
+            let ch = c.spawn()?;
+            let pid = ch.id();
+            child = Some(ch);
+            Ok(pid)
+        };
+        let r = take(
+            root,
+            &rule(),
+            &waiter(w.pid(), "d", "/w"),
+            &calm,
+            &mut spawn_it,
+            &|| at(100),
+        );
+        let mut child = child.expect("spawned inside the admission");
+        let pid = child.id();
+        assert_eq!(r.unwrap(), Some(pid));
+        assert_eq!(
+            unsafe { libc::getsid(pid as i32) },
+            pid as i32,
+            "its own session"
+        );
+        assert!(dir(root).join("running").join(pid.to_string()).is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir(root).join("owner"))
+                .unwrap()
+                .trim(),
+            pid.to_string()
+        );
+        assert_eq!(tickets(root).len(), 0, "the waiter's ticket went");
+        release(root, pid).unwrap();
+        assert!(
+            !dir(root).exists(),
+            "its seat was the last: the lock dir goes"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     #[test]
     fn release_drops_a_running_mark_and_reseats_the_owner() {
         let tmp = tempfile::tempdir().unwrap();

@@ -870,6 +870,30 @@ fn a_nested_run_heavy_runs_inside_its_parents_admission() {
     assert_eq!(status.code(), Some(7));
 }
 
+/// A detached `run --heavy` inside an admitted job is refused: it would skip the queue and
+/// outlive its parent's seat, a second heavy job nothing shows.
+#[test]
+fn a_nested_run_heavy_detach_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["run", "--heavy", "--", "sh", "-c"])
+        .arg(r#""$BIN" run --heavy --detach -- sleep 30"#)
+        .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", &cfg)
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .env_remove("AGENT_FLEET_HEAVY")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("inside a heavy job"), "{err}");
+}
+
 /// The queue dir is machine-wide, so the `[heavy]` switch is too: a named instance whose own
 /// config dir holds no fleet.toml still queues when the machine's root config sets it.
 #[test]
