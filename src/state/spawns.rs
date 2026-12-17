@@ -1,0 +1,2361 @@
+//! Spawns: a spawn request's phase and its transition table, the queue, handoff targets and
+//! replacements, and the worktree a spawn assigns.
+
+use super::*;
+
+/// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
+/// an `--in-place` spawn made that checkout the agent's own home.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignedWorktree {
+    pub agent: String,
+    pub worktree: Option<String>,
+    pub in_place: bool,
+}
+
+pub(super) fn respawned(
+    spawns: &BTreeMap<String, Spawn>,
+    agent: &str,
+    since: DateTime<Utc>,
+) -> bool {
+    spawns
+        .values()
+        .any(|s| s.request.agent == agent && s.since > since && s.result().is_none_or(|r| r.ok))
+}
+
+/// A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come
+/// from the request's envelope. The answer's result and time live together on the terminal
+/// phase, and the host run lives on `Running`: no combination the machine cannot reach is
+/// representable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "SpawnWire", into = "SpawnWire")]
+#[schemars(with = "SpawnWire")]
+pub struct Spawn {
+    pub request: SpawnRequested,
+    /// Who asked (the request's actor id).
+    pub by: String,
+    pub project: String,
+    /// The request's `ts`.
+    pub since: DateTime<Utc>,
+    pub(super) phase: SpawnPhase,
+    /// The replacement of this spawn's agent incarnation (#640), keyed on this record so a
+    /// later incarnation of the same agent id starts at `None`.
+    #[serde(default)]
+    pub handoff: crate::handoff::Handoff,
+}
+
+impl Spawn {
+    pub fn requested(
+        request: SpawnRequested,
+        by: String,
+        project: String,
+        since: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            request,
+            by,
+            project,
+            since,
+            phase: SpawnPhase::Requested,
+            handoff: crate::handoff::Handoff::None,
+        }
+    }
+
+    /// The answer's result, once a terminal phase carries one.
+    pub fn result(&self) -> Option<&SpawnResult> {
+        match &self.phase {
+            SpawnPhase::Up { answer }
+            | SpawnPhase::Failed { answer }
+            | SpawnPhase::Expired { answer } => Some(&answer.result),
+            SpawnPhase::Requested | SpawnPhase::Running { .. } => None,
+        }
+    }
+
+    /// The answering event's `ts`; finished spawns are pruned 24 h after it.
+    pub fn answered(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            SpawnPhase::Up { answer }
+            | SpawnPhase::Failed { answer }
+            | SpawnPhase::Expired { answer } => Some(answer.at),
+            SpawnPhase::Requested | SpawnPhase::Running { .. } => None,
+        }
+    }
+
+    /// The host process and time on `Running`.
+    pub fn start(&self) -> Option<&SpawnStart> {
+        match &self.phase {
+            SpawnPhase::Running { start } => Some(start),
+            _ => None,
+        }
+    }
+
+    /// Fixtures only: put the record on `Running`.
+    #[cfg(test)]
+    pub(crate) fn set_start_for_test(&mut self, run: &str, at: DateTime<Utc>) {
+        self.phase = SpawnPhase::Running {
+            start: SpawnStart {
+                run: run.into(),
+                at,
+            },
+        };
+    }
+
+    /// Fixtures only: give the record the terminal phase its answer describes.
+    #[cfg(test)]
+    pub(crate) fn with_answer_for_test(
+        mut self,
+        result: Option<SpawnResult>,
+        answered: Option<DateTime<Utc>>,
+    ) -> Self {
+        self.set_answer_for_test(result, answered);
+        self
+    }
+
+    /// Fixtures only: mutate the answer without pretending the machine took a move.
+    #[cfg(test)]
+    pub(crate) fn set_answer_for_test(
+        &mut self,
+        result: Option<SpawnResult>,
+        answered: Option<DateTime<Utc>>,
+    ) {
+        self.phase = match result {
+            Some(result) => terminal_answer(result, answered.unwrap_or(self.since)),
+            None => SpawnPhase::Requested,
+        };
+    }
+
+    /// Fixtures only: edit the terminal answer's result in place.
+    #[cfg(test)]
+    pub(crate) fn result_mut_for_test(&mut self) -> Option<&mut SpawnResult> {
+        match &mut self.phase {
+            SpawnPhase::Up { answer }
+            | SpawnPhase::Failed { answer }
+            | SpawnPhase::Expired { answer } => Some(&mut answer.result),
+            SpawnPhase::Requested | SpawnPhase::Running { .. } => None,
+        }
+    }
+
+    /// Fixtures only: replace just the answer's result, keeping its time when there is one.
+    #[cfg(test)]
+    pub(crate) fn set_result_for_test(&mut self, result: Option<SpawnResult>) {
+        let at = self.answered().unwrap_or(self.since);
+        self.set_answer_for_test(result, Some(at));
+    }
+
+    /// Fixtures only: move the answer's time when the record carries one.
+    #[cfg(test)]
+    pub(crate) fn set_answered_for_test(&mut self, at: Option<DateTime<Utc>>) {
+        if let (Some(result), Some(at)) = (self.result().cloned(), at) {
+            self.set_answer_for_test(Some(result), Some(at));
+        }
+    }
+}
+
+/// The answer a terminal spawn phase carries: one value, never a result and its time in two
+/// independent fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpawnAnswer {
+    pub result: SpawnResult,
+    /// The answering event's `ts`.
+    pub at: DateTime<Utc>,
+}
+
+/// What `/state` shows: the shape older peers read and write; the start of a running spawn is
+/// `State::spawn_started`. Inside the reducer it is one phase.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "Spawn")]
+pub struct SpawnWire {
+    pub request: SpawnRequested,
+    /// Who asked (the request's actor id).
+    pub by: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<SpawnResult>,
+    /// The request's `ts`.
+    pub since: DateTime<Utc>,
+    /// The answering event's `ts`; finished spawns are pruned 24 h after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<DateTime<Utc>>,
+    /// The replacement of this spawn's agent incarnation (#640), keyed on this record so a
+    /// later incarnation of the same agent id starts at `None`.
+    #[serde(default, skip_serializing_if = "crate::handoff::Handoff::is_none")]
+    pub handoff: crate::handoff::Handoff,
+}
+
+fn terminal_answer(result: SpawnResult, at: DateTime<Utc>) -> SpawnPhase {
+    let up = result.ok;
+    let expired = result.error.as_deref() == Some(SPAWN_EXPIRED);
+    let answer = SpawnAnswer { result, at };
+    if up {
+        SpawnPhase::Up { answer }
+    } else if expired {
+        SpawnPhase::Expired { answer }
+    } else {
+        SpawnPhase::Failed { answer }
+    }
+}
+
+impl From<SpawnWire> for Spawn {
+    fn from(w: SpawnWire) -> Self {
+        let phase = match w.result {
+            Some(result) => terminal_answer(result, w.answered.unwrap_or(w.since)),
+            None => SpawnPhase::Requested,
+        };
+        Self {
+            request: w.request,
+            by: w.by,
+            project: w.project,
+            since: w.since,
+            phase,
+            handoff: w.handoff,
+        }
+    }
+}
+
+impl From<Spawn> for SpawnWire {
+    fn from(s: Spawn) -> Self {
+        let (result, answered) = match s.phase {
+            SpawnPhase::Up { answer }
+            | SpawnPhase::Failed { answer }
+            | SpawnPhase::Expired { answer } => (Some(answer.result), Some(answer.at)),
+            SpawnPhase::Running { .. } | SpawnPhase::Requested => (None, None),
+        };
+        Self {
+            request: s.request,
+            by: s.by,
+            project: s.project,
+            result,
+            since: s.since,
+            answered,
+            handoff: s.handoff,
+        }
+    }
+}
+
+/// A `spawn.result` that folded before the request it answers. Whether its writer may answer is
+/// decidable only once the request is known, so every early answer carries writer and time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EarlySpawnResult {
+    pub result: SpawnResult,
+    /// The answering event's actor id.
+    pub by: String,
+    /// The answering event's `ts`.
+    pub at: DateTime<Utc>,
+}
+
+/// The `answered` error of a spawn that ran out of time before its host began it.
+pub const SPAWN_EXPIRED: &str = "expired";
+
+/// Where a spawn request stands (#503). This is the stored machine value: the data of a state
+/// exists only on that state. `SpawnPhaseKind` is its data-free projection for the transition
+/// table and readers that compare states.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpawnPhase {
+    Requested,
+    Running { start: SpawnStart },
+    Up { answer: SpawnAnswer },
+    Failed { answer: SpawnAnswer },
+    Expired { answer: SpawnAnswer },
+}
+
+impl SpawnPhase {
+    pub fn kind(&self) -> SpawnPhaseKind {
+        match self {
+            Self::Requested => SpawnPhaseKind::Requested,
+            Self::Running { .. } => SpawnPhaseKind::Running,
+            Self::Up { .. } => SpawnPhaseKind::Up,
+            Self::Failed { .. } => SpawnPhaseKind::Failed,
+            Self::Expired { .. } => SpawnPhaseKind::Expired,
+        }
+    }
+}
+
+/// The data-free spawn state the transition table matches on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnPhaseKind {
+    Requested,
+    Running,
+    Up,
+    Failed,
+    Expired,
+}
+
+/// What a writer tries to do to a spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnStep {
+    Start,
+    Ok,
+    Fail,
+    Expire,
+}
+
+/// The spawn transition table. A pair it does not list is refused; no side effects.
+pub fn spawn_next(from: SpawnPhaseKind, step: SpawnStep) -> Option<SpawnPhaseKind> {
+    use SpawnPhaseKind as P;
+    use SpawnStep as T;
+    match (from, step) {
+        (P::Requested, T::Start) => Some(P::Running),
+        (P::Requested | P::Running, T::Ok) => Some(P::Up),
+        (P::Requested | P::Running, T::Fail) => Some(P::Failed),
+        (P::Requested | P::Running, T::Expire) => Some(P::Expired),
+        // The pane came up after all: a correction, not a second answer.
+        (P::Failed | P::Expired, T::Ok) => Some(P::Up),
+        _ => None,
+    }
+}
+
+/// When a host began a spawn: the `spawn.started` that named it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpawnStart {
+    /// The host process that began it.
+    pub run: String,
+    pub at: DateTime<Utc>,
+}
+
+/// A `re`-linked event held for a `spawn.queued` that has not folded yet; `actor` and `at`
+/// are its envelope's, so the writer check and the replay order match the log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EarlyQueueEvent {
+    pub at: DateTime<Utc>,
+    pub actor: String,
+    pub kind: EarlyQueueKind,
+}
+
+/// What an `EarlyQueueEvent` carries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EarlyQueueKind {
+    /// `spawn.retry`: the host's claim of attempt `attempt`.
+    Retry { attempt: u32 },
+    /// `spawn.unqueued`: an outcome for the entry.
+    Unqueued {
+        outcome: Unqueued,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// The retry's `spawn.requested`: inserted as a spawn only while the entry is open.
+    Requested {
+        id: String,
+        request: Box<SpawnRequested>,
+        project: String,
+    },
+}
+
+/// How long an answered spawn stays in the state, measured against later events' `ts` (the
+/// reducer has no clock).
+pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
+impl State {
+    /// Whether `by` is the host of a spawn of `agent` that replaces `old` (#474): it may move
+    /// `old`'s tasks to `agent`.
+    pub fn takes_over(&self, agent: &str, old: &str, by: &str) -> bool {
+        self.replaced_by(agent, by).any(|r| r == old)
+    }
+
+    /// The agents a successful handoff to `agent` currently replaces, when the host of that
+    /// replacement spawn is `by` (#474). The current incarnation's own handoff state is the
+    /// authority: a replacement request that failed or expired is no proof (#553), and once
+    /// the replaced agent id is spawned again the old handoff's authority ends with that
+    /// incarnation (#640).
+    pub fn replaced_by<'a>(&'a self, agent: &'a str, by: &'a str) -> impl Iterator<Item = &'a str> {
+        self.spawns.values().filter_map(move |s| {
+            if s.request.agent != agent || by != format!("host:{}", s.request.host) {
+                return None;
+            }
+            let (_, target) = self.current_handoff_target(s)?;
+            Some(target.request.agent.as_str())
+        })
+    }
+
+    /// The replacement `by` on `agent`'s latest spawn, when the handoff that record opened was
+    /// answered ok (#640, #652): the work moved on, so the tree the spawn handed over belongs
+    /// to the replacement's own retire — never again to this incarnation's. A still-up
+    /// incarnation is a leftover the retire closes, not a writer to protect.
+    pub(crate) fn superseded(&self, agent: &str) -> Option<&str> {
+        match &self.spawn_of(agent)?.handoff {
+            crate::handoff::Handoff::Replaced { by, .. } => Some(by.as_str()),
+            _ => None,
+        }
+    }
+
+    /// A replacement up in the fleet continues the PR its replaced current incarnation first
+    /// delivered. The copy waits for the handoff proof; it never comes from a bare `replaces`
+    /// claim, and an answer that lands after `agent.up` completes the same inheritance then.
+    pub(super) fn inherit_delivered(&mut self, agent: &str) {
+        if !self.agents.contains_key(agent) || self.delivered.contains_key(agent) {
+            return;
+        }
+        let inherited = self
+            .spawns
+            .values()
+            .filter(|s| s.request.agent == agent)
+            .filter_map(|s| self.current_handoff_target(s).map(|target| (s, target)))
+            .max_by_key(|(s, _)| s.since)
+            .and_then(|(_, (_, target))| {
+                self.delivered.get(target.request.agent.as_str()).cloned()
+            });
+        if let Some(was) = inherited {
+            self.delivered.insert(agent.into(), was);
+        }
+    }
+
+    /// The newest agent whose successful spawn replaced `agent`, written by the host it names.
+    /// The replaced incarnation's own handoff state is the proof: an ok answer to a request
+    /// that never opened that handoff moves no implementer.
+    pub(super) fn successful_replacement_spawn_of(&self, agent: &str) -> Option<&Spawn> {
+        self.spawns
+            .values()
+            .filter(|sp| {
+                sp.by == format!("host:{}", sp.request.host)
+                    && self
+                        .current_handoff_target(sp)
+                        .is_some_and(|(_, target)| target.request.agent == agent)
+            })
+            .max_by_key(|sp| sp.since)
+    }
+
+    pub(super) fn successful_replacement_of(&self, agent: &str) -> Option<&str> {
+        self.successful_replacement_spawn_of(agent)
+            .map(|sp| sp.request.agent.as_str())
+    }
+
+    /// The latest `spawn.requested` for `agent`, with its request id, if the fleet spawned it.
+    pub fn spawn_entry_of(&self, agent: &str) -> Option<(&String, &Spawn)> {
+        self.spawns
+            .iter()
+            .filter(|(_, s)| s.request.agent == agent)
+            .max_by_key(|(_, s)| s.since)
+    }
+
+    /// The latest `spawn.requested` for `agent`, if the fleet spawned it.
+    pub fn spawn_of(&self, agent: &str) -> Option<&Spawn> {
+        self.spawn_entry_of(agent).map(|(_, s)| s)
+    }
+
+    /// The spawn a handoff's `replaces` names. Since #640 that is the replaced incarnation's
+    /// spawn request id; events written before it name the agent id, and resolve to its latest
+    /// spawn.
+    pub fn replacement_target(&self, replaces: &str) -> Option<(&String, &Spawn)> {
+        if let Some((id, sp)) = self.spawns.get_key_value(replaces) {
+            return Some((id, sp));
+        }
+        self.spawn_entry_of(replaces)
+    }
+
+    /// The agent id a handoff's `replaces` refers to: through its spawn id on #640 events,
+    /// or the legacy value itself, which already was the agent id.
+    pub fn replaced_agent<'a>(&'a self, replaces: &'a str) -> &'a str {
+        self.replacement_target(replaces)
+            .map(|(_, sp)| sp.request.agent.as_str())
+            .unwrap_or(replaces)
+    }
+
+    fn replacement_target_before(
+        &self,
+        replaces: &str,
+        before: DateTime<Utc>,
+    ) -> Option<(&String, &Spawn)> {
+        if let Some((id, sp)) = self.spawns.get_key_value(replaces)
+            && sp.since <= before
+        {
+            return Some((id, sp));
+        }
+        self.spawns
+            .iter()
+            .filter(|(_, s)| s.request.agent == replaces && s.since <= before)
+            .max_by_key(|(_, s)| s.since)
+    }
+
+    /// The replaced incarnation `replacement` verifiably took over, historical or current:
+    /// its own spawn succeeded, and the target's handoff state names this replacement as the
+    /// one that replaced it. A bare `replaces` claim is never enough.
+    ///
+    /// New-style requests name the target spawn id. Legacy requests name the agent id; since
+    /// `Handoff::Replaced` keeps the replacement agent rather than the request id, choose the
+    /// newest matching replaced incarnation deterministically.
+    pub(crate) fn handoff_target<'a>(
+        &'a self,
+        replacement: &Spawn,
+    ) -> Option<(&'a String, &'a Spawn)> {
+        if !replacement.result().is_some_and(|r| r.ok) {
+            return None;
+        }
+        let replaces = replacement.request.replaces.as_deref()?;
+        let target = if let Some(target) = self.spawns.get_key_value(replaces) {
+            Some(target)
+        } else {
+            self.spawns
+                .iter()
+                .filter(|(_, target)| {
+                    target.request.agent == replaces
+                        && matches!(
+                            &target.handoff,
+                            crate::handoff::Handoff::Replaced { by, .. }
+                                if by == &replacement.request.agent
+                        )
+                })
+                .max_by_key(|(_, target)| target.since)
+        }?;
+        match &target.1.handoff {
+            crate::handoff::Handoff::Replaced { by, .. } if by == &replacement.request.agent => {
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same proof, valid only while the replaced spawn is still its agent id's current
+    /// incarnation. Once the id is spawned again, the old replacement must not gather work
+    /// the new incarnation owns.
+    pub(crate) fn current_handoff_target<'a>(
+        &'a self,
+        replacement: &Spawn,
+    ) -> Option<(&'a String, &'a Spawn)> {
+        let (id, target) = self.handoff_target(replacement)?;
+        let (current, _) = self.spawn_entry_of(&target.request.agent)?;
+        (current == id).then_some((id, target))
+    }
+
+    /// The current handoff proof for the newest spawn record shaped like request `r`.
+    pub(crate) fn current_handoff_target_of_request<'a>(
+        &'a self,
+        r: &SpawnRequested,
+    ) -> Option<(&'a String, &'a Spawn)> {
+        let replacement = self
+            .spawns
+            .values()
+            .filter(|s| s.request.agent == r.agent && s.request.replaces == r.replaces)
+            .max_by_key(|s| s.since)?;
+        self.current_handoff_target(replacement)
+    }
+
+    /// Whether the hub must refuse this `spawn.requested` under the handoff table (#640).
+    /// Like the ownership writes, the check runs under the hub lock, making the check and the
+    /// append one step.
+    pub fn refuses_handoff_request(&self, e: &Event) -> Option<String> {
+        let crate::event::Body::Known(Known::SpawnRequested(d)) = &e.body else {
+            return None;
+        };
+        let replaces = d.replaces.as_deref()?;
+        let Some((_, target)) = self.replacement_target(replaces) else {
+            return Some(format!("handoff target {replaces} has no spawn record"));
+        };
+        let input = crate::handoff::Input::Request {
+            spawn: e.id.clone(),
+            to: d.profile.clone(),
+            why: d.handoff.unwrap_or(crate::handoff::Why::Manual),
+            at: e.ts,
+        };
+        if crate::handoff::next(&target.handoff, &input).is_some() {
+            None
+        } else {
+            Some(format!(
+                "{} already has a replacement {:?}",
+                target.request.agent, target.handoff
+            ))
+        }
+    }
+
+    /// #503: a replacement request nobody will answer stops holding its agent's handoff open.
+    /// It lapses once its record is pruned, or while it was never started past the window a
+    /// host still begins a request in, its agent not up. A late answer still lands through the
+    /// table (`Failed -> Replaced` for the same spawn).
+    pub(super) fn lapse_handoffs(&mut self, now: DateTime<Utc>) {
+        let lapsed: Vec<(String, String)> = self
+            .spawns
+            .iter()
+            .filter_map(|(id, sp)| match &sp.handoff {
+                crate::handoff::Handoff::Requested { spawn, .. } => {
+                    let dead = match self.spawns.get(spawn) {
+                        None => true,
+                        Some(r) => {
+                            r.start().is_none()
+                                && r.result().is_none()
+                                && now - r.since > crate::spawn::REQUEST_MAX_AGE
+                                && !self.agents.contains_key(&r.request.agent)
+                        }
+                    };
+                    dead.then(|| (id.clone(), spawn.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, spawn) in lapsed {
+            let input = crate::handoff::Input::Lapsed { spawn, at: now };
+            if let Some(sp) = self.spawns.get_mut(&id)
+                && let Some(next) = crate::handoff::next(&sp.handoff, &input)
+            {
+                sp.handoff = next;
+            }
+        }
+    }
+
+    /// Where the spawn `id` stands, read from its answer and its start (#503).
+    /// Folds `by`'s answer `d` at `at` into spawn `id`: only the host it names may answer, for
+    /// the agent it asked for, only where the spawn table lists the move (#503), and never a
+    /// success for a tree a retire owns (#505).
+    pub(super) fn answer_spawn(
+        &mut self,
+        id: &str,
+        by: &str,
+        d: &SpawnResult,
+        at: DateTime<Utc>,
+    ) -> bool {
+        let step = if d.ok {
+            SpawnStep::Ok
+        } else if d.error.as_deref() == Some(SPAWN_EXPIRED) {
+            SpawnStep::Expire
+        } else {
+            SpawnStep::Fail
+        };
+        if self
+            .spawns
+            .get(id)
+            .is_some_and(|s| by == format!("host:{}", s.request.host) && d.agent == s.request.agent)
+            && spawn_next(self.spawn_phase(id), step).is_some()
+            && let Some(s) = self.spawns.get_mut(id)
+            // A retire owns the tree this spawn claims: a success for it is refused (#505).
+            && !(d.ok && retire_owns_landed(&self.retiring, &s.request, d.worktree.as_deref()))
+        {
+            if d.ok {
+                self.spawned.insert(s.request.agent.clone());
+            }
+            s.phase = terminal_answer(d.clone(), at);
+            return true;
+        }
+        false
+    }
+
+    /// The down of the pane a replaced incarnation's own spawn result named closes that
+    /// incarnation. A down of another session is refused before this is called, and a pane the
+    /// handoff did not name never closes it (#640).
+    pub(super) fn close_handed_off(&mut self, agent: &str, pane: &str) {
+        for sp in self.spawns.values_mut() {
+            if sp.request.agent != agent
+                || sp.result().and_then(|r| r.pane.as_deref()) != Some(pane)
+            {
+                continue;
+            }
+            if let Some(next) = crate::handoff::next(&sp.handoff, &crate::handoff::Input::OldClosed)
+            {
+                sp.handoff = next;
+            }
+        }
+    }
+
+    /// Fold a replacement spawn's accepted result into the handoff state of the spawn it
+    /// replaces. The input names the replacement request's id, so a result of any other
+    /// attempt is refused by the table.
+    pub(super) fn apply_handoff_result(
+        &mut self,
+        replacement: &str,
+        d: &SpawnResult,
+        at: DateTime<Utc>,
+    ) {
+        let Some(replacing) = self.spawns.get(replacement) else {
+            return;
+        };
+        if replacing.request.replaces.is_none() {
+            return;
+        }
+        // The handoff itself names the replacement request, so a legacy `replaces` (an agent
+        // id) still resolves to the incarnation the request opened even when a newer
+        // incarnation of that agent has appeared since (#640).
+        let target = self.spawns.iter().find_map(|(id, sp)| match &sp.handoff {
+            crate::handoff::Handoff::Requested { spawn, .. }
+            | crate::handoff::Handoff::Failed { spawn, .. }
+                if spawn == replacement =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        });
+        let Some(target) = target else {
+            return;
+        };
+        let input = crate::handoff::Input::Result {
+            spawn: replacement.to_string(),
+            agent: d.agent.clone(),
+            ok: d.ok,
+            error: d.error.clone(),
+            at,
+        };
+        let mut replaced = false;
+        if let Some(sp) = self.spawns.get_mut(&target)
+            && let Some(next) = crate::handoff::next(&sp.handoff, &input)
+        {
+            replaced = matches!(next, crate::handoff::Handoff::Replaced { .. });
+            sp.handoff = next;
+        }
+        if replaced {
+            self.inherit_delivered(&d.agent);
+        }
+    }
+
+    /// A `spawn.requested` naming the queue entry `re` closes it `started`, and so may exist;
+    /// an entry already `Left` refuses it — a drop or a start that folded first wins, and no
+    /// host ever runs a request that folded refused.
+    pub(super) fn queue_request(
+        &mut self,
+        re: &str,
+        id: &str,
+        actor: &str,
+        at: DateTime<Utc>,
+    ) -> bool {
+        let Some(q) = self.queued.get_mut(re) else {
+            return false;
+        };
+        // The retry is written as the requester: no one else's counts. Its host may differ
+        // from the entry's: the retry's `decide` can reroute.
+        if actor != q.by {
+            return false;
+        }
+        match crate::queued::next(
+            &q.phase,
+            &crate::queued::Move::Started {
+                spawn: Some(id),
+                at,
+            },
+        ) {
+            Some(p) => {
+                q.phase = p;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The `spawn.requested` half of the fold arm, shared by the live path and the replay of
+    /// one that folded before its `spawn.queued` did.
+    pub(super) fn insert_spawn(
+        &mut self,
+        id: &str,
+        d: SpawnRequested,
+        by: String,
+        project: String,
+        at: DateTime<Utc>,
+    ) {
+        // Resolve the target before inserting this request: `replaces` names the replaced
+        // incarnation's spawn id or its agent id, never this replacement's own.
+        let target = d
+            .replaces
+            .as_deref()
+            .and_then(|r| self.replacement_target_before(r, at))
+            .map(|(id, _)| id.clone());
+        let input = crate::handoff::Input::Request {
+            spawn: id.to_string(),
+            to: d.profile.clone(),
+            why: d.handoff.unwrap_or(crate::handoff::Why::Manual),
+            at,
+        };
+        let spawn = Spawn::requested(d, by, project, at);
+        self.spawns.insert(id.to_string(), spawn);
+        if let Some(sp) = target.and_then(|t| self.spawns.get_mut(&t))
+            && let Some(next) = crate::handoff::next(&sp.handoff, &input)
+        {
+            sp.handoff = next;
+        }
+        let mut early = self.early_spawn_results.remove(id).unwrap_or_default();
+        early.sort_by_key(|answer| answer.at);
+        for answer in early {
+            if self.answer_spawn(id, &answer.by, &answer.result, answer.at) {
+                self.apply_handoff_result(id, &answer.result, answer.at);
+            }
+        }
+    }
+
+    /// `ev` names the `spawn.queued` `re`: apply it when the entry exists, else hold it —
+    /// replica order is not causal, so it replays when the entry itself folds.
+    pub(super) fn queue_event(&mut self, re: &str, ev: EarlyQueueEvent) {
+        if self.queued.contains_key(re) {
+            self.apply_queue_event(re, ev);
+        } else {
+            self.early_queue_events
+                .entry(re.to_string())
+                .or_default()
+                .push(ev);
+        }
+    }
+
+    /// One `re`-linked queue event against the entry's transition table (`queued::next`);
+    /// the writer check lives here too, so a replayed early event cannot skip it.
+    pub(super) fn apply_queue_event(&mut self, re: &str, ev: EarlyQueueEvent) {
+        let host = self
+            .queued
+            .get(re)
+            .map(|q| format!("host:{}", q.request.host));
+        match ev.kind {
+            EarlyQueueKind::Retry { attempt } => {
+                if let Some(q) = self.queued.get_mut(re)
+                    && Some(&ev.actor) == host.as_ref()
+                    && let Some(p) = crate::queued::next(
+                        &q.phase,
+                        &crate::queued::Move::Try { attempt, at: ev.at },
+                    )
+                {
+                    q.phase = p;
+                }
+            }
+            EarlyQueueKind::Unqueued { outcome, detail } => {
+                let Some(q) = self.queued.get_mut(re) else {
+                    return;
+                };
+                // The requester drops its own; every other outcome is the retrying host's.
+                let legit = match outcome {
+                    Unqueued::Dropped => ev.actor == q.by,
+                    _ => Some(&ev.actor) == host.as_ref(),
+                };
+                if !legit {
+                    return;
+                }
+                let mv = match outcome {
+                    Unqueued::Started => crate::queued::Move::Started {
+                        spawn: None,
+                        at: ev.at,
+                    },
+                    Unqueued::Dropped => crate::queued::Move::Dropped {
+                        detail: &detail,
+                        at: ev.at,
+                    },
+                    Unqueued::Expired => crate::queued::Move::Expired {
+                        detail: &detail,
+                        at: ev.at,
+                    },
+                    Unqueued::Failed => crate::queued::Move::Failed {
+                        detail: &detail,
+                        at: ev.at,
+                    },
+                };
+                if let Some(p) = crate::queued::next(&q.phase, &mv) {
+                    q.phase = p;
+                    if q.tell_sent
+                        && let Some(told) =
+                            crate::queued::next(&q.phase, &crate::queued::Move::Told)
+                    {
+                        q.phase = told;
+                    }
+                }
+            }
+            EarlyQueueKind::Requested {
+                id,
+                request,
+                project,
+            } => {
+                if self.queue_request(re, &id, &ev.actor, ev.at) {
+                    self.insert_spawn(&id, *request, ev.actor, project, ev.at);
+                }
+            }
+        }
+    }
+
+    /// Puts each unanswered spawn a received `/state` says was started back on `Running`.
+    pub fn read_starts(&mut self) {
+        for (id, start) in &self.spawn_started {
+            if let Some(s) = self.spawns.get_mut(id)
+                && s.phase == SpawnPhase::Requested
+            {
+                s.phase = SpawnPhase::Running {
+                    start: start.clone(),
+                };
+            }
+        }
+    }
+
+    pub fn spawn_phase(&self, id: &str) -> SpawnPhaseKind {
+        self.spawns
+            .get(id)
+            .map_or(SpawnPhaseKind::Requested, |s| s.phase.kind())
+    }
+
+    /// The worktree the fleet assigned each agent at spawn on `host`, by agent id: the host's
+    /// `spawn.result`, never where the agent's pane stands now (`usage.cwd` follows a `cd`).
+    /// Exact rule: among the spawns of an agent that is up (in `agents`) on `host`, drop any the
+    /// agent requested for itself, and any not answered `ok` with a worktree; the one requested
+    /// LAST (`since`) gives the root. An agent re-spawned into a new worktree so moves with it.
+    /// An up agent no one else spawned here (started by hand) has its `first_cwd`; one whose spawn
+    /// failed or is unanswered, or with neither, has `None`.
+    ///
+    /// Threat model: `kill` guards against honest-but-mistaken agents, not deliberate
+    /// impersonation. The hub's one shared bearer token already lets any holder post as any
+    /// actor id, a fleet-wide limit out of scope here.
+    pub fn assigned_worktrees(&self, host: &str) -> Vec<(String, Option<String>)> {
+        self.assigned_worktree_details(host)
+            .into_iter()
+            .map(|a| (a.agent, a.worktree))
+            .collect()
+    }
+
+    /// `assigned_worktrees`, with whether the assigning spawn was `--in-place` or inherited that
+    /// home through a handoff chain: that checkout is the agent's home, where a spawn into an
+    /// existing checkout is not.
+    pub fn assigned_worktree_details(&self, host: &str) -> Vec<AssignedWorktree> {
+        // Home semantics follow the work through handoffs, even one written before the request
+        // itself carried the bit. Only successful, externally requested spawns prove the chain;
+        // a failed handoff does not erase its parent, matching the assignment rule below.
+        let mut ordered: Vec<_> = self.spawns.iter().collect();
+        ordered.sort_by(|(ai, a), (bi, b)| a.since.cmp(&b.since).then_with(|| ai.cmp(bi)));
+        let mut lineage: BTreeMap<&str, (String, bool)> = BTreeMap::new();
+        let mut home_by_event: BTreeMap<&str, bool> = BTreeMap::new();
+        for (event, s) in ordered {
+            let agent = s.request.agent.as_str();
+            if s.request.host != host || s.by == agent {
+                continue;
+            }
+            let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
+                continue;
+            };
+            let inherited = self
+                .handoff_target(s)
+                .and_then(|(_, target)| lineage.get(target.request.agent.as_str()))
+                .is_some_and(|(old_tree, home)| *home && *old_tree == tree);
+            let home = s.request.in_place || inherited;
+            home_by_event.insert(event.as_str(), home);
+            lineage.insert(agent, (tree, home));
+        }
+        let mut out: BTreeMap<&str, (DateTime<Utc>, Option<String>, bool)> = BTreeMap::new();
+        for (event, s) in self.spawns.iter() {
+            let agent = s.request.agent.as_str();
+            if s.request.host != host || s.by == agent || !self.agents.contains_key(agent) {
+                continue;
+            }
+            let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
+                out.entry(agent).or_insert((s.since, None, false));
+                continue;
+            };
+            let slot = out.entry(agent).or_insert((s.since, None, false));
+            if slot.1.is_none() || s.since >= slot.0 {
+                let home = home_by_event.get(event.as_str()).copied().unwrap_or(false);
+                *slot = (s.since, Some(tree), home);
+            }
+        }
+        for (id, a) in &self.agents {
+            if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id)) {
+                out.entry(id).or_insert((a.since, Some(cwd.clone()), false));
+            }
+        }
+        out.into_iter()
+            .map(|(a, (_, worktree, in_place))| AssignedWorktree {
+                agent: a.to_string(),
+                worktree,
+                in_place,
+            })
+            .collect()
+    }
+
+    /// Whether a spawn of `agent` asked after `since` is pending or succeeded. A failed one
+    /// starts no new life.
+    pub fn respawned_since(&self, agent: &str, since: DateTime<Utc>) -> bool {
+        respawned(&self.spawns, agent, since)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::*;
+    use crate::state::tests::{
+        by, ev, from, handoff_req_ev, ready_by, spawn_answer, spawn_req_ev, spawn_result_ev,
+    };
+
+    #[test]
+    fn the_spawn_table_moves_only_along_its_listed_edges() {
+        use SpawnPhaseKind as P;
+        use SpawnStep as T;
+        let phases = [P::Requested, P::Running, P::Up, P::Failed, P::Expired];
+        let steps = [T::Start, T::Ok, T::Fail, T::Expire];
+        let legal = [
+            (P::Requested, T::Start, P::Running),
+            (P::Requested, T::Ok, P::Up),
+            (P::Requested, T::Fail, P::Failed),
+            (P::Requested, T::Expire, P::Expired),
+            (P::Running, T::Ok, P::Up),
+            (P::Running, T::Fail, P::Failed),
+            (P::Running, T::Expire, P::Expired),
+            // A pane that came up after its request failed or expired is a correction.
+            (P::Failed, T::Ok, P::Up),
+            (P::Expired, T::Ok, P::Up),
+        ];
+        for from in phases {
+            for step in steps {
+                let want = legal
+                    .iter()
+                    .find(|(f, s, _)| *f == from && *s == step)
+                    .map(|(_, _, to)| *to);
+                assert_eq!(spawn_next(from, step), want, "{from:?} + {step:?}");
+            }
+        }
+    }
+
+    /// The `spawn.requested` for `dv-1` on host `h`, asked by an agent, and its id.
+    fn spawn_asked() -> (Event, String) {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request))).into_event();
+        (req.clone(), req.id)
+    }
+
+    fn spawn_started(host: &str, re: &str, run: &str) -> Event {
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: format!("host:{host}"),
+            },
+            "p",
+            Known::SpawnStarted(SpawnStarted {
+                agent: "agent:h/s/dv-1".into(),
+                run: run.into(),
+            }),
+        );
+        e.re = Some(re.into());
+        e.into_event()
+    }
+
+    fn spawn_ok(pane: &str) -> SpawnResult {
+        SpawnResult {
+            agent: "agent:h/s/dv-1".into(),
+            ok: true,
+            pane: Some(pane.into()),
+            worktree: Some("/w".into()),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn the_spawn_record_carries_its_running_start_then_its_answer() {
+        let (req, re) = spawn_asked();
+        let start = spawn_started("h", &re, "run1");
+        let answer = spawn_answer("h", &re, spawn_ok("p1"));
+        let answered_at = answer.ts;
+        let running = State::fold(&[req.clone(), start.clone()]);
+        let sp = &running.spawns[&re];
+        assert!(
+            matches!(&sp.phase, SpawnPhase::Running { start } if start.run == "run1"),
+            "the start is data on Running, not a separate fact: {:?}",
+            sp.phase
+        );
+        assert!(sp.result().is_none() && sp.answered().is_none());
+        // The wire keeps the old shape, and a reader of it gets the same record back.
+        let wire = serde_json::to_value(&running).unwrap();
+        assert!(wire["spawns"][&re].get("started").is_none());
+        assert_eq!(wire["spawn_started"][&re]["run"], "run1");
+        let mut read: State = serde_json::from_value(wire).unwrap();
+        read.read_starts();
+        assert_eq!(read.spawns[&re], *sp);
+
+        let up = State::fold(&[req, start, answer]);
+        let sp = &up.spawns[&re];
+        assert!(
+            matches!(&sp.phase, SpawnPhase::Up { answer } if answer.at == answered_at),
+            "the result and its time are the one answer on Up: {:?}",
+            sp.phase
+        );
+        assert_eq!(sp.result().unwrap().pane.as_deref(), Some("p1"));
+        assert_eq!(sp.answered(), Some(answered_at));
+    }
+
+    #[test]
+    fn an_older_wire_spawn_still_folds_into_the_phase_it_describes() {
+        let (req, re) = spawn_asked();
+        let folded = State::fold(&[req]);
+        let base = folded.spawns[&re].clone();
+        let mut wire = serde_json::to_value(base).unwrap();
+        let at = Utc::now();
+        wire["result"] = serde_json::to_value(spawn_ok("p1")).unwrap();
+        wire["answered"] = serde_json::to_value(at).unwrap();
+        let sp: Spawn = serde_json::from_value(wire).unwrap();
+        assert!(
+            matches!(&sp.phase, SpawnPhase::Up { answer } if answer.at == at),
+            "legacy result+answered wire data becomes one terminal answer"
+        );
+        assert_eq!(sp.result().unwrap().pane.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn a_started_spawn_answered_ok_by_its_host_is_up() {
+        let (req, re) = spawn_asked();
+        let events = [
+            req,
+            spawn_started("h", &re, "run1"),
+            spawn_answer("h", &re, spawn_ok("p1")),
+        ];
+        let s = State::fold(&events);
+        assert_eq!(s.spawn_phase(&re), SpawnPhaseKind::Up);
+        assert!(
+            s.spawns[&re].start().is_none(),
+            "the run is data of Running; Up carries only its answer"
+        );
+        assert!(s.spawned.contains("agent:h/s/dv-1"));
+    }
+
+    #[test]
+    fn a_start_from_another_host_or_after_the_answer_is_refused() {
+        let (req, re) = spawn_asked();
+        let other = State::fold(&[req.clone(), spawn_started("other", &re, "r")]);
+        assert!(
+            other.spawns[&re].start().is_none(),
+            "only the named host starts it"
+        );
+        let late = State::fold(&[
+            req,
+            spawn_answer("h", &re, spawn_ok("p1")),
+            spawn_started("h", &re, "r"),
+        ]);
+        assert!(
+            late.spawns[&re].start().is_none(),
+            "a late start of an answered spawn"
+        );
+    }
+
+    #[test]
+    fn a_result_from_another_host_or_a_second_ok_on_up_is_refused() {
+        let (req, re) = spawn_asked();
+        let other = State::fold(&[req.clone(), spawn_answer("other", &re, spawn_ok("p0"))]);
+        assert_eq!(other.spawn_phase(&re), SpawnPhaseKind::Requested);
+        let twice = State::fold(&[
+            req,
+            spawn_answer("h", &re, spawn_ok("p1")),
+            spawn_answer("h", &re, spawn_ok("p2")),
+        ]);
+        assert_eq!(
+            twice.spawns[&re].result().unwrap().pane.as_deref(),
+            Some("p1")
+        );
+    }
+
+    #[test]
+    fn an_ok_after_the_spawn_expired_corrects_it_to_up() {
+        let (req, re) = spawn_asked();
+        let expired = SpawnResult {
+            agent: "agent:h/s/dv-1".into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some(SPAWN_EXPIRED.into()),
+        };
+        let s = State::fold(&[
+            req,
+            spawn_answer("h", &re, expired),
+            spawn_answer("h", &re, spawn_ok("p1")),
+        ]);
+        assert_eq!(s.spawn_phase(&re), SpawnPhaseKind::Up);
+        assert!(
+            s.spawned.contains("agent:h/s/dv-1"),
+            "the correction counts as spawned"
+        );
+    }
+
+    #[test]
+    fn held_early_answers_apply_in_time_order_so_a_later_ok_corrects_an_earlier_failure() {
+        let (req, re) = spawn_asked();
+        let failed = SpawnResult {
+            agent: "agent:h/s/dv-1".into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("no pane".into()),
+        };
+        let t1 = Utc::now();
+        let t2 = t1 + chrono::Duration::seconds(5);
+        let at = |mut e: Event, ts| {
+            e.ts = ts;
+            e
+        };
+        let fail = at(spawn_answer("h", &re, failed), t1);
+        let ok = at(spawn_answer("h", &re, spawn_ok("p1")), t2);
+        for answers in [[fail.clone(), ok.clone()], [ok, fail]] {
+            let mut log = answers.to_vec();
+            log.push(req.clone());
+            let s = State::fold(&log);
+            assert_eq!(s.spawn_phase(&re), SpawnPhaseKind::Up, "{log:?}");
+            assert_eq!(s.spawns[&re].answered(), Some(t2));
+            assert!(s.spawned.contains("agent:h/s/dv-1"));
+            assert!(
+                s.early_spawn_results.is_empty(),
+                "held answers are consumed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_spawn_that_was_never_started_still_takes_its_answer() {
+        // Logs written before the started event have no `spawn.started`.
+        let (req, re) = spawn_asked();
+        let s = State::fold(&[req, spawn_answer("h", &re, spawn_ok("p1"))]);
+        assert_eq!(s.spawn_phase(&re), SpawnPhaseKind::Up);
+    }
+
+    #[test]
+    fn a_successful_spawns_cache_proof_outlives_the_spawn_records_prune() {
+        let now = Utc::now();
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let mut req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request)));
+        req.ts = now - chrono::Duration::hours(48);
+        let id = req.id.clone();
+        let mut res = ev(
+            ActorKind::Host,
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: true,
+                pane: None,
+                worktree: Some("/w".into()),
+                error: None,
+            }),
+        )
+        .re(&id);
+        res.ts = now - chrono::Duration::hours(47);
+        let mut later = ev(
+            ActorKind::Host,
+            Known::AgentState(AgentStateChanged {
+                agent: "agent:h/s/other".into(),
+                state: AgentState::Idle,
+                session: None,
+            }),
+        );
+        later.ts = now;
+        let events: Vec<Event> = [req.into_event(), res.into_event(), later.into_event()].into();
+        let s = State::fold(&events);
+        assert!(
+            s.spawns.is_empty(),
+            "the 24 h spawn record itself is pruned"
+        );
+        assert!(
+            s.spawned.contains("agent:h/s/dv-1"),
+            "its compact proof stays"
+        );
+    }
+
+    #[test]
+    fn an_agents_assigned_worktree_is_its_spawn_result_and_never_where_its_pane_stands() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let res = |ok, wt: Option<&str>| SpawnResult {
+            agent: "agent:h/s/a".into(),
+            ok,
+            pane: None,
+            worktree: wt.map(str::to_string),
+            error: None,
+        };
+        let mut s = State::default();
+        let now = Utc::now();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: now,
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: Some(Usage {
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some("/w/other".into()),
+                    ts: now,
+                }),
+            },
+        );
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn::requested(req, "x".into(), "p".into(), now)
+                .with_answer_for_test(Some(res(true, Some("/w/mine"))), Some(now)),
+        );
+        let want = vec![("agent:h/s/a".to_string(), Some("/w/mine".to_string()))];
+        assert_eq!(
+            s.assigned_worktrees("h"),
+            want,
+            "pane cwd /w/other is ignored"
+        );
+        assert!(s.assigned_worktrees("elsewhere").is_empty());
+        // a failed or unanswered spawn assigns nothing
+        s.spawns
+            .get_mut("e1")
+            .unwrap()
+            .set_result_for_test(Some(res(false, Some("/w/mine"))));
+        assert_eq!(s.assigned_worktrees("h")[0].1, None);
+        s.spawns.get_mut("e1").unwrap().set_result_for_test(None);
+        assert_eq!(s.assigned_worktrees("h")[0].1, None);
+        // a spawn the agent wrote for itself assigns nothing: no record, so fail closed
+        s.spawns.get_mut("e1").unwrap().by = "agent:h/s/a".into();
+        s.spawns
+            .get_mut("e1")
+            .unwrap()
+            .set_result_for_test(Some(res(true, Some("/w/foreign"))));
+        assert!(s.assigned_worktrees("h").is_empty(), "self-spawn ignored");
+        // a coordinator spawn stands; the agent's later self-spawn does not displace it
+        let mut w1 = s.spawns["e1"].clone();
+        w1.by = "agent:h/s/coord".into();
+        w1.since = now - chrono::Duration::minutes(10);
+        w1.set_result_for_test(Some(res(true, Some("/w/mine"))));
+        s.spawns.insert("e0".into(), w1.clone());
+        assert_eq!(s.assigned_worktrees("h"), want);
+        // re-spawned into a new worktree: the most recent successful spawn wins
+        let mut w2 = w1.clone();
+        w2.since = now - chrono::Duration::minutes(5);
+        w2.set_result_for_test(Some(res(true, Some("/w/second"))));
+        s.spawns.insert("e00".into(), w2.clone());
+        let second = vec![("agent:h/s/a".to_string(), Some("/w/second".to_string()))];
+        assert_eq!(
+            s.assigned_worktrees("h"),
+            second,
+            "W1 then W2 gives W2, whatever the key order"
+        );
+        // a later failed spawn does not displace it
+        let mut w3 = w2;
+        w3.since = now - chrono::Duration::minutes(1);
+        w3.set_result_for_test(Some(res(false, None)));
+        s.spawns.insert("e000".into(), w3);
+        assert_eq!(s.assigned_worktrees("h"), second);
+        // an agent that is down has no root
+        let gone = s.agents.remove("agent:h/s/a").unwrap();
+        assert!(s.assigned_worktrees("h").is_empty());
+        s.agents.insert("agent:h/s/a".into(), gone);
+        // an agent nobody spawned is absent: its root fails closed
+        s.spawns.clear();
+        assert!(s.assigned_worktrees("h").is_empty());
+    }
+
+    #[test]
+    fn assigned_worktree_details_marks_only_an_in_place_spawn() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let mut s = State::default();
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: now,
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        let spawn = |request: SpawnRequested, since| {
+            crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
+                .with_answer_for_test(
+                    Some(SpawnResult {
+                        agent: "agent:h/s/a".into(),
+                        ok: true,
+                        pane: None,
+                        worktree: Some("/checkout/main".into()),
+                        error: None,
+                    }),
+                    None,
+                )
+        };
+        s.spawns.insert("e1".into(), spawn(req.clone(), now));
+        assert_eq!(
+            s.assigned_worktree_details("h")[0],
+            AssignedWorktree {
+                agent: "agent:h/s/a".into(),
+                worktree: Some("/checkout/main".into()),
+                in_place: false,
+            }
+        );
+        let mut in_place = req;
+        in_place.in_place = true;
+        s.spawns.insert(
+            "e2".into(),
+            spawn(in_place, now + chrono::Duration::minutes(1)),
+        );
+        assert!(
+            s.assigned_worktree_details("h")[0].in_place,
+            "the latest successful spawn carries the home rule"
+        );
+    }
+
+    #[test]
+    fn a_handoff_chain_inherits_an_in_place_home() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "x", "agent": "agent:h/s/x", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let spawn = |request: SpawnRequested, since, tree: &str| {
+            let agent = request.agent.clone();
+            crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
+                .with_answer_for_test(
+                    Some(SpawnResult {
+                        agent,
+                        ok: true,
+                        pane: None,
+                        worktree: Some(tree.into()),
+                        error: None,
+                    }),
+                    None,
+                )
+        };
+        let live = || Agent {
+            life: String::new(),
+            host: "h".into(),
+            kind: None,
+            pane: None,
+            state: AgentState::Idle,
+            since: now,
+            worked: None,
+            finished: None,
+            session: String::new(),
+            usage: None,
+        };
+        let mut a = req.clone();
+        a.name = "a".into();
+        a.agent = "agent:h/s/a".into();
+        a.in_place = true;
+        let mut b = req.clone();
+        b.name = "b".into();
+        b.agent = "agent:h/s/b".into();
+        b.worktree = Some("/main".into());
+        b.replaces = Some(a.agent.clone());
+        let mut c = req.clone();
+        c.name = "c".into();
+        c.agent = "agent:h/s/c".into();
+        c.worktree = Some("/main".into());
+        c.replaces = Some(b.agent.clone());
+        let mut moved = req.clone();
+        moved.name = "moved".into();
+        moved.agent = "agent:h/s/moved".into();
+        moved.worktree = Some("/other".into());
+        moved.replaces = Some(c.agent.clone());
+        let mut s = State::default();
+        s.agents.insert(c.agent.clone(), live());
+        s.agents.insert(moved.agent.clone(), live());
+        let mut first = spawn(a, now, "/main");
+        first.handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/b".into(),
+            old_closed: true,
+        };
+        let mut second = spawn(b, now + chrono::Duration::minutes(1), "/main");
+        second.handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/c".into(),
+            old_closed: true,
+        };
+        let mut third = spawn(c, now + chrono::Duration::minutes(2), "/main");
+        third.handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/moved".into(),
+            old_closed: true,
+        };
+        s.spawns.insert("e1".into(), first);
+        s.spawns.insert("e2".into(), second);
+        s.spawns.insert("e3".into(), third);
+        s.spawns.insert(
+            "e4".into(),
+            spawn(moved, now + chrono::Duration::minutes(3), "/other"),
+        );
+        let got = s.assigned_worktree_details("h");
+        assert!(
+            got.iter()
+                .find(|a| a.agent == "agent:h/s/c")
+                .unwrap()
+                .in_place,
+            "a legacy handoff chain still proves the checkout home"
+        );
+        assert!(
+            !got.iter()
+                .find(|a| a.agent == "agent:h/s/moved")
+                .unwrap()
+                .in_place,
+            "a different checkout does not inherit it"
+        );
+    }
+
+    #[test]
+    fn a_hand_started_agents_root_is_where_its_host_first_saw_it() {
+        let a = "agent:h/s/a".to_string();
+        let use_at = |kind, cwd: &str| {
+            ev(
+                kind,
+                Known::AgentUsage(AgentUsage {
+                    agent: a.clone(),
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some(cwd.into()),
+                    session: None,
+                    context_tokens: None,
+                    context_session: None,
+                }),
+            )
+        };
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.assigned_worktrees("h").is_empty(), "no record yet");
+        s.apply(&use_at(ActorKind::Agent, "/w/foreign").into_event());
+        let mut other_host = use_at(ActorKind::Host, "/w/x");
+        other_host.actor.id = "host:x".into();
+        s.apply(&other_host.into_event());
+        assert!(s.first_cwd.is_empty(), "only the agent's own host sets it");
+        s.apply(&use_at(ActorKind::Host, "/w/mine/web").into_event());
+        s.apply(&use_at(ActorKind::Host, "/w/other").into_event());
+        let mine = vec![(a.clone(), Some("/w/mine/web".to_string()))];
+        assert_eq!(
+            s.assigned_worktrees("h"),
+            mine,
+            "a later cd does not move it"
+        );
+        assert!(s.assigned_worktrees("x").is_empty());
+        // a spawned agent keeps its spawn result, and a failed spawn still fails closed
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": a, "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let spawn = |ok| {
+            crate::state::Spawn::requested(
+                req.clone(),
+                "agent:h/s/coord".into(),
+                "p".into(),
+                Utc::now(),
+            )
+            .with_answer_for_test(
+                Some(SpawnResult {
+                    agent: a.clone(),
+                    ok,
+                    pane: None,
+                    worktree: Some("/w/spawned".into()),
+                    error: None,
+                }),
+                None,
+            )
+        };
+        s.spawns.insert("e1".into(), spawn(true));
+        assert_eq!(
+            s.assigned_worktrees("h")[0].1.as_deref(),
+            Some("/w/spawned")
+        );
+        s.spawns.insert("e1".into(), spawn(false));
+        assert_eq!(s.assigned_worktrees("h")[0].1, None);
+        // the agent's own spawn request does not count: it falls back to where it was seen
+        s.spawns.get_mut("e1").unwrap().by = a.clone();
+        assert_eq!(s.assigned_worktrees("h"), mine);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.clone(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.first_cwd.is_empty(), "a new lifetime starts afresh");
+    }
+
+    #[test]
+    fn a_spawn_result_folded_before_its_request_is_kept_for_that_request() {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "dv-1", "profile": "devin", "brief": "", "why": "work"
+        }))
+        .unwrap();
+        let spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request))).into_event();
+        let result = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: true,
+                pane: Some("w:dv-1".into()),
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let wrong_host = from(
+            "host:h2",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/dv-1".into(),
+                ok: false,
+                pane: None,
+                worktree: None,
+                error: Some("not this host's answer".into()),
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        let mut s = State::default();
+        s.apply(&wrong_host);
+        s.apply(&result);
+        s.apply(&spawn);
+        assert_eq!(
+            s.spawns[&spawn.id].result().map(|r| r.ok),
+            Some(true),
+            "a replica order that answers before the request must not drop the answer"
+        );
+    }
+
+    /// #201 review: a long-lived agent restarting in its pane must not lose its spawn record to
+    /// the 24 h prune while it is down for a moment.
+    #[test]
+    fn an_agent_that_left_its_pane_keeps_its_spawn_record_for_its_return() {
+        let t0 = Utc::now();
+        let at = |hours: i64, body| {
+            let mut e = ev(ActorKind::Host, body).into_event();
+            e.ts = t0 + chrono::Duration::hours(hours);
+            e
+        };
+        let a = "agent:h/s/a";
+        let up = || {
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            })
+        };
+        let down = |reason: &str| {
+            Known::AgentDown(AgentDown {
+                agent: a.into(),
+                reason: Some(reason.into()),
+                session: None,
+            })
+        };
+        let spawn = |s: &mut State| {
+            let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": a, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "", "why": "t"
+            }))
+            .unwrap();
+            s.spawns.insert(
+                "sp".into(),
+                crate::state::Spawn::requested(req, "x".into(), "p".into(), t0)
+                    .with_answer_for_test(None, Some(t0)),
+            );
+        };
+        let mut s = State::default();
+        spawn(&mut s);
+        s.apply(&at(0, up()));
+        s.apply(&at(25, down("agent left the pane")));
+        assert!(s.spawns.contains_key("sp"), "left, not closed");
+        s.apply(&at(26, up()));
+        assert!(s.spawns.contains_key("sp") && !s.agents.returning("agent:h/s/a"));
+        // a real close still lets it go
+        s.apply(&at(27, down("pane closed")));
+        s.apply(&at(60, up()));
+        s.apply(&at(61, down("pane closed")));
+        assert!(!s.spawns.contains_key("sp"));
+    }
+
+    #[test]
+    fn a_spawn_that_never_opened_the_handoff_does_not_move_the_implementer() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let replacement = handoff_req_ev(b, a);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        // No spawn of `a` ever folded, so the request could not open any incarnation's
+        // handoff. Its ok answer alone is not replacement evidence for the PR lifecycle.
+        let s = State::fold([&replacement, &ok]);
+        assert!(s.successful_replacement_of(a).is_none());
+    }
+
+    #[test]
+    fn a_successful_handoffs_authority_ends_when_the_replaced_agent_reincarnates() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let reincarnation = spawn_req_ev(a, None);
+        let before = State::fold([&target, &replacement, &ok]);
+        assert!(
+            before.takes_over(b, a, "host:h"),
+            "the current replaced incarnation proves the takeover"
+        );
+        let after = State::fold([&target, &replacement, &ok, &reincarnation]);
+        assert!(
+            !after.takes_over(b, a, "host:h"),
+            "once the id is a new incarnation, the old handoff is no authority over its work"
+        );
+    }
+
+    #[test]
+    fn a_spawn_id_handoff_is_incarnation_scoped_too() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, &target.id);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let before = State::fold([&target, &replacement, &ok]);
+        assert!(before.takes_over(b, a, "host:h"));
+        let reincarnation = spawn_req_ev(a, None);
+        let after = State::fold([&target, &replacement, &ok, &reincarnation]);
+        assert!(
+            !after.takes_over(b, a, "host:h"),
+            "even when `replaces` names the old spawn id, authority does not reach the new incarnation"
+        );
+    }
+
+    #[test]
+    fn only_the_replacement_the_handoff_names_has_authority() {
+        let (a, b, c) = ("agent:h/s/a", "agent:h/s/b", "agent:h/s/c");
+        let target = spawn_req_ev(a, None);
+        let named = handoff_req_ev(c, a);
+        let named_ok = spawn_result_ev(&named, c, true, None);
+        let other = handoff_req_ev(b, a);
+        let other_ok = spawn_result_ev(&other, b, true, None);
+        let s = State::fold([&target, &named, &named_ok, &other, &other_ok]);
+        assert!(s.takes_over(c, a, "host:h"));
+        assert!(
+            !s.takes_over(b, a, "host:h"),
+            "an ok spawn of another agent does not borrow the handoff's proof"
+        );
+    }
+
+    #[test]
+    fn a_failed_replacement_corrected_to_up_has_takeover_authority() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let failed = spawn_result_ev(&replacement, b, false, Some("brief did not start"));
+        let corrected = spawn_result_ev(&replacement, b, true, None);
+        let s = State::fold([&target, &replacement, &failed, &corrected]);
+        assert!(
+            s.takes_over(b, a, "host:h"),
+            "the same attempt's later up correction is the successful replacement"
+        );
+    }
+
+    #[test]
+    fn a_replaced_earlier_incarnation_does_not_move_the_current_implementer() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, b) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |agent: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{agent}")),
+                }),
+            )
+            .into_event()
+        };
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let reincarnation = spawn_req_ev(a, None);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let s = State::fold([
+            &target,
+            &up(a),
+            &ready_by(a, "o/r", 7, sha),
+            &replacement,
+            &reincarnation,
+            &ok,
+            &up(b),
+        ]);
+        assert_eq!(
+            s.implementer_of("o/r", 7),
+            Some(a),
+            "the replacement's proof is of an earlier incarnation, not of the current implementer id"
+        );
+    }
+
+    #[test]
+    fn a_failed_handoff_does_not_copy_what_the_replaced_agent_delivered() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, b) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |agent: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{agent}")),
+                }),
+            )
+            .into_event()
+        };
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let failed = spawn_result_ev(&replacement, b, false, Some("brief did not start"));
+        let s = State::fold([
+            &target,
+            &up(a),
+            &ready_by(a, "o/r", 7, sha),
+            &replacement,
+            &failed,
+            &up(b),
+        ]);
+        assert!(
+            !s.delivered.contains_key(b),
+            "a failed replacement is not the implementer who delivered"
+        );
+    }
+
+    #[test]
+    fn a_handoff_proven_after_the_replacement_is_up_still_copies_what_it_delivered() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let (a, b) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2");
+        let up = |agent: &str| {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    state: AgentState::Working,
+                    pane: Some(format!("w:{agent}")),
+                }),
+            )
+            .into_event()
+        };
+        let target = spawn_req_ev(a, None);
+        let replacement = handoff_req_ev(b, a);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let s = State::fold([
+            &target,
+            &up(a),
+            &ready_by(a, "o/r", 7, sha),
+            &replacement,
+            &up(b),
+            &ok,
+        ]);
+        assert_eq!(
+            s.delivered.get(b).map(|d| d.what.as_str()),
+            Some("READY o/r#7"),
+            "the proof can fold after agent.up: the replacement still continues the delivery"
+        );
+    }
+
+    #[test]
+    fn a_handoff_home_is_inherited_only_through_the_proven_handoff() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "x", "agent": "agent:h/s/x", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let spawn = |request: SpawnRequested, since, tree: &str| {
+            let agent = request.agent.clone();
+            crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
+                .with_answer_for_test(
+                    Some(SpawnResult {
+                        agent,
+                        ok: true,
+                        pane: None,
+                        worktree: Some(tree.into()),
+                        error: None,
+                    }),
+                    None,
+                )
+        };
+        let mut a = req.clone();
+        a.name = "a".into();
+        a.agent = "agent:h/s/a".into();
+        a.in_place = true;
+        let mut b = req.clone();
+        b.name = "b".into();
+        b.agent = "agent:h/s/b".into();
+        b.worktree = Some("/main".into());
+        b.replaces = Some(a.agent.clone());
+        let mut s = State::default();
+        s.agents.insert(
+            b.agent.clone(),
+            Agent {
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: now,
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.spawns.insert("e1".into(), spawn(a, now, "/main"));
+        s.spawns.insert(
+            "e2".into(),
+            spawn(b, now + chrono::Duration::minutes(1), "/main"),
+        );
+        assert!(
+            !s.assigned_worktree_details("h")
+                .iter()
+                .find(|a| a.agent == "agent:h/s/b")
+                .unwrap()
+                .in_place,
+            "a bare successful spawn that claims `replaces` never opened the handoff"
+        );
+    }
+
+    fn queue_ev(host: &str, target: &str) -> Known {
+        Known::SpawnQueued(SpawnQueued {
+            target: target.into(),
+            args: vec![target.into()],
+            host: host.into(),
+            dir: "/w".into(),
+            reason: "host box is over its spawn limits: load".into(),
+        })
+    }
+
+    fn unqueue_ev(outcome: Unqueued) -> Known {
+        Known::SpawnUnqueued(SpawnUnqueued {
+            outcome,
+            detail: String::new(),
+        })
+    }
+
+    fn queue_phase(s: &State, id: &str) -> crate::queued::Phase {
+        s.queued[id].phase.clone()
+    }
+
+    /// A minimal `spawn.requested` body — what the queue retry re-issues.
+    fn spawn_req() -> Known {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:box/s/dv-1", "host": "box", "session": "s",
+            "repo": "r", "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        Known::SpawnRequested(Box::new(request))
+    }
+
+    #[test]
+    fn a_queued_spawn_waits_until_its_host_starts_it_or_its_requester_drops_it() {
+        let mut s = State::default();
+        let (a, b) = (
+            by("agent:box/s/lead", queue_ev("box", "o/r#7")),
+            by("agent:box/s/lead", queue_ev("box", "o/r#7")),
+        );
+        let (ia, ib) = (a.id.clone(), b.id.clone());
+        s.apply(&a.into_event());
+        s.apply(&b.into_event());
+        assert_eq!(s.queued[&ia].by, "agent:box/s/lead");
+        assert_eq!(s.queued.len(), 2);
+        assert_eq!(
+            queue_phase(&s, &ia),
+            crate::queued::Phase::Waiting { tries: 0 }
+        );
+        // Only its host ends it; only its requester drops it.
+        s.apply(
+            &by("host:other", unqueue_ev(Unqueued::Started))
+                .re(&ia)
+                .into_event(),
+        );
+        s.apply(
+            &by("agent:box/s/x", unqueue_ev(Unqueued::Dropped))
+                .re(&ia)
+                .into_event(),
+        );
+        s.apply(
+            &by("host:box", unqueue_ev(Unqueued::Dropped))
+                .re(&ib)
+                .into_event(),
+        );
+        assert_eq!(s.queued.len(), 2, "{:?}", s.queued.keys());
+        s.apply(
+            &by("host:box", unqueue_ev(Unqueued::Started))
+                .re(&ia)
+                .into_event(),
+        );
+        s.apply(
+            &by("agent:box/s/lead", unqueue_ev(Unqueued::Dropped))
+                .re(&ib)
+                .into_event(),
+        );
+        assert!(
+            matches!(
+                queue_phase(&s, &ia),
+                crate::queued::Phase::Left {
+                    outcome: Unqueued::Started,
+                    ..
+                }
+            ),
+            "{:?}",
+            s.queued[&ia].phase
+        );
+        assert!(
+            matches!(
+                queue_phase(&s, &ib),
+                crate::queued::Phase::Left {
+                    outcome: Unqueued::Dropped,
+                    ..
+                }
+            ),
+            "{:?}",
+            s.queued[&ib].phase
+        );
+    }
+
+    /// A `spawn.requested` naming the entry in `re` is the start: it closes the entry itself,
+    /// so a host that stops after writing it never retries the entry a second time.
+    #[test]
+    fn a_queue_request_closes_the_entry_it_names_and_a_second_is_refused() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        let retry = by(
+            "host:box",
+            Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
+        );
+        let retry_at = retry.ts;
+        s.apply(&retry.re(&iq).into_event());
+        assert_eq!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Trying {
+                attempt: 1,
+                at: retry_at
+            }
+        );
+        let req = by("agent:box/s/lead", spawn_req()).re(&iq);
+        let ir = req.id.clone();
+        s.apply(&req.into_event());
+        assert!(s.spawns.contains_key(&ir));
+        assert!(
+            matches!(
+                queue_phase(&s, &iq),
+                crate::queued::Phase::Left {
+                    outcome: Unqueued::Started,
+                    spawn: Some(spawn),
+                    ..
+                } if spawn == ir
+            ),
+            "{:?}",
+            s.queued[&iq].phase
+        );
+        // A second request for the entry never existed: no spawn record, the outcome stands.
+        let req2 = by("agent:box/s/lead", spawn_req()).re(&iq);
+        let ir2 = req2.id.clone();
+        s.apply(&req2.into_event());
+        assert!(!s.spawns.contains_key(&ir2));
+        // And a drop after the start is refused too.
+        s.apply(
+            &by("agent:box/s/lead", unqueue_ev(Unqueued::Dropped))
+                .re(&iq)
+                .into_event(),
+        );
+        assert!(matches!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Left {
+                outcome: Unqueued::Started,
+                ..
+            }
+        ));
+    }
+
+    /// The drop-vs-start race: whichever folds first wins. A drop that beats the request makes
+    /// the request not exist — a dropped spawn cannot start.
+    #[test]
+    fn a_drop_that_folded_first_refuses_the_retry_request() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        s.apply(
+            &by(
+                "host:box",
+                Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
+            )
+            .re(&iq)
+            .into_event(),
+        );
+        s.apply(
+            &by("agent:box/s/lead", unqueue_ev(Unqueued::Dropped))
+                .re(&iq)
+                .into_event(),
+        );
+        assert!(matches!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Left {
+                outcome: Unqueued::Dropped,
+                ..
+            }
+        ));
+        let req = by("agent:box/s/lead", spawn_req()).re(&iq);
+        let ir = req.id.clone();
+        s.apply(&req.into_event());
+        assert!(!s.spawns.contains_key(&ir), "a dropped spawn never starts");
+    }
+
+    /// Only the entry's requester starts it; only its host claims it.
+    #[test]
+    fn a_strangers_request_or_claim_moves_no_queue_entry() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        for who in ["host:other", "agent:box/s/lead"] {
+            s.apply(
+                &by(
+                    who,
+                    Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
+                )
+                .re(&iq)
+                .into_event(),
+            );
+        }
+        let req = by("agent:box/s/other", spawn_req()).re(&iq);
+        let ir = req.id.clone();
+        s.apply(&req.into_event());
+        assert_eq!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Waiting { tries: 0 }
+        );
+        assert!(!s.spawns.contains_key(&ir));
+    }
+
+    /// The retry's `decide` may reroute: the request starts whichever host it names, and the
+    /// retrying host's `started` (kept for older hubs) never stands in for the request.
+    #[test]
+    fn a_rerouted_retry_starts_and_only_its_request_says_started() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        s.apply(
+            &by(
+                "host:box",
+                Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
+            )
+            .re(&iq)
+            .into_event(),
+        );
+        // The fallback folds first (the request is still spooled): it must not close it.
+        s.apply(
+            &by("host:box", unqueue_ev(Unqueued::Started))
+                .re(&iq)
+                .into_event(),
+        );
+        assert!(queue_phase(&s, &iq).open(), "{:?}", queue_phase(&s, &iq));
+        let mut rerouted = spawn_req();
+        if let Known::SpawnRequested(r) = &mut rerouted {
+            r.host = "other".into();
+        }
+        let req = by("agent:box/s/lead", rerouted).re(&iq);
+        let ir = req.id.clone();
+        s.apply(&req.into_event());
+        assert_eq!(s.spawns[&ir].request.host, "other");
+        assert!(matches!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Left {
+                outcome: Unqueued::Started,
+                spawn: Some(_),
+                ..
+            }
+        ));
+    }
+
+    /// The retry's request may fold before its entry: it starts the entry on replay, unless
+    /// an older drop replays first.
+    #[test]
+    fn a_request_before_its_entry_replays_in_time_order() {
+        for dropped in [false, true] {
+            let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+            let iq = q.id.clone();
+            let drop_ = by("agent:box/s/lead", unqueue_ev(Unqueued::Dropped))
+                .re(&iq)
+                .into_event();
+            let mut req = by("agent:box/s/lead", spawn_req()).re(&iq).into_event();
+            req.ts = drop_.ts + chrono::Duration::seconds(1);
+            let mut s = State::default();
+            // Folded newest first: only the replay's sort puts the drop ahead.
+            s.apply(&req);
+            if dropped {
+                s.apply(&drop_);
+            }
+            assert!(s.spawns.is_empty(), "it waits for its entry");
+            s.apply(&q.into_event());
+            assert_eq!(s.spawns.contains_key(&req.id), !dropped);
+        }
+    }
+
+    /// A log from before tells named their entry: the close after one is already told.
+    #[test]
+    fn a_tell_without_re_covers_the_close_that_follows_it() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        s.apply(
+            &by(
+                "host:box",
+                Known::MsgSent(MsgSent {
+                    to: "agent:box/s/lead".into(),
+                    kind: "SPAWN-FAILED".into(),
+                    reference: "o/r#7".into(),
+                    text: "nope".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(
+            &by("host:box", unqueue_ev(Unqueued::Expired))
+                .re(&iq)
+                .into_event(),
+        );
+        assert!(matches!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Left { told: true, .. }
+        ));
+    }
+
+    /// A retry claim or an outcome that folds before its `spawn.queued` (a merge is not
+    /// causal) waits and replays when the entry arrives, writer check included.
+    #[test]
+    fn a_queue_event_before_the_entry_waits_for_it() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        // A retry claim, a foreign host's outcome and the host's own all arrive early.
+        let retry = by(
+            "host:box",
+            Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
+        )
+        .re(&iq);
+        // Older than the host's own: it would win if the replay skipped the writer check.
+        let wrong = by("host:other", unqueue_ev(Unqueued::Expired)).re(&iq);
+        let fail = by("host:box", unqueue_ev(Unqueued::Failed)).re(&iq);
+        s.apply(&retry.into_event());
+        s.apply(&fail.into_event());
+        s.apply(&wrong.into_event());
+        s.apply(&q.into_event());
+        assert!(!s.early_queue_events.contains_key(&iq));
+        assert!(
+            matches!(
+                queue_phase(&s, &iq),
+                crate::queued::Phase::Left {
+                    outcome: Unqueued::Failed,
+                    ..
+                }
+            ),
+            "{:?}",
+            s.queued[&iq].phase
+        );
+    }
+
+    /// A `Failed`/`Expired` close is owed its tell: `told` flips only when the host's
+    /// `SPAWN-FAILED` naming the entry folds, not before.
+    #[test]
+    fn a_failed_close_is_owed_its_tell_until_the_tell_folds() {
+        let mut s = State::default();
+        let q = by("agent:box/s/lead", queue_ev("box", "o/r#7"));
+        let iq = q.id.clone();
+        s.apply(&q.into_event());
+        s.apply(
+            &by("host:box", unqueue_ev(Unqueued::Failed))
+                .re(&iq)
+                .into_event(),
+        );
+        let untold = |s: &State| {
+            matches!(
+                queue_phase(s, &iq),
+                crate::queued::Phase::Left {
+                    outcome: Unqueued::Failed,
+                    told: false,
+                    ..
+                }
+            )
+        };
+        assert!(untold(&s));
+        // Another host's or an agent's SPAWN-FAILED does not mark it.
+        let tell = |actor: &str| {
+            by(
+                actor,
+                Known::MsgSent(MsgSent {
+                    to: "agent:box/s/lead".into(),
+                    kind: "SPAWN-FAILED".into(),
+                    reference: "o/r#7".into(),
+                    text: "nope".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .re(&iq)
+            .into_event()
+        };
+        s.apply(&tell("host:other"));
+        s.apply(&tell("agent:box/s/lead"));
+        assert!(untold(&s));
+        s.apply(&tell("host:box"));
+        assert!(matches!(
+            queue_phase(&s, &iq),
+            crate::queued::Phase::Left {
+                outcome: Unqueued::Failed,
+                told: true,
+                ..
+            }
+        ));
+    }
+
+    /// `Left` entries are the proof of the outcome for SPAWN_KEPT, then they prune; an open
+    /// entry never does.
+    #[test]
+    fn a_left_queue_entry_prunes_a_day_after_it_closed() {
+        let t0 = "2026-12-14T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut s = State::default();
+        let (q, w) = (
+            by("agent:box/s/lead", queue_ev("box", "o/r#7")),
+            by("agent:box/s/lead", queue_ev("box", "o/r#8")),
+        );
+        let (iq, iw) = (q.id.clone(), w.id.clone());
+        for ev in [q, w] {
+            let mut ev = ev.into_event();
+            ev.ts = t0;
+            s.apply(&ev);
+        }
+        let mut drop_ = by("agent:box/s/lead", unqueue_ev(Unqueued::Dropped))
+            .re(&iq)
+            .into_event();
+        drop_.ts = t0 + chrono::Duration::hours(2);
+        s.apply(&drop_);
+        // A Waiting entry past MAX_WAIT is `due`'s to expire, not the pruner's.
+        let mut tick = by(
+            "host:box",
+            Known::SpawnRetry(crate::event::SpawnRetry { attempt: 1 }),
+        )
+        .re(&iw)
+        .into_event();
+        tick.ts = t0 + chrono::Duration::hours(27);
+        s.apply(&tick);
+        assert!(
+            !s.queued.contains_key(&iq),
+            "Left pruned a day after closing"
+        );
+        assert!(
+            matches!(
+                queue_phase(&s, &iw),
+                crate::queued::Phase::Trying { attempt: 1, .. }
+            ),
+            "an open entry is never pruned"
+        );
+    }
+}

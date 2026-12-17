@@ -2441,7 +2441,7 @@ after it; a screen it cannot read before the brief fails the spawn too, since th
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
 remove the hook)`) and ends with the screen. The pane closes and the worktree retires as for
-any failed spawn. codex's known screens are one list in `src/spawn.rs`, Claude's dialog is matched by its shape (`claude_trust_dialog`); the picker is matched on its own layout (its
+any failed spawn. codex's known screens are one list in `src/spawn/programs.rs`, Claude's dialog is matched by its shape (`claude_trust_dialog`); the picker is matched on its own layout (its
 title alone on a line, then a numbered `Keep current model` option), so prose naming it is none.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user

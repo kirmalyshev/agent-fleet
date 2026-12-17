@@ -1,0 +1,607 @@
+//! Asks: an ask's state and its transition table, its wire maps, and the lead-level inbox.
+
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Ask {
+    #[serde(default)]
+    pub project: String,
+    pub task: Option<String>,
+    pub by: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub recommendation: Option<String>,
+    pub context: Option<String>,
+    /// A host's escalation (#567): `<cause>@<host>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    pub since: DateTime<Utc>,
+}
+
+/// An ask the operator answered on the board, and how far the answer got.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Answered {
+    pub ask: Ask,
+    pub answer: String,
+    pub approve: bool,
+    /// For an approval: the exact question text it applies to.
+    pub approves: Option<String>,
+    /// The `msg.sent` that carries the answer to the asker.
+    pub msg: String,
+    pub at: DateTime<Utc>,
+    /// When the host saw the asker take the message; `None` while it is only sent.
+    pub acked: Option<DateTime<Utc>>,
+}
+
+/// An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the
+/// record alone — who wrote it and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Withdrawn {
+    pub ask: Ask,
+    pub reason: String,
+    /// The actor that wrote the `ask.withdrawn`.
+    pub by: String,
+    pub at: DateTime<Utc>,
+}
+
+/// An `ask.raised` and how far it got, as one state. The wire writes the three as the
+/// `asks`/`answers`/`withdrawn` maps it always had.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskState {
+    /// Open on the board.
+    Open(Ask),
+    /// The operator answered; `acked` flips when the asker's host saw it take the tell.
+    Answered(Answered),
+    /// Withdrawn unanswered: the record alone.
+    Withdrawn(Withdrawn),
+}
+
+/// What may move an ask: the `ask.answered`/`ask.withdrawn` bodies, or a `msg.delivered` of
+/// the answer's own tell (`msg` is its event id).
+pub enum AskMove<'a> {
+    Answered {
+        d: &'a crate::event::AskAnswered,
+        at: DateTime<Utc>,
+    },
+    Withdrawn {
+        reason: &'a str,
+        by: &'a str,
+        at: DateTime<Utc>,
+    },
+    Delivered {
+        msg: &'a str,
+        at: DateTime<Utc>,
+    },
+}
+
+impl AskState {
+    /// The transition table; `None`: refused — a withdrawn ask moves no more. An answered one
+    /// takes a new answer (it replaces the old and waits for its own tell's ack) or the one
+    /// `msg.delivered` of its own tell that flips the ack.
+    pub fn next(&self, e: &AskMove) -> Option<AskState> {
+        match (self, e) {
+            (
+                AskState::Open(ask) | AskState::Answered(Answered { ask, .. }),
+                AskMove::Answered { d, at },
+            ) => Some(AskState::Answered(Answered {
+                ask: ask.clone(),
+                answer: d.answer.clone(),
+                approve: d.approve,
+                approves: d.approves.clone(),
+                msg: d.msg.clone(),
+                at: *at,
+                acked: None,
+            })),
+            (AskState::Open(ask), AskMove::Withdrawn { reason, by, at }) => {
+                Some(AskState::Withdrawn(Withdrawn {
+                    ask: ask.clone(),
+                    reason: (*reason).into(),
+                    by: (*by).into(),
+                    at: *at,
+                }))
+            }
+            (AskState::Answered(a), AskMove::Delivered { msg, at })
+                if a.msg == *msg && a.acked.is_none() =>
+            {
+                let mut a = a.clone();
+                a.acked = Some(*at);
+                Some(AskState::Answered(a))
+            }
+            _ => None,
+        }
+    }
+
+    /// The ask itself, however far it got.
+    #[cfg(test)]
+    pub fn ask(&self) -> &Ask {
+        match self {
+            AskState::Open(a) => a,
+            AskState::Answered(a) => &a.ask,
+            AskState::Withdrawn(w) => &w.ask,
+        }
+    }
+
+    /// While it is still open.
+    pub fn open(&self) -> Option<&Ask> {
+        match self {
+            AskState::Open(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The answer record, once there is one.
+    #[cfg(test)]
+    pub fn answered(&self) -> Option<&Answered> {
+        match self {
+            AskState::Answered(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The withdrawal record, once there is one.
+    #[cfg(test)]
+    pub fn withdrawal(&self) -> Option<&Withdrawn> {
+        match self {
+            AskState::Withdrawn(w) => Some(w),
+            _ => None,
+        }
+    }
+}
+
+// `State.asks` on the wire: the three maps it always was, so an older peer and a rollback
+// read them; one enum inside. `//`, not `///`: flattened, a doc comment here would describe
+// the whole `/state`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+pub struct AskWire {
+    /// Open asks by the id of their `ask.raised`.
+    pub asks: BTreeMap<String, Ask>,
+    /// Asks answered on the board; kept for 24 h after the ack.
+    #[serde(default)]
+    pub answers: BTreeMap<String, Answered>,
+    /// Asks withdrawn; kept for 24 h.
+    #[serde(default)]
+    pub withdrawn: BTreeMap<String, Withdrawn>,
+}
+
+pub mod ask_wire {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        asks: &BTreeMap<String, AskState>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut w = AskWire::default();
+        for (id, a) in asks {
+            match a {
+                AskState::Open(ask) => {
+                    w.asks.insert(id.clone(), ask.clone());
+                }
+                AskState::Answered(a) => {
+                    w.answers.insert(id.clone(), a.clone());
+                }
+                AskState::Withdrawn(x) => {
+                    w.withdrawn.insert(id.clone(), x.clone());
+                }
+            }
+        }
+        w.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, AskState>, D::Error> {
+        let w = AskWire::deserialize(d)?;
+        let mut out = BTreeMap::new();
+        out.extend(w.asks.into_iter().map(|(id, a)| (id, AskState::Open(a))));
+        out.extend(
+            w.answers
+                .into_iter()
+                .map(|(id, a)| (id, AskState::Answered(a))),
+        );
+        out.extend(
+            w.withdrawn
+                .into_iter()
+                .map(|(id, x)| (id, AskState::Withdrawn(x))),
+        );
+        Ok(out)
+    }
+}
+
+/// How long an acked answer stays in the state, measured against later events' `ts`.
+pub const ANSWER_KEPT: chrono::Duration = chrono::Duration::hours(24);
+
+/// One Inbox row: a question from a lead or the root coordinator, open or answered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InboxItem {
+    /// The `ask.raised` id.
+    pub id: String,
+    pub level: Level,
+    pub ask: Ask,
+    pub answer: Option<Answered>,
+}
+
+impl State {
+    /// Whether `writer` may write the `ask.withdrawn` for `ask`: it is the asker, sits on the
+    /// asker's lead chain, or holds the root-coordinator role; a host's escalation, any host or
+    /// the root coordinator.
+    /// The hub refuses anyone else.
+    pub fn may_withdraw(&self, writer: &str, ask: &Ask) -> bool {
+        let root = self
+            .roles
+            .get(writer)
+            .is_some_and(|r| r.level == Level::RootCoordinator);
+        // A host's escalation is the root's host's to withdraw, and the root may have moved.
+        if ask.by.starts_with("host:") {
+            return root || writer.starts_with("host:");
+        }
+        writer == ask.by || self.chain(&ask.by).contains(&writer) || root
+    }
+
+    /// The questions the board's Inbox shows: asks from a domain lead, implementation lead or root
+    /// coordinator, or a host's escalation (#567), open first, then the answered ones.
+    /// Implementers, and agents with no declared role, go through their lead.
+    pub fn inbox(&self) -> Vec<InboxItem> {
+        // A host's escalation rings the root: it shows at the root's level.
+        let level = |by: &str| {
+            if by.starts_with("host:") {
+                return Some(Level::RootCoordinator);
+            }
+            self.roles
+                .get(by)
+                .map(|r| r.level)
+                .filter(|l| *l >= Level::ImplementationLead)
+        };
+        self.asks
+            .iter()
+            .filter_map(|(id, a)| match a {
+                AskState::Open(ask) => Some(InboxItem {
+                    id: id.clone(),
+                    level: level(&ask.by)?,
+                    ask: ask.clone(),
+                    answer: None,
+                }),
+                AskState::Answered(a) => Some(InboxItem {
+                    id: id.clone(),
+                    level: level(&a.ask.by)?,
+                    ask: a.ask.clone(),
+                    answer: Some(a.clone()),
+                }),
+                AskState::Withdrawn(_) => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::*;
+    use crate::state::tests::{agent_ev, ev, role, role_led};
+
+    #[test]
+    fn blockers_asks_msgs_open_and_close() {
+        let mut s = State::default();
+        let b = agent_ev(Known::BlockerRaised(BlockerRaised {
+            what: "sim".into(),
+            owner: None,
+            unblocks_when: None,
+            pid: None,
+            started: None,
+        }));
+        let bid = b.id.clone();
+        s.apply(&b.into_event());
+        let ask = agent_ev(Known::AskRaised(AskRaised {
+            question: "a or b?".into(),
+            options: vec!["a".into(), "b".into()],
+            recommendation: Some("a".into()),
+            context: None,
+            cause: None,
+        }));
+        s.apply(&ask.into_event());
+        let m = ev(
+            ActorKind::Agent,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "task:p/1".into(),
+                text: "hi".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        let mid = m.id.clone();
+        s.apply(&m.into_event());
+        assert_eq!((s.blockers.len(), s.asks.len(), s.msgs().len()), (1, 1, 1));
+
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::BlockerResolved(BlockerResolved { note: None }),
+            )
+            .re(&bid)
+            .into_event(),
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/b".into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: None,
+                    ack: false,
+                    session: None,
+                }),
+            )
+            .re(&mid)
+            .into_event(),
+        );
+        assert_eq!((s.blockers.len(), s.msgs().len()), (0, 0));
+    }
+
+    fn ask_by(agent: &str, q: &str) -> Event {
+        let mut e = ev(
+            ActorKind::Agent,
+            Known::AskRaised(AskRaised {
+                question: q.into(),
+                options: vec!["a".into(), "b".into(), "c".into()],
+                recommendation: None,
+                context: None,
+                cause: None,
+            }),
+        )
+        .task("task:p/1");
+        e.actor.id = agent.into();
+        e.into_event()
+    }
+
+    #[test]
+    fn the_inbox_holds_only_lead_level_questions() {
+        let mut s = State::default();
+        for (agent, level) in [
+            ("agent:h/s/impl", Level::Implementer),
+            ("agent:h/s/il", Level::ImplementationLead),
+            ("agent:h/s/dl", Level::DomainLead),
+            ("agent:h/s/rc", Level::RootCoordinator),
+        ] {
+            s.apply(&role(agent, level));
+            s.apply(&ask_by(agent, agent));
+        }
+        s.apply(&ask_by("agent:h/s/norole", "no role declared"));
+        let by: Vec<_> = s.inbox().into_iter().map(|i| i.ask.by).collect();
+        assert_eq!(
+            by.len(),
+            3,
+            "implementer and role-less asks stay out: {by:?}"
+        );
+        assert!(
+            !by.iter()
+                .any(|b| b.ends_with("/impl") || b.ends_with("/norole"))
+        );
+        assert_eq!(
+            s.asks.len(),
+            5,
+            "they are still open asks for everyone else"
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_ask_leaves_the_open_asks_and_is_kept_with_its_reason() {
+        let mut s = State::default();
+        let ask = ask_by("agent:h/s/dl", "ship it?");
+        let aid = ask.id.clone();
+        s.apply(&ask);
+        let mut w = ev(
+            ActorKind::Agent,
+            Known::AskWithdrawn(AskWithdrawn {
+                reason: "merged already".into(),
+            }),
+        )
+        .re(&aid);
+        w.actor.id = "agent:h/s/dl".into();
+        s.apply(&w.into_event());
+        assert!(s.asks[&aid].open().is_none(), "gone from the open asks");
+        let w = s.asks[&aid].withdrawal().unwrap();
+        assert_eq!(w.reason, "merged already");
+        assert_eq!(w.by, "agent:h/s/dl");
+        assert_eq!(w.ask.question, "ship it?", "the ask itself is kept");
+
+        // A withdrawn ask prunes like an answered one: 24 h after it was written.
+        let mut late = ask_by("agent:h/s/dl", "later");
+        late.ts = w.at + ANSWER_KEPT + chrono::Duration::seconds(1);
+        s.apply(&late);
+        assert!(!s.asks.contains_key(&aid));
+    }
+
+    #[test]
+    fn may_withdraw_is_the_asker_its_lead_chain_or_the_root() {
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/root", Level::RootCoordinator));
+        s.apply(&role_led(
+            "agent:h/s/lead",
+            Level::DomainLead,
+            Some("agent:h/s/root"),
+        ));
+        s.apply(&role_led(
+            "agent:h/s/worker",
+            Level::Implementer,
+            Some("agent:h/s/lead"),
+        ));
+        let ask = ask_by("agent:h/s/worker", "ship it?");
+        s.apply(&ask);
+        let a = s.asks[&ask.id].ask();
+        assert!(s.may_withdraw("agent:h/s/worker", a), "the asker");
+        assert!(s.may_withdraw("agent:h/s/lead", a), "its lead");
+        assert!(s.may_withdraw("agent:h/s/root", a), "the root");
+        assert!(!s.may_withdraw("agent:h/s/other", a), "a stranger");
+        assert!(!s.may_withdraw("agent:h/s/lead2", a), "off the chain");
+    }
+
+    #[test]
+    fn an_answer_is_sent_then_acked_and_leaves_the_open_asks() {
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/dl", Level::DomainLead));
+        let ask = ask_by("agent:h/s/dl", "ship it?");
+        let aid = ask.id.clone();
+        s.apply(&ask);
+        let mut msg = ev(
+            ActorKind::Human,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/dl".into(),
+                kind: "ANSWER".into(),
+                reference: aid.clone(),
+                text: "b".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        msg.actor.id = "human:board".into();
+        let mid = msg.id.clone();
+        s.apply(&msg.into_event());
+        let mut ans = ev(
+            ActorKind::Human,
+            Known::AskAnswered(AskAnswered {
+                answer: "b".into(),
+                approve: false,
+                approves: None,
+                msg: mid.clone(),
+            }),
+        )
+        .re(&aid);
+        ans.actor.id = "human:board".into();
+        s.apply(&ans.into_event());
+        assert!(
+            s.asks[&aid].answered().is_some(),
+            "an answered ask is no longer open"
+        );
+        let item = &s.inbox()[0];
+        assert_eq!(item.answer.as_ref().map(|a| a.answer.as_str()), Some("b"));
+        assert_eq!(item.answer.as_ref().and_then(|a| a.acked), None, "sent");
+
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/dl".into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: None,
+                    ack: false,
+                    session: None,
+                }),
+            )
+            .re(&mid)
+            .into_event(),
+        );
+        assert!(
+            s.inbox()[0].answer.as_ref().unwrap().acked.is_some(),
+            "acked"
+        );
+    }
+
+    #[test]
+    fn the_ask_table_replaces_an_answer_and_refuses_late_moves() {
+        let mut s = State::default();
+        let ask = ask_by("agent:h/s/dl", "ship it?");
+        let aid = ask.id.clone();
+        s.apply(&ask);
+        let answered = |re: &str, answer: &str, msg: &str| {
+            ev(
+                ActorKind::Human,
+                Known::AskAnswered(AskAnswered {
+                    answer: answer.into(),
+                    approve: false,
+                    approves: None,
+                    msg: msg.into(),
+                }),
+            )
+            .re(re)
+            .into_event()
+        };
+        let delivered = |re: &str| {
+            ev(
+                ActorKind::Host,
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/dl".into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: None,
+                    ack: false,
+                    session: None,
+                }),
+            )
+            .re(re)
+            .into_event()
+        };
+        s.apply(&answered(&aid, "b", "m1"));
+        s.apply(&delivered("m1"));
+        assert!(s.asks[&aid].answered().unwrap().acked.is_some());
+        // A second answer replaces the first: its text and tell, back to un-acked.
+        s.apply(&answered(&aid, "c", "m2"));
+        let an = s.asks[&aid].answered().unwrap().clone();
+        assert_eq!((an.answer.as_str(), an.msg.as_str()), ("c", "m2"));
+        assert_eq!(an.acked, None, "the new answer waits for its tell's ack");
+        // A delivered of the replaced tell, a late withdrawal and one of another tell move nothing.
+        s.apply(&delivered("m1"));
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }),
+            )
+            .re(&aid)
+            .into_event(),
+        );
+        s.apply(&delivered("m-other"));
+        assert_eq!(s.asks[&aid].answered(), Some(&an));
+        // The new tell acks it once; a second delivered does not move the time.
+        s.apply(&delivered("m2"));
+        let first = s.asks[&aid].answered().unwrap().acked.unwrap();
+        let mut later = delivered("m2");
+        later.ts = first + chrono::Duration::seconds(1);
+        s.apply(&later);
+        assert_eq!(s.asks[&aid].answered().unwrap().acked, Some(first));
+        // A withdrawn ask refuses everything too.
+        let ask2 = ask_by("agent:h/s/dl", "another?");
+        s.apply(&ask2);
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }),
+            )
+            .re(&ask2.id)
+            .into_event(),
+        );
+        s.apply(&answered(&ask2.id, "b", "m3"));
+        assert!(s.asks[&ask2.id].withdrawal().is_some());
+    }
+
+    #[test]
+    fn asks_answers_and_withdrawn_keep_their_wire_maps() {
+        let old = serde_json::json!({
+            "asks": {"a1": {"project": "", "task": null, "by": "agent:h/s/a", "question": "q?",
+                            "options": [], "recommendation": null, "context": null,
+                            "since": "2026-01-01T00:00:00Z"}},
+            "answers": {"a2": {"ask": {"project": "", "task": null, "by": "agent:h/s/a",
+                                       "question": "q2?", "options": [], "recommendation": null,
+                                       "context": null, "since": "2026-01-01T00:00:00Z"},
+                               "answer": "yes", "approve": true, "approves": "q2?", "msg": "m1",
+                               "at": "2026-01-01T00:01:00Z", "acked": "2026-01-01T00:02:00Z"}},
+            "withdrawn": {"a3": {"ask": {"project": "", "task": null, "by": "agent:h/s/a",
+                                         "question": "q3?", "options": [], "recommendation": null,
+                                         "context": null, "since": "2026-01-01T00:00:00Z"},
+                                 "reason": "moot", "by": "agent:h/s/a",
+                                 "at": "2026-01-01T00:03:00Z"}},
+        });
+        #[derive(Serialize, Deserialize)]
+        struct Holder {
+            #[serde(flatten, with = "crate::state::ask_wire")]
+            asks: BTreeMap<String, AskState>,
+        }
+        let h: Holder = serde_json::from_value(old.clone()).unwrap();
+        assert!(h.asks["a1"].open().is_some());
+        assert!(h.asks["a2"].answered().unwrap().approve);
+        assert_eq!(h.asks["a3"].withdrawal().unwrap().reason, "moot");
+        assert_eq!(serde_json::to_value(&h).unwrap(), old);
+    }
+}

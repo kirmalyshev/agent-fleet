@@ -1,0 +1,3179 @@
+//! Tasks: a task's phase and its transition table, the legacy wire, who may write a task,
+//! and the release of a gone owner's tasks.
+
+use super::*;
+
+/// The open states an owned or released task can be in. `submitted` is no state of an owned
+/// task: it is what `Queued` means, so the impossible pair cannot be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenTaskState {
+    Working,
+    InputRequired,
+}
+
+/// How a task finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskOutcome {
+    Completed,
+    Failed,
+    Canceled,
+}
+
+/// Task ownership as one explicit state. The id of the `task.assigned` that opened the current
+/// or last ownership is the attempt: state and release events name it in `re`, so a late event
+/// of an older ownership cannot change the task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TaskPhase {
+    /// Submitted work nobody has claimed.
+    Queued,
+    Owned {
+        owner: String,
+        assignment: String,
+        assigned_at: DateTime<Utc>,
+        sub: OpenTaskState,
+    },
+    /// Owned once, now released or its owner ended. The sub-state is kept for the next owner.
+    Orphaned {
+        last_owner: String,
+        assignment: String,
+        /// When the owner released it or ended. A handoff may gather the orphan only into the
+        /// incarnation that was already current then, never into a later same-id one.
+        #[serde(default)]
+        released_at: DateTime<Utc>,
+        sub: OpenTaskState,
+    },
+    Finished {
+        outcome: TaskOutcome,
+        /// Who owned the task when it finished; kept as history, never as a live claim.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_owner: Option<String>,
+        by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment: Option<String>,
+        /// The id of the `task.state` event that closed the task; a reclaim names it in `re`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<String>,
+    },
+}
+
+fn task_compatibility_schema(schema: &mut schemars::Schema) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let Some(serde_json::Value::Object(properties)) = object.get_mut("properties") else {
+        return;
+    };
+    let mut state = schemars::schema_for!(TaskState).to_value();
+    if let Some(object) = state.as_object_mut() {
+        object.remove("$schema");
+        object.insert(
+            "description".to_string(),
+            "Compatibility view of `phase` for readers before the task phase.".into(),
+        );
+    }
+    properties.insert("state".to_string(), state);
+    properties.insert(
+        "owner".to_string(),
+        serde_json::json!({
+            "type": ["string", "null"],
+            "description": "Compatibility view of the current owner, or the owner a finished task had."
+        }),
+    );
+    properties.insert(
+        "assigned_at".to_string(),
+        serde_json::json!({
+            "format": "date-time",
+            "type": ["string", "null"],
+            "description": "Compatibility view of when the current owner's `task.assigned` was written."
+        }),
+    );
+    if let Some(serde_json::Value::Array(required)) = object.get_mut("required") {
+        required.push("state".into());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, JsonSchema)]
+#[schemars(transform = task_compatibility_schema)]
+pub struct Task {
+    pub project: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub(super) phase: TaskPhase,
+    pub since: DateTime<Utc>,
+    pub lead: Option<String>,
+    /// The expected open time the current task carries; an assignment without one leaves it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<crate::event::Expect>,
+    pub blocked_by: BTreeSet<String>,
+    /// Ids of `handoff` events, oldest first.
+    pub handoffs: Vec<String>,
+}
+
+/// `/state` keeps the flat fields readers before `TaskPhase` needed. `phase` is authoritative
+/// for new readers; the flat fields are a compatibility view of it, so host agents and CLIs can
+/// still upgrade independently of the hub.
+impl Serialize for Task {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut out = serializer.serialize_map(None)?;
+        out.serialize_entry("project", &self.project)?;
+        out.serialize_entry("title", &self.title)?;
+        out.serialize_entry("url", &self.url)?;
+        out.serialize_entry("phase", &self.phase)?;
+        out.serialize_entry("since", &self.since)?;
+        out.serialize_entry("owner", &self.owner_or_finisher())?;
+        out.serialize_entry("lead", &self.lead)?;
+        out.serialize_entry("assigned_at", &self.assigned_at())?;
+        if let Some(expect) = &self.expect {
+            out.serialize_entry("expect", expect)?;
+        }
+        out.serialize_entry("blocked_by", &self.blocked_by)?;
+        out.serialize_entry("handoffs", &self.handoffs)?;
+        out.serialize_entry("state", &self.state())?;
+        out.end()
+    }
+}
+
+const LEGACY_ASSIGNMENT: &str = "legacy-assignment";
+
+const LEGACY_UNKNOWN_OWNER: &str = "unknown";
+
+/// The phase of a task in a `/state` document written before ownership became explicit. The old
+/// document had no assignment id, so the compatibility value is a marker: it is never the id of
+/// an event a new hub sequenced. A legacy `submitted` pair with an owner was already impossible;
+/// keeping it owned preserves the live claim the old document still made.
+fn legacy_task_phase(
+    state: TaskState,
+    owner: Option<String>,
+    assigned_at: Option<DateTime<Utc>>,
+    since: DateTime<Utc>,
+) -> TaskPhase {
+    let at = assigned_at.unwrap_or(since);
+    let assignment = || LEGACY_ASSIGNMENT.to_string();
+    let unknown = || LEGACY_UNKNOWN_OWNER.to_string();
+    match state {
+        TaskState::Submitted => match owner {
+            None => TaskPhase::Queued,
+            Some(owner) => TaskPhase::Owned {
+                owner,
+                assignment: assignment(),
+                assigned_at: at,
+                sub: OpenTaskState::Working,
+            },
+        },
+        TaskState::Working | TaskState::InputRequired => {
+            let sub = match state {
+                TaskState::Working => OpenTaskState::Working,
+                TaskState::InputRequired => OpenTaskState::InputRequired,
+                _ => unreachable!(),
+            };
+            match owner {
+                Some(owner) => TaskPhase::Owned {
+                    owner,
+                    assignment: assignment(),
+                    assigned_at: at,
+                    sub,
+                },
+                None => TaskPhase::Orphaned {
+                    last_owner: unknown(),
+                    assignment: assignment(),
+                    // A pre-phase state document did not know when the owner left. The epoch is
+                    // deliberately conservative: it proves nothing about a later incarnation.
+                    released_at: DateTime::default(),
+                    sub,
+                },
+            }
+        }
+        TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
+            let outcome = match state {
+                TaskState::Completed => TaskOutcome::Completed,
+                TaskState::Failed => TaskOutcome::Failed,
+                TaskState::Canceled => TaskOutcome::Canceled,
+                _ => unreachable!(),
+            };
+            let had_owner = owner.is_some() || assigned_at.is_some();
+            TaskPhase::Finished {
+                outcome,
+                by: owner.clone().unwrap_or_else(unknown),
+                last_owner: owner,
+                assignment: had_owner.then(assignment),
+                terminal: None,
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskJson {
+    project: String,
+    title: String,
+    url: Option<String>,
+    phase: Option<TaskPhase>,
+    state: Option<TaskState>,
+    since: DateTime<Utc>,
+    owner: Option<String>,
+    assigned_at: Option<DateTime<Utc>>,
+    lead: Option<String>,
+    expect: Option<crate::event::Expect>,
+    #[serde(default)]
+    blocked_by: BTreeSet<String>,
+    #[serde(default)]
+    handoffs: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Task {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let t = TaskJson::deserialize(deserializer)?;
+        let phase = match (t.phase, t.state) {
+            (Some(phase), _) => phase,
+            (None, Some(state)) => legacy_task_phase(state, t.owner, t.assigned_at, t.since),
+            (None, None) => return Err(serde::de::Error::missing_field("phase")),
+        };
+        Ok(Task {
+            project: t.project,
+            title: t.title,
+            url: t.url,
+            phase,
+            since: t.since,
+            lead: t.lead,
+            expect: t.expect,
+            blocked_by: t.blocked_by,
+            handoffs: t.handoffs,
+        })
+    }
+}
+
+impl Task {
+    /// The A2A lifecycle state this ownership phase presents.
+    pub fn state(&self) -> TaskState {
+        match &self.phase {
+            TaskPhase::Queued => TaskState::Submitted,
+            TaskPhase::Owned { sub, .. } | TaskPhase::Orphaned { sub, .. } => match sub {
+                OpenTaskState::Working => TaskState::Working,
+                OpenTaskState::InputRequired => TaskState::InputRequired,
+            },
+            TaskPhase::Finished { outcome, .. } => match outcome {
+                TaskOutcome::Completed => TaskState::Completed,
+                TaskOutcome::Failed => TaskState::Failed,
+                TaskOutcome::Canceled => TaskState::Canceled,
+            },
+        }
+    }
+
+    /// The current owner. A finished task has a finisher in its phase, not an owner.
+    pub fn owner(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// When the current ownership started.
+    pub fn assigned_at(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            TaskPhase::Owned { assigned_at, .. } => Some(*assigned_at),
+            _ => None,
+        }
+    }
+
+    /// The owner while the task is open, or the owner it finished with. This is the view the
+    /// fleet's finished-work logic reads; it is never a claim the hub protects.
+    pub fn owner_or_finisher(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { owner, .. } => Some(owner),
+            TaskPhase::Finished { last_owner, .. } => last_owner.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The owner now, or the owner it was last released or finished from: the exemption the
+    /// one-implementer-one-PR rule gives work already bound to this agent.
+    pub(crate) fn owner_or_last_owner(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { owner, .. } => Some(owner),
+            TaskPhase::Orphaned { last_owner, .. } => Some(last_owner),
+            TaskPhase::Finished { last_owner, .. } => last_owner.as_deref(),
+            TaskPhase::Queued => None,
+        }
+    }
+
+    /// When `owner` released this orphan, if it is that owner's orphan.
+    pub(crate) fn orphan_released_at(&self, owner: &str) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            TaskPhase::Orphaned {
+                last_owner,
+                released_at,
+                ..
+            } if last_owner == owner => Some(*released_at),
+            _ => None,
+        }
+    }
+
+    /// Whether this is an orphan `owner` released at or after spawn time `since`: work of
+    /// that incarnation, not of an earlier same-id one.
+    pub(crate) fn orphaned_during(&self, owner: &str, since: DateTime<Utc>) -> bool {
+        self.orphan_released_at(owner)
+            .is_some_and(|released_at| released_at >= since)
+    }
+
+    /// The assignment attempt a state or release event must name in `re`. A task read from a
+    /// pre-attempt `/state` document has a compatibility marker here, not an event id; its
+    /// writer sends no `re`, exactly as a writer before attempts did.
+    pub fn attempt(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Owned { assignment, .. } | TaskPhase::Orphaned { assignment, .. } => {
+                (assignment != LEGACY_ASSIGNMENT).then_some(assignment)
+            }
+            _ => None,
+        }
+    }
+
+    /// The terminal `task.state` a deliberate reclaim names in `re`: proof the claim was made
+    /// after the finish it reopens, not on a view from before it.
+    pub fn terminal(&self) -> Option<&str> {
+        match &self.phase {
+            TaskPhase::Finished {
+                terminal: Some(terminal),
+                ..
+            } => Some(terminal),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn task_phase_for_test(
+    state: TaskState,
+    owner: Option<String>,
+    since: DateTime<Utc>,
+) -> TaskPhase {
+    let owned = |owner: String, sub| TaskPhase::Owned {
+        owner,
+        assignment: "test-assignment".into(),
+        assigned_at: since,
+        sub,
+    };
+    match (state, owner) {
+        (TaskState::Submitted, None) => TaskPhase::Queued,
+        (TaskState::Working, Some(owner)) => owned(owner, OpenTaskState::Working),
+        (TaskState::InputRequired, Some(owner)) => owned(owner, OpenTaskState::InputRequired),
+        (TaskState::Working, None) => TaskPhase::Orphaned {
+            last_owner: "agent:h/s/tester".into(),
+            assignment: "test-assignment".into(),
+            released_at: since,
+            sub: OpenTaskState::Working,
+        },
+        (TaskState::InputRequired, None) => TaskPhase::Orphaned {
+            last_owner: "agent:h/s/tester".into(),
+            assignment: "test-assignment".into(),
+            released_at: since,
+            sub: OpenTaskState::InputRequired,
+        },
+        (TaskState::Completed | TaskState::Failed | TaskState::Canceled, owner) => {
+            TaskPhase::Finished {
+                outcome: match state {
+                    TaskState::Completed => TaskOutcome::Completed,
+                    TaskState::Failed => TaskOutcome::Failed,
+                    TaskState::Canceled => TaskOutcome::Canceled,
+                    _ => unreachable!(),
+                },
+                last_owner: owner.clone(),
+                by: owner.clone().unwrap_or_else(|| "agent:h/s/tester".into()),
+                assignment: owner.map(|_| "test-assignment".into()),
+                terminal: Some("test-terminal".into()),
+            }
+        }
+        (TaskState::Submitted, Some(_)) => panic!("a submitted owner is an impossible task"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn task_for_test(
+    project: &str,
+    title: &str,
+    state: TaskState,
+    owner: Option<String>,
+    since: DateTime<Utc>,
+) -> Task {
+    Task {
+        project: project.into(),
+        title: title.into(),
+        url: None,
+        phase: task_phase_for_test(state, owner, since),
+        since,
+        lead: None,
+        expect: None,
+        blocked_by: Default::default(),
+        handoffs: vec![],
+    }
+}
+
+/// What moves a task. Ownership end is part of the same table as the events: `agent.down` and a
+/// successful retire do not write fields behind its back.
+pub(super) enum TaskMove<'a> {
+    Event(&'a Event),
+    /// `agent` ended (down, retire): `record` is whether the task names a GitHub record —
+    /// a record's task orphans and waits for its close; a bare task ends with the owner.
+    OwnerEnded(&'a str, DateTime<Utc>, bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Blocker {
+    pub task: Option<String>,
+    pub what: String,
+    pub owner: Option<String>,
+    pub unblocks_when: Option<String>,
+    /// The process it waits on, on the raiser's host, and when that process started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<DateTime<Utc>>,
+    pub by: String,
+    pub since: DateTime<Utc>,
+}
+
+impl State {
+    /// Why the hub refuses `task` to `agent` when `by` assigns it: one implementer, one PR
+    /// (#457), unless its lead says otherwise. An implementer that already sent a `READY` this
+    /// incarnation (`delivered`) gets no task it does not own, except from its lead chain or the
+    /// root coordinator: whether one PR or several is faster is the lead's call (qaf456). The
+    /// sequencer and the fold use this same rule.
+    pub fn refuses_assignment(&self, agent: &str, task: &str, by: &str) -> Option<String> {
+        let d = self.delivered.get(agent)?;
+        let implementer = self
+            .roles
+            .get(agent)
+            .is_some_and(|r| r.level == crate::event::Level::Implementer);
+        let owns = self.tasks.get(task).and_then(|t| t.owner_or_last_owner()) == Some(agent);
+        let lead = self.chain(agent).contains(&by)
+            || self
+                .roles
+                .get(by)
+                .is_some_and(|r| r.level == crate::event::Level::RootCoordinator)
+            // A handoff's host moves the work the replacement inherited with the READY (#477).
+            || self.replaced_by(agent, by).next().is_some();
+        (implementer && !owns && !lead).then(|| {
+            format!(
+                "{agent} is an implementer that already delivered ({}): one implementer, one PR; \
+                 only its lead or the coordinator may give it more, else spawn a fresh one",
+                d.what
+            )
+        })
+    }
+
+    /// The agent holding `task`, if the task is assigned and still open.
+    pub fn owner_of(&self, task: &str) -> Option<&str> {
+        self.tasks.get(task)?.owner()
+    }
+
+    /// Who may write an owned task's state or release it: the owner, its lead chain, or the
+    /// root coordinator. A host's special right is limited to a handoff assignment.
+    pub(super) fn may_write_task(&self, actor: &str, owner: &str) -> bool {
+        actor == owner
+            || self.chain(owner).contains(&actor)
+            || self
+                .roles
+                .get(actor)
+                .is_some_and(|r| r.level == Level::RootCoordinator)
+    }
+
+    /// Whether `actor` is `host:<h>` where `h` reports serving the repository the task's record
+    /// resolves to — the same resolution `close_ended` makes before it writes, against every
+    /// connected repo. The fold trusts each host's last reported repo list; a stale write is
+    /// still refused on `re`. The right reaches `completed` and `canceled` only — the host ends
+    /// the task when the record says the work is over, it never reports progress for it.
+    fn host_serves_task(&self, actor: &str, task: &str) -> bool {
+        let (Some(h), Some(t)) = (
+            actor.strip_prefix("host:").and_then(|h| self.hosts.get(h)),
+            self.tasks.get(task),
+        ) else {
+            return false;
+        };
+        let connected: BTreeMap<String, std::path::PathBuf> = self
+            .hosts
+            .values()
+            .flat_map(|h| {
+                h.repos
+                    .iter()
+                    .map(|r| (r.clone(), std::path::PathBuf::new()))
+            })
+            .collect();
+        crate::chores::record_of(task, t.url.as_deref(), &connected)
+            .is_some_and(|rec| h.repos.contains(&rec.repo))
+    }
+
+    /// Whether a state or release event names the task's current ownership attempt. Events from
+    /// before attempts existed carry no `re`; for those the actor check is the only guard.
+    fn current_attempt(e: &Event, phase: &TaskPhase) -> bool {
+        let current = match phase {
+            TaskPhase::Owned { assignment, .. } | TaskPhase::Orphaned { assignment, .. } => {
+                Some(assignment.as_str())
+            }
+            _ => None,
+        };
+        e.re.as_deref().is_none_or(|re| Some(re) == current)
+    }
+
+    /// The one task-ownership transition table. `Ok` is the next phase (often unchanged);
+    /// `Err` is a move the table does not list, and the fold leaves the task exactly as it was.
+    pub(super) fn next_task(
+        &self,
+        current: &TaskPhase,
+        mv: TaskMove<'_>,
+    ) -> Result<TaskPhase, String> {
+        self.next_task_mode(current, mv, false)
+    }
+
+    fn next_task_mode(
+        &self,
+        current: &TaskPhase,
+        mv: TaskMove<'_>,
+        strict_attempts: bool,
+    ) -> Result<TaskPhase, String> {
+        if let TaskMove::OwnerEnded(agent, at, record) = mv {
+            return Ok(match current {
+                TaskPhase::Owned {
+                    owner,
+                    assignment,
+                    sub,
+                    ..
+                } if owner == agent => {
+                    if record {
+                        TaskPhase::Orphaned {
+                            last_owner: owner.clone(),
+                            assignment: assignment.clone(),
+                            released_at: at,
+                            sub: *sub,
+                        }
+                    } else {
+                        TaskPhase::Finished {
+                            outcome: TaskOutcome::Canceled,
+                            last_owner: Some(owner.clone()),
+                            by: agent.into(),
+                            assignment: Some(assignment.clone()),
+                            // A bare task has no closing `task.state`; a reclaim names the
+                            // assignment it reopens instead.
+                            terminal: Some(assignment.clone()),
+                        }
+                    }
+                }
+                TaskPhase::Orphaned {
+                    last_owner,
+                    assignment,
+                    ..
+                } if !record && last_owner == agent => TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    last_owner: Some(last_owner.clone()),
+                    by: agent.into(),
+                    assignment: Some(assignment.clone()),
+                    terminal: Some(assignment.clone()),
+                },
+                _ => current.clone(),
+            });
+        }
+        let TaskMove::Event(e) = mv else {
+            unreachable!()
+        };
+        let actor = e.actor.id.as_str();
+        let Body::Known(body) = &e.body else {
+            return Ok(current.clone());
+        };
+        // Ownership writes before attempts existed carry no `re`. The fold keeps those already
+        // sequenced writes under the writer rules of their time; in a modern log a missing `re`
+        // is either such history or a write the sequencer already checked. Actor and one-PR
+        // checks still apply to every modern attempt-carrying event.
+        let legacy = !strict_attempts && e.re.is_none();
+        if matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_)) {
+            let release = matches!(body, Known::TaskUnassigned(_));
+            let attempt = match current {
+                TaskPhase::Owned { assignment, .. } | TaskPhase::Orphaned { assignment, .. } => {
+                    Some(assignment.as_str())
+                }
+                _ => None,
+            };
+            if strict_attempts && e.re.is_none() && attempt.is_some_and(|a| a != LEGACY_ASSIGNMENT)
+            {
+                return Err(if release {
+                    "the release must name the current assignment".into()
+                } else {
+                    "the state change must name the current assignment".into()
+                });
+            }
+            if !Self::current_attempt(e, current) {
+                return Err(if release {
+                    "the release names an older assignment".into()
+                } else {
+                    "the state change names an older assignment".into()
+                });
+            }
+        }
+        match body {
+            Known::TaskAssigned(d) => {
+                if !legacy
+                    && let Some(why) = self.refuses_assignment(
+                        &d.agent,
+                        e.task.as_deref().unwrap_or_default(),
+                        actor,
+                    )
+                {
+                    return Err(why);
+                }
+                let owned = |sub| TaskPhase::Owned {
+                    owner: d.agent.clone(),
+                    assignment: e.id.clone(),
+                    assigned_at: e.ts,
+                    sub,
+                };
+                match current {
+                    TaskPhase::Queued => Ok(owned(OpenTaskState::Working)),
+                    TaskPhase::Orphaned {
+                        assignment,
+                        sub,
+                        last_owner,
+                        ..
+                    } => {
+                        if strict_attempts
+                            && assignment != LEGACY_ASSIGNMENT
+                            && self.takes_over(&d.agent, last_owner, actor)
+                            && e.re.is_none()
+                        {
+                            Err("the takeover must name the current assignment".into())
+                        } else if e.re.as_deref().is_some_and(|re| re != assignment) {
+                            Err("the claim names an older assignment".into())
+                        } else {
+                            Ok(owned(*sub))
+                        }
+                    }
+                    TaskPhase::Finished { terminal, .. } => {
+                        if self.replaced_by(&d.agent, actor).next().is_some() {
+                            Err("a handoff does not reopen a finished task".into())
+                        } else if terminal
+                            .as_deref()
+                            .is_some_and(|t| e.re.as_deref() == Some(t))
+                            || (e.re.is_none() && !strict_attempts)
+                        {
+                            Ok(owned(OpenTaskState::Working))
+                        } else {
+                            Err("the reclaim must name the terminal state it reopens".into())
+                        }
+                    }
+                    TaskPhase::Owned {
+                        owner,
+                        assignment,
+                        sub,
+                        ..
+                    } => {
+                        if !self.takes_over(&d.agent, owner, actor) {
+                            Err(format!(
+                                "{} is already assigned to {owner}",
+                                e.task.as_deref().unwrap_or("task")
+                            ))
+                        } else if strict_attempts
+                            && assignment != LEGACY_ASSIGNMENT
+                            && e.re.is_none()
+                        {
+                            Err("the takeover must name the current assignment".into())
+                        } else if e.re.as_deref().is_some_and(|re| re != assignment) {
+                            Err("the takeover names an older assignment".into())
+                        } else {
+                            Ok(owned(*sub))
+                        }
+                    }
+                }
+            }
+            Known::TaskUnassigned(_) => match current {
+                TaskPhase::Owned {
+                    owner,
+                    assignment,
+                    sub,
+                    ..
+                } => {
+                    if !legacy && !self.may_write_task(actor, owner) {
+                        Err(format!("{actor} does not own the task and is not its lead"))
+                    } else {
+                        Ok(TaskPhase::Orphaned {
+                            last_owner: owner.clone(),
+                            assignment: assignment.clone(),
+                            released_at: e.ts,
+                            sub: *sub,
+                        })
+                    }
+                }
+                // Releasing what is already ownerless is idempotent: the orphan sweep writes the
+                // release before its cancel without depending on which shape the corpse has.
+                TaskPhase::Queued | TaskPhase::Orphaned { .. } => Ok(current.clone()),
+                TaskPhase::Finished { .. } => Err("a finished task has no owner to release".into()),
+            },
+            Known::TaskState(d) => {
+                // #460: a reviewer's task is done only with its REVIEW. The sequencer refuses a
+                // `completed` without it (a reviewer stopped on its account, or one that ends
+                // without posting); a cancel or fail stays the lead's call. An old log replays
+                // as it was written.
+                if strict_attempts
+                    && d.state == TaskState::Completed
+                    && let Some(sha) = e.task.as_deref().and_then(|t| self.review_task_unposted(t))
+                {
+                    return Err(format!(
+                        "no REVIEW at {sha} yet: post it and run `agent-fleet review-posted` first, or the lead cancels the task"
+                    ));
+                }
+                let outcome = match d.state {
+                    TaskState::Completed => Some(TaskOutcome::Completed),
+                    TaskState::Failed => Some(TaskOutcome::Failed),
+                    TaskState::Canceled => Some(TaskOutcome::Canceled),
+                    _ => None,
+                };
+                // A host ends a task of a repository it serves when the record says it is
+                // over; it has no other say in the task's state.
+                let host_close = matches!(d.state, TaskState::Completed | TaskState::Canceled)
+                    && self.host_serves_task(actor, e.task.as_deref().unwrap_or_default());
+                match current {
+                    TaskPhase::Owned {
+                        owner,
+                        assignment,
+                        assigned_at,
+                        ..
+                    } => {
+                        if !legacy && !(self.may_write_task(actor, owner) || host_close) {
+                            Err(format!("{actor} does not own the task and is not its lead"))
+                        } else {
+                            let owned = |sub| TaskPhase::Owned {
+                                owner: owner.clone(),
+                                assignment: assignment.clone(),
+                                assigned_at: *assigned_at,
+                                sub,
+                            };
+                            match d.state {
+                                TaskState::Working => Ok(owned(OpenTaskState::Working)),
+                                TaskState::InputRequired => Ok(owned(OpenTaskState::InputRequired)),
+                                TaskState::Submitted => {
+                                    Err("an owned task cannot go back to submitted".into())
+                                }
+                                TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
+                                    Ok(TaskPhase::Finished {
+                                        outcome: outcome.expect("terminal state"),
+                                        last_owner: Some(owner.clone()),
+                                        by: actor.to_string(),
+                                        assignment: Some(assignment.clone()),
+                                        terminal: Some(e.id.clone()),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    TaskPhase::Orphaned {
+                        assignment,
+                        last_owner,
+                        ..
+                    } => {
+                        if let Some(outcome) = outcome {
+                            // The last owner's late finish still lands (its pane may have closed
+                            // first); nobody outside its lead chain closes the work it left —
+                            // but the host that serves its repository.
+                            if !legacy && !(self.may_write_task(actor, last_owner) || host_close) {
+                                Err(format!("{actor} did not own the task and is not its lead"))
+                            } else {
+                                Ok(TaskPhase::Finished {
+                                    outcome,
+                                    last_owner: Some(last_owner.clone()),
+                                    by: actor.to_string(),
+                                    assignment: Some(assignment.clone()),
+                                    terminal: Some(e.id.clone()),
+                                })
+                            }
+                        } else {
+                            Err("an ownerless task has no owner to report progress".into())
+                        }
+                    }
+                    TaskPhase::Queued => match d.state {
+                        TaskState::Submitted => Ok(current.clone()),
+                        TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
+                            Ok(TaskPhase::Finished {
+                                outcome: outcome.expect("terminal state"),
+                                last_owner: None,
+                                by: actor.to_string(),
+                                assignment: None,
+                                terminal: Some(e.id.clone()),
+                            })
+                        }
+                        _ => Err("a queued task must be claimed before it can work".into()),
+                    },
+                    TaskPhase::Finished { .. } => {
+                        Err("a finished task changes only by a new task.assigned".into())
+                    }
+                }
+            }
+            _ => Ok(current.clone()),
+        }
+    }
+
+    /// The task move this event would make, or why it is refused. A task that does not exist
+    /// starts only at its assignment; a state, release, dependency or handoff write about one
+    /// is no sighting.
+    fn checked_task_move_mode(
+        &self,
+        e: &Event,
+        strict_attempts: bool,
+    ) -> Option<Result<TaskPhase, String>> {
+        if !matches!(
+            e.body,
+            Body::Known(
+                Known::TaskAssigned(_)
+                    | Known::TaskUnassigned(_)
+                    | Known::TaskState(_)
+                    | Known::DepAdded(_)
+                    | Known::DepRemoved(_)
+                    | Known::Handoff(_)
+            )
+        ) {
+            return None;
+        }
+        let id = e.task.as_deref()?;
+        if !self.tasks.contains_key(id) && !matches!(e.body, Body::Known(Known::TaskAssigned(_))) {
+            return Some(Err(format!("no task {id}")));
+        }
+        let queued = TaskPhase::Queued;
+        let current = self.tasks.get(id).map(|t| &t.phase).unwrap_or(&queued);
+        Some(self.next_task_mode(current, TaskMove::Event(e), strict_attempts))
+    }
+
+    pub(super) fn checked_task_move(&self, e: &Event) -> Option<Result<TaskPhase, String>> {
+        self.checked_task_move_mode(e, false)
+    }
+
+    /// Why the sequencer refuses this task event, when it does. The fold uses the same table and
+    /// drops the same move instead of re-deciding it differently; only sequencing is stricter
+    /// about new takeovers that omit the attempt, so a pre-attempt log still folds as written.
+    pub fn refuses_task_event(&self, e: &Event) -> Option<String> {
+        self.checked_task_move_mode(e, true)?.err()
+    }
+
+    /// Open tasks with no live owner, leaving out a `submitted` task that has no owner: that
+    /// shape is work queued before any agent exists, not a corpse. A lead that is merely down
+    /// keeps its task across the restart, but once no live agent owns it the backlog sweep may
+    /// close it.
+    pub fn orphaned_tasks(&self) -> Vec<&str> {
+        self.tasks
+            .iter()
+            .filter_map(|(id, t)| {
+                if t.state().is_terminal() {
+                    return None;
+                }
+                let orphaned = match t.owner() {
+                    Some(owner) => !self.agents.contains_key(owner),
+                    None => t.state() != TaskState::Submitted,
+                };
+                if orphaned { Some(id.as_str()) } else { None }
+            })
+            .collect()
+    }
+
+    /// Whether `agent` holds a level whose tasks survive one incarnation of the agent.
+    fn lead_task_owner(&self, agent: &str) -> bool {
+        matches!(
+            self.roles.get(agent).map(|r| r.level),
+            Some(Level::DomainLead | Level::RootCoordinator)
+        )
+    }
+
+    /// Release on `agent.down`. Domain-lead and root-coordinator tasks survive it: the role
+    /// survives the pane, and the lead comes back under the same id.
+    pub(super) fn release_tasks_of_gone(&mut self, agent: &str, at: DateTime<Utc>) {
+        if !self.lead_task_owner(agent) {
+            // An `agent.down` — even `gone from herdr` — is a listing gap the agent may come
+            // back from: its tasks orphan, none of them ends (#785).
+            self.release_tasks_of(agent, at, false);
+        }
+    }
+
+    /// Release every open task `agent` owns or last owned and resolve the blockers open on
+    /// the tasks that changed. `gone` is the difference between a retire and a down: a retire
+    /// ends a task that names no GitHub record — with the record gone from the question there
+    /// is nothing left to wait on — while a down orphans it like the rest (#785).
+    pub(super) fn release_tasks_of(&mut self, agent: &str, at: DateTime<Utc>, gone: bool) {
+        let releases: Vec<(String, TaskPhase)> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| !t.state().is_terminal() && t.owner_or_last_owner() == Some(agent))
+            .filter_map(|(id, t)| {
+                let record = crate::chores::names_record(id, t.url.as_deref()) || !gone;
+                self.next_task(&t.phase, TaskMove::OwnerEnded(agent, at, record))
+                    .ok()
+                    .filter(|next| *next != t.phase)
+                    .map(|phase| (id.clone(), phase))
+            })
+            .collect();
+        let released: BTreeSet<String> = releases.iter().map(|(id, _)| id.clone()).collect();
+        for (id, phase) in releases {
+            if let Some(t) = self.tasks.get_mut(&id) {
+                let before = t.state();
+                t.phase = phase;
+                if t.state() != before {
+                    t.since = at;
+                }
+            }
+        }
+        if !released.is_empty() {
+            self.blockers.retain(|_, b| {
+                b.task
+                    .as_deref()
+                    .is_none_or(|task| !released.contains(task))
+            });
+        }
+    }
+
+    /// A task first seen through its creation or an ownership-changing event is created on the
+    /// spot; a write the table accepts as a no-op is not a sighting.
+    pub(super) fn task_mut(&mut self, id: &str, project: &str, ts: DateTime<Utc>) -> &mut Task {
+        self.tasks.entry(id.to_string()).or_insert_with(|| Task {
+            project: project.to_string(),
+            title: id.to_string(),
+            url: None,
+            phase: TaskPhase::Queued,
+            since: ts,
+            lead: None,
+            expect: None,
+            blocked_by: BTreeSet::new(),
+            handoffs: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::*;
+    use crate::state::tests::{
+        agent_ev, by, ev, from, handoff_req_ev, role, spawn_req_ev, spawn_result_ev, up_ev,
+    };
+
+    #[test]
+    fn task_lifecycle_and_ownership() {
+        let t = "task:p/1";
+        let events: Vec<Event> = [
+            agent_ev(Known::TaskCreated(TaskCreated {
+                title: "one".into(),
+                url: None,
+            })),
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/a".into(),
+                lead: None,
+            })),
+            agent_ev(Known::DepAdded(Dep {
+                on: "task:p/0".into(),
+            })),
+        ]
+        .into_iter()
+        .map(Envelope::into_event)
+        .collect();
+        let mut s = State::fold(&events);
+        assert_eq!(s.tasks[t].title, "one");
+        assert_eq!(s.tasks[t].state(), TaskState::Working);
+        assert_eq!(s.owner_of(t), Some("agent:h/s/a"));
+        assert!(s.tasks[t].blocked_by.contains("task:p/0"));
+
+        s.apply(
+            &agent_ev(Known::DepRemoved(Dep {
+                on: "task:p/0".into(),
+            }))
+            .into_event(),
+        );
+        assert!(s.tasks[t].blocked_by.is_empty());
+        s.apply(
+            &agent_ev(Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }))
+            .into_event(),
+        );
+        assert_eq!(s.owner_of(t), None, "a finished task is free");
+        assert_eq!(
+            s.tasks[t].owner_or_finisher(),
+            Some("agent:h/s/a"),
+            "history kept"
+        );
+    }
+
+    #[test]
+    fn unassign_frees_the_task() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/a".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        assert_eq!(
+            s.tasks["task:p/1"].title, "task:p/1",
+            "created on first sight"
+        );
+        s.apply(&agent_ev(Known::TaskUnassigned(TaskUnassigned { reason: None })).into_event());
+        assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    fn task_ev(actor: &str, body: Known) -> Envelope<Known> {
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: actor.into(),
+            },
+            "p",
+            body,
+        )
+        .task("task:p/1")
+    }
+
+    fn assign_ev(actor: &str, agent: &str) -> Envelope<Known> {
+        task_ev(
+            actor,
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: agent.into(),
+                lead: None,
+            }),
+        )
+    }
+
+    /// The replaced agent's own spawn, then the replacement request and its answer when one is
+    /// given: the evidence the handoff state machine folds (#640).
+    fn handoff_evidence(
+        agent: &str,
+        replaces: &str,
+        result: Option<(bool, Option<&str>)>,
+    ) -> Vec<Event> {
+        let old = spawn_req_ev(replaces, None);
+        let replacement = handoff_req_ev(agent, replaces);
+        let mut out = vec![old, replacement.clone()];
+        if let Some((ok, error)) = result {
+            out.push(spawn_result_ev(&replacement, agent, ok, error));
+        }
+        out
+    }
+
+    #[test]
+    fn a_late_state_naming_an_old_attempt_does_not_close_the_new_owners_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let second = assign_ev(b, b).into_event();
+        // Written by the new owner, who may write the task: only the stale attempt stops it.
+        let late = task_ev(
+            b,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let s = State::fold(&[first, release, second, late]);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_late_state_of_the_same_owners_old_attempt_does_not_close_its_reclaim() {
+        let a = "agent:h/s/a";
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let reclaim_id = reclaim.id.clone();
+        let late = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let s = State::fold(&[first, release, reclaim, late]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(s.tasks["task:p/1"].attempt(), Some(reclaim_id.as_str()));
+    }
+
+    #[test]
+    fn a_failed_or_expired_replacement_spawn_has_no_takeover_authority() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        for error in [Some("brief did not start"), Some(SPAWN_EXPIRED)] {
+            let first = assign_ev(a, a).into_event();
+            let takeover = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: b.into(),
+                    lead: None,
+                }),
+            )
+            .task("task:p/1")
+            .re(&first.id)
+            .into_event();
+            let mut events = handoff_evidence(b, a, Some((false, error)));
+            events.extend([first, takeover]);
+            let s = State::fold(&events);
+            assert_eq!(
+                s.owner_of("task:p/1"),
+                Some(a),
+                "a replacement answered {error:?} is not a live handoff"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pending_replacement_has_no_authority_and_a_successful_retry_does() {
+        let (a, b, c) = ("agent:h/s/a", "agent:h/s/b", "agent:h/s/c");
+        let target = spawn_req_ev(a, None);
+        let first = assign_ev(a, a).into_event();
+        let failed_req = handoff_req_ev(b, a);
+        let failed = spawn_result_ev(&failed_req, b, false, Some("brief did not start"));
+        let retry_req = handoff_req_ev(c, a);
+        let retry_ok = spawn_result_ev(&retry_req, c, true, None);
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: c.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let mut s = State::fold([&target, &first, &failed_req]);
+        assert!(
+            !s.takes_over(b, a, "host:h"),
+            "a requested but unanswered replacement is no authority"
+        );
+        s.apply(&failed);
+        assert!(!s.takes_over(b, a, "host:h"));
+        s.apply(&retry_req);
+        assert!(
+            !s.takes_over(c, a, "host:h"),
+            "the retry's request alone is no authority either"
+        );
+        s.apply(&retry_ok);
+        assert!(
+            s.takes_over(c, a, "host:h"),
+            "the successful retry is the handoff"
+        );
+        s.apply(&takeover);
+        assert_eq!(s.owner_of("task:p/1"), Some(c));
+    }
+
+    #[test]
+    fn a_legacy_handoff_result_closes_its_incarnation_without_lasting_authority() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let target = spawn_req_ev(a, None);
+        let first = assign_ev(a, a).into_event();
+        let replacement = handoff_req_ev(b, a);
+        let later_incarnation = spawn_req_ev(a, None);
+        let ok = spawn_result_ev(&replacement, b, true, None);
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        // The later incarnation folds before the replacement's result. The result still belongs
+        // to the incarnation whose handoff names this replacement request, but authority over
+        // the agent id's work ended when that newer incarnation appeared.
+        let s = State::fold([
+            &target,
+            &first,
+            &replacement,
+            &later_incarnation,
+            &ok,
+            &takeover,
+        ]);
+        assert!(
+            matches!(
+                &s.spawns[&target.id].handoff,
+                crate::handoff::Handoff::Replaced { by, .. } if by == b
+            ),
+            "the result landed on the incarnation that opened the handoff"
+        );
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+    }
+
+    #[test]
+    fn a_legacy_handoff_does_not_outlive_the_replaced_incarnation() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let mut events = vec![first];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        // A legacy `replaces` names the agent id. Once that id has a later incarnation, the
+        // older incarnation's successful handoff is history, not authority over its work.
+        events.push(spawn_req_ev(a, None));
+        events.push(takeover);
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+    }
+
+    #[test]
+    fn a_stale_takeover_does_not_steal_a_reclaimed_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let mut events = vec![first, release, reclaim];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(takeover);
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+    }
+
+    #[test]
+    fn a_stale_takeover_does_not_claim_an_orphaned_task_of_a_later_attempt() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let reclaim_id = reclaim.id.clone();
+        let release_again = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&reclaim.id)
+            .into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let mut events = vec![first, release, reclaim, release_again];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(takeover);
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), None);
+        assert_eq!(s.tasks["task:p/1"].attempt(), Some(reclaim_id.as_str()));
+    }
+
+    #[test]
+    fn a_takeover_that_names_the_current_assignment_moves_the_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .re(&first.id)
+        .into_event();
+        let mut events = vec![first];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(takeover);
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
+    }
+
+    #[test]
+    fn reclaiming_an_orphaned_task_keeps_its_open_substate_and_refreshes_the_attempt() {
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let input_required = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::InputRequired,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let reclaim = assign_ev(a, a).into_event();
+        let reclaim_id = reclaim.id.clone();
+        let reclaim_ts = reclaim.ts;
+        let s = State::fold(&[assigned, input_required, release, reclaim]);
+        let t = &s.tasks["task:p/1"];
+        assert_eq!(t.state(), TaskState::InputRequired);
+        assert_eq!(t.attempt(), Some(reclaim_id.as_str()));
+        assert_eq!(t.assigned_at(), Some(reclaim_ts));
+    }
+
+    #[test]
+    fn a_legacy_orphan_without_released_at_proves_no_incarnation() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "project": "p",
+            "title": "t",
+            "url": null,
+            "phase": {
+                "kind": "orphaned",
+                "last_owner": "agent:h/s/a",
+                "assignment": "legacy-assignment",
+                "sub": "working"
+            },
+            "since": Utc::now(),
+            "owner": null,
+            "lead": null,
+            "assigned_at": null,
+            "blocked_by": [],
+            "handoffs": [],
+            "state": "working"
+        }))
+        .unwrap();
+        assert_eq!(task.owner_or_last_owner(), Some("agent:h/s/a"));
+        assert!(
+            !task.orphaned_during("agent:h/s/a", Utc::now() - chrono::Duration::minutes(1)),
+            "the missing time defaults to the epoch: compatibility, never handoff proof"
+        );
+    }
+
+    #[test]
+    fn the_task_transition_table_lists_every_state_event_pair() {
+        let owner = "agent:h/s/a";
+        let attempt = "attempt-1";
+        let at = Utc::now();
+        let phases = [
+            ("queued", TaskPhase::Queued),
+            (
+                "owned",
+                TaskPhase::Owned {
+                    owner: owner.into(),
+                    assignment: attempt.into(),
+                    assigned_at: at,
+                    sub: OpenTaskState::InputRequired,
+                },
+            ),
+            (
+                "orphaned",
+                TaskPhase::Orphaned {
+                    last_owner: owner.into(),
+                    assignment: attempt.into(),
+                    released_at: at,
+                    sub: OpenTaskState::InputRequired,
+                },
+            ),
+            (
+                "finished",
+                TaskPhase::Finished {
+                    outcome: TaskOutcome::Completed,
+                    last_owner: Some(owner.into()),
+                    by: owner.into(),
+                    assignment: Some(attempt.into()),
+                    terminal: Some("terminal-1".into()),
+                },
+            ),
+        ];
+        let moves = [
+            "assigned",
+            "unassigned",
+            "submitted",
+            "working",
+            "input-required",
+            "completed",
+            "failed",
+            "canceled",
+            "owner-ended",
+            "owner-ended-bare",
+        ];
+        // Rows are the phases above, columns the moves, each written by the owner naming the
+        // current attempt (a reclaim names the terminal state), with no handoff in the context.
+        // A cell is where the move lands, or `-` for a refusal. No-op releases on ownerless
+        // tasks are listed moves: the orphan sweep writes release before its cancel without
+        // caring which ownerless shape it found.
+        let table = [
+            [
+                "owned/working",
+                "queued",
+                "queued",
+                "-",
+                "-",
+                "finished/completed",
+                "finished/failed",
+                "finished/canceled",
+                "queued",
+                "queued",
+            ],
+            [
+                "-",
+                "orphaned/input-required",
+                "-",
+                "owned/working",
+                "owned/input-required",
+                "finished/completed",
+                "finished/failed",
+                "finished/canceled",
+                "orphaned/input-required",
+                "finished/canceled",
+            ],
+            [
+                "owned/input-required",
+                "orphaned/input-required",
+                "-",
+                "-",
+                "-",
+                "finished/completed",
+                "finished/failed",
+                "finished/canceled",
+                "orphaned/input-required",
+                "finished/canceled",
+            ],
+            [
+                "owned/working",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "finished/completed",
+                "finished/completed",
+            ],
+        ];
+        let name = |v: serde_json::Value| v.as_str().unwrap().to_string();
+        let shape = |p: Result<TaskPhase, String>| match p {
+            Err(_) => "-".to_string(),
+            Ok(TaskPhase::Queued) => "queued".into(),
+            Ok(TaskPhase::Owned { sub, .. }) => format!("owned/{}", name(serde_json::json!(sub))),
+            Ok(TaskPhase::Orphaned { sub, .. }) => {
+                format!("orphaned/{}", name(serde_json::json!(sub)))
+            }
+            Ok(TaskPhase::Finished { outcome, .. }) => {
+                format!("finished/{}", name(serde_json::json!(outcome)))
+            }
+        };
+        let s = State::default();
+        for (row, (phase_name, phase)) in phases.iter().enumerate() {
+            for (col, mv) in moves.iter().enumerate() {
+                let state = |state| Known::TaskState(TaskStateChanged { state });
+                let body = match *mv {
+                    "owner-ended" | "owner-ended-bare" => {
+                        for strict in [false, true] {
+                            assert_eq!(
+                                shape(s.next_task_mode(
+                                    phase,
+                                    TaskMove::OwnerEnded(owner, at, *mv == "owner-ended"),
+                                    strict
+                                )),
+                                table[row][col],
+                                "{phase_name} + {mv}"
+                            );
+                        }
+                        continue;
+                    }
+                    "assigned" => Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: owner.into(),
+                        lead: None,
+                    }),
+                    "unassigned" => Known::TaskUnassigned(TaskUnassigned { reason: None }),
+                    "submitted" => state(TaskState::Submitted),
+                    "working" => state(TaskState::Working),
+                    "input-required" => state(TaskState::InputRequired),
+                    "completed" => state(TaskState::Completed),
+                    "failed" => state(TaskState::Failed),
+                    "canceled" => state(TaskState::Canceled),
+                    _ => unreachable!(),
+                };
+                let mut e = task_ev(owner, body);
+                match phase {
+                    TaskPhase::Finished {
+                        terminal: Some(terminal),
+                        ..
+                    } if *mv == "assigned" => e = e.re(terminal.clone()),
+                    TaskPhase::Owned { assignment, .. }
+                    | TaskPhase::Orphaned { assignment, .. } => e = e.re(assignment.clone()),
+                    _ => {}
+                }
+                let e = e.into_event();
+                // The hub's check and the fold agree on every listed move.
+                for strict in [false, true] {
+                    assert_eq!(
+                        shape(s.next_task_mode(phase, TaskMove::Event(&e), strict)),
+                        table[row][col],
+                        "{phase_name} + {mv} (strict: {strict})"
+                    );
+                }
+            }
+        }
+
+        // Off the table: on a claimed task, a write that names no attempt or an older one, or
+        // comes from outside the owner's chain, is refused by the hub; the fold keeps a write
+        // with no `re` as history.
+        for (phase_name, phase) in &phases[1..3] {
+            for body in [
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            ] {
+                let bare = task_ev(owner, body.clone()).into_event();
+                assert!(
+                    s.next_task_mode(phase, TaskMove::Event(&bare), true)
+                        .unwrap_err()
+                        .contains("must name the current assignment"),
+                    "{phase_name}: no re"
+                );
+                assert!(
+                    s.next_task_mode(phase, TaskMove::Event(&bare), false)
+                        .is_ok(),
+                    "{phase_name}: history with no re"
+                );
+                let stale = task_ev(owner, body.clone()).re("attempt-0").into_event();
+                for strict in [false, true] {
+                    assert!(
+                        s.next_task_mode(phase, TaskMove::Event(&stale), strict)
+                            .unwrap_err()
+                            .contains("older assignment"),
+                        "{phase_name}: stale re"
+                    );
+                }
+                // Releasing what is already ownerless stays the idempotent no-op from the table.
+                let noop = matches!(phase, TaskPhase::Orphaned { .. })
+                    && matches!(body, Known::TaskUnassigned(_));
+                let foreign = task_ev("agent:h/s/z", body).re(attempt).into_event();
+                for strict in [false, true] {
+                    let next = s.next_task_mode(phase, TaskMove::Event(&foreign), strict);
+                    if noop {
+                        assert_eq!(next.as_ref(), Ok(phase), "{phase_name}: foreign no-op");
+                    } else {
+                        assert!(
+                            next.unwrap_err().contains("is not its lead"),
+                            "{phase_name}: foreign writer"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_handoff_does_not_reopen_a_finished_task_even_naming_its_terminal_state() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let done_id = done.id.clone();
+        let mut events = vec![first];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(done);
+        let s = State::fold(&events);
+        let takeover = assign_ev("host:h", b).re(&done_id);
+        let mut takeover = takeover.into_event();
+        takeover.actor.kind = ActorKind::Host;
+        assert_eq!(
+            s.refuses_task_event(&takeover).as_deref(),
+            Some("a handoff does not reopen a finished task")
+        );
+    }
+
+    #[test]
+    fn the_hub_refuses_a_takeover_of_an_orphaned_task_that_names_no_assignment() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let first_id = first.id.clone();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let mut events = vec![first];
+        events.extend(handoff_evidence(b, a, Some((true, None))));
+        events.push(release);
+        let s = State::fold(&events);
+        let takeover = |re: Option<&str>| {
+            let e = assign_ev("host:h", b);
+            let mut e = match re {
+                Some(re) => e.re(re),
+                None => e,
+            }
+            .into_event();
+            e.actor.kind = ActorKind::Host;
+            e
+        };
+        assert_eq!(
+            s.refuses_task_event(&takeover(None)).as_deref(),
+            Some("the takeover must name the current assignment")
+        );
+        assert_eq!(s.refuses_task_event(&takeover(Some(&first_id))), None);
+    }
+
+    #[test]
+    fn a_foreign_state_change_does_not_close_an_owned_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let up = up_ev(a);
+        let assigned = assign_ev(a, a).into_event();
+        let foreign = task_ev(
+            b,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let s = State::fold(&[up, assigned, foreign]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_foreign_release_does_not_free_an_owned_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let assigned = assign_ev(a, a).into_event();
+        let foreign = task_ev(b, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let s = State::fold(&[assigned, foreign]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_foreign_state_change_does_not_close_an_orphaned_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let foreign = task_ev(
+            b,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let s = State::fold(&[assigned, release, foreign]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn the_last_owners_late_terminal_state_closes_an_orphaned_task() {
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let s = State::fold(&[assigned, release, done]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_task_serializes_the_legacy_fields_old_readers_need() {
+        #[derive(serde::Deserialize)]
+        struct LegacyTask {
+            state: TaskState,
+            owner: Option<String>,
+        }
+
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let s = State::fold(std::slice::from_ref(&assigned));
+        let json = serde_json::to_value(&s.tasks["task:p/1"]).unwrap();
+        assert_eq!(json["state"], "working");
+        assert_eq!(json["owner"], a);
+        assert!(json["assigned_at"].is_string());
+        assert_eq!(json["phase"]["kind"], "owned");
+        assert!(json.get("expect").is_none(), "an unset expect stays absent");
+        let legacy: LegacyTask = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.state, TaskState::Working);
+        assert_eq!(legacy.owner.as_deref(), Some(a));
+
+        // Old readers find who finished a task in `owner`; queued and released tasks have none.
+        let created = task_ev(
+            a,
+            Known::TaskCreated(TaskCreated {
+                title: "t".into(),
+                url: None,
+            }),
+        )
+        .into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let done = |re: &str| {
+            task_ev(
+                a,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .re(re)
+            .into_event()
+        };
+        for (events, state, owner) in [
+            (vec![created.clone()], "submitted", None),
+            (vec![assigned.clone(), release.clone()], "working", None),
+            (
+                vec![assigned.clone(), done(&assigned.id)],
+                "completed",
+                Some(a),
+            ),
+            (
+                vec![assigned.clone(), release, done(&assigned.id)],
+                "completed",
+                Some(a),
+            ),
+        ] {
+            let json = serde_json::to_value(&State::fold(&events).tasks["task:p/1"]).unwrap();
+            assert_eq!(json["state"], state, "{json}");
+            assert_eq!(json["owner"].as_str(), owner, "{json}");
+        }
+
+        let schema = schemars::schema_for!(Task).to_value();
+        for field in ["state", "owner", "assigned_at"] {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "schema is missing compatibility field {field}"
+            );
+        }
+        assert!(
+            schema["properties"]["state"].get("enum").is_some(),
+            "the compatibility state schema must not reference a definition Task does not have"
+        );
+    }
+
+    /// `host` reports it serves `repos` (`owner/name` slugs, as `host.health` carries them).
+    fn host_serves(s: &mut State, host: &str, repos: &[&str]) {
+        s.hosts.insert(
+            host.into(),
+            serde_json::from_value(serde_json::json!({
+                "disk_free": 0, "disk_total": 0, "agents": 0,
+                "ts": Utc::now(), "repos": repos,
+            }))
+            .unwrap(),
+        );
+    }
+
+    /// A host ends an open task of a repository it serves when GitHub, the record, says the
+    /// work is over: `completed` and `canceled` only, and only its own repositories' tasks.
+    #[test]
+    fn a_serving_host_closes_an_owned_task_of_its_repo() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = assign_ev(a, a).into_event();
+        s.apply(&assigned);
+        let host_write = |state| {
+            by("host:h", Known::TaskState(TaskStateChanged { state }))
+                .task("task:p/1")
+                .re(&assigned.id)
+        };
+        for (state, ok) in [
+            (TaskState::Completed, true),
+            (TaskState::Canceled, true),
+            (TaskState::Failed, false),
+            (TaskState::Working, false),
+        ] {
+            let e = host_write(state).into_event();
+            assert_eq!(
+                s.refuses_task_event(&e).is_none(),
+                ok,
+                "{state:?} by a serving host"
+            );
+        }
+        s.apply(&host_write(TaskState::Completed).into_event());
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert_eq!(s.tasks["task:p/1"].owner_or_finisher(), Some(a));
+    }
+
+    #[test]
+    fn a_serving_host_closes_an_orphaned_task_of_its_repo() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        s.apply(&assigned);
+        s.apply(&release);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task("task:p/1")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_none());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Canceled);
+        assert_eq!(s.tasks["task:p/1"].owner_or_finisher(), Some(a));
+    }
+
+    #[test]
+    fn a_host_of_another_repo_cannot_close_the_task() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/q"]);
+        let assigned = assign_ev(a, a).into_event();
+        s.apply(&assigned);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task("task:p/1")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_some());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_serving_host_closes_a_task_whose_url_its_repo_records() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: a.into(),
+            },
+            "x",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }),
+        )
+        .task("task:x/review-fix")
+        .into_event();
+        s.apply(&assigned);
+        let t = s.tasks.get_mut("task:x/review-fix").unwrap();
+        t.url = Some("https://github.com/o/p/pull/7".into());
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task("task:x/review-fix")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_none());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:x/review-fix"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_serving_host_does_not_close_a_task_the_record_does_not_name() {
+        // A bare task is nobody's record to end: matching the project's name is not enough.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        host_serves(&mut s, "h", &["o/p"]);
+        let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: a.into(),
+            lead: None,
+        }))
+        .task("task:p/fix")
+        .into_event();
+        s.apply(&assigned);
+        let close = by(
+            "host:h",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .task("task:p/fix")
+        .re(&assigned.id)
+        .into_event();
+        assert!(s.refuses_task_event(&close).is_some());
+        s.apply(&close);
+        assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn a_finished_task_does_not_reopen_or_move_between_terminals_on_a_state_event() {
+        let a = "agent:h/s/a";
+        let assigned = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&assigned.id)
+        .into_event();
+        let reopen = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Working,
+            }),
+        )
+        .into_event();
+        let failed = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Failed,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[assigned, done, reopen, failed]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_stale_release_does_not_free_the_new_owners_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let second = assign_ev(b, b).into_event();
+        // Written by the new owner, who may release the task: only the stale attempt stops it.
+        let stale_release = task_ev(b, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&first.id)
+            .into_event();
+        let s = State::fold(&[first, release, second, stale_release]);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
+    }
+
+    #[test]
+    fn a_task_state_written_before_phases_deserializes() {
+        let at = "2025-01-02T03:04:05Z";
+        let legacy = |state: &str, owner: serde_json::Value| {
+            serde_json::json!({
+                "project": "p",
+                "title": "t",
+                "url": null,
+                "state": state,
+                "since": at,
+                "owner": owner,
+                "lead": null,
+                "assigned_at": at,
+                "blocked_by": [],
+                "handoffs": []
+            })
+        };
+        let owned: Task =
+            serde_json::from_value(legacy("input-required", "agent:h/s/a".into())).unwrap();
+        assert_eq!(owned.state(), TaskState::InputRequired);
+        assert_eq!(owned.owner(), Some("agent:h/s/a"));
+        assert!(owned.assigned_at().is_some());
+        assert_eq!(
+            owned.attempt(),
+            None,
+            "a compatibility attempt is not an event id a writer may name"
+        );
+
+        let orphaned: Task =
+            serde_json::from_value(legacy("working", serde_json::Value::Null)).unwrap();
+        assert_eq!(orphaned.state(), TaskState::Working);
+        assert_eq!(orphaned.owner(), None);
+
+        let finished: Task =
+            serde_json::from_value(legacy("completed", "agent:h/s/a".into())).unwrap();
+        assert_eq!(finished.state(), TaskState::Completed);
+        assert_eq!(finished.owner_or_finisher(), Some("agent:h/s/a"));
+    }
+
+    #[test]
+    fn a_pre_attempt_takeover_without_re_still_folds_as_written() {
+        let old = "agent:h/s/a";
+        let new = "agent:h/s/a-2";
+        let first = assign_ev(old, old).into_event();
+        let mut events = vec![first.clone()];
+        events.extend(handoff_evidence(new, old, Some((true, None))));
+        let takeover = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: new.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1")
+        .into_event();
+        events.push(takeover);
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), Some(new));
+    }
+
+    #[test]
+    fn a_terminal_state_of_a_task_never_created_does_not_create_it() {
+        let done = task_ev(
+            "agent:h/s/a",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[done]);
+        assert!(!s.tasks.contains_key("task:p/1"));
+    }
+
+    #[test]
+    fn a_no_op_state_or_release_write_does_not_create_the_task() {
+        let ownerless = task_ev(
+            "agent:h/s/a",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .into_event();
+        let submitted = task_ev(
+            "agent:h/s/a",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Submitted,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[ownerless, submitted]);
+        assert!(!s.tasks.contains_key("task:p/1"));
+    }
+
+    #[test]
+    fn a_dependency_or_handoff_of_a_task_never_created_does_not_create_it() {
+        let dep = task_ev(
+            "agent:h/s/a",
+            Known::DepAdded(Dep {
+                on: "task:p/0".into(),
+            }),
+        )
+        .into_event();
+        let handoff = task_ev(
+            "agent:h/s/a",
+            Known::Handoff(Handoff {
+                to: "agent:h/s/b".into(),
+                next: "continue".into(),
+                done: None,
+                evidence: Vec::new(),
+                learned: None,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[dep.clone(), handoff.clone()]);
+        assert!(!s.tasks.contains_key("task:p/1"));
+
+        let created = task_ev(
+            "agent:h/s/a",
+            Known::TaskCreated(TaskCreated {
+                title: "created after its metadata".into(),
+                url: None,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[dep, handoff, created]);
+        assert!(s.tasks["task:p/1"].blocked_by.is_empty());
+        assert!(s.tasks["task:p/1"].handoffs.is_empty());
+    }
+
+    #[test]
+    fn a_second_assignment_is_refused_in_the_fold() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let second = assign_ev(b, b).into_event();
+        let s = State::fold(&[first, second]);
+        assert_eq!(s.owner_of("task:p/1"), Some(a));
+    }
+
+    #[test]
+    fn a_gone_owner_releases_open_tasks_and_resolves_their_blockers() {
+        let owner = "agent:h/s/a";
+        let blocker = |task: &str| {
+            agent_ev(Known::BlockerRaised(BlockerRaised {
+                what: "wait".into(),
+                owner: None,
+                unblocks_when: None,
+                pid: None,
+                started: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        let events: Vec<Event> = [
+            up_ev(owner),
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }))
+            .into_event(),
+            blocker("task:p/1"),
+            blocker("task:p/2"),
+            ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: owner.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        ]
+        .into();
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), None);
+        assert_eq!(
+            s.blockers.len(),
+            1,
+            "only the blocker on the released task resolves"
+        );
+        assert_eq!(
+            s.blockers.values().next().and_then(|b| b.task.as_deref()),
+            Some("task:p/2")
+        );
+    }
+
+    #[test]
+    fn a_late_answer_spares_a_replacement_that_has_since_gone_down_again() {
+        let owner = "agent:h/s/a";
+        let up = |pane: &str| {
+            by(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: owner.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: Some(pane.into()),
+                    state: AgentState::Idle,
+                }),
+            )
+            .into_event()
+        };
+        let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: owner.into(),
+            lead: None,
+        }))
+        .into_event();
+        let req = by(
+            "agent:h/s/lead",
+            Known::RetireRequested(RetireRequested {
+                agent: owner.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let id = req.id.clone();
+        let down = by(
+            "host:h",
+            Known::AgentDown(AgentDown {
+                agent: owner.into(),
+                session: None,
+                reason: None,
+            }),
+        )
+        .into_event();
+        let result = by(
+            "host:h",
+            Known::RetireResult(RetireResult::new(
+                owner.into(),
+                RetireOutcome::Retired,
+                "t".into(),
+            )),
+        )
+        .re(&id)
+        .into_event();
+        let mut s = State::default();
+        // A domain lead's task survives `agent.down`.
+        for e in [up("p1"), assigned, req.into_event(), up("p2")] {
+            s.apply(&e);
+        }
+        s.roles.insert(
+            owner.into(),
+            Role {
+                level: crate::event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: owner.into(),
+                since: chrono::Utc::now(),
+            },
+        );
+        s.apply(&down);
+        s.apply(&result);
+        assert_eq!(s.owner_of("task:p/1"), Some(owner));
+        assert!(!s.retires[&id].removed());
+    }
+
+    #[test]
+    fn an_older_hosts_keep_answer_releases_nothing() {
+        let owner = "agent:h/s/a";
+        let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: owner.into(),
+            lead: None,
+        }))
+        .into_event();
+        let req = by(
+            "agent:h/s/lead",
+            Known::RetireRequested(RetireRequested {
+                agent: owner.into(),
+                host: "h".into(),
+                decide: Some("keep".into()),
+                rule: None,
+                replace_lead: None,
+            }),
+        );
+        let id = req.id.clone();
+        let result = by(
+            "host:h",
+            Known::RetireResult(RetireResult {
+                agent: owner.into(),
+                ok: true,
+                outcome: None,
+                text: "kept".into(),
+            }),
+        )
+        .re(&id)
+        .into_event();
+        let s = State::fold(&[assigned, req.into_event(), result]);
+        assert_eq!(s.owner_of("task:p/1"), Some(owner));
+    }
+
+    #[test]
+    fn a_retired_owner_releases_open_tasks_but_a_refused_retire_does_not() {
+        let owner = "agent:h/s/a";
+        let retire = |outcome: RetireOutcome, re_up: bool| {
+            let assigned = agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }))
+            .into_event();
+            let blocker = agent_ev(Known::BlockerRaised(BlockerRaised {
+                what: "wait".into(),
+                owner: None,
+                unblocks_when: None,
+                pid: None,
+                started: None,
+            }))
+            .into_event();
+            let req = by(
+                "agent:h/s/lead",
+                Known::RetireRequested(RetireRequested {
+                    agent: owner.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                    replace_lead: None,
+                }),
+            );
+            let id = req.id.clone();
+            let result = by(
+                "host:h",
+                Known::RetireResult(RetireResult::new(owner.into(), outcome, "t".into())),
+            )
+            .re(&id)
+            .into_event();
+            let up = |pane: &str| {
+                by(
+                    "host:h",
+                    Known::AgentUp(AgentUp {
+                        agent: owner.into(),
+                        host: "h".into(),
+                        kind: None,
+                        pane: Some(pane.into()),
+                        state: AgentState::Idle,
+                    }),
+                )
+                .into_event()
+            };
+            let mut events = vec![up("p1"), assigned, blocker, req.into_event()];
+            if re_up {
+                events.push(up("p2"));
+            }
+            events.push(result);
+            State::fold(&events)
+        };
+        // Kept, refused and expired answers release nothing; nor does a late `retired` for
+        // a life that has since been replaced (#507).
+        for (outcome, re_up) in [
+            (RetireOutcome::Kept, false),
+            (RetireOutcome::Expired, false),
+            (RetireOutcome::Retired, true),
+        ] {
+            let s = retire(outcome, re_up);
+            assert_eq!(s.owner_of("task:p/1"), Some(owner), "{outcome:?} {re_up}");
+        }
+        let refused = retire(RetireOutcome::Refused, false);
+        assert_eq!(refused.owner_of("task:p/1"), Some(owner));
+        assert_eq!(refused.blockers.len(), 1);
+        let retired = retire(RetireOutcome::Retired, false);
+        assert_eq!(retired.owner_of("task:p/1"), None);
+        assert!(retired.blockers.is_empty());
+    }
+
+    #[test]
+    fn an_implementation_leads_task_is_released_on_down() {
+        let owner = "agent:h/s/lead";
+        let events: Vec<Event> = [
+            up_ev(owner),
+            role(owner, Level::ImplementationLead),
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }))
+            .into_event(),
+            ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: owner.into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        ]
+        .into();
+        let s = State::fold(&events);
+        assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    #[test]
+    fn a_domain_or_root_leads_task_survives_down_but_not_an_explicit_retire() {
+        for level in [Level::DomainLead, Level::RootCoordinator] {
+            let owner = "agent:h/s/lead";
+            let down = |s: &mut State| {
+                s.apply(
+                    &ev(
+                        ActorKind::Host,
+                        Known::AgentDown(AgentDown {
+                            agent: owner.into(),
+                            reason: None,
+                            session: None,
+                        }),
+                    )
+                    .into_event(),
+                );
+            };
+            let assign = |s: &mut State| {
+                s.apply(&role(owner, level));
+                s.apply(
+                    &agent_ev(Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: owner.into(),
+                        lead: None,
+                    }))
+                    .into_event(),
+                );
+            };
+
+            let mut restarted = State::default();
+            assign(&mut restarted);
+            down(&mut restarted);
+            assert_eq!(
+                restarted.owner_of("task:p/1"),
+                Some(owner),
+                "{level} comes back under the same id"
+            );
+            restarted.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentUp(AgentUp {
+                        agent: owner.into(),
+                        host: "h".into(),
+                        kind: None,
+                        state: AgentState::Idle,
+                        pane: None,
+                    }),
+                )
+                .into_event(),
+            );
+            assert_eq!(restarted.owner_of("task:p/1"), Some(owner));
+
+            let mut retired = State::default();
+            assign(&mut retired);
+            let req = by(
+                "agent:h/s/root",
+                Known::RetireRequested(RetireRequested {
+                    agent: owner.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                    replace_lead: Some("respawn of a broken pane".into()),
+                }),
+            );
+            let id = req.id.clone();
+            retired.apply(&req.into_event());
+            retired.apply(
+                &by(
+                    "host:h",
+                    Known::RetireResult(RetireResult {
+                        agent: owner.into(),
+                        ok: true,
+                        outcome: None,
+                        text: "retired".into(),
+                    }),
+                )
+                .re(&id)
+                .into_event(),
+            );
+            assert_eq!(
+                retired.owner_of("task:p/1"),
+                None,
+                "a replacement retire releases even a {level}'s task"
+            );
+        }
+    }
+
+    #[test]
+    fn releasing_a_dead_owners_task_clears_its_assignment_age() {
+        let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/gone"));
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/gone".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        assert!(s.tasks["task:p/1"].assigned_at().is_some());
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/s/gone".into(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(s.owner_of("task:p/1"), None);
+        assert_eq!(s.tasks["task:p/1"].assigned_at(), None);
+    }
+
+    #[test]
+    fn orphaned_open_tasks_are_open_tasks_whose_owner_is_not_a_live_agent() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/gone".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        s.apply(
+            &task_ev(
+                "agent:h/s/gone",
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            )
+            .into_event(),
+        );
+        assert_eq!(
+            s.orphaned_tasks(),
+            vec!["task:p/1"],
+            "ownerless is orphaned too: the fold itself may have released a dead owner"
+        );
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/gone".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        assert_eq!(s.orphaned_tasks(), vec!["task:p/1"]);
+        s.apply(&role("agent:h/s/lead", Level::DomainLead));
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/lead".into(),
+                lead: None,
+            }))
+            .task("task:p/2")
+            .into_event(),
+        );
+        assert_eq!(
+            s.orphaned_tasks(),
+            vec!["task:p/1", "task:p/2"],
+            "a lead with no live agent is part of the backlog sweep"
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/gone".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(
+            s.orphaned_tasks(),
+            vec!["task:p/2"],
+            "a live owner is not orphaned"
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/lead".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.orphaned_tasks().is_empty());
+    }
+
+    #[test]
+    fn a_never_assigned_submitted_task_is_queued_work_not_orphaned() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskCreated(TaskCreated {
+                title: "queued".into(),
+                url: None,
+            }))
+            .into_event(),
+        );
+        assert!(
+            s.orphaned_tasks().is_empty(),
+            "a submitted task that never had an owner is queued work, not orphaned"
+        );
+    }
+
+    #[test]
+    fn a_down_orphans_what_only_a_retire_ends() {
+        // #785: GitHub is the record — a record's task waits for its close as an orphan. A
+        // down is a gap the agent may come back from: every task waits. A retire ends the
+        // bare ones.
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        s.apply(&assign("task:p/1"));
+        s.apply(&assign("task:p/fix"));
+        s.apply(&assign("task:x/review"));
+        s.tasks.get_mut("task:x/review").unwrap().url =
+            Some("https://github.com/o/p/issues/7".into());
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: Some("gone from herdr".into()),
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        for id in ["task:p/1", "task:p/fix", "task:x/review"] {
+            assert!(
+                matches!(s.tasks[id].phase, TaskPhase::Orphaned { .. }),
+                "{id} orphans on a down, record or not"
+            );
+        }
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: a.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        assert!(
+            matches!(
+                s.tasks["task:p/fix"].phase,
+                TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    ..
+                }
+            ),
+            "a bare task ends canceled with the retire"
+        );
+        assert!(
+            matches!(s.tasks["task:p/1"].phase, TaskPhase::Orphaned { .. }),
+            "an issue task still waits on its record"
+        );
+        assert!(
+            matches!(s.tasks["task:x/review"].phase, TaskPhase::Orphaned { .. }),
+            "a url-named record keeps the task waiting too"
+        );
+        assert_eq!(
+            s.tasks["task:p/fix"].owner_or_last_owner(),
+            Some(a),
+            "the close remembers who it ended with"
+        );
+    }
+
+    #[test]
+    fn a_bare_task_waited_through_a_down_reopens_when_the_owner_comes_back() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assigned = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&assigned);
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: a.into(),
+                    reason: Some("gone from herdr".into()),
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Working,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let reclaim = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&reclaim);
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Owned { .. }
+        ));
+        s.apply(
+            &task_ev(
+                a,
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task("task:p/fix")
+            .re(&reclaim.id)
+            .into_event(),
+        );
+        assert_eq!(s.tasks["task:p/fix"].state(), TaskState::Completed);
+    }
+
+    #[test]
+    fn a_released_bare_task_still_ends_with_its_owner() {
+        // Already orphaned when the owner retires is still bare: nothing to wait on (#785).
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: a.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        let bare = assign("task:p/fix");
+        let issue = assign("task:p/2");
+        s.apply(&bare);
+        s.apply(&issue);
+        for t in [&bare, &issue] {
+            s.apply(
+                &agent_ev(Known::TaskUnassigned(TaskUnassigned { reason: None }))
+                    .task(t.task.clone().unwrap())
+                    .re(&t.id)
+                    .into_event(),
+            );
+        }
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: a.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        assert!(
+            matches!(
+                s.tasks["task:p/fix"].phase,
+                TaskPhase::Finished {
+                    outcome: TaskOutcome::Canceled,
+                    ..
+                }
+            ),
+            "a released bare task ends with its last owner's retire"
+        );
+        assert!(
+            matches!(s.tasks["task:p/2"].phase, TaskPhase::Orphaned { .. }),
+            "a record still waits on its close"
+        );
+    }
+
+    #[test]
+    fn an_owner_ended_bare_task_reopens_naming_the_assignment() {
+        // No closing `task.state` exists to name: the reclaim names the ended assignment.
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let mut s = State::default();
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event(),
+        );
+        let assigned = assign_ev(a, a).task("task:p/fix").into_event();
+        s.apply(&assigned);
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: a.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        let claim = |re: Option<&str>| {
+            let mut e = assign_ev(b, b).task("task:p/fix");
+            if let Some(re) = re {
+                e = e.re(re);
+            }
+            e.into_event()
+        };
+        assert_eq!(
+            s.refuses_task_event(&claim(None)).as_deref(),
+            Some("the reclaim must name the terminal state it reopens")
+        );
+        assert_eq!(s.refuses_task_event(&claim(Some(&assigned.id))), None);
+    }
+
+    #[test]
+    fn a_retire_ends_the_retiring_agents_bare_tasks() {
+        let b = "agent:h/s/b";
+        let mut s = State::default();
+        let assign = |task: &str| {
+            agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: b.into(),
+                lead: None,
+            }))
+            .task(task)
+            .into_event()
+        };
+        s.apply(&assign("task:p/3"));
+        s.apply(&assign("task:p/fix"));
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: b.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        s.apply(
+            &from(
+                "host:h",
+                Known::RetireResult(RetireResult {
+                    agent: b.into(),
+                    ok: true,
+                    outcome: Some(RetireOutcome::Retired),
+                    text: "done".into(),
+                }),
+            )
+            .re(&re)
+            .into_event(),
+        );
+        assert!(matches!(
+            s.tasks["task:p/3"].phase,
+            TaskPhase::Orphaned { .. }
+        ));
+        assert!(matches!(
+            s.tasks["task:p/fix"].phase,
+            TaskPhase::Finished {
+                outcome: TaskOutcome::Canceled,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reclaiming_a_finished_task_reopens_it() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/a".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        s.apply(
+            &agent_ev(Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }))
+            .into_event(),
+        );
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/b".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(s.owner_of("task:p/1"), Some("agent:h/s/b"));
+    }
+
+    #[test]
+    fn a_claim_naming_an_old_attempt_does_not_reopen_a_finished_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let stale_claim = assign_ev(b, b).re(&first.id).into_event();
+        let s = State::fold(&[first, done, stale_claim]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    #[test]
+    fn a_claim_without_the_close_does_not_reopen_a_finished_task() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let close = done.id.clone();
+        let s = State::fold(&[first, done]);
+
+        let stale_claim = assign_ev(b, b).into_event();
+        assert_eq!(
+            s.refuses_task_event(&stale_claim).as_deref(),
+            Some("the reclaim must name the terminal state it reopens"),
+            "a claim decided before the close must not reopen it"
+        );
+        let stale_claim = assign_ev(b, b).re("some-other-close").into_event();
+        assert_eq!(
+            s.refuses_task_event(&stale_claim).as_deref(),
+            Some("the reclaim must name the terminal state it reopens")
+        );
+
+        let reclaim = assign_ev(b, b).re(&close).into_event();
+        assert_eq!(s.refuses_task_event(&reclaim), None);
+    }
+
+    #[test]
+    fn a_pre_attempt_foreign_orphan_sweep_still_folds_as_written() {
+        let owner = "agent:h/s/a";
+        let sweeper = "agent:h/s/sweeper";
+        let assigned = assign_ev(owner, owner).into_event();
+        let release = task_ev(
+            sweeper,
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .into_event();
+        let cancel = task_ev(
+            sweeper,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+            }),
+        )
+        .into_event();
+        let s = State::fold(&[assigned, release, cancel]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Canceled);
+        assert_eq!(s.owner_of("task:p/1"), None);
+    }
+
+    #[test]
+    fn a_pre_attempt_reclaim_of_a_finished_task_still_folds_as_written() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let first = assign_ev(a, a).into_event();
+        let done = task_ev(
+            a,
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .re(&first.id)
+        .into_event();
+        let legacy_reclaim = assign_ev(b, b).into_event();
+        let s = State::fold(&[first, done, legacy_reclaim]);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(s.owner_of("task:p/1"), Some(b));
+    }
+
+    #[test]
+    fn first_task_created_names_the_task() {
+        let mut s = State::default();
+        let created = |title: &str| {
+            agent_ev(Known::TaskCreated(TaskCreated {
+                title: title.into(),
+                url: None,
+            }))
+            .into_event()
+        };
+        s.apply(&created("winner"));
+        s.apply(&created("loser"));
+        assert_eq!(s.tasks["task:p/1"].title, "winner");
+    }
+
+    #[test]
+    fn a_finished_task_stays_finished_on_a_bare_state_event() {
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: "agent:h/s/a".into(),
+                lead: None,
+            }))
+            .into_event(),
+        );
+        s.apply(
+            &agent_ev(Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }))
+            .into_event(),
+        );
+        s.apply(
+            &agent_ev(Known::TaskState(TaskStateChanged {
+                state: TaskState::Working,
+            }))
+            .into_event(),
+        );
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        assert_eq!(
+            s.owner_of("task:p/1"),
+            None,
+            "a finished task has no live owner"
+        );
+    }
+
+    #[test]
+    fn deps_accumulate_per_task() {
+        let created = agent_ev(Known::TaskCreated(TaskCreated {
+            title: "t".into(),
+            url: None,
+        }))
+        .into_event();
+        let mut events = vec![created];
+        events.extend((0..20).map(|i| {
+            agent_ev(Known::DepAdded(Dep {
+                on: format!("task:p/{i}"),
+            }))
+            .into_event()
+        }));
+        assert_eq!(State::fold(&events).tasks["task:p/1"].blocked_by.len(), 20);
+    }
+}
