@@ -1,7 +1,7 @@
 //! What spawn knows about each agent program: claude's readiness and folder trust, codex's
 //! start arguments, agy's log, the browser MCP filter, the startup screens that block an agent,
 //! and the quota account a profile uses. Which step runs for which kind is still chosen in
-//! `spawn.rs`, `spawn/pane.rs` and `spawn/routing.rs`.
+//! `spawn.rs`, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -184,7 +184,7 @@ pub(super) fn codex_start_args(worktree: &str) -> [String; 4] {
     ]
 }
 
-pub(super) fn browser_on() -> bool {
+pub(crate) fn browser_on() -> bool {
     true
 }
 
@@ -323,7 +323,7 @@ pub(crate) fn claude_untrusted(
 
 /// Profile arguments that would undo `browser_off_args`: claude's MCP and Chrome switches, a
 /// codex `-c mcp_servers.…` override.
-pub(super) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
+pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
     let flag = |a: &str, f: &str| a == f || a.starts_with(&format!("{f}="));
     args.iter()
         .find(|a| match kind {
