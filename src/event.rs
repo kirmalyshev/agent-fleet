@@ -354,9 +354,9 @@ pub enum Known {
     PrState(PrState),
 }
 
-/// #456 point 8: the tell kinds the fleet writes or classifies, in one list. Reader half:
-/// `msg.sent` `kind` stays a free string on the wire, and a kind this list lacks parses as
-/// `Other`, which reads exactly as before; a later PR has `tell` refuse it.
+/// #456 point 8: the tell kinds the fleet writes or classifies, in one list. `msg.sent` `kind`
+/// stays a free string on the wire, and a kind this list lacks parses as `Other`, which reads
+/// exactly as before; `tell` and `broadcast` refuse it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TellKind {
     Ready,
@@ -400,12 +400,18 @@ pub enum TellKind {
     Held,
     Unmanaged,
     Review,
+    Go,
+    Changes,
+    Question,
+    Chain,
+    Digest,
+    Approved,
     Other,
 }
 
 impl TellKind {
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 41] = [
+    pub const NAMED: [(TellKind, &'static str); 47] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -447,7 +453,25 @@ impl TellKind {
         (Self::Held, "HELD"),
         (Self::Unmanaged, "UNMANAGED"),
         (Self::Review, "REVIEW"),
+        (Self::Go, "GO"),
+        (Self::Changes, "CHANGES"),
+        (Self::Question, "QUESTION"),
+        (Self::Chain, "CHAIN"),
+        (Self::Digest, "DIGEST"),
+        (Self::Approved, "APPROVED"),
     ];
+
+    /// The wire spelling of a kind a person or agent typed (any case), or why it is refused.
+    pub fn named(kind: &str) -> Result<&'static str, String> {
+        let upper = kind.trim().to_ascii_uppercase();
+        match Self::NAMED.iter().find(|(_, k)| *k == upper) {
+            Some((_, k)) => Ok(k),
+            None => Err(format!(
+                "unknown tell kind `{kind}`; use one of: {}",
+                Self::NAMED.map(|(_, k)| k).join(" ")
+            )),
+        }
+    }
 
     /// The kind a wire string names; exact, as the fold compares kinds.
     pub fn parse(kind: &str) -> Self {
@@ -2328,6 +2352,17 @@ mod tests {
             TellKind::parse("ready"),
             TellKind::Other,
             "exact, as the fold compares"
+        );
+        assert_eq!(
+            TellKind::named(" ready "),
+            Ok("READY"),
+            "tell sends the wire spelling"
+        );
+        assert_eq!(TellKind::named("handoff?"), Ok("HANDOFF?"));
+        let refused = TellKind::named("PING").unwrap_err();
+        assert!(
+            refused.contains("`PING`") && refused.contains(" GO "),
+            "{refused}"
         );
         let m: MsgSent = serde_json::from_value(serde_json::json!({
             "to": "coordinator", "kind": "SOMETHING-NEW", "ref": "r", "text": "t"
