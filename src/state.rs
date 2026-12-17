@@ -5265,6 +5265,10 @@ impl State {
 
     /// The `<repo>#<pr>` key `verdicts` keeps a verdict under: repo slugs are
     /// case-insensitive, so one written as `O/R#7` is the one `o/r#7` reads.
+    pub fn verdict_key(repo: &str, pr: u64) -> String {
+        format!("{}#{pr}", repo.to_ascii_lowercase())
+    }
+
     /// #458: forget `agent`'s size, remembering its program session against a late re-send.
     fn drop_context(&mut self, agent: &str, at: DateTime<Utc>) {
         if let Some(c) = self.context.remove(agent)
@@ -5273,10 +5277,6 @@ impl State {
             self.context_dropped
                 .insert(agent.to_string(), ContextSize { at, ..c });
         }
-    }
-
-    pub fn verdict_key(repo: &str, pr: u64) -> String {
-        format!("{}#{pr}", repo.to_ascii_lowercase())
     }
 
     /// Whether `id` holds a lead or root role (implementation-lead, domain-lead,
