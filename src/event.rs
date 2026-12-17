@@ -356,7 +356,7 @@ pub enum Known {
 
 /// #456 point 8: the tell kinds the fleet writes or classifies, in one list. `msg.sent` `kind`
 /// stays a free string on the wire, and a kind this list lacks parses as `Other`, which reads
-/// exactly as before; `tell` and `broadcast` refuse it.
+/// exactly as before. `tell` and `broadcast` send only an agent's kind (`is_agent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TellKind {
     Ready,
@@ -406,12 +406,15 @@ pub enum TellKind {
     Chain,
     Digest,
     Approved,
+    Stop,
+    Hold,
+    OrphanPr,
     Other,
 }
 
 impl TellKind {
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 47] = [
+    pub const NAMED: [(TellKind, &'static str); 50] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -459,16 +462,52 @@ impl TellKind {
         (Self::Chain, "CHAIN"),
         (Self::Digest, "DIGEST"),
         (Self::Approved, "APPROVED"),
+        (Self::Stop, "STOP"),
+        (Self::Hold, "HOLD"),
+        (Self::OrphanPr, "orphan-pr"),
     ];
 
-    /// The wire spelling of a kind a person or agent typed (any case), or why it is refused.
+    /// A kind an agent sends with `tell` or `broadcast`. The rest are the fleet's own (host
+    /// notices, digests, dead letters, the tick, the hub's answers), written by the fleet
+    /// directly and never through the CLI.
+    pub fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Self::Ready
+                | Self::Done
+                | Self::Merged
+                | Self::Report
+                | Self::Retire
+                | Self::Open
+                | Self::Fix
+                | Self::Ack
+                | Self::Info
+                | Self::Fyi
+                | Self::Note
+                | Self::Ask
+                | Self::Answer
+                | Self::Decide
+                | Self::Blocked
+                | Self::Handoff
+                | Self::Review
+                | Self::Go
+                | Self::Changes
+                | Self::Question
+                | Self::Stop
+                | Self::Hold
+        )
+    }
+
+    /// The wire spelling of a kind an agent typed (any case), or why it is refused: one the
+    /// list lacks, or one only the fleet sends.
     pub fn named(kind: &str) -> Result<&'static str, String> {
         let upper = kind.trim().to_ascii_uppercase();
-        match Self::NAMED.iter().find(|(_, k)| *k == upper) {
+        let agents = Self::NAMED.iter().filter(|(k, _)| k.is_agent());
+        match agents.clone().find(|(_, k)| *k == upper) {
             Some((_, k)) => Ok(k),
             None => Err(format!(
-                "unknown tell kind `{kind}`; use one of: {}",
-                Self::NAMED.map(|(_, k)| k).join(" ")
+                "tell kind `{kind}` refused: not an agent's; use one of: {}",
+                agents.map(|(_, k)| *k).collect::<Vec<_>>().join(" ")
             )),
         }
     }
@@ -2358,12 +2397,25 @@ mod tests {
             Ok("READY"),
             "tell sends the wire spelling"
         );
-        assert_eq!(TellKind::named("handoff?"), Ok("HANDOFF?"));
+        assert_eq!(TellKind::named("stop"), Ok("STOP"), "the merge brake");
+        assert_eq!(TellKind::named("HOLD"), Ok("HOLD"));
         let refused = TellKind::named("PING").unwrap_err();
         assert!(
             refused.contains("`PING`") && refused.contains(" GO "),
             "{refused}"
         );
+        for fleet in [
+            "TELL-DIGEST",
+            "DEADLETTER",
+            "TICK",
+            "IDLE",
+            "HELD",
+            "HANDOFF?",
+            "orphan-pr",
+        ] {
+            let refused = TellKind::named(fleet).unwrap_err();
+            assert!(!refused.contains(&format!(" {fleet} ")), "{refused}");
+        }
         let m: MsgSent = serde_json::from_value(serde_json::json!({
             "to": "coordinator", "kind": "SOMETHING-NEW", "ref": "r", "text": "t"
         }))

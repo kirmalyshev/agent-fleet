@@ -562,8 +562,8 @@ enum Cmd {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
         agent: String,
-        /// One of the fleet's tell kinds (`READY`, `DONE`, `ASK`, `BLOCKED`, `FYI`, ...); any
-        /// case. Another is refused with the list.
+        /// An agent's tell kind (`READY`, `DONE`, `ASK`, `BLOCKED`, `FYI`, `STOP`, `HOLD`, ...);
+        /// any case. Another, or one only the fleet sends, is refused with the list.
         #[arg(value_name = "TYPE")]
         kind: String,
         #[arg(value_name = "REF")]

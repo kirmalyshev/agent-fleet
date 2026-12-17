@@ -3497,16 +3497,17 @@ impl State {
             .is_some_and(|c| c.host == host)
     }
 
-    /// Only BLOCKED, ASK and a human's tell bypass the root's five-minute digest. The digest
-    /// never nests.
+    /// Only BLOCKED, ASK, the merge brake (STOP, HOLD) and a human's tell bypass the root's
+    /// five-minute digest. The digest never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
         m.kind != TELL_DIGEST && !Self::digest_bypass(&m.from, &m.kind)
     }
 
-    /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK and
-    /// a human's tell, which is rare and must not sit unseen.
+    /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
+    /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
+    /// digest) and a human's tell, which is rare and must not sit unseen.
     pub fn digest_bypass(from: &str, kind: &str) -> bool {
-        ["BLOCKED", "ASK"].contains(&kind) || from.starts_with("human:")
+        ["BLOCKED", "ASK", "STOP", "HOLD"].contains(&kind) || from.starts_with("human:")
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -16298,7 +16299,7 @@ mod tests {
     }
 
     #[test]
-    fn digesting_holds_everything_except_blocked_ask_and_a_human() {
+    fn digesting_holds_everything_except_blocked_ask_the_brake_and_a_human() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         let lead = "agent:h/s/lead";
@@ -16321,6 +16322,8 @@ mod tests {
                 "done [forced past 1 unread tell: ASK r from lead]",
             ),
             ("ask", lead, "ASK", "please confirm"),
+            ("stop", lead, "STOP", "do not merge #12"),
+            ("hold", "agent:h/s/worker", "HOLD", "wait for my fix"),
             ("bug", lead, "BUG", "this is wrong"),
         ] {
             let (id, m) = relay(id, from, kind, text, now - chrono::Duration::minutes(3));
@@ -16329,6 +16332,10 @@ mod tests {
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert_eq!(plan.held, BTreeSet::from(["forced".into(), "bug".into()]));
         assert!(!plan.held.contains("ask"));
+        assert!(
+            !plan.held.contains("stop") && !plan.held.contains("hold"),
+            "the merge brake goes direct"
+        );
         assert!(!plan.held.contains("human"), "a human's tell goes direct");
         assert!(plan.digest.is_some());
     }
