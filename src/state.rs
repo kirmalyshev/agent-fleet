@@ -206,6 +206,11 @@ pub struct State {
     /// #458: each up agent's latest context size, from `agent.usage` (`context_tokens`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub context: BTreeMap<String, ContextSize>,
+    /// #458: each agent's size dropped in the last hour (a new incarnation, a `/clear`, a down),
+    /// `at` the drop. A usage carrying its program session again is the host re-sending the
+    /// predecessor's snapshot (keyed by agent id) and is not taken.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_dropped: BTreeMap<String, ContextSize>,
     /// #456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is
     /// refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -218,6 +223,20 @@ pub struct State {
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
+}
+
+fn cloned_entries<K, V>(
+    map: &BTreeMap<K, V>,
+    mut keep: impl FnMut(&K, &V) -> bool,
+) -> BTreeMap<K, V>
+where
+    K: Clone + Ord,
+    V: Clone,
+{
+    map.iter()
+        .filter(|(k, v)| keep(k, v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
@@ -2171,6 +2190,10 @@ pub struct Unmanaged {
     pub ts: Option<DateTime<Utc>>,
 }
 
+/// How long a dropped size's program session is refused: past the host's 10 min snapshot
+/// freshness, so no re-send of the predecessor's snapshot can outlive it.
+const CONTEXT_DROPPED_KEPT: chrono::Duration = chrono::Duration::hours(1);
+
 /// An agent's context size: tokens, the program session they are of, and when it was read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContextSize {
@@ -3230,6 +3253,54 @@ impl State {
         self.mail.iter().filter(|(_, m)| m.queued())
     }
 
+    /// The state's board view: everything the browser renders, none of the log's proof and
+    /// lifecycle history it never reads. `all_tasks` is the tasks tab's Show-all fold.
+    pub fn board_projection(&self, now: DateTime<Utc>, all_tasks: bool) -> State {
+        let mut agents = self.agents.clone();
+        agents.retain_up();
+        let up: BTreeSet<String> = agents.keys().cloned().collect();
+
+        let window = chrono::Duration::days(7);
+        let tasks = if all_tasks {
+            self.tasks.clone()
+        } else {
+            cloned_entries(&self.tasks, |_, t| {
+                !t.state().is_terminal() || now - t.since < window
+            })
+        };
+        let mut visible_roles = up.clone();
+        for t in tasks.values() {
+            if let Some(owner) = t.owner_or_last_owner() {
+                visible_roles.insert(owner.into());
+            }
+            if let Some(lead) = &t.lead {
+                visible_roles.insert(lead.clone());
+            }
+        }
+
+        State {
+            last: self.last.clone(),
+            hosts: self.hosts.clone(),
+            agents,
+            roles: cloned_entries(&self.roles, |id, _| visible_roles.contains(id)),
+            quotas: self.quotas.clone(),
+            tasks,
+            blockers: self.blockers.clone(),
+            asks: cloned_entries(&self.asks, |_, a| matches!(a, AskState::Open(_))),
+            mail: cloned_entries(&self.mail, |_, m| m.queued()),
+            worktrees: self.worktrees.clone(),
+            worktree_procs: self.worktree_procs.clone(),
+            resources: self.resources.clone(),
+            limits: self.limits.clone(),
+            queued: cloned_entries(&self.queued, |_, q| q.phase.open()),
+            episodes: cloned_entries(&self.episodes, |id, _| up.contains(id)),
+            stuck: cloned_entries(&self.stuck, |id, _| up.contains(id)),
+            signals: cloned_entries(&self.signals, |id, _| up.contains(id)),
+            unknown: self.unknown,
+            ..State::default()
+        }
+    }
+
     /// The one writer of a tell's state: `false` when there is no such tell or the table
     /// refuses the move.
     fn move_mail(&mut self, id: &str, event: MailEvent) -> bool {
@@ -3497,16 +3568,17 @@ impl State {
             .is_some_and(|c| c.host == host)
     }
 
-    /// Only BLOCKED, ASK and a human's tell bypass the root's five-minute digest. The digest
-    /// never nests.
+    /// Only BLOCKED, ASK, the merge brake (STOP, HOLD) and a human's tell bypass the root's
+    /// five-minute digest. The digest never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
         m.kind != TELL_DIGEST && !Self::digest_bypass(&m.from, &m.kind)
     }
 
-    /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK and
-    /// a human's tell, which is rare and must not sit unseen.
+    /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
+    /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
+    /// digest) and a human's tell, which is rare and must not sit unseen.
     pub fn digest_bypass(from: &str, kind: &str) -> bool {
-        ["BLOCKED", "ASK"].contains(&kind) || from.starts_with("human:")
+        ["BLOCKED", "ASK", "STOP", "HOLD"].contains(&kind) || from.starts_with("human:")
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -5259,6 +5331,16 @@ impl State {
         format!("{}#{pr}", repo.to_ascii_lowercase())
     }
 
+    /// #458: forget `agent`'s size, remembering its program session against a late re-send.
+    fn drop_context(&mut self, agent: &str, at: DateTime<Utc>) {
+        if let Some(c) = self.context.remove(agent)
+            && c.session.is_some()
+        {
+            self.context_dropped
+                .insert(agent.to_string(), ContextSize { at, ..c });
+        }
+    }
+
     /// Whether `id` holds a lead or root role (implementation-lead, domain-lead,
     /// root-coordinator).
     fn lead_or_root(&self, id: &str) -> bool {
@@ -6546,6 +6628,9 @@ impl State {
                 let life = self.agents.get(&d.agent).map(|a| &a.life);
                 let new_incarnation = old.as_ref().is_none_or(|a| Some(&a.life) != life);
                 if new_incarnation {
+                    // A size is one incarnation's: a rotated lead's old size must not hand off
+                    // its fresh session. A same-life re-up (a host restart) keeps it.
+                    self.drop_context(&d.agent, ts);
                     self.idle.remove(&d.agent);
                     self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                     self.never_started_move(
@@ -6622,7 +6707,11 @@ impl State {
                     },
                 };
                 let took = self.agents.apply(&d.agent, usage);
-                if took && let Some(tokens) = d.context_tokens {
+                let dropped = self.context_dropped.get(&d.agent).map(|c| &c.session);
+                if took
+                    && let Some(tokens) = d.context_tokens
+                    && (d.context_session.is_none() || dropped != Some(&d.context_session))
+                {
                     self.context.insert(
                         d.agent.clone(),
                         ContextSize {
@@ -6839,7 +6928,11 @@ impl State {
                     }
                 }
             }
-            Known::AgentCleared(d) => self.forget_rings(&d.agent),
+            Known::AgentCleared(d) => {
+                // A `/clear` keeps the life but starts a new program session.
+                self.drop_context(&d.agent, ts);
+                self.forget_rings(&d.agent);
+            }
             // A down of an older session, or of an agent that is not up, changes nothing: it
             // must not release what was given to the id since (#455, #502).
             Known::AgentDown(d) => 'down: {
@@ -8034,7 +8127,12 @@ impl State {
             // rotation state.
             Known::PrState(d) => {
                 let key = Self::verdict_key(&d.repo, d.pr);
-                if self.pr_states.get(&key).is_none_or(|o| o.at <= ts) {
+                // A late older observation, or a move GitHub never makes, is refused.
+                if self
+                    .pr_states
+                    .get(&key)
+                    .is_none_or(|o| o.at <= ts && o.state.state.may_become(d.state))
+                {
                     self.pr_states.insert(
                         key,
                         PrObserved {
@@ -8159,8 +8257,15 @@ impl State {
                     ))
         });
         self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
-        let up = &self.agents;
-        self.context.retain(|id, _| up.contains_key(id));
+        let gone: Vec<String> = (self.context.keys())
+            .filter(|id| !self.agents.contains_key(id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.drop_context(&id, e.ts);
+        }
+        self.context_dropped
+            .retain(|_, c| e.ts - c.at <= CONTEXT_DROPPED_KEPT);
         // A merged or closed PR's last observation is kept a day; an open one while it stands.
         self.pr_states.retain(|_, o| {
             matches!(
@@ -9996,9 +10101,10 @@ mod tests {
         );
     }
 
-    /// #458 reader half: `agent.usage` `context_tokens` folds into `State.context`, an old-shape
-    /// usage still reads and folds nothing there, and the size goes with the agent; `ps` and
-    /// `doctor` show it.
+    /// #458: `agent.usage` `context_tokens` folds into `State.context`, an old-shape usage still
+    /// reads and folds nothing there; a same-life re-up keeps the size, a new incarnation, a
+    /// `/clear` and a down drop it, and the dropped program session re-sent is not taken; `ps`
+    /// and `doctor` show it.
     #[test]
     fn a_usage_context_size_folds_and_ps_and_doctor_show_it() {
         let a = "agent:h/s/lead";
@@ -10038,6 +10144,57 @@ mod tests {
         let f = crate::doctor::context_findings(&s, 150_000);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(crate::doctor::context_findings(&s, 200_000).is_empty());
+        let up = |s: &mut State, pane: Option<&str>| {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentUp(AgentUp {
+                        agent: a.into(),
+                        host: "h".into(),
+                        kind: Some("claude".into()),
+                        state: AgentState::Idle,
+                        pane: pane.map(Into::into),
+                    }),
+                )
+                .into_event(),
+            )
+        };
+        let usage = |s: &mut State, tokens: u64, session: &str| {
+            let u: AgentUsage = serde_json::from_value(serde_json::json!({
+                "agent": a, "context_tokens": tokens, "context_session": session
+            }))
+            .unwrap();
+            s.apply(&ev(ActorKind::Host, Known::AgentUsage(u)).into_event());
+        };
+        let size = |s: &State| s.context.get(a).map(|c| c.tokens);
+        up(&mut s, None);
+        assert_eq!(
+            size(&s),
+            Some(160_000),
+            "a host restart's same-life re-up keeps it"
+        );
+        up(&mut s, Some("p2"));
+        assert_eq!(
+            size(&s),
+            None,
+            "a new incarnation starts without the old size"
+        );
+        usage(&mut s, 160_000, "cs1");
+        assert_eq!(
+            size(&s),
+            None,
+            "the predecessor's snapshot re-sent is not taken"
+        );
+        usage(&mut s, 20_000, "cs2");
+        assert_eq!(size(&s), Some(20_000));
+        let clear = Known::AgentCleared(crate::event::AgentCleared { agent: a.into() });
+        s.apply(&ev(ActorKind::Host, clear).into_event());
+        assert_eq!(size(&s), None, "a /clear starts a new program session");
+        up(&mut s, Some("p2"));
+        usage(&mut s, 20_000, "cs2");
+        assert_eq!(size(&s), None, "the pre-/clear snapshot is not taken");
+        usage(&mut s, 5_000, "cs3");
+        assert_eq!(size(&s), Some(5_000));
         s.apply(
             &ev(
                 ActorKind::Host,
@@ -10050,6 +10207,21 @@ mod tests {
             .into_event(),
         );
         assert!(s.context.is_empty(), "the size goes with the agent");
+        up(&mut s, Some("p2"));
+        usage(&mut s, 5_000, "cs3");
+        assert_eq!(size(&s), None, "nor after a down and up in the same pane");
+        let mut later = ev(
+            ActorKind::Host,
+            Known::AgentCleared(crate::event::AgentCleared {
+                agent: "agent:h/s/other".into(),
+            }),
+        );
+        later.ts += chrono::Duration::hours(2);
+        s.apply(&later.into_event());
+        assert!(
+            s.context_dropped.is_empty(),
+            "a dropped session is refused an hour, no longer"
+        );
     }
 
     #[test]
@@ -16298,7 +16470,7 @@ mod tests {
     }
 
     #[test]
-    fn digesting_holds_everything_except_blocked_ask_and_a_human() {
+    fn digesting_holds_everything_except_blocked_ask_the_brake_and_a_human() {
         let now = Utc::now();
         let mut s = digesting_state(now, "working");
         let lead = "agent:h/s/lead";
@@ -16321,6 +16493,8 @@ mod tests {
                 "done [forced past 1 unread tell: ASK r from lead]",
             ),
             ("ask", lead, "ASK", "please confirm"),
+            ("stop", lead, "STOP", "do not merge #12"),
+            ("hold", "agent:h/s/worker", "HOLD", "wait for my fix"),
             ("bug", lead, "BUG", "this is wrong"),
         ] {
             let (id, m) = relay(id, from, kind, text, now - chrono::Duration::minutes(3));
@@ -16329,6 +16503,10 @@ mod tests {
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert_eq!(plan.held, BTreeSet::from(["forced".into(), "bug".into()]));
         assert!(!plan.held.contains("ask"));
+        assert!(
+            !plan.held.contains("stop") && !plan.held.contains("hold"),
+            "the merge brake goes direct"
+        );
         assert!(!plan.held.contains("human"), "a human's tell goes direct");
         assert!(plan.digest.is_some());
     }
@@ -23451,6 +23629,7 @@ mod tests {
     /// one, prunes a closed PR's a day later, and a snapshot from before the field still loads.
     #[test]
     fn pr_state_keeps_the_newest_observation_per_pr() {
+        // #456: also the phase table, merged terminal and closed reopening.
         use crate::event::{PrChecks, PrPhase, PrState};
         let obs = |mins: i64, state: PrPhase, checks| {
             let mut e = ev(
@@ -23480,6 +23659,32 @@ mod tests {
         );
         s.apply(&obs(20, PrPhase::Merged, PrChecks::Pass));
         assert_eq!(s.pr_states[&key].state.state, PrPhase::Merged);
+        for (m, late) in [
+            (21, PrPhase::Open),
+            (22, PrPhase::Draft),
+            (23, PrPhase::Closed),
+        ] {
+            s.apply(&obs(m, late, PrChecks::Pass));
+            assert_eq!(
+                s.pr_states[&key].state.state,
+                PrPhase::Merged,
+                "merged is terminal: {late:?} refused"
+            );
+        }
+        let mut r = State::default();
+        r.apply(&obs(10, PrPhase::Closed, PrChecks::Pass));
+        r.apply(&obs(11, PrPhase::Open, PrChecks::Pass));
+        assert_eq!(
+            r.pr_states[&key].state.state,
+            PrPhase::Open,
+            "a closed PR reopens"
+        );
+        r.apply(&obs(9, PrPhase::Closed, PrChecks::Pass));
+        assert_eq!(
+            r.pr_states[&key].state.state,
+            PrPhase::Open,
+            "a late older one is refused"
+        );
         let mut later = obs(20 + 25 * 60, PrPhase::Merged, PrChecks::Pass);
         later.body = Body::Known(Known::PrState(PrState {
             repo: "o/r".into(),
