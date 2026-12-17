@@ -1196,6 +1196,11 @@ fn ends_repo(s: &State, host: &str, repo: &str, now: DateTime<Utc>) -> bool {
         .is_some_and(|n| n == host)
 }
 
+fn fyi_recipients(s: &State, owner: Option<&str>, lead: Option<&str>) -> BTreeSet<String> {
+    let _ = s;
+    owner.into_iter().chain(lead).map(str::to_string).collect()
+}
+
 /// The pass that makes GitHub the record: for every open task of a repository this host
 /// serves, ask what the issue or pull request ended as and write `task.state` for it — a
 /// completed issue or merged pull request completes the task, any other close cancels it.
@@ -2165,10 +2170,9 @@ mod tests {
         assert!(!ends_repo(&s, "d", "o/r", now), "does not serve it");
     }
 
-    /// The check end to end: a closed record ends the task, its open blocker resolves, and
-    /// the owner and its lead are told once (#785).
+    /// The check end to end: three closed records give each recipient one summary.
     #[tokio::test]
-    async fn the_serving_host_ends_what_the_record_closed_and_tells_the_owners() {
+    async fn phase_two_fyi_three_ended_tasks_send_one_summary_per_recipient() {
         use crate::event::{AgentUp, BlockerRaised, HostHealth, TaskAssigned};
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2221,8 +2225,9 @@ mod tests {
             .await
             .unwrap();
         }
-        seed.write_exclusive(
-            &Envelope::new(
+        for n in 1..=3 {
+            seed.write_exclusive(
+                &Envelope::new(
                 actor(agent, crate::event::ActorKind::Agent),
                 "p",
                 Known::TaskAssigned(TaskAssigned {
@@ -2231,10 +2236,11 @@ mod tests {
                     lead: Some(lead.into()),
                 }),
             )
-            .task("task:p/1"),
-        )
-        .await
-        .unwrap();
+                .task(format!("task:p/{n}")),
+            )
+            .await
+            .unwrap();
+        }
         seed.write(
             &Envelope::new(
                 actor(agent, crate::event::ActorKind::Agent),
@@ -2256,7 +2262,9 @@ mod tests {
             &gh,
             concat!(
                 "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
-                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}'\n"
+                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r1\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r2\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}'\n"
             ),
         );
         let cfg = crate::host::Config {
@@ -2282,7 +2290,9 @@ mod tests {
         let checkouts = BTreeMap::from([("o/p".to_string(), dir.path().to_path_buf())]);
         close_ended(&host, &s, &checkouts, gh.to_str().unwrap(), Utc::now()).await;
         let s = seed.state().await.unwrap();
-        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        for n in 1..=3 {
+            assert_eq!(s.tasks[&format!("task:p/{n}")].state(), TaskState::Completed);
+        }
         assert!(s.blockers.is_empty(), "its open blocker resolved");
         let told: BTreeSet<&str> = s.msgs().values().map(|m| m.to.as_str()).collect();
         assert_eq!(
@@ -2290,6 +2300,36 @@ mod tests {
             BTreeSet::from([agent, lead]),
             "the owner and its lead heard the end once"
         );
+        assert_eq!(s.msgs().len(), 2, "one summary per recipient");
+        for m in s.msgs().values() {
+            for n in 1..=3 {
+                assert!(m.text.contains(&format!("task:p/{n}")), "{}", m.text);
+            }
+        }
         server.abort();
+    }
+
+    #[test]
+    fn phase_two_fyi_only_live_nonroot_recipients() {
+        let now = t(0);
+        let mut s = State::default();
+        for id in ["agent:h/s/owner", "agent:h/s/lead", "agent:h/s/root"] {
+            s.agents.insert(id.into(), serde_json::from_value(serde_json::json!({
+                "host": "h", "state": "idle", "since": now
+            })).unwrap());
+        }
+        s.roles.insert("agent:h/s/root".into(), crate::state::Role {
+            level: crate::event::Level::RootCoordinator,
+            lead: None,
+            domain: None,
+            by: "host:h".into(),
+            since: now,
+        });
+        let lead = "agent:h/s/lead";
+        let root = "agent:h/s/root";
+        let owner = "agent:h/s/owner";
+        assert_eq!(fyi_recipients(&s, Some("agent:h/s/gone"), Some(lead)), BTreeSet::from([lead.into()]));
+        assert_eq!(fyi_recipients(&s, Some(owner), Some(root)), BTreeSet::from([owner.into()]));
+        assert_eq!(fyi_recipients(&s, Some(root), Some(lead)), BTreeSet::from([lead.into()]));
     }
 }

@@ -1681,8 +1681,7 @@ pub fn due(
 }
 
 /// The tell the host sends the coordinator when a rotation is due: write the handover, rotate,
-/// end the turn. The kind is not a calm one, so a busy coordinator is rung now rather than
-/// after the digest window.
+/// end the turn. It joins the coordinator's five-minute digest.
 pub fn nudge_tell(due: &Due) -> MsgSent {
     MsgSent {
         to: due.agent.clone(),
@@ -3548,7 +3547,7 @@ mod tests {
                 "orphan-pr"
             ]
             .contains(&nudge.kind.as_str()),
-            "an urgent kind rings a busy coordinator now, not after the digest window"
+            "a rotation nudge keeps its urgent retransmit policy"
         );
         assert!(
             nudge.text.contains("agent-fleet coordinator rotate"),

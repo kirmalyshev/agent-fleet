@@ -606,11 +606,12 @@ attempt to the up agent holding the `root-coordinator` role (of several, the lat
 so a message already queued follows a coordinator that restarts in another pane or hands over.
 An agent whose lead (its role's, else its spawn's) is a declared domain or implementation lead
 below the root, up and able to read (not stopped on its account, not parked on a rate limit or
-quota), that sends a report or a calm kind (`READY`, `REPORT`, `DONE`, `INFO`, ... the digest's
+quota), that sends a report, a calm kind, or a lead-owned urgent outcome (`READY`, `HANDOFF`,
+`SPAWN-FAILED`, `REPORT`, `DONE`, `INFO`, ... the digest's
 list below) to `coordinator` or the root's id is told so on stderr, and the tell goes to that lead
 instead, its text ending `[sent to the root; rerouted to you, its sender's lead]`. A reply stays
 the root's: the root told the sender something since the sender's last report, or under the same
-ref. So do `BLOCKED`, `ASK`, `QUESTION`, `ANSWER` and any other kind. A rerouted tell still unread
+ref. So do `BLOCKED`, `ASK`, `QUESTION`, `ANSWER` and other kinds. A rerouted tell still unread
 by the lead after 2 rings and that ring's retransmit wait goes to the root as a `DEADLETTER`
 (`[unread by the lead, …]`), not a day later.
 The host agent of the recipient's machine types it into the agent as
@@ -716,19 +717,15 @@ first. `tell --force` sends it anyway, with `[forced past <n> unread tell(s): <T
 tells `agent-fleet read` shows (expired and stale ones do not count) and is skipped (with a
 note) when the hub is unreachable. `--force` goes before the text.
 
-Relayed tells to the root coordinator are coalesced, so it wakes once per window rather than
-once per tell. Its host holds each relayed calm tell — `ACK`, `INFO`, `FYI`, `REPORT`, `OPEN`,
-`DONE`, `IDLE`, `HELD`, `UNMANAGED`, `MERGED`, `RETIRE`, `FIX`, `DIGEST` and `orphan-pr` —
-while it is still pending, and even a lone one to an idle coordinator, rather than ringing it by
-itself. A tell already rung on its own joins a digest only once its retransmit is due (see Read
-and retransmit), which the digest then carries in place of a ring of its own. Once the
-oldest is `[tells] digest_sec` old (the machine's fleet.toml; default 300 seconds) the host writes one `msg.sent` to `coordinator` with
+Tells to the root coordinator are coalesced into at most one wake per five-minute window.
+Only `BLOCKED` and `ASK` go direct at once. Every other kind, including `TICK`, `READY`,
+`HANDOFF`, `SPAWN-FAILED`, `ROTATE`, a human answer and a forced tell, waits in the same digest.
+A tell already rung on its own joins a digest only once its retransmit is due (see Read and
+retransmit), which the digest then carries in place of a ring of its own. The first batch waits
+until its oldest tell is `[tells] digest_sec` old (the machine's fleet.toml; default 300 seconds);
+each later batch waits until the previous digest is that old. The host writes one `msg.sent` to `coordinator` with
 kind `TELL-DIGEST`, ref `digest`, text `<n> relayed tells:` and one line each, `- <sender>
-<TYPE> <ref>: <text> (event <id>)`, oldest first. An urgent kind — `BLOCKED`, `READY`,
-`DEADLETTER` or anything not in the calm list — joins the same digest and flushes it at the next
-delivery pass inside the window. A lone urgent tell to an idle coordinator goes direct. A
-human's message, a forced tell (the `[forced past …]` text above), a standing lead's
-`ASK` or `BUG` and the scheduler's `TICK` wake are never held, and a digest never nests.
+<TYPE> <ref>: <text> (event <id>)`, oldest first. A digest never nests.
 The digest's `closes` lists every tell it represents; the fold moves those tells to `digested`,
 only the digest is rung, and the coordinator's one `msg.read` of it acks every tell in the batch. Its id is derived from the whole
 set like a hand-over's, so a retry or second writer is the same event.
@@ -739,8 +736,8 @@ when its machine-local snapshot differs from the previous run. The snapshot file
 detail, not protocol state; the tell is the whole wake. The file is replaced only when that tell
 is sent. While a tell carrying the `coordinator.tick` ref is still pending, or while nobody holds
 the coordinator role, a changed run sends nothing and leaves the snapshot alone, so the unreported
-diff cannot become the baseline silently. `TICK` is never folded into a coordinator digest: the
-pending wake must stay visible under its own kind. The snapshot holds only what is the root's to
+diff cannot become the baseline silently. `TICK` joins the coordinator digest, and the folded
+tick still counts as pending until that digest is read. The snapshot holds only what is the root's to
 act on: per host, whether it is under its disk floor (`pressure=disk`, else `-`; load, memory and
 swap are left out), each quota's exhaustion, probes, and each open PR while it is red: not a
 draft, and failing a check or conflicting (`branch=<b> health=failing|conflict title=<t>`),
@@ -1286,8 +1283,10 @@ agent, spawned or hand-started, while `stale_min` and `auto_retire` stay the spa
 A project's fleet.toml `[slow]` sets `k` (positive and increasing; default `[1, 1.5, 2]`) and
 `default_expect` in minutes (default 60). While a task is open and its owner is up, but is neither
 a domain-lead nor the root coordinator, the owner's host measures its age from the current `task.assigned`. Strictly past
-`k[0] x expect` it sends the owner one `SLOW` tell whose `ref` is the task id; past `k[1] x` the
-owner's lead hears, and past `k[2] x` the up root coordinator. Each recipient is rung at most once
+`k[0] x expect` and only once the assignment is at least 30 minutes old, it sends the owner one
+`SLOW` tell whose `ref` is the task id; past `k[1] x` the owner's lead hears. Past `k[2] x`, a
+lead-owned task stays with its available domain or implementation lead; otherwise the up root
+coordinator hears. Each recipient is rung at most once
 per assignment: only a `SLOW` tell logged since the current `task.assigned` counts, so a reassigned
 task climbs the ladder again, and a host restart does not ring twice. The
 text carries the age, the expected time and its source (`flag`, `profile p90` or `default`), the
@@ -1363,7 +1362,8 @@ the host re-reads it each minute.
   refused), whose newest mtime anywhere inside is older than `target_cache_max_age` (default
   `"2d"`, `<n>d` or `<n>h`, at least 1h), and that nothing has open or runs from (the orphan sweep's
   check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache is told once, not every sweep. The removals and GB freed go
-  in the INFO tell to the coordinator and in `report` of `sweep-last.json` (rewritten at every sweep). Low disk by this
+  in `report` of `sweep-last.json` (rewritten at every sweep). A sweep that freed bytes also sends
+  an INFO tell to the coordinator; one that freed nothing sends no INFO. Low disk by this
   knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
   cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
   their gates do not queue on a shared target's lock; one target per worktree, never one for
@@ -1389,7 +1389,7 @@ the host re-reads it each minute.
   `retire_patches` override applies), and the tree retired the way `retire --worktree`
   does it — hook and all; a spawn record of a gone agent still claiming the path is resolved
   failed first, so it stops refusing `retire --worktree`. Each removal and each kept tree —
-  with why — is a line in the same INFO tell and `sweep-last.json`.
+  with why — is a line in `sweep-last.json` and in the INFO tell when the sweep freed bytes.
 - An agent's own `git worktree add` trees are the fleet's too (#442): a pane process's cwd
   sights linked worktrees into the `agent-trees.json` record, and a linked worktree of a
   connected repo whose directory or branch names exactly one non-lead agent of this host
@@ -1598,8 +1598,8 @@ unless set) and its snapshot is fresh (written in the last 10 minutes) and at or
 threshold, or (#458) when it was compacted automatically 3 times this incarnation (the #457 count,
 `State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
-rotate`; the host writes the session-scoped `rotate.nudged` fact with it. `ROTATE` is never folded
-into a coordinator digest: the tell rings even a busy coordinator at once, under its own id.
+rotate`; the host writes the session-scoped `rotate.nudged` fact with it. `ROTATE` joins the
+coordinator digest; rotating acknowledges the nudge's original id even while it is digested.
 
 The fleet projection is `State.rotations`: `Fresh`, `Nudged`, `Rotating` or `Failed`, one value per
 coordinator id. Every rotation event names its `agent.up` session. Starts and failures name their
@@ -2108,7 +2108,8 @@ alone; when the process is still there one watch sweep later, the notice escalat
 that owns the agent, not to the coordinator too: host notices are the owning lead's, the
 coordinator keeps decisions, blockers and READY PRs (#456). The root coordinator hears only when
 there is no lead in the fleet tree (no agent, no lead, or a lead outside the tree). The disk
-sweep's `INFO` about what it removed for a retired agent goes to that agent's lead as well, as
+sweep's `INFO` about what it removed for a retired agent goes to that agent's lead when it freed
+bytes, as
 its `BLOCKED` about what it kept already did, and so do a dead agent's worktree lines
 (`dead_tree_after`): one `INFO` per lead, the coordinator keeping only what has no lead. When the
 agent is down or unknown, that escalation is immediate. Each recipient is told once per episode,

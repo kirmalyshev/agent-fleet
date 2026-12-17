@@ -389,6 +389,11 @@ pub struct Report {
 }
 
 impl Report {
+    /// Keep a full sweep report on disk, but wake the coordinator only when space was freed.
+    pub fn info_worthy(&self) -> bool {
+        self.freed > 0
+    }
+
     pub fn empty(&self) -> bool {
         self.removed.is_empty()
             && self.kept.is_empty()
@@ -3492,6 +3497,15 @@ mod tests {
             text.contains("proj-target (0.0 GB)") && text.contains("freed 0.0 GB"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_zero_byte_sweep_keeps_its_report_without_an_info_tell() {
+        let mut report = Report::default();
+        report.ran.push("o/r: ran, freed 0.0 GB".into());
+        assert!(!report.info_worthy());
+        report.freed = 1;
+        assert!(report.info_worthy());
     }
     #[tokio::test]
     async fn a_cache_whose_age_or_limit_is_unproven_stays() {

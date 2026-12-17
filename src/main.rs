@@ -5355,14 +5355,24 @@ fn rotate_acks(
     project: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Envelope<Known>> {
-    read_acks(s, me, project, now)
+    let mut acks: Vec<_> = read_acks(s, me, project, now)
         .into_iter()
         .filter(|a| {
             a.re.as_ref()
                 .and_then(|id| s.mail.get(id).filter(|m| m.queued()).map(|m| &m.msg))
                 .is_some_and(|m| m.kind == rotate::NUDGE_KIND)
         })
-        .collect()
+        .collect();
+    // A nudge can be inside the root digest. Ack its own id, leaving unrelated tells for
+    // the coordinator's normal `read` turn.
+    acks.extend(s.mail.iter().filter_map(|(id, m)| {
+        (m.msg.kind == rotate::NUDGE_KIND
+            && s.recipient(&m.msg.to) == Some(me.id.as_str())
+            && matches!(m.state(), crate::tell::MailState::Digested { .. })
+            && !m.msg.expired(now))
+        .then(|| Envelope::new(me.clone(), project, Known::MsgRead(MsgRead {})).re(id))
+    }));
+    acks
 }
 
 /// The top of the git checkout holding the current directory.
@@ -6370,6 +6380,13 @@ mod tests {
             tell("ask", "ASK", 38),
             delivered("d2", "ask", 37),
         ]);
+        let mut folded = s.clone();
+        assert!(folded.mail.get_mut("rot").unwrap().apply(
+            crate::tell::MailEvent::Digest { digest: "batch" }
+        ));
+        let folded_acks = rotate_acks(&folded, &agent(c), "p", now);
+        assert_eq!(folded_acks.len(), 1, "only the digested nudge");
+        assert_eq!(folded_acks[0].re.as_deref(), Some("rot"));
         let acks = rotate_acks(&s, &agent(c), "p", now);
         assert_eq!(acks.len(), 1, "the nudge alone");
         assert_eq!(acks[0].re.as_deref(), Some("rot"));
