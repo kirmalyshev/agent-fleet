@@ -1741,7 +1741,10 @@ fn retire_points_back(
     agent: &str,
     holder: &crate::state::TreeHolder,
 ) -> bool {
-    if !matches!(holder, crate::state::TreeHolder::UpInTree(_)) {
+    if !matches!(holder, crate::state::TreeHolder::UpInTree(_))
+        || !state.agents.contains_key(agent)
+        || state.superseded(agent).is_some()
+    {
         return false;
     }
     let Some(sp) = crate::spawn::find_spawn(state, holder.agent()) else {
