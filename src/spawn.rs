@@ -3371,6 +3371,65 @@ profile = "devin"
             "a reviewer that is down holds nothing: still the author's"
         );
     }
+    #[test]
+    fn retire_block_names_the_holder_and_why_it_holds_the_tree() {
+        use crate::state::{RetireBlock, TreeHolder};
+
+        let rv = "agent:h/s/s-rv12-01234567";
+        let s = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/w", 0),
+            borrowing_reviewer(10),
+        ]);
+        assert_eq!(
+            s.retire_block("agent:h/s/dv", "h"),
+            Some(RetireBlock::Held(TreeHolder::BorrowingReviewer(rv.into())))
+        );
+
+        let mut up = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/w", 0),
+            answered(req(Some("/w".into())), "agent:h/s/x", "/w", 10),
+        ]);
+        up.agents.insert("agent:h/s/x".into(), live_agent());
+        assert_eq!(
+            up.retire_block("agent:h/s/dv", "h"),
+            Some(RetireBlock::Held(TreeHolder::UpInTree(
+                "agent:h/s/x".into()
+            )))
+        );
+
+        let landing = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/w", 0),
+            answered(req(Some("/w".into())), "agent:h/s/x", "/w", 10),
+        ]);
+        assert_eq!(
+            landing.retire_block("agent:h/s/dv", "h"),
+            Some(RetireBlock::Held(TreeHolder::NewerHandoff(
+                "agent:h/s/x".into()
+            ))),
+            "answered but not up yet: the newer handoff holds the tree"
+        );
+    }
+
+    #[test]
+    fn retire_block_splits_no_fleet_made_tree_from_no_tree_here() {
+        use crate::state::RetireBlock;
+
+        let existing = state_with(vec![answered(
+            req(Some("/main".into())),
+            "agent:h/s/dv",
+            "/main",
+            0,
+        )]);
+        assert_eq!(
+            existing.retire_block("agent:h/s/dv", "h"),
+            Some(RetireBlock::NotFleetMade)
+        );
+        assert_eq!(
+            existing.retire_block("agent:h/s/dv", "other"),
+            Some(RetireBlock::NoWorktree)
+        );
+    }
+
     /// #617: a reviewer borrowing the submodule checkout inside the author's tree still holds
     /// that tree: retiring the author would remove the checkout from under the reviewer.
     #[test]

@@ -1869,10 +1869,35 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             }
             return Ok(d);
         }
-        bail!(
-            "{agent}: no worktree to retire on {} (a main checkout, a tree handed to another agent, or another host's agent)",
-            h.host
-        );
+        match h.state.retire_block(&sp.request.agent, h.host) {
+            Some(crate::state::RetireBlock::Held(holder)) => {
+                bail!(
+                    "{agent}: {} holds its worktree ({}); retire {} first, then {agent}",
+                    holder.agent(),
+                    holder.why(),
+                    holder.agent()
+                );
+            }
+            Some(crate::state::RetireBlock::NotFleetMade) => {
+                bail!(
+                    "{agent}: no fleet-made worktree to retire on {}; nothing removed",
+                    h.host
+                );
+            }
+            Some(crate::state::RetireBlock::NoWorktree) | None if sp.request.host != h.host => {
+                bail!(
+                    "{agent}: no worktree to retire on {}: its spawn is on {}",
+                    h.host,
+                    sp.request.host
+                );
+            }
+            Some(crate::state::RetireBlock::NoWorktree) | None => {
+                bail!(
+                    "{agent}: no worktree to retire on {}: no answered spawn recorded one here",
+                    h.host
+                );
+            }
+        }
     };
     // keep = leave it: the pane too, so the host's own close-retire never starts.
     if h.decide == Some(Decide::Keep) {
@@ -2388,7 +2413,9 @@ async fn try_path(
             })
         })
     {
-        bail!("{wt} is {who}'s worktree, and {who} is up; nothing removed");
+        bail!(
+            "{wt} is {who}'s worktree, and {who} is up; retire {who} first, then this worktree; nothing removed"
+        );
     }
     if let Some(who) = h.state.agents.iter().find_map(|(id, a)| {
         if Some(id.as_str()) == me {
@@ -2400,7 +2427,9 @@ async fn try_path(
             .is_some_and(|c| crate::scan::inside(&crate::scan::real(c), &wt))
             .then_some(id)
     }) {
-        bail!("{wt} is {who}'s worktree, and {who} is up; nothing removed");
+        bail!(
+            "{wt} is {who}'s worktree, and {who} is up; retire {who} first, then this worktree; nothing removed"
+        );
     }
     // A spawn in flight keeps its claim too: a handoff's request names the tree; a fresh
     // spawn's marker names the agent while its path is still unrecorded; and an answered
@@ -3439,6 +3468,117 @@ mod tests {
             "the replaced panes close with the owner's"
         );
         assert!(!f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_chain_end_retire_names_the_borrowing_reviewer_then_retires_once_it_is_down() {
+        // #708: the reviewer is only borrowing the tree, but while it is up it is the holder
+        // the operator has to retire first. Once it is down the chain end owns the retire.
+        let f = fx();
+        configure(&f);
+        let first = "agent:h/s/dv";
+        let end = "agent:h/s/dv-2";
+        let (mut s, _) = spawned_in(&f, first);
+        s.spawns
+            .insert("e2".into(), handed_in(&f, end, first, "p2"));
+        s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: end.into(),
+            old_closed: true,
+        };
+        add_up(&mut s, end, f.wt());
+        s.agents.get_mut(end).unwrap().pane = Some("p2".into());
+        let end_sp = s.spawns["e2"].clone();
+
+        let rv = "agent:h/s/v-rv12-01234567";
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "v-rv12-01234567", "agent": rv, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "sonnet", "brief": "x", "worktree": f.wt(),
+            "why": format!("{end} READY o/r#12 at 01234567; profile devin has review = \"sonnet\"")
+        }))
+        .unwrap();
+        let at = chrono::Utc::now() - chrono::Duration::minutes(1);
+        let reviewer = crate::state::Spawn::requested(request, "host:h".into(), "r".into(), at)
+            .with_answer_for_test(
+                Some(crate::event::SpawnResult {
+                    agent: rv.into(),
+                    ok: true,
+                    pane: Some("pr".into()),
+                    worktree: Some(f.wt().into()),
+                    error: None,
+                }),
+                Some(at),
+            );
+        assert!(crate::review::borrowed(&s, &reviewer));
+        s.spawns.insert("rv".into(), reviewer);
+        add_up(&mut s, rv, f.wt());
+        s.agents.get_mut(rv).unwrap().pane = Some("pr".into());
+
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &end_sp, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(d.text.contains(rv), "the holder is named: {}", d.text);
+        assert!(
+            d.text.contains("a borrowing reviewer"),
+            "why it holds the tree: {}",
+            d.text
+        );
+        assert!(
+            d.text.contains(&format!("retire {rv} first")),
+            "the order is the next step: {}",
+            d.text
+        );
+        assert!(f.wt.exists());
+        assert!(calls.lock().unwrap().is_empty(), "nothing closes");
+
+        s.agents.remove(rv);
+        s.agents.insert_away(rv.into(), chrono::Utc::now());
+        let d = run_here(&here_with(&f, &s, &end_sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(!f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retire_refusal_names_a_newer_handoff_or_the_missing_fleet_made_proof() {
+        // #708: the generic three-cause answer is split. A holder names the holder and order;
+        // a spawn into an existing directory says the fleet never made the tree.
+        let f = fx();
+        let id = "agent:h/s/dv";
+        let (mut s, sp) = spawned_in(&f, id);
+        let x = "agent:h/s/x-1";
+        let mut handed = handed_in(&f, x, id, "px");
+        handed.since += chrono::Duration::seconds(1);
+        handed.set_answered_for_test(Some(handed.since));
+        s.spawns.insert("e2".into(), handed);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &sp, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(d.text.contains(x), "the holder is named: {}", d.text);
+        assert!(
+            d.text.contains("a newer handoff"),
+            "why it holds the tree: {}",
+            d.text
+        );
+        assert!(
+            d.text.contains(&format!("retire {x} first")),
+            "the order is the next step: {}",
+            d.text
+        );
+        assert!(f.wt.exists());
+        assert!(calls.lock().unwrap().is_empty());
+
+        let f = fx();
+        let (mut s, mut sp) = spawned_in(&f, id);
+        sp.request.worktree = Some(f.wt().into());
+        s.spawns.insert("e1".into(), sp.clone());
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(
+            d.text.contains("no fleet-made worktree"),
+            "the making cause is the one that applies: {}",
+            d.text
+        );
+        assert!(!d.text.contains("handed to another"), "{}", d.text);
+        assert!(f.wt.exists());
     }
 
     pub(super) fn spawned_in(f: &Fx, id: &str) -> (crate::state::State, crate::state::Spawn) {
@@ -4990,6 +5130,35 @@ profile = "p"
         assert!(
             !done.ok,
             "the author's tree, read as the author's: {}",
+            done.text
+        );
+        assert!(f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retire_by_worktree_path_names_the_up_agent_to_retire_first() {
+        let f = fx();
+        let id = "agent:h/s/dv-2";
+        let (s, _) = spawned_in(&f, id);
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(!done.ok, "{}", done.text);
+        assert!(
+            done.text.contains(id),
+            "the up agent is named: {}",
+            done.text
+        );
+        assert!(
+            done.text
+                .contains(&format!("retire {id} first, then this worktree")),
+            "the order is the next step: {}",
             done.text
         );
         assert!(f.wt.exists());
