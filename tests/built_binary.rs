@@ -766,6 +766,101 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
     assert_eq!(spools(home.path()), Vec::<std::path::PathBuf>::new());
 }
 
+/// #840: an isolated test hub — an instance `agent-fleet instances` does not list and a data
+/// dir none of the listed owns, rooted somewhere provably disposable — takes
+/// `agent-fleet kill`; the caller's own real hub, a real named instance's and a squat on a
+/// registered dir all stay refused. A test worker's stray hub no longer needs a person.
+#[test]
+fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
+    use std::time::{Duration, Instant};
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempfile::Builder::new()
+        .prefix("af-kill-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let h = home.path();
+    let wt = h.join("wt");
+    std::fs::create_dir(&wt).unwrap();
+    let listen = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    };
+    // The caller's fleet home is the platform data dir its env spells (`h/data` on Linux,
+    // `h/Library/…` on macOS — XDG_DATA_HOME is a Linux spell only, so the test hub gets its
+    // own HOME too). A daemon's data dir under this tempdir is provably disposable.
+    let hub = |home: &Path, xdg: &Path, instance: Option<&str>, db: &Path| {
+        let addr = listen().to_string();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .current_dir(&wt)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME");
+        if let Some(i) = instance {
+            c.env("AGENT_FLEET_INSTANCE", i);
+        }
+        let mut daemon = Kill(c.spawn().unwrap());
+        let until = Instant::now() + Duration::from_secs(30);
+        while std::net::TcpStream::connect(&addr).is_err() {
+            assert!(Instant::now() < until, "the hub did not start");
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "the hub exited at startup"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        daemon
+    };
+    // The caller's own hub: instance `default`, the data dir `agent-fleet instances` lists.
+    let real = hub(h, &h.join("data"), None, &h.join("real.db"));
+    // A real named instance's hub, under the caller's data root: registered by name and dir.
+    let named = hub(h, &h.join("data"), Some("web"), &h.join("web.db"));
+    // The stray test hub: `bench` is no registered instance and its data dir (its own
+    // HOME/XDG under this tempdir) is no registered dir.
+    let mut test = hub(
+        &h.join("h-bench"),
+        &h.join("d-bench"),
+        Some("bench"),
+        &h.join("bench.db"),
+    );
+
+    let pid = test.0.id();
+    let out = run(h, &["kill", &pid.to_string()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains(&format!("killed {pid}")), "{said}");
+    let until = Instant::now() + Duration::from_secs(10);
+    while test.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "the test hub was not stopped");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for hub in [&real, &named] {
+        let pid = hub.0.id();
+        let out = run(h, &["kill", &pid.to_string()]);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("REFUSED") && err.contains("agent-fleet daemon"),
+            "{err}"
+        );
+    }
+}
+
 /// #456 point 8: `tell` and `broadcast` with a kind that is not an agent's exit non-zero, print
 /// the agent kinds and write no `msg.sent`; a listed kind is sent in its wire spelling.
 #[test]

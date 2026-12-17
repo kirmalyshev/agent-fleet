@@ -1,10 +1,13 @@
 //! `agent-fleet kill`: the process table it judges and its kill policy. `hook bash` is in
 //! `kill/hook.rs`, the timed runner `limited` in `kill/limited.rs`. A process is killed only when
 //! it is the caller's own, an orphan doctor proved, or a process the watch reported hung and
-//! `kill`'s own sample finds idle; never an agent, a multiplexer pane, the fleet's own daemons, or
-//! anything above one of them.
+//! `kill`'s own sample finds idle; never an agent, a multiplexer pane, a registered instance's
+//! daemons, or anything above one of them. A provable test daemon (`test_daemon`: an
+//! `agent-fleet hub`/`host` on an instance and data dir no registered instance owns) loses the
+//! daemon refusal and is judged like anything else.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -61,6 +64,134 @@ pub fn stray_host(t: &Table, pid: u32) -> bool {
         .next()
         .is_some_and(|bin| bin.contains("target/debug/") || bin.contains("target/release/"));
     fleet_subcommand(args) == Some("host") && (built || agent_of(t, pid).is_some())
+}
+
+/// `flag`'s value in a space-joined `args` (`--flag v` or `--flag=v`; the last wins). Values
+/// are positional: a `--flag` followed by nothing or by another flag reads it as the value —
+/// the data-dir check in `test_daemon` bounds what a misread name can prove.
+fn flag_value<'a>(args: &'a str, flag: &str) -> Option<&'a str> {
+    let mut out = None;
+    let mut words = args.split_whitespace().skip(1);
+    while let Some(w) = words.next() {
+        if w == flag {
+            out = words.next().or(out);
+        } else if let Some(v) = w.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            out = Some(v);
+        }
+    }
+    out
+}
+
+/// The directories a throwaway data root provably lives under: the fixed temp roots
+/// (resolved — callers compare against resolved paths). The caller's `$TMPDIR` counts only
+/// when it is itself disposable space — strictly inside a fixed root or the fleet's per-agent
+/// scratch root (`tmpdir`), never a bare `/`, a dir elsewhere in `HOME` (which may hold the
+/// platform data dir) or a shared dir a stray `TMPDIR=/srv` would smuggle in. Callers add the
+/// trees they hold: a daemon's data dir inside a worktree the caller owns is as disposable as
+/// the tree itself.
+pub fn temp_roots() -> Vec<String> {
+    temp_roots_in(
+        &std::env::temp_dir(),
+        crate::tmpdir::cache_base().as_deref(),
+    )
+}
+
+/// `temp_roots` for a given `$TMPDIR` and scratch root.
+fn temp_roots_in(tmp: &Path, scratch: Option<&Path>) -> Vec<String> {
+    let real = |p: &Path| crate::scan::real(&p.to_string_lossy());
+    let mut out: Vec<String> = ["/tmp", "/var/tmp", "/var/folders"]
+        .into_iter()
+        .map(|p| real(Path::new(p)))
+        .collect();
+    let tmp = real(tmp);
+    let under = |root: &str| tmp != root && crate::scan::inside(&tmp, root);
+    if out.iter().any(|r| under(r)) || scratch.map(real).is_some_and(|s| under(&s)) {
+        out.push(tmp);
+    }
+    out
+}
+
+/// The data dir `Paths::from_env(instance)` would take under the environment `env` reads, and
+/// the data root above it: `AGENT_FLEET_HOME` outright when set (root and dir are one), else
+/// the platform data dir `XDG_DATA_HOME`/`HOME` spell, and `instances/<instance>` under it for
+/// a named instance. A relative path resolves against the daemon's own cwd, which `kill`
+/// cannot know, and `None` proves nothing: the dir cannot be compared, so the daemon stays
+/// refused.
+fn data_dir_of(env: &dyn Fn(&str) -> Option<String>, instance: &str) -> Option<(PathBuf, PathBuf)> {
+    let both = |base: PathBuf| Some((base.clone(), crate::client::instance_dir(&base, instance)));
+    if let Some(home) = env("AGENT_FLEET_HOME") {
+        let home = PathBuf::from(home);
+        return home.is_absolute().then_some((home.clone(), home));
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(x) = env("XDG_DATA_HOME").filter(|x| Path::new(x).is_absolute()) {
+        return both(Path::new(&x).join("agent-fleet"));
+    }
+    let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
+    #[cfg(target_os = "macos")]
+    return both(Path::new(&home).join("Library/Application Support/agent-fleet"));
+    #[cfg(not(target_os = "macos"))]
+    both(Path::new(&home).join(".local/share/agent-fleet"))
+}
+
+/// Whether an `agent-fleet` process proves a test daemon — a `hub` or `host` nobody could
+/// mistake for a registered instance's: its instance (argv `--instance`, else
+/// `AGENT_FLEET_INSTANCE` in its environment) is none `registered` names, its data dir
+/// (`AGENT_FLEET_HOME`, else the platform dir its environment spells) is none of the
+/// registered dirs and none another instance under the daemon's own data root owns either,
+/// and — positive evidence, not absence — its data dir sits under one of `grounds` (the
+/// machine's temp roots, a tree the caller holds). `registered` pairs each listed instance's
+/// name with its resolved data dir (`client::Paths::instance_dirs`: the platform base, which
+/// ignores `AGENT_FLEET_HOME` but on Linux follows the caller's `XDG_DATA_HOME`, so absence
+/// from it is never evidence). An argv or environment `kill` cannot read proves
+/// nothing: the process stays a daemon.
+pub fn test_daemon(
+    name: &str,
+    args: Option<&str>,
+    registered: &[(String, String)],
+    env: &dyn Fn(&str) -> Option<String>,
+    grounds: &[String],
+) -> bool {
+    if name != "agent-fleet" {
+        return false;
+    }
+    let Some(args) = args else {
+        return false;
+    };
+    if !matches!(fleet_subcommand(args), Some("hub" | "host")) {
+        return false;
+    }
+    let instance = flag_value(args, "--instance")
+        .map(str::to_string)
+        .or_else(|| env("AGENT_FLEET_INSTANCE"))
+        .unwrap_or_else(|| crate::client::DEFAULT_INSTANCE.to_string());
+    if !crate::client::valid_instance_name(&instance) {
+        return false;
+    }
+    let Some((base, dir)) = data_dir_of(env, &instance) else {
+        return false;
+    };
+    let (base, dir) = (
+        crate::scan::real(&base.to_string_lossy()),
+        crate::scan::real(&dir.to_string_lossy()),
+    );
+    // Absence from the list is never evidence of a test: the data dir must sit somewhere
+    // provably disposable.
+    if !grounds.iter().any(|g| crate::scan::inside(&dir, g)) {
+        return false;
+    }
+    if registered.iter().any(|(n, d)| n == &instance || d == &dir) {
+        return false;
+    }
+    // The daemon's own data root may be a deployment the caller's list never saw: every
+    // other instance under it registers — the daemon's own entry proves nothing, and the
+    // root itself (`dir == base`, an `AGENT_FLEET_HOME`) is no instance's dir. A root that
+    // cannot be listed whole proves nothing either.
+    let Some(own) = crate::client::Paths::instance_dirs_in(Path::new(&base)) else {
+        return false;
+    };
+    !own.iter()
+        .any(|(n, d)| d != &base && (n == &instance || d == &dir) && !(n == &instance && d == &dir))
 }
 
 /// Every process on this machine: pid → parent and name.
@@ -192,11 +323,14 @@ pub fn command_of(t: &Table, pid: u32) -> Option<u32> {
 
 /// Why no caller may ever signal `pid`: an agent, a pane, a multiplexer or daemon, or anything
 /// above one. What the watch reports hung must pass this, or its own `kill` line is refused.
+/// Every `agent-fleet` process counts a daemon here: a test daemon is only the named caller's
+/// own (`judge_in` proves whose), and the watch and the sweep never signal one either.
 pub fn never_killable(t: &Table, pid: u32) -> Option<String> {
-    protected(t, 0, pid)
+    protected(t, 0, pid, &|_| false)
 }
-/// Why `pid` must never be signalled by `me`, if it must not.
-fn protected(t: &Table, me: u32, pid: u32) -> Option<String> {
+/// Why `pid` must never be signalled by `me`, if it must not. `test_daemon` exempts a provable
+/// test daemon from the daemon refusal; the judge's ownership rules still decide whose it is.
+fn protected(t: &Table, me: u32, pid: u32, test_daemon: &dyn Fn(u32) -> bool) -> Option<String> {
     let what = |p: u32| -> Option<&'static str> {
         if is_mux(t, p) {
             Some("a terminal multiplexer")
@@ -204,7 +338,7 @@ fn protected(t: &Table, me: u32, pid: u32) -> Option<String> {
             Some("a multiplexer pane's shell")
         } else if is_agent(t, p) {
             Some("an agent")
-        } else if name(t, p) == "agent-fleet" && p != me && !stray_host(t, p) {
+        } else if name(t, p) == "agent-fleet" && p != me && !stray_host(t, p) && !test_daemon(p) {
             Some("an agent-fleet daemon")
         } else {
             None
@@ -263,7 +397,7 @@ fn judge(
     pid: u32,
     proved: impl Fn(bool) -> bool,
 ) -> std::result::Result<(), String> {
-    judge_in(t, me, pid, proved, &Homes::default(), &|_| None)
+    judge_in(t, me, pid, proved, &Homes::default(), &|_| None, &|_| false)
 }
 
 /// Why `pid` is never signalled when it or an ancestor is an ssh ControlMaster: the master and
@@ -595,12 +729,15 @@ pub fn keep_owner(
 
 /// Whether the orphan tree rooted at `proof` belongs in the caller's recorded worktree.
 /// `pid` is the process the caller named; the proof may be that pid or one of its ancestors.
+/// `test` is a provable test daemon: for it a lead's anywhere-in-an-unclaimed-tree rule does
+/// not hold — only a worktree the caller owns proves the daemon the caller's.
 fn orphan_in_worktree(
     t: &Table,
     pid: u32,
     proof: u32,
     homes: &Homes,
     cwd: &dyn Fn(u32) -> Option<String>,
+    test: bool,
 ) -> std::result::Result<(), String> {
     let at = cwd(proof);
     let relation = if proof == pid {
@@ -635,7 +772,7 @@ fn orphan_in_worktree(
         homes.level,
         Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
     );
-    if lead && at.is_some() {
+    if lead && at.is_some() && !test {
         return Ok(());
     }
     if at.is_none() {
@@ -673,6 +810,8 @@ fn orphan_in_worktree(
 /// `judge`, plus the caller's recorded worktree (`homes`) and a working-directory lookup: a dev server the
 /// agent backgrounded outlives its Bash shell and is adopted by init, so no ancestry ties it to
 /// the agent any more; an orphan tree whose root's cwd is inside `tree` still is the caller's.
+/// `test_daemon` exempts a provable test daemon (`test_daemon`) from the daemon refusal — the
+/// same orphan/ownership rules then decide whether the caller may take it.
 pub fn judge_in(
     t: &Table,
     me: u32,
@@ -680,11 +819,12 @@ pub fn judge_in(
     proved: impl Fn(bool) -> bool,
     homes: &Homes,
     cwd: &dyn Fn(u32) -> Option<String>,
+    test_daemon: &dyn Fn(u32) -> bool,
 ) -> std::result::Result<(), String> {
     if !t.contains_key(&pid) {
         return Err(format!("pid {pid}: {GONE}"));
     }
-    if let Some(why) = protected(t, me, pid) {
+    if let Some(why) = protected(t, me, pid, test_daemon) {
         return Err(why);
     }
     let mine = agent_of(t, me);
@@ -699,7 +839,9 @@ pub fn judge_in(
             name(t, a)
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
-        None if proved(false) => Ok(()),
+        // A doctor proof takes any caller's orphan in an unowned tree — a test daemon
+        // still needs a worktree the caller owns (orphan_in_worktree decides).
+        None if proved(false) && !test_daemon(pid) => Ok(()),
         None if !interactive(t, pid, &homes.sessions)
             && (held_in(homes, cwd(pid).as_deref()).is_some() || homes.marked.contains(&pid)) =>
         {
@@ -716,7 +858,7 @@ pub fn judge_in(
                     name(t, pid)
                 ));
             };
-            orphan_in_worktree(t, pid, proof, homes, cwd)
+            orphan_in_worktree(t, pid, proof, homes, cwd, test_daemon(pid))
         }
     }
 }
@@ -886,6 +1028,315 @@ mod tests {
         assert_eq!(
             fleet_subcommand("agent-fleet --as=a:b/c/d --hub x host"),
             Some("host")
+        );
+    }
+
+    /// #840: an isolated test daemon — a `hub`/`host` on an instance no `agent-fleet
+    /// instances` names, with a data dir none of them owns — orphaned in the caller's
+    /// worktree is the caller's own. A registered instance's daemon, a "test" name pointed
+    /// at a registered data dir, and an unreadable environment all stay refused.
+    #[test]
+    fn a_test_daemon_is_the_callers_but_a_real_hub_stays_refused() {
+        let mut t = fleet();
+        for (pid, args) in [
+            (
+                601,
+                "agent-fleet --instance bench hub --listen 127.0.0.1:7715",
+            ),
+            (602, "/u/.cargo/bin/agent-fleet hub"),
+            (603, "agent-fleet host --repo o/r=/w"),
+            (604, "agent-fleet --instance bogus hub"),
+            (605, "agent-fleet --instance zzz host --repo o/r=/w"),
+            (606, "agent-fleet --instance zzz hub"),
+            (607, "agent-fleet --instance bench hub"),
+            (608, "agent-fleet --instance bench hub"),
+            (609, "agent-fleet --instance bench hub"),
+            (610, "agent-fleet --instance tmpi hub"),
+            (611, "agent-fleet --instance bench hub"),
+        ] {
+            t.insert(
+                pid,
+                Proc {
+                    ppid: 1,
+                    name: "agent-fleet".into(),
+                    args: Some(args.into()),
+                    service: None,
+                },
+            );
+        }
+        let registered: Vec<(String, String)> = [
+            ("default", "/data/agent-fleet"),
+            ("web", "/data/agent-fleet/instances/web"),
+            ("tmpi", "/tmp/x/agent-fleet/instances/tmpi"),
+        ]
+        .into_iter()
+        .map(|(n, d)| (n.to_string(), d.to_string()))
+        .collect();
+        // `HOME`, not `XDG_DATA_HOME`, puts the data root under /tmp on every platform:
+        // the XDG spell is Linux-only.
+        let envs = |pid: u32, k: &str| match pid {
+            601 => match k {
+                "XDG_DATA_HOME" => Some("/tmp/t1".into()),
+                "HOME" => Some("/tmp/t1".into()),
+                _ => None,
+            },
+            // Isolated by XDG_DATA_HOME alone: a Linux spelling, which macOS ignores.
+            603 => match k {
+                "AGENT_FLEET_INSTANCE" => Some("throw".into()),
+                "XDG_DATA_HOME" => Some("/tmp/h3".into()),
+                "HOME" => Some("/u".into()),
+                _ => None,
+            },
+            604 => match k {
+                "AGENT_FLEET_HOME" => Some("/data/agent-fleet".into()),
+                _ => None,
+            },
+            // A throwaway name on a data dir a registered instance owns.
+            606 => match k {
+                "AGENT_FLEET_HOME" => Some("/tmp/x/agent-fleet/instances/tmpi".into()),
+                _ => None,
+            },
+            // An environment whose HOME cannot spell a home.
+            607 => match k {
+                "HOME" => Some("u".into()),
+                _ => None,
+            },
+            // A data dir nowhere disposable: no evidence of a test.
+            608 => match k {
+                "XDG_DATA_HOME" => Some("/srv".into()),
+                "HOME" => Some("/srv".into()),
+                _ => None,
+            },
+            // A throwaway fleet home (`AGENT_FLEET_HOME` under a temp root) is a test too.
+            609 => match k {
+                "AGENT_FLEET_HOME" => Some("/tmp/h9".into()),
+                _ => None,
+            },
+            // A registered name on a throwaway dir: only the name refuses it.
+            610 => match k {
+                "HOME" => Some("/tmp/a1".into()),
+                _ => None,
+            },
+            // On Linux XDG_DATA_HOME, not HOME, spells the data dir: here a real one.
+            611 => match k {
+                "XDG_DATA_HOME" => Some("/srv".into()),
+                "HOME" => Some("/tmp/e1".into()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let grounds: Vec<String> = vec!["/tmp".into(), "/w".into()];
+        let test = |pid: u32| {
+            let p = t.get(&pid).unwrap();
+            test_daemon(
+                &p.name,
+                p.args.as_deref(),
+                &registered,
+                &|k| envs(pid, k),
+                &grounds,
+            )
+        };
+        // A throwaway instance on a throwaway data root: a test hub (601), named only in
+        // its environment a test host (603), and a throwaway `AGENT_FLEET_HOME` (609).
+        // On macOS 603's XDG_DATA_HOME spells nothing: its data dir is the real platform
+        // base's, and it stays refused (fails closed); 611's HOME is what macOS reads.
+        assert!(test(601));
+        assert_eq!(test(603), !cfg!(target_os = "macos"));
+        assert!(test(609));
+        assert_eq!(test(611), cfg!(target_os = "macos"));
+        // The default instance's own hub, a dir a registered instance owns, an environment
+        // that spells no home and a dir under no temp root or held tree: daemons still.
+        assert!(!test(602));
+        assert!(!test(604));
+        assert!(!test(605));
+        assert!(!test(606));
+        assert!(!test(607));
+        assert!(!test(608));
+        assert!(!test(610));
+        let homes = Homes {
+            mine: Some("/w".into()),
+            ..Homes::default()
+        };
+        let cwd = |p: u32| match p {
+            601 | 603 => Some("/w".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test),
+            Ok(())
+        );
+        assert_eq!(
+            judge_in(&t, ME, 603, |_| false, &homes, &cwd, &test).is_ok(),
+            !cfg!(target_os = "macos")
+        );
+        for pid in [602, 604, 605, 606, 607, 608, 610] {
+            let why = judge_in(&t, ME, pid, |_| false, &homes, &cwd, &test).unwrap_err();
+            assert!(why.contains("agent-fleet daemon"), "{pid}: {why}");
+        }
+        // In a worktree recorded for another agent the test hub is still refused.
+        let homes = Homes {
+            mine: Some("/w".into()),
+            others: vec!["/o".into()],
+            ..Homes::default()
+        };
+        let cwd = |_: u32| Some("/o/x".to_string());
+        let why = judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test).unwrap_err();
+        assert!(why.contains("another agent"), "{why}");
+        // And the watch and the sweep still never signal one.
+        assert!(never_killable(&t, 601).is_some());
+    }
+
+    /// #840: the proof reads real paths. A temp path that is a symlink to a registered dir
+    /// is that dir, and a real `instances/<name>` tree under the daemon's own data root
+    /// refuses a daemon on that name, though the caller's list never saw it.
+    #[test]
+    fn a_test_daemon_proof_resolves_links_and_reads_its_own_root() {
+        let t = tempfile::Builder::new()
+            .prefix("af-proof-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = t.path();
+        let real = root.join("platform");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let own = root.join("own");
+        std::fs::create_dir_all(own.join("instances/bench")).unwrap();
+        let registered = vec![(
+            "default".to_string(),
+            crate::scan::real(&real.to_string_lossy()),
+        )];
+        // Lexical and resolved: on macOS /tmp is /private/tmp.
+        let grounds = vec!["/tmp".to_string(), crate::scan::real("/tmp")];
+        let test = |home: &Path| {
+            let home = home.to_string_lossy().to_string();
+            test_daemon(
+                "agent-fleet",
+                Some("agent-fleet --instance bench hub"),
+                &registered,
+                &|k| (k == "AGENT_FLEET_HOME").then(|| home.clone()),
+                &grounds,
+            )
+        };
+        // A plain throwaway fleet home is a test daemon; the link to the registered dir,
+        // and the root that holds a real `bench`, are not.
+        assert!(test(&root.join("plain")));
+        assert!(!test(&link));
+        assert!(!test(&own));
+    }
+
+    /// #840: a relative data root resolves against the daemon's own cwd, which `kill` cannot
+    /// read: it proves no dir at all, whatever `kill`'s own cwd would make of it.
+    #[test]
+    fn a_relative_data_root_proves_no_dir() {
+        for (k, v) in [
+            ("HOME", "u"),
+            ("AGENT_FLEET_HOME", "fleet"),
+            ("XDG_DATA_HOME", "data"),
+        ] {
+            let env = |q: &str| (q == k).then(|| v.to_string());
+            assert_eq!(data_dir_of(&env, "bench"), None, "{k}={v}");
+        }
+        // A relative XDG_DATA_HOME falls back to an absolute HOME, as `directories` does.
+        let env = |q: &str| match q {
+            "XDG_DATA_HOME" => Some("data".into()),
+            "HOME" => Some("/h".into()),
+            _ => None,
+        };
+        assert!(data_dir_of(&env, "bench").is_some_and(|(b, _)| b.starts_with("/h")));
+    }
+
+    /// #840: `$TMPDIR` is a ground only strictly inside a fixed temp root or the fleet's
+    /// scratch root; a fixed root itself, `/`, a dir elsewhere in a home (where the platform
+    /// data dir lives) and a shared dir are not.
+    #[test]
+    fn a_tmpdir_is_a_ground_only_inside_disposable_space() {
+        let t = tempfile::Builder::new()
+            .prefix("af-roots-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let fixed: Vec<String> = ["/tmp", "/var/tmp", "/var/folders"]
+            .into_iter()
+            .map(crate::scan::real)
+            .collect();
+        let extra = |tmp: &str, scratch: Option<&str>| {
+            let mut out = temp_roots_in(Path::new(tmp), scratch.map(Path::new));
+            assert_eq!(out[..3], fixed[..], "{tmp}");
+            out.drain(..3);
+            out
+        };
+        // Strictly inside a fixed root (resolved: on macOS /tmp is /private/tmp).
+        let inside = t.path().to_string_lossy().to_string();
+        assert_eq!(extra(&inside, None), [crate::scan::real(&inside)]);
+        // Strictly inside the scratch root (paths that do not exist resolve as given).
+        let scratch = "/af-none/u/.cache/agent-fleet/tmp";
+        let agent = "/af-none/u/.cache/agent-fleet/tmp/s/a";
+        assert_eq!(extra(agent, Some(scratch)), [agent]);
+        // A fixed root or the scratch root itself, `/`, a shared dir, and a dir elsewhere
+        // in the home — `.local` holds the platform data dir — are no ground.
+        for tmp in [
+            "/tmp",
+            "/",
+            "/srv",
+            scratch,
+            "/af-none/u/.local",
+            "/af-none/u",
+        ] {
+            assert!(extra(tmp, Some(scratch)).is_empty(), "{tmp}");
+        }
+        assert!(extra(agent, None).is_empty());
+    }
+
+    /// #840: a lead's anywhere-in-an-unclaimed-tree orphan rule never applies to a test
+    /// daemon — only a worktree the caller owns or holds makes it the caller's.
+    #[test]
+    fn a_lead_cannot_take_a_test_daemon_outside_its_own_tree() {
+        let mut t = fleet();
+        t.insert(
+            601,
+            Proc {
+                ppid: 1,
+                name: "agent-fleet".into(),
+                args: Some("agent-fleet --instance bench hub".into()),
+                service: None,
+            },
+        );
+        let registered: Vec<(String, String)> =
+            vec![("default".into(), "/data/agent-fleet".into())];
+        // `HOME` must root the data dir under /tmp: the XDG spell is Linux-only.
+        let envs = |_: u32, k: &str| match k {
+            "XDG_DATA_HOME" => Some("/tmp/t1".into()),
+            "HOME" => Some("/tmp/t1".into()),
+            _ => None,
+        };
+        let grounds: Vec<String> = vec!["/tmp".into()];
+        let test = |pid: u32| {
+            let p = t.get(&pid).unwrap();
+            test_daemon(
+                &p.name,
+                p.args.as_deref(),
+                &registered,
+                &|k| envs(pid, k),
+                &grounds,
+            )
+        };
+        assert!(test(601));
+        let homes = Homes {
+            mine: Some("/w".into()),
+            level: Some(Level::DomainLead),
+            ..Homes::default()
+        };
+        // A stray cwd far outside the lead's tree: for anything else the lead rule allows
+        // it; a test daemon stays refused.
+        let cwd = |_: u32| Some("/elsewhere".to_string());
+        let why = judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test).unwrap_err();
+        assert!(!why.is_empty(), "{why}");
+        // Nor does a doctor orphan proof, which covers any unowned tree, widen it.
+        assert!(judge_in(&t, ME, 601, |_| true, &homes, &cwd, &test).is_err());
+        let cwd = |_: u32| Some("/w".to_string());
+        assert_eq!(
+            judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test),
+            Ok(())
         );
     }
 
@@ -1204,7 +1655,7 @@ mod tests {
             700 => Some("/r/web".to_string()),
             _ => Some("/r-wt/hand/web".to_string()),
         };
-        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd);
+        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd, &|_| false);
         let main = go(700, "a:main").unwrap_err();
         assert!(main.contains("records no worktree for you"), "{main}");
         assert!(go(700, "a:hand").is_err(), "not in the caller's worktree");
@@ -1247,7 +1698,7 @@ mod tests {
             701 => Some("/repo/other/gate".to_string()),
             _ => None,
         };
-        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd);
+        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd, &|_| false);
         assert_eq!(go(700, "a:in-place"), Ok(()));
         let other = go(701, "a:in-place").unwrap_err();
         assert!(other.contains("recorded for another agent"), "{other}");
@@ -1291,7 +1742,10 @@ mod tests {
         let cwd = |_: u32| Some("/repo/demo/backend".to_string());
         let mut h = homes("a:lead", &[ag("a:hand", "/repo/web", false)], &wts, &mains);
         h.level = Some(Level::RootCoordinator);
-        assert_eq!(judge_in(&t, ME, 700, |_| false, &h, &cwd), Ok(()));
+        assert_eq!(
+            judge_in(&t, ME, 700, |_| false, &h, &cwd, &|_| false),
+            Ok(())
+        );
     }
 
     /// #469: a pid `kill` marks as the caller's job (`Homes::marked`, from its own
@@ -1321,18 +1775,21 @@ mod tests {
             sessions: vec![600],
             ..Homes::default()
         };
-        let why = judge_in(&t, ME, 700, |_| false, &unmarked, &cwd).unwrap_err();
+        let why = judge_in(&t, ME, 700, |_| false, &unmarked, &cwd, &|_| false).unwrap_err();
         assert!(why.contains("working directory is unknown"), "{why}");
         let h = Homes {
             marked: [700, 601, 702].into(),
             ..unmarked
         };
-        assert_eq!(judge_in(&t, ME, 700, |_| false, &h, &cwd), Ok(()));
+        assert_eq!(
+            judge_in(&t, ME, 700, |_| false, &h, &cwd, &|_| false),
+            Ok(())
+        );
         assert!(
-            judge_in(&t, ME, 601, |_| false, &h, &cwd).is_err(),
+            judge_in(&t, ME, 601, |_| false, &h, &cwd, &|_| false).is_err(),
             "a person's session"
         );
-        let why = judge_in(&t, ME, 702, |_| false, &h, &cwd).unwrap_err();
+        let why = judge_in(&t, ME, 702, |_| false, &h, &cwd, &|_| false).unwrap_err();
         assert!(why.contains("another agent"), "{why}");
     }
 
@@ -1360,8 +1817,11 @@ mod tests {
                 level: Some(level),
                 ..Default::default()
             };
-            assert_eq!(judge_in(&t, ME, 700, |_| false, &homes, &cwd), Ok(()));
-            let other = judge_in(&t, ME, 701, |_| false, &homes, &cwd).unwrap_err();
+            assert_eq!(
+                judge_in(&t, ME, 700, |_| false, &homes, &cwd, &|_| false),
+                Ok(())
+            );
+            let other = judge_in(&t, ME, 701, |_| false, &homes, &cwd, &|_| false).unwrap_err();
             assert!(other.contains("recorded for another agent"), "{other}");
         }
         for level in [Level::Implementer, Level::ImplementationLead] {
@@ -1369,7 +1829,7 @@ mod tests {
                 level: Some(level),
                 ..Default::default()
             };
-            let why = judge_in(&t, ME, 700, |_| false, &homes, &cwd).unwrap_err();
+            let why = judge_in(&t, ME, 700, |_| false, &homes, &cwd, &|_| false).unwrap_err();
             assert!(why.contains("records no worktree"), "{level:?}: {why}");
         }
     }
@@ -1403,25 +1863,28 @@ mod tests {
             marked: Default::default(),
             level: None,
         };
-        assert_eq!(judge_in(&t, 22, 32, |_| false, &homes, &cwd), Ok(()));
+        assert_eq!(
+            judge_in(&t, 22, 32, |_| false, &homes, &cwd, &|_| false),
+            Ok(())
+        );
         assert_eq!(
             held_in(&homes, Some("/wt/repo/dv-1-check/sub")).as_deref(),
             Some("/wt/repo/dv-1-check")
         );
-        let other = judge_in(&t, 22, 42, |_| false, &homes, &cwd).unwrap_err();
+        let other = judge_in(&t, 22, 42, |_| false, &homes, &cwd, &|_| false).unwrap_err();
         assert!(other.contains("is not yours"), "{other}");
         // Another agent's recorded tree nested inside still wins.
         let nested = Homes {
             others: vec!["/wt/repo/dv-1-check/sub".into()],
             ..homes.clone()
         };
-        assert!(judge_in(&t, 22, 32, |_| false, &nested, &cwd).is_err());
+        assert!(judge_in(&t, 22, 32, |_| false, &nested, &cwd, &|_| false).is_err());
         // Another agent recorded at the very same tree wins too.
         let same = Homes {
             others: vec!["/wt/repo/dv-1-check".into()],
             ..nested.clone()
         };
-        assert!(judge_in(&t, 22, 32, |_| false, &same, &cwd).is_err());
+        assert!(judge_in(&t, 22, 32, |_| false, &same, &cwd, &|_| false).is_err());
         // A person's session in the tree (a login shell, a tmux server) is never held ground.
         let human = parse_ps(
             "1 0 /sbin/init
@@ -1438,15 +1901,21 @@ mod tests {
         let at = |_: u32| Some("/wt/repo/dv-1-check".to_string());
         for pid in [51, 52, 60, 61] {
             assert!(
-                judge_in(&human, 22, pid, |_| false, &homes, &at).is_err(),
+                judge_in(&human, 22, pid, |_| false, &homes, &at, &|_| false).is_err(),
                 "{pid}"
             );
         }
         // A fleet daemon stays refused wherever it runs.
         assert!(
-            judge_in(&t, 22, 10, |_| false, &nested, &|_| Some(
-                "/wt/repo/dv-1-check".into()
-            ))
+            judge_in(
+                &t,
+                22,
+                10,
+                |_| false,
+                &nested,
+                &|_| Some("/wt/repo/dv-1-check".into()),
+                &|_| false
+            )
             .is_err()
         );
     }
@@ -1494,7 +1963,7 @@ mod tests {
             };
             for pid in [33, 34] {
                 assert_eq!(
-                    judge_in(&t, 22, pid, |_| false, &homes, &cwd).is_ok(),
+                    judge_in(&t, 22, pid, |_| false, &homes, &cwd, &|_| false).is_ok(),
                     ok,
                     "{me} {pid}"
                 );
@@ -1614,7 +2083,7 @@ mod tests {
             701 => Some("/w/other/web".to_string()),
             _ => Some("/w/elsewhere".to_string()),
         };
-        let go = |pid, h: &Homes| judge_in(&t, ME, pid, |_| false, h, &cwd);
+        let go = |pid, h: &Homes| judge_in(&t, ME, pid, |_| false, h, &cwd, &|_| false);
         assert_eq!(go(700, &mine()), Ok(()));
         let none = go(700, &Homes::default()).unwrap_err();
         assert!(
@@ -1708,7 +2177,7 @@ mod tests {
             606 => Some("/w/mine/web".to_string()),
             _ => None,
         };
-        let go = |pid| judge_in(&t, ME, pid, |_| false, &mine(), &cwd);
+        let go = |pid| judge_in(&t, ME, pid, |_| false, &mine(), &cwd, &|_| false);
         assert_eq!(go(600), Ok(()), "orphan, cwd in my worktree");
         assert_eq!(go(601), Ok(()), "parent is a user systemd");
         assert_eq!(
@@ -1726,7 +2195,7 @@ mod tests {
             "the other tree's child is not yours even when its own cwd is in your worktree"
         );
         assert!(
-            judge_in(&t, ME, 600, |_| false, &Homes::default(), &cwd).is_err(),
+            judge_in(&t, ME, 600, |_| false, &Homes::default(), &cwd, &|_| false).is_err(),
             "no worktree known"
         );
         // `/w/mine-two` is not inside `/w/mine`.
@@ -1740,7 +2209,7 @@ mod tests {
             },
         );
         let cwd2 = |_| Some("/w/mine-two".to_string());
-        assert!(judge_in(&t, ME, 604, |_| false, &mine(), &cwd2).is_err());
+        assert!(judge_in(&t, ME, 604, |_| false, &mine(), &cwd2, &|_| false).is_err());
     }
 
     #[test]

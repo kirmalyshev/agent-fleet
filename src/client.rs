@@ -26,7 +26,7 @@ pub struct Paths {
 
 pub const DEFAULT_INSTANCE: &str = "default";
 
-fn valid_instance_name(name: &str) -> bool {
+pub(crate) fn valid_instance_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -79,6 +79,46 @@ impl Paths {
     /// The instances on this machine, by name, with the hub each one points at.
     pub fn instances() -> Result<Vec<(String, String)>> {
         Ok(Self::instances_in(&Self::base()?))
+    }
+
+    /// Every registered instance's (name, data dir) with resolved paths — what
+    /// `agent-fleet instances` lists under the caller's platform data dir plus where each
+    /// keeps its files — `None` when the data root is unknown or the instances dir cannot
+    /// be listed whole. `AGENT_FLEET_HOME` never re-roots this list; a caller-relative
+    /// `XDG_DATA_HOME` still can (as `base()` reads it), which is why absence from the
+    /// list is never evidence — presence protects, the disposable-dir grounds prove.
+    /// A caller that distinguishes test daemons fails closed on `None`.
+    pub fn instance_dirs() -> Option<Vec<(String, String)>> {
+        Self::instance_dirs_in(&Self::base().ok()?)
+    }
+
+    /// `instance_dirs` under a given base: strict — an `instances/` that exists but cannot
+    /// be listed whole proves nothing.
+    pub fn instance_dirs_in(base: &Path) -> Option<Vec<(String, String)>> {
+        let named = base.join("instances");
+        let mut out = vec![(
+            DEFAULT_INSTANCE.to_string(),
+            crate::scan::real(&base.to_string_lossy()),
+        )];
+        if named.is_dir() {
+            let mut named_only: Vec<(String, String)> = std::fs::read_dir(&named)
+                .ok()?
+                .map(|e| {
+                    let e = e.ok()?;
+                    let name = e.file_name().to_str()?.to_string();
+                    (valid_instance_name(&name) && name != DEFAULT_INSTANCE && e.path().is_dir())
+                        .then(|| {
+                            (
+                                name.clone(),
+                                crate::scan::real(&instance_dir(base, &name).to_string_lossy()),
+                            )
+                        })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            named_only.sort();
+            out.extend(named_only);
+        }
+        Some(out)
     }
 
     /// The instances whose data dirs are under `base`.
@@ -854,6 +894,26 @@ mod tests {
         let base = Path::new("/base");
         assert_eq!(instance_dir(base, DEFAULT_INSTANCE), base);
         assert_eq!(instance_dir(base, "web"), base.join("instances/web"));
+    }
+
+    /// #840: an `instances/` dir that cannot be listed whole proves no registry — a
+    /// truncated list must not let a real daemon read as a test one.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_instances_dir_proves_no_registry() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("agent-fleet");
+        let named = base.join("instances");
+        std::fs::create_dir_all(named.join("web")).unwrap();
+        let dirs = Paths::instance_dirs_in(&base).unwrap();
+        assert_eq!(
+            dirs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["default", "web"]
+        );
+        std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(Paths::instance_dirs_in(&base), None);
+        std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
