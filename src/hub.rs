@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use axum::extract::{
     DefaultBodyLimit, Extension, FromRequest, Path as AxPath, Query, Request, State as AxState,
 };
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -49,9 +49,14 @@ pub struct Hub {
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
     /// whole-log fold never sits inside this lock (#774).
     db: Option<PathBuf>,
-    /// `state` as `/board` serves it, dropped the moment an event lands: a poll can never be
-    /// served a fold older than the state at its own arrival.
-    board_state: Option<Arc<Vec<u8>>>,
+    /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
+    images_version: u64,
+    /// Events applied since the log opened, counted here instead of scanning SQLite per poll.
+    events: u64,
+    /// This hub process's unique start, part of `/board`'s ETag across restarts.
+    board_start: String,
+    /// Uncompressed `/board` bodies by their ETag; the tag names state, mode, time bucket and images.
+    board_cache: BTreeMap<String, Arc<Vec<u8>>>,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
     /// Whole-log folds this hub has run: the dedup tests count them.
@@ -261,6 +266,7 @@ pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
 impl Hub {
     pub fn new(store: Store) -> Result<Self> {
         let state = fold_log(&store)?;
+        let events = store.len()?;
         let db = store.path().map(Path::to_path_buf);
         Ok(Self {
             store,
@@ -270,8 +276,11 @@ impl Hub {
             post_us: VecDeque::with_capacity(TIMINGS),
             outcomes: BTreeMap::new(),
             images: None,
+            images_version: 0,
+            events,
+            board_start: ulid::Ulid::new().to_string(),
+            board_cache: BTreeMap::new(),
             db,
-            board_state: None,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
         })
@@ -288,6 +297,17 @@ impl Hub {
     fn ask_dir(&self, ask: &str) -> Option<PathBuf> {
         (canonical(ask) && self.state.asks.contains_key(ask))
             .then(|| self.images.as_ref().map(|d| d.join(ask)))?
+    }
+
+    /// Picture directories of the open Inbox asks: `/board` scans these, not every answered or
+    /// withdrawn ask that still has files on disk.
+    fn open_inbox_image_dirs(&self) -> Vec<(String, PathBuf)> {
+        self.state
+            .inbox()
+            .into_iter()
+            .filter(|i| i.answer.is_none())
+            .filter_map(|i| self.ask_dir(&i.id).map(|dir| (i.id, dir)))
+            .collect()
     }
 
     /// The names of the ask's pictures, in the order they were attached.
@@ -399,16 +419,6 @@ impl Hub {
         Ok(vitals)
     }
 
-    /// `state` as `/board` serves it; rebuilt lazily after an append cleared it.
-    fn state_json(&mut self) -> Result<Arc<Vec<u8>>, Reject> {
-        if self.board_state.is_none() {
-            self.board_state = Some(Arc::new(
-                serde_json::to_vec(&self.state).map_err(|e| Reject::Internal(e.to_string()))?,
-            ));
-        }
-        Ok(self.board_state.clone().unwrap())
-    }
-
     /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
     /// so the 409 check and the append are one step: this is the sequencer.
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
@@ -508,9 +518,10 @@ impl Hub {
 
     fn append(&mut self, e: event::Event) -> Result<Accepted, Reject> {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
-        self.store.append(&e).map_err(internal)?;
+        if self.store.append(&e).map_err(internal)? {
+            self.events += 1;
+        }
         self.state.apply(&e);
-        self.board_state = None;
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
         let _ = self.tx.send((e.id.clone(), json));
         Ok(Accepted {
@@ -1296,55 +1307,209 @@ async fn board_page() -> Response {
 /// framed by another page.
 const BOARD_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// What the board shows: the state, `doctor`'s findings, and which worktree each agent is in.
-async fn get_board(AxState(hub): AxState<Shared>) -> Response {
-    let r = board_json(&mut hub.lock().unwrap());
-    // The picture directories are read after the lock is let go.
-    let (mut body, dirs) = match r {
-        Ok(x) => x,
-        Err(r) => return reject(r),
-    };
-    let images: BTreeMap<String, Vec<String>> = dirs
+/// What the board shows: the state its views render, `doctor`'s findings, and which worktree
+/// each agent is in. An unchanged answer is a 304 before any JSON is built.
+async fn get_board(
+    AxState(hub): AxState<Shared>,
+    Query(q): Query<BoardQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let all = q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true");
+    let scan_dirs = hub.lock().unwrap().open_inbox_image_dirs();
+    let scanned: BTreeMap<String, Vec<String>> = scan_dirs
         .into_iter()
-        .map(|(id, dir)| (id, list_images(&dir)))
-        .filter(|(_, names)| !names.is_empty())
+        .filter_map(|(id, dir)| {
+            let names = list_images(&dir);
+            (!names.is_empty()).then_some((id, names))
+        })
         .collect();
-    let mut spliced = match serde_json::to_vec(&images) {
-        Ok(spliced) => spliced,
-        Err(e) => return reject(Reject::Internal(e.to_string())),
+    let now = chrono::Utc::now();
+    let minute = now.timestamp() as u64 / 60;
+    let (body, etag) = {
+        let mut hub = hub.lock().unwrap();
+        let open: BTreeSet<String> = hub
+            .state
+            .inbox()
+            .into_iter()
+            .filter(|i| i.answer.is_none())
+            .map(|i| i.id)
+            .collect();
+        let images: BTreeMap<String, Vec<String>> = scanned
+            .into_iter()
+            .filter(|(id, _)| open.contains(id))
+            .collect();
+        let etag = board_etag(
+            hub.events,
+            all,
+            &hub.board_start,
+            minute,
+            hub.images_version,
+            &images,
+        );
+        if if_none_match(&headers, &etag) {
+            return not_modified(&etag);
+        }
+        let body = if let Some(body) = hub.board_cache.get(&etag) {
+            body.clone()
+        } else {
+            let mut body = match board_json(&hub, all, now) {
+                Ok(body) => body,
+                Err(r) => return reject(r),
+            };
+            let mut spliced = match serde_json::to_vec(&images) {
+                Ok(spliced) => spliced,
+                Err(e) => return reject(Reject::Internal(e.to_string())),
+            };
+            spliced.extend_from_slice(b"}");
+            body.pop(); // the closing brace makes room for `"images":…`
+            body.extend_from_slice(b",\"images\":");
+            body.extend_from_slice(&spliced);
+            if hub.board_cache.len() >= 8 {
+                hub.board_cache.clear();
+            }
+            let body = Arc::new(body);
+            hub.board_cache.insert(etag.clone(), body.clone());
+            body
+        };
+        (body, etag)
     };
-    spliced.extend_from_slice(b"}");
-    body.pop(); // the closing brace makes room for `"images":…`
-    body.extend_from_slice(b",\"images\":");
-    body.extend_from_slice(&spliced);
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        body,
-    )
-        .into_response()
+
+    let gzip = accepts_gzip(&headers);
+    let body = if gzip {
+        match gzip_body(&body) {
+            Ok(body) => body,
+            Err(r) => return reject(r),
+        }
+    } else {
+        body.as_ref().clone()
+    };
+    let mut response = (StatusCode::OK, body).into_response();
+    let h = response.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    h.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).expect("the hub builds ASCII etags"),
+    );
+    if gzip {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    response
 }
 
-/// An open ask's id and the directory its pictures live in.
-type AskPics = Vec<(String, PathBuf)>;
+#[derive(Deserialize)]
+struct BoardQuery {
+    all: Option<String>,
+}
 
-/// `/board` without its pictures — `state` spliced in from the hub's cached bytes — and the
-/// picture directory of each open Inbox ask.
-fn board_json(hub: &mut Hub) -> Result<(Vec<u8>, AskPics), Reject> {
-    let (s, now) = (&hub.state, chrono::Utc::now());
+fn board_etag(
+    events: u64,
+    all: bool,
+    start: &str,
+    minute: u64,
+    images_version: u64,
+    images: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for (ask, names) in images {
+        mix(ask.as_bytes());
+        for name in names {
+            mix(name.as_bytes());
+        }
+    }
+    let build = option_env!("AGENT_FLEET_COMMIT").unwrap_or("dev");
+    let build = build.get(..12).unwrap_or(build);
+    format!(
+        "\"{events:x}-{}-{build}-{start}-{minute:x}-{images_version:x}-{hash:x}\"",
+        if all { "all" } else { "window" }
+    )
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                candidate == "*"
+                    || candidate == etag
+                    || candidate
+                        .strip_prefix("W/")
+                        .is_some_and(|weak| weak == etag)
+            })
+        })
+}
+
+fn not_modified(etag: &str) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    let h = response.headers_mut();
+    h.insert(
+        header::ETAG,
+        HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    response
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|encoding| {
+                let mut parts = encoding.trim().split(';');
+                if !parts
+                    .next()
+                    .is_some_and(|e| e.trim().eq_ignore_ascii_case("gzip"))
+                {
+                    return false;
+                }
+                !parts.any(|p| {
+                    p.trim()
+                        .strip_prefix("q=")
+                        .and_then(|q| q.parse::<f32>().ok())
+                        .is_some_and(|q| q <= 0.0)
+                })
+            })
+        })
+}
+
+fn gzip_body(body: &[u8]) -> Result<Vec<u8>, Reject> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(body)
+        .and_then(|()| encoder.finish())
+        .map_err(|e| Reject::Internal(e.to_string()))
+}
+
+/// `/board` without its pictures. `findings`, `worktree_of` and the Inbox are computed from
+/// the full state; `state` itself is only what the browser's views read.
+fn board_json(
+    hub: &Hub,
+    all_tasks: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<u8>, Reject> {
+    let s = &hub.state;
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
         .iter()
         .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
         .collect();
     let inbox = s.inbox();
-    let dirs = inbox
-        .iter()
-        .filter(|i| i.answer.is_none())
-        .filter_map(|i| Some((hub.ask_dir(&i.id)?, i.id.clone())))
-        .map(|(dir, id)| (id, dir))
-        .collect();
-    let mut body = Vec::with_capacity(4096);
+    let projected = s.board_projection(now, all_tasks);
+    let mut body = Vec::with_capacity(64 * 1024);
     put(&mut body, b"{\"now\":", &now)?;
     put(
         &mut body,
@@ -1353,10 +1518,18 @@ fn board_json(hub: &mut Hub) -> Result<(Vec<u8>, AskPics), Reject> {
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"inbox\":", &inbox)?;
-    body.extend_from_slice(b",\"state\":");
-    body.extend_from_slice(&hub.state_json()?);
+    put(
+        &mut body,
+        b",\"task_window\":",
+        &json!({
+            "total": s.tasks.len(),
+            "shipped": projected.tasks.len(),
+            "all": all_tasks,
+        }),
+    )?;
+    put(&mut body, b",\"state\":", &projected)?;
     body.extend_from_slice(b"}");
-    Ok((body, dirs))
+    Ok(body)
 }
 
 /// `"key":<json of v>` onto `body`.
@@ -1384,7 +1557,10 @@ async fn post_image(
     // Decided under the lock, written outside it: the disk does not hold up every other write.
     let slot = hub.lock().unwrap().image_slot(&ask, &body, &scope);
     match slot.and_then(|dir| store_image(&dir, &ask, &body)) {
-        Ok(name) => Json(json!({ "name": name })).into_response(),
+        Ok(name) => {
+            hub.lock().unwrap().images_version += 1;
+            Json(json!({ "name": name })).into_response()
+        }
         Err(r) => reject(r),
     }
 }
@@ -3186,8 +3362,7 @@ mod tests {
         );
     }
 
-    /// #774: `/board` keeps the state's bytes between polls; a write must still show on the
-    /// very next read — the cache is dropped on every append, never served stale.
+    /// #774: `/board` carries the first paint; a write must still show on the very next read.
     #[tokio::test]
     async fn a_write_is_on_the_board_one_poll_later() {
         let dir = tempfile::tempdir().unwrap();
@@ -3285,6 +3460,562 @@ mod tests {
                 t.elapsed()
             );
         }
+    }
+
+    fn write_task(h: &mut Hub, task: &str, terminal_age: Option<chrono::Duration>) {
+        let now = chrono::Utc::now();
+        let mut created = Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: task.into(),
+                url: None,
+            }),
+        )
+        .task(task);
+        created.ts =
+            now - terminal_age.unwrap_or_else(chrono::Duration::zero) - chrono::Duration::hours(1);
+        h.submit(&serde_json::to_value(created).unwrap()).unwrap();
+        if let Some(age) = terminal_age {
+            let mut done = Envelope::new(
+                agent("agent:h/s/a"),
+                "p",
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+            )
+            .task(task);
+            done.ts = now - age;
+            h.submit(&serde_json::to_value(done).unwrap()).unwrap();
+        }
+    }
+
+    fn spawn_request() -> SpawnRequested {
+        SpawnRequested {
+            name: "a".into(),
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            session: "s".into(),
+            repo: "o/r".into(),
+            issue: None,
+            branch: "b".into(),
+            profile: "p".into(),
+            brief: "brief".into(),
+            level: None,
+            lead: None,
+            worktree: None,
+            in_place: false,
+            replaces: None,
+            handoff: None,
+            expect: None,
+            why: "why".into(),
+        }
+    }
+
+    fn mail(h: &mut Hub, id: &str, read: bool) {
+        let now = chrono::Utc::now();
+        let mut m = crate::tell::Mail::sent(crate::state::Msg {
+            from: "agent:h/s/a".into(),
+            to: "agent:h/s/b".into(),
+            kind: "INFO".into(),
+            reference: "r".into(),
+            text: "hello".into(),
+            since: now,
+        });
+        if read {
+            assert!(m.apply(crate::tell::MailEvent::Read {
+                by: "agent:h/s/b",
+                at: now,
+            }));
+        }
+        h.state.mail.insert(id.into(), m);
+    }
+
+    async fn board_server(h: Hub) -> (String, reqwest::Client) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(h, "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, reqwest::Client::new())
+    }
+
+    #[tokio::test]
+    async fn the_board_ships_only_the_views_state_and_all_tasks_on_demand() {
+        let mut h = hub();
+        write_task(&mut h, "task:p/open", None);
+        write_task(&mut h, "task:p/recent", Some(chrono::Duration::days(2)));
+        write_task(&mut h, "task:p/old", Some(chrono::Duration::days(8)));
+        mail(&mut h, "sent", false);
+        mail(&mut h, "read", true);
+        h.state.spawns.insert(
+            "spawn".into(),
+            crate::state::Spawn::requested(
+                spawn_request(),
+                "agent:h/s/a".into(),
+                "p".into(),
+                chrono::Utc::now(),
+            ),
+        );
+        h.state.rotations.insert(
+            "agent:h/s/a".into(),
+            crate::state::Rotation::Fresh {
+                session: "session".into(),
+                last_attempt: 0,
+            },
+        );
+        for (who, level) in [
+            ("agent:h/s/up", Level::Implementer),
+            ("agent:h/s/gone", Level::Implementer),
+        ] {
+            let role = Envelope::new(
+                agent(who),
+                "p",
+                Known::AgentRole(AgentRole {
+                    agent: who.into(),
+                    level: Some(level),
+                    lead: None,
+                    domain: None,
+                }),
+            );
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/up".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Working,
+                pane: None,
+            }),
+        );
+        h.submit(&serde_json::to_value(up).unwrap()).unwrap();
+
+        let (base, http) = board_server(h).await;
+        let board: Value = http
+            .get(format!("{base}/board"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let state = &board["state"];
+        let tasks = state["tasks"].as_object().unwrap();
+        assert!(tasks.contains_key("task:p/open"), "{tasks:?}");
+        assert!(tasks.contains_key("task:p/recent"), "{tasks:?}");
+        assert!(!tasks.contains_key("task:p/old"), "{tasks:?}");
+        assert_eq!(board["task_window"]["total"], 3);
+        assert_eq!(board["task_window"]["shipped"], 2);
+        assert_eq!(board["task_window"]["all"], false);
+        assert!(state["mail"].get("sent").is_some(), "{}", state["mail"]);
+        assert!(state["mail"].get("read").is_none(), "{}", state["mail"]);
+        assert_eq!(state["spawns"], json!({}));
+        assert_eq!(state["rotations"], json!({}));
+        assert!(state["roles"].get("agent:h/s/up").is_some());
+        assert!(state["roles"].get("agent:h/s/gone").is_none());
+
+        let all: Value = http
+            .get(format!("{base}/board?all=1"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tasks = all["state"]["tasks"].as_object().unwrap();
+        assert_eq!(tasks.len(), 3, "{tasks:?}");
+        assert!(tasks.contains_key("task:p/old"));
+        assert_eq!(all["task_window"]["shipped"], 3);
+        assert_eq!(all["task_window"]["all"], true);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_board_is_304_until_an_event_or_picture_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = hub().with_images(dir.path().join("ask-images"));
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::RootCoordinator);
+        let (base, http) = board_server(h).await;
+        let get = |etag: Option<&str>| {
+            let (http, base, etag) = (http.clone(), base.clone(), etag.map(str::to_string));
+            async move {
+                let mut r = http.get(format!("{base}/board")).bearer_auth("tok");
+                if let Some(etag) = etag {
+                    r = r.header(header::IF_NONE_MATCH, etag);
+                }
+                r.send().await.unwrap()
+            }
+        };
+        let first = get(None).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert!(!first.bytes().await.unwrap().is_empty());
+
+        let unchanged = get(Some(&etag)).await;
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(unchanged.headers()[header::ETAG].to_str().unwrap(), etag);
+        assert_eq!(unchanged.headers()[header::VARY], "accept-encoding");
+        assert!(unchanged.bytes().await.unwrap().is_empty());
+
+        let client = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
+        client.attach_image(&ask, PNG.to_vec()).await.unwrap();
+        let pictured = get(Some(&etag)).await;
+        assert_eq!(pictured.status(), StatusCode::OK);
+        let pictured_etag = pictured.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(pictured_etag, etag);
+
+        let e = Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskCreated(TaskCreated {
+                title: "t".into(),
+                url: None,
+            }),
+        )
+        .task("task:p/etag");
+        let posted = http
+            .post(format!("{base}/events"))
+            .bearer_auth("tok")
+            .json(&serde_json::to_value(e).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert!(posted.status().is_success());
+        let changed = get(Some(&pictured_etag)).await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_ne!(
+            changed.headers()[header::ETAG].to_str().unwrap(),
+            pictured_etag
+        );
+    }
+
+    #[tokio::test]
+    async fn the_board_compresses_only_when_the_client_accepts_gzip() {
+        let mut h = hub();
+        for n in 0..120 {
+            write_task(&mut h, &format!("task:p/{n}"), None);
+        }
+        let (base, http) = board_server(h).await;
+        let plain = http
+            .get(format!("{base}/board"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain_len = plain.bytes().await.unwrap().len();
+
+        let zipped = http
+            .get(format!("{base}/board"))
+            .bearer_auth("tok")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zipped.status(), StatusCode::OK);
+        assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+        let zipped = zipped.bytes().await.unwrap();
+        assert_eq!(&zipped[..2], &[0x1f, 0x8b]);
+        assert!(
+            zipped.len() * 3 < plain_len,
+            "gzip {} versus plain {plain_len}",
+            zipped.len()
+        );
+    }
+
+    #[test]
+    fn the_board_page_polls_conditionally_and_fetches_all_tasks_on_demand() {
+        for needle in [
+            "If-None-Match",
+            "r.status === 304",
+            "/board?all=1",
+            "task_window",
+        ] {
+            assert!(BOARD.contains(needle), "missing {needle}");
+        }
+    }
+
+    /// #842: window data must not answer a conditional Show-all poll, nor the reverse.
+    #[test]
+    fn the_board_sends_an_etag_only_for_the_path_its_data_came_from() {
+        for needle in [
+            "dataPath",
+            "data && etags[path] && dataPath === path",
+            "dataPath = path",
+            "path !== boardPath()",
+        ] {
+            assert!(BOARD.contains(needle), "missing {needle}");
+        }
+    }
+
+    /// #842: the projection is a data test, not a source grep: every state field `board.html`
+    /// reads keeps the row the views render, while only the documented filters apply.
+    #[test]
+    fn the_board_projection_keeps_every_field_the_page_reads() {
+        let now = chrono::Utc::now();
+        let mut h = hub();
+        h.state.agents.insert(
+            "agent:h/s/up".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: Some("claude".into()),
+                pane: Some("1".into()),
+                state: AgentState::Working,
+                since: now,
+                worked: Some(now),
+                finished: None,
+                usage: None,
+                session: "up".into(),
+                life: "up".into(),
+            },
+        );
+        h.state.agents.insert_away("agent:h/s/down".into(), now);
+        h.state.hosts.insert(
+            "h".into(),
+            crate::state::Host {
+                disk_free: 1,
+                disk_total: 2,
+                agents: 1,
+                machine: None,
+                disk: None,
+                repos: vec!["o/r".into()],
+                claude_untrusted: None,
+                commit: Some("abc".into()),
+                behind_since: None,
+                renames: true,
+                ts: now,
+                started: Some(now),
+            },
+        );
+        let role = |level| crate::state::Role {
+            level,
+            lead: None,
+            domain: None,
+            by: "agent:h/s/up".into(),
+            since: now,
+        };
+        h.state
+            .roles
+            .insert("agent:h/s/up".into(), role(Level::Implementer));
+        h.state
+            .roles
+            .insert("agent:h/s/a".into(), role(Level::Implementer));
+        h.state
+            .roles
+            .insert("agent:h/s/invisible".into(), role(Level::Implementer));
+        h.state.quotas.insert(
+            "h:claude".into(),
+            crate::state::Quota {
+                windows: vec![QuotaWindow {
+                    name: "5h".into(),
+                    used_pct: 25.0,
+                    resets_at: Some(now),
+                }],
+                plan: Some("plan".into()),
+                exhausted: false,
+                read_at: now,
+                ts: now,
+                exhausted_since: None,
+            },
+        );
+        write_task(&mut h, "task:p/open", None);
+        write_task(&mut h, "task:p/recent", Some(chrono::Duration::days(2)));
+        write_task(&mut h, "task:p/old", Some(chrono::Duration::days(8)));
+        let assigned = Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                agent: "agent:h/s/a".into(),
+                lead: None,
+                expect: None,
+            }),
+        )
+        .task("task:p/open");
+        h.submit(&serde_json::to_value(assigned).unwrap()).unwrap();
+        h.state.blockers.insert(
+            "blocker".into(),
+            crate::state::Blocker {
+                task: Some("task:p/open".into()),
+                what: "wait".into(),
+                owner: Some("agent:h/s/up".into()),
+                unblocks_when: None,
+                pid: None,
+                started: None,
+                by: "agent:h/s/up".into(),
+                since: now,
+            },
+        );
+        h.state.asks.insert(
+            "ask".into(),
+            crate::state::AskState::Open(crate::state::Ask {
+                project: "p".into(),
+                task: Some("task:p/open".into()),
+                by: "agent:h/s/up".into(),
+                question: "proceed?".into(),
+                options: vec!["yes".into()],
+                recommendation: None,
+                context: None,
+                cause: None,
+                since: now,
+            }),
+        );
+        mail(&mut h, "sent", false);
+        mail(&mut h, "read", true);
+        let tree = WorktreeState {
+            host: "h".into(),
+            path: "/wt".into(),
+            repo: "o/r".into(),
+            branch: Some("b".into()),
+            head: "abc".into(),
+            unpushed: 1,
+            dirty: 2,
+            dirty_submodules: 0,
+            files: vec!["f".into()],
+            last_commit: now,
+            in_main: false,
+            herdr: true,
+        };
+        h.state.worktrees.insert(
+            "h:/wt".into(),
+            crate::state::Worktree {
+                state: tree.clone(),
+                since: now,
+                orphaned: None,
+            },
+        );
+        h.state.worktree_procs.insert(
+            "h:/wt".into(),
+            crate::state::Procs {
+                procs: WorktreeProcs {
+                    host: "h".into(),
+                    path: "/wt".into(),
+                    procs: 1,
+                    rss_kb: 2,
+                    cpu_pct: 3,
+                    names: vec!["server".into()],
+                    pids: vec![4],
+                    orphaned: false,
+                    read_at: Some(now),
+                },
+                ts: now,
+            },
+        );
+        h.state.resources.insert(
+            "h:sim".into(),
+            crate::state::Resource {
+                host: "h".into(),
+                resource: "sim".into(),
+                holder: Some(crate::state::Hold {
+                    pid: 4,
+                    started: Some(now),
+                    cwd: Some("/wt".into()),
+                    scope: Some("agent:h/s/up".into()),
+                    since: now,
+                }),
+                waiting: Vec::new(),
+            },
+        );
+        h.state.limits.insert(
+            "h:sims".into(),
+            ResourceLimit {
+                host: "h".into(),
+                name: "sims".into(),
+                resources: vec!["sim".into()],
+                max: 1,
+                until: None,
+            },
+        );
+        let request = SpawnQueued {
+            target: "o/r#1".into(),
+            args: vec!["o/r#1".into()],
+            host: "h".into(),
+            dir: "/repo".into(),
+            reason: "busy".into(),
+        };
+        h.state.queued.insert(
+            "queued-open".into(),
+            crate::queued::Queued {
+                request: request.clone(),
+                by: "agent:h/s/up".into(),
+                project: "p".into(),
+                since: now,
+                phase: crate::queued::Phase::Waiting { tries: 0 },
+                tell_sent: false,
+            },
+        );
+        h.state.queued.insert(
+            "queued-left".into(),
+            crate::queued::Queued {
+                request,
+                by: "agent:h/s/up".into(),
+                project: "p".into(),
+                since: now,
+                phase: crate::queued::Phase::Left {
+                    outcome: Unqueued::Started,
+                    spawn: Some("spawn".into()),
+                    detail: String::new(),
+                    told: true,
+                    at: now,
+                },
+                tell_sent: true,
+            },
+        );
+        h.state.episodes.insert(
+            "agent:h/s/up".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Waiting,
+                detail: "idle".into(),
+                program: None,
+                recorded: true,
+                since: now,
+                session: "up".into(),
+            },
+        );
+        h.state.episodes.insert(
+            "agent:h/s/down".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Waiting,
+                detail: "gone".into(),
+                program: None,
+                recorded: true,
+                since: now,
+                session: "down".into(),
+            },
+        );
+
+        let p = h.state.board_projection(now, false);
+        assert_eq!(p.hosts, h.state.hosts);
+        assert!(p.agents.contains_key("agent:h/s/up"));
+        assert!(!p.agents.contains_key("agent:h/s/down"));
+        assert!(p.roles.contains_key("agent:h/s/up"));
+        assert!(p.roles.contains_key("agent:h/s/a"));
+        assert!(!p.roles.contains_key("agent:h/s/invisible"));
+        assert_eq!(p.quotas, h.state.quotas);
+        assert!(p.tasks.contains_key("task:p/open"));
+        assert!(p.tasks.contains_key("task:p/recent"));
+        assert!(!p.tasks.contains_key("task:p/old"));
+        assert_eq!(p.blockers, h.state.blockers);
+        assert!(p.asks.contains_key("ask"));
+        assert!(p.mail.contains_key("sent"));
+        assert!(!p.mail.contains_key("read"));
+        assert_eq!(p.worktrees, h.state.worktrees);
+        assert_eq!(p.worktree_procs, h.state.worktree_procs);
+        assert_eq!(p.resources, h.state.resources);
+        assert_eq!(p.limits, h.state.limits);
+        assert!(p.queued.contains_key("queued-open"));
+        assert!(!p.queued.contains_key("queued-left"));
+        assert!(p.episodes.contains_key("agent:h/s/up"));
+        assert!(!p.episodes.contains_key("agent:h/s/down"));
     }
 
     fn agent(id: &str) -> Actor {

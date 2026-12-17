@@ -541,7 +541,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the state, `doctor`'s findings, the worktree each agent is in, the Inbox, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox, `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
 | `POST` | `/board/answer` | `{ask, answer, approve?}`: the operator answers an Inbox ask; shared token only |
 | `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open Inbox ask; `200 {"name"}`, `400` (not a picture, not a canonical ask id, no such ask), `403` (a token that may not post as the asker, or an ask outside the Inbox), `409` (closed, already 8, or all pictures at 512 MiB), `413` (a body over 5 MiB) |
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |
@@ -2972,7 +2972,15 @@ have `--execute`.
 `agent-fleet ui` opens the hub's page in the default browser, already signed in: the token rides
 in the URL fragment, which a browser never sends to a server, and the page keeps it in local
 storage and drops it from the address bar. `--url` prints the address without the token;
-anyone else opening it pastes the token once. The page refreshes every 3 s. Its first tab is a
+anyone else opening it pastes the token once. The page refreshes every 3 s with a conditional
+request: the hub answers `304` without rebuilding the JSON when neither the log nor an open
+ask's picture listing changed, and compresses a changed answer for a client that accepts gzip.
+`/board` is a projection for the page, not another `/state`: it carries the views' current
+agents, worktrees, resources, open doorbells and asks, open plus recently ended tasks, and the
+other fields the page renders, while proof and lifecycle history stays in `/state`. Its default
+task window is open tasks plus tasks ended in the last 7 days; `task_window` counts the window
+and the full set, and the Tasks view's Show-all button reads `/board?all=1` for the full list.
+Its first tab is a
 tree: each repository, its worktrees with unpushed and dirty work, what they run and their
 findings, the agents in them with state, CPU and memory, and the tasks those agents hold with
 their blockers; then agents outside a known worktree, and open tasks with no agent up, by project.
