@@ -112,7 +112,7 @@ impl Mux {
 }
 
 /// The host's multiplexer: herdr needs its socket; Orca and tmux need none. tmux runs the
-/// fleet `session` as a tmux session on the instance's own server (`tmux::Tmux::new`).
+/// fleet `session` as a tmux session on the instance's own server (`Tmux::new`, in `mux/tmux.rs`).
 pub fn for_host(
     kind: crate::setup::MuxKind,
     herdr_socket: Option<PathBuf>,
