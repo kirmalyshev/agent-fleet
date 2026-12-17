@@ -77,6 +77,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table, its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports. |
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised. |
+| `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
 | `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns. |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, and the release of a gone owner's tasks. |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
@@ -96,6 +97,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |
 | `src/scan/locks.rs` | Lock directories (`host --lock`): holder and waiter seats, their diff, a dead owner's orphans. |
+| `src/heavy.rs` | The machine-wide heavy-job queue (`run --heavy`): the `[heavy]` config, the ticket and running-mark lock-dir layout, and the flock-guarded admission rule. |
 | `src/scan/open_files.rs` | What a process has open or stands in: the `lsof` or `/proc` probe, the wait for a tree to come free, each process's cwd. |
 | `src/scan/stop.rs` | Stopping a proved process attempt or a recorded group, refused for a protected pid. |
 | `src/scan/attribution.rs` | Whose a process is: job and pane marks, the agents and panes they name, attribution of strays and of a retiring agent's leftovers. |

@@ -9,6 +9,7 @@ mod doctor;
 mod event;
 mod fleet_config;
 mod handoff;
+mod heavy;
 mod hog;
 mod host;
 mod hub;
@@ -299,9 +300,16 @@ enum Cmd {
     /// subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers
     /// it, and your retire stops the group. For long jobs — dev stacks, release gates — that
     /// must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log.
+    /// With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue,
+    /// then runs in the foreground with inherited stdio and its exit code.
     Run {
-        /// Detach the job from this shell (required; it is the only mode).
-        #[arg(long, required = true)]
+        /// Wait on the machine's heavy-job queue (`[heavy]` in the machine's root
+        /// fleet.toml) before running; with no section set, runs at once.
+        #[arg(long)]
+        heavy: bool,
+        /// Detach the job from this shell; required for a `run` without `--heavy` — only a
+        /// heavy job may run in the foreground.
+        #[arg(long, required_unless_present = "heavy")]
         detach: bool,
         /// The command to run, after `--`.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -3089,6 +3097,23 @@ async fn main() -> Result<()> {
                 Some(d) => setup::mux_kind(d)?,
                 None => setup::MuxKind::Herdr,
             };
+            // A `[heavy]` section makes the machine's heavy queue a lock the host reports on:
+            // the board shows its holder and its waiters with no extra wiring. It is read
+            // from the root config dir — the one machine-wide place every instance shares,
+            // as `run --heavy` reads it.
+            let mut lock_dirs = locks.clone();
+            if let Some(d) = spawn::machine_dir(crate::client::DEFAULT_INSTANCE)
+                && setup::heavy_config(&d)?.is_some()
+            {
+                let dir =
+                    crate::heavy::dir(&crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance));
+                if !lock_dirs
+                    .iter()
+                    .any(|(n, l)| n == crate::heavy::HEAVY || l == &dir)
+                {
+                    lock_dirs.push((crate::heavy::HEAVY.to_string(), dir));
+                }
+            }
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
@@ -3108,7 +3133,7 @@ async fn main() -> Result<()> {
                     })
                     .collect(),
                 config_dir,
-                locks: locks.clone(),
+                locks: lock_dirs,
                 stall_min: *stall_min,
                 waiting_min: *waiting_min,
                 stuck_act: *stuck_act,
@@ -4210,15 +4235,72 @@ async fn main() -> Result<()> {
             ))
             .await?;
         }
-        Cmd::Run { detach: _, cmd } => {
+        Cmd::Run { heavy, detach, cmd } => {
             use std::os::unix::process::CommandExt;
+            let (prog, args) = cmd
+                .split_first()
+                .context("agent-fleet run -- <command> [args…]")?;
+            // `--heavy` queues on the machine's `[heavy]` rule; with no section set it runs at
+            // once. The queue dir sits at the data root, shared by every instance here — so
+            // the section is read from the root config dir, not this instance's: an
+            // instance without it would queue marks nobody else's waiters could see.
+            let heavy_rule = if *heavy {
+                match spawn::machine_dir(crate::client::DEFAULT_INSTANCE) {
+                    Some(d) => setup::heavy_config(&d)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            // `admit`/`release` take the data root; they reach `<root>/heavy` themselves.
+            let queue = || crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance);
+            // A `--heavy` inside an admitted job (a gate script's `cargo test`) runs at once:
+            // queued, it would wait for the job it is part of, which waits for it.
+            let heavy_rule = match heavy_rule {
+                Some(_)
+                    if std::env::var(crate::heavy::ENV)
+                        .is_ok_and(|t| crate::heavy::inside(&queue(), &t).unwrap_or(false)) =>
+                {
+                    // Detached, it would outlive its parent's seat: a second heavy job
+                    // running unseen.
+                    if *detach {
+                        bail!(
+                            "agent-fleet run --heavy --detach inside a heavy job: a detached \
+                             job would outlive this job's seat; run it in the foreground"
+                        );
+                    }
+                    None
+                }
+                r => r,
+            };
+            // The admitted job's processes carry the token its running mark records.
+            let token = ulid::Ulid::new().to_string();
+            if !*detach {
+                // Foreground: `exec` the command after admission — inherited stdio, the
+                // command's own exit code. The job's mark is this process's pid.
+                let mut c = std::process::Command::new(prog);
+                if let Some(rule) = &heavy_rule {
+                    let scope = crate::heavy::scope(cmd);
+                    let cwd = std::env::current_dir()?;
+                    let mut register = || Ok(std::process::id());
+                    crate::heavy::admit(
+                        &queue(),
+                        rule,
+                        &scope,
+                        cwd.to_string_lossy().as_ref(),
+                        &token,
+                        &crate::heavy::measure,
+                        &mut register,
+                    )?;
+                    c.env(crate::heavy::ENV, &token);
+                }
+                let e = c.args(args).exec();
+                return Err(anyhow::Error::from(e).context(format!("run {prog}")));
+            }
             let actor = ctx.me().await?;
             if actor.kind != ActorKind::Agent {
                 bail!("agent-fleet run --detach: only an agent may record a detached job");
             }
-            let (prog, args) = cmd
-                .split_first()
-                .context("agent-fleet run --detach -- <command> [args…]")?;
             // The log file's name wants the child's pid: open a temporary one, rename after
             // the spawn.
             let dir = ctx.paths.dir.join("run");
@@ -4245,11 +4327,40 @@ async fn main() -> Result<()> {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::from(out))
                 .stderr(std::process::Stdio::from(err));
-            let child = c.spawn().with_context(|| format!("run {prog}"))?;
-            let pid = child.id();
+            // A job that is stopped because its record failed also gives its queue seat back.
+            let unseat = |pid: u32| {
+                if heavy_rule.is_some() {
+                    let _ = crate::heavy::release(&queue(), pid);
+                }
+            };
+            // --heavy: the spawn itself runs inside the admission, so the grant and the seat
+            // are one locked step and no second job can slip between them.
+            if heavy_rule.is_some() {
+                c.env(crate::heavy::ENV, &token);
+            }
+            let mut spawn_it = || {
+                c.spawn()
+                    .map(|child| child.id())
+                    .with_context(|| format!("run {prog}"))
+            };
+            let pid = match &heavy_rule {
+                Some(rule) => {
+                    let scope = crate::heavy::scope(cmd);
+                    let cwd = std::env::current_dir()?;
+                    crate::heavy::admit(
+                        &queue(),
+                        rule,
+                        &scope,
+                        cwd.to_string_lossy().as_ref(),
+                        &token,
+                        &crate::heavy::measure,
+                        &mut spawn_it,
+                    )?
+                }
+                None => spawn_it()?,
+            };
             let log = dir.join(format!("{pid}.log"));
             let log = std::fs::rename(&tmp, &log).map_or(tmp.clone(), |_| log);
-            drop(child); // never waited on: it outlives this command
             // The record pins the leader by its start time; a job that died at once — or
             // whose start cannot be read — cannot be attributed and is stopped, not left
             // running as a stray.
@@ -4257,6 +4368,7 @@ async fn main() -> Result<()> {
             let started = leader.as_ref().and_then(|p| p.started);
             let Some(started) = started else {
                 unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+                unseat(pid);
                 bail!("the detached job's start time could not be read; it was stopped");
             };
             let body = Known::ProcessDetached(ProcessDetached {
@@ -4275,6 +4387,7 @@ async fn main() -> Result<()> {
                 // Unrecorded it still carries the env marker, but the group must not run on
                 // without its handle: stop it.
                 unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+                unseat(pid);
                 return Err(e.context("proc.detached not written; the job was stopped"));
             }
             println!("detached {pid} (group {pid}): {}", cmd.join(" "));

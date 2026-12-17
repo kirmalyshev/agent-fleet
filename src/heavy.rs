@@ -1,0 +1,1195 @@
+//! The machine-wide heavy-job queue (`agent-fleet run --heavy`): one directory per machine,
+//! shared by every fleet instance on it, so the jobs it admits fit the machine's load and not
+//! one fleet's. The directory is a lock dir in the format PROTOCOL's "Resources" reads — a
+//! waiter queues in `heavy.waiting/<unix>.<pid>`, an admitted job is a mark in
+//! `heavy/running/<pid>` under the held `heavy/` lock, whose `owner` names the oldest running
+//! job — so a host watching `--lock heavy=<dir>` reports the queue with no wire change.
+//!
+//! Admission is local, never through the hub: each waiter re-runs the same rule under a flock
+//! on `heavy.flock`. The oldest live waiter goes first; it is admitted when no heavy job runs,
+//! or when the machine's 1-minute load per core is under `[heavy] max_load_per_core`, the last
+//! admission is at least 60 s old (the load already shows that job) and memory is not
+//! critically low. A dead ticket — its pid gone, or its recorded start no longer matching — is
+//! pruned by whichever process next takes the lock.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+
+/// The resource name the queue reports as, on disk and on the wire.
+pub const HEAVY: &str = "heavy";
+/// The env var an admitted job's processes carry: its running mark's token (`inside`).
+pub const ENV: &str = "AGENT_FLEET_HEAVY";
+/// How often a waiter re-runs the admission rule.
+const POLL: std::time::Duration = std::time::Duration::from_secs(5);
+/// The gap an admission after the first needs from the previous one, so the load has had a
+/// minute to show that job.
+const ADMIT_EVERY_S: i64 = 60;
+/// The ticket scope (the command line) is cut to this many chars.
+const SCOPE_MAX: usize = 200;
+
+/// `[heavy]` in the machine's fleet.toml (`setup::heavy_config`): the admission ceiling. The
+/// section itself is the switch — absent, `run --heavy` runs at once and nothing queues.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Admit a job beyond the first only while the 1-minute load per online core stays under
+    /// this. Default 0.0: no load is under it, so a bare `[heavy]` runs one job at a time; a
+    /// machine that wants jobs to overlap names a positive ceiling.
+    #[serde(default = "default_max_load_per_core")]
+    pub max_load_per_core: f64,
+}
+
+/// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host
+/// one `cargo test` read 0.69/core 60 s in and fell to ~0.4/core between its phases, so a
+/// ceiling of 1.0 admitted two more jobs a minute apart and the load peaked at 16.9 (#847).
+pub const DEFAULT_MAX_LOAD_PER_CORE: f64 = 0.0;
+
+fn default_max_load_per_core() -> f64 {
+    DEFAULT_MAX_LOAD_PER_CORE
+}
+
+impl Config {
+    pub fn check(&self) -> Result<()> {
+        if !self.max_load_per_core.is_finite() || self.max_load_per_core < 0.0 {
+            bail!("heavy.max_load_per_core must be 0 or more");
+        }
+        Ok(())
+    }
+}
+
+/// The rule `admit` runs: the `[heavy]` ceiling plus the memory floor — the same floor the
+/// machine report's `Limits::default` measures a host by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rule {
+    pub max_load_per_core: f64,
+    /// Bytes the machine must still have available for a job beyond the first to be admitted.
+    pub min_memory_free: u64,
+}
+
+/// What one admission check measures of the machine: `measure` in production, a stub in tests.
+#[derive(Debug, Clone, Copy)]
+pub struct Measure {
+    /// The 1-minute load average divided by online cores.
+    pub load_per_core: f64,
+    /// Bytes the machine still has available. `None` — the platform cannot say — never reads
+    /// as critical.
+    pub memory_free: Option<u64>,
+}
+
+/// The machine read for one admission check (`crate::stats::machine_usage`).
+pub fn measure() -> Measure {
+    let m = crate::stats::machine_usage();
+    Measure {
+        load_per_core: match m.cores {
+            0 => f64::MAX,
+            c => m.load1 / c as f64,
+        },
+        memory_free: (m.memory_total > 0).then(|| m.memory_total.saturating_sub(m.memory_used)),
+    }
+}
+
+/// The one queue dir every fleet instance on the machine shares: `<data root>/heavy`, next to
+/// `instances/`.
+pub fn dir(root: &Path) -> PathBuf {
+    root.join(HEAVY)
+}
+
+/// The data root an instance's data dir sits in: the default instance's dir IS the root, a
+/// named instance's is `root/instances/<name>` — an `AGENT_FLEET_HOME` layout is its own root.
+pub fn data_root(dir: &Path, instance: &str) -> PathBuf {
+    if instance != crate::client::DEFAULT_INSTANCE
+        && dir.file_name().is_some_and(|n| n == instance)
+        && dir
+            .parent()
+            .is_some_and(|p| p.file_name().is_some_and(|n| n == "instances"))
+        && let Some(root) = dir.parent().and_then(|p| p.parent())
+    {
+        return root.to_path_buf();
+    }
+    dir.to_path_buf()
+}
+
+/// The ticket's scope line: the command line on one line, cut to 200 chars.
+pub fn scope(cmd: &[String]) -> String {
+    cmd.join(" ")
+        .replace('\n', " ")
+        .chars()
+        .take(SCOPE_MAX)
+        .collect()
+}
+
+fn waiting_dir(root: &Path) -> PathBuf {
+    dir(root).with_file_name(format!("{HEAVY}.waiting"))
+}
+
+fn flock_path(root: &Path) -> PathBuf {
+    dir(root).with_file_name(format!("{HEAVY}.flock"))
+}
+
+/// The waiting process `take` acts for: its ticket's pid, scope and cwd lines.
+pub(crate) struct Waiter<'a> {
+    pub pid: u32,
+    pub scope: &'a str,
+    pub cwd: &'a str,
+    /// The admitted job's `AGENT_FLEET_HEAVY` value, kept on its running mark: a `run --heavy`
+    /// started inside the job carries it and runs at once (`inside`).
+    pub token: &'a str,
+}
+
+/// Wait for the machine's heavy queue to admit this process, then let `register` start the
+/// job and name its pid — inside the same locked pass, so the grant and the seat cannot come
+/// apart. Returns the running pid `register` gave; `heavy/running/` and the `heavy` resource
+/// name it. Callers only reach here when the machine's fleet.toml sets `[heavy]`.
+pub fn admit(
+    root: &Path,
+    rule: &Rule,
+    scope: &str,
+    cwd: &str,
+    token: &str,
+    measure: &dyn Fn() -> Measure,
+    register: &mut dyn FnMut() -> Result<u32>,
+) -> Result<u32> {
+    let me = Waiter {
+        pid: std::process::id(),
+        scope,
+        cwd,
+        token,
+    };
+    let mut told = false;
+    loop {
+        if let Some(job) = take(root, rule, &me, measure, register, &Utc::now)? {
+            return Ok(job);
+        }
+        if !std::mem::replace(&mut told, true) {
+            eprintln!("agent-fleet: {scope} queues for machine room");
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// One admission pass under the queue lock — the whole rule every waiter re-runs: dead
+/// tickets and dead running marks go, `me`'s ticket is made to stand, and `me` is admitted
+/// when it is the oldest live waiter and the machine has room for one more job. `register`
+/// runs inside the lock and names the job's pid. `Some(pid)` means `me` may run.
+pub(crate) fn take(
+    root: &Path,
+    rule: &Rule,
+    me: &Waiter,
+    measure: &dyn Fn() -> Measure,
+    register: &mut dyn FnMut() -> Result<u32>,
+    clock: &dyn Fn() -> DateTime<Utc>,
+) -> Result<Option<u32>> {
+    let _lock = lock(&flock_path(root))?;
+    // The clock is read under the lock, not before it: a pass that queued on the flock must
+    // not have its wait counted into the spacing check and the ticket it writes.
+    let now = clock();
+    prune(root);
+    // A pruned mark may be the one `owner` names: re-seat before anyone reads a stale holder.
+    reseat(root)?;
+    let mut waiting = tickets(root);
+    if !waiting.iter().any(|t| t.pid == me.pid) {
+        enqueue(root, me.pid, me.scope, me.cwd, now)?;
+        waiting = tickets(root);
+    }
+    if waiting.first().map(|t| t.pid) != Some(me.pid) {
+        return Ok(None);
+    }
+    let admit = running(root).is_empty() || {
+        let m = measure();
+        m.load_per_core < rule.max_load_per_core
+            && last_admission(root).is_none_or(|t| {
+                // A `last` in the future — the clock stepped back — reads as spaced, never
+                // as a wall the queue sits behind until real time catches up.
+                t > now.timestamp() || now.timestamp() - t >= ADMIT_EVERY_S
+            })
+            && m.memory_free.is_none_or(|f| f >= rule.min_memory_free)
+    };
+    if !admit {
+        return Ok(None);
+    }
+    let hdir = dir(root);
+    std::fs::create_dir_all(hdir.join("running"))?;
+    let job = match register() {
+        Ok(p) => p,
+        Err(e) => {
+            unticket(root, me.pid);
+            return Err(e);
+        }
+    };
+    // From here a job runs — a write that fails must not leave it unrecorded and seatless:
+    // `last` ahead of the mark (a crash between them reads as an admission too recent to
+    // space, never as an old one), then the mark, then the owner. Any of them failing stops
+    // the job's group and drops the seat before the error goes up.
+    let seated = write(&hdir.join("last"), &format!("{}\n", now.timestamp()))
+        .and_then(|()| {
+            write(
+                &hdir.join("running").join(job.to_string()),
+                &mark(job, me.scope, me.cwd, now, me.token),
+            )
+        })
+        .and_then(|()| reseat(root));
+    if let Err(e) = seated {
+        stop_job(job);
+        let _ = std::fs::remove_file(hdir.join("running").join(job.to_string()));
+        let _ = reseat(root);
+        unticket(root, me.pid);
+        return Err(e);
+    }
+    unticket(root, me.pid);
+    Ok(Some(job))
+}
+
+/// Stop a job whose seat could not be written. The detached child is its own session's
+/// group, so the group goes with it. A foreground mark is this process's own pid — the
+/// `Err` return ends it, and its process group is the caller's shell: not a thing to kill.
+fn stop_job(pid: u32) {
+    if pid != std::process::id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+}
+
+/// Whether `token` — this process's `AGENT_FLEET_HEAVY` — names a live running job: then
+/// this process runs inside an admitted job, and a `run --heavy` here runs at once. Queuing
+/// would wait for the job it is part of, which waits for it in turn.
+pub fn inside(root: &Path, token: &str) -> Result<bool> {
+    if token.is_empty() {
+        return Ok(false);
+    }
+    let _lock = lock(&flock_path(root))?;
+    prune(root);
+    Ok(entries(&dir(root).join("running"))
+        .iter()
+        .any(|p| line(p, 5).as_deref() == Some(token)))
+}
+
+/// Drop a running mark early — a `--detach` job that could not be recorded is stopped, and
+/// its seat goes with it.
+pub fn release(root: &Path, pid: u32) -> Result<()> {
+    let _lock = lock(&flock_path(root))?;
+    prune(root);
+    let _ = std::fs::remove_file(dir(root).join("running").join(pid.to_string()));
+    reseat(root)
+}
+
+/// `heavy/owner` names the oldest running job, with its scope and cwd beside it for the
+/// host's read; with no job running the lock dir goes.
+fn reseat(root: &Path) -> Result<()> {
+    let hdir = dir(root);
+    let mut run = running(root);
+    if run.is_empty() {
+        match std::fs::remove_dir_all(&hdir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", hdir.display())),
+        }
+        return Ok(());
+    }
+    run.sort_by_key(|r| (r.admitted, r.pid));
+    let first = &run[0];
+    write_if_changed(&hdir.join("owner"), &format!("{}\n", first.pid))?;
+    put(&hdir.join("scope"), first.scope.as_deref())?;
+    put(&hdir.join("cwd"), first.cwd.as_deref())?;
+    Ok(())
+}
+
+/// Dead tickets and dead running marks go; the lock dir goes once no live job runs.
+fn prune(root: &Path) {
+    for p in entries(&waiting_dir(root)) {
+        if seat(&p).is_none_or(|(pid, started)| gone(pid, started)) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let rdir = dir(root).join("running");
+    for p in entries(&rdir) {
+        if seat(&p).is_none_or(|(pid, started)| gone(pid, started)) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    if entries(&rdir).is_empty() && dir(root).is_dir() {
+        let _ = std::fs::remove_dir_all(dir(root));
+    }
+}
+
+/// A ticket's or running mark's (pid, recorded process start) — lines 1 and 4.
+fn seat(p: &Path) -> Option<(u32, Option<i64>)> {
+    let pid = line(p, 0)?.parse().ok()?;
+    Some((pid, line(p, 3).and_then(|s| s.parse().ok())))
+}
+
+/// A pid that is gone, or whose process start moved on (a reused pid), is a dead mark.
+fn gone(pid: u32, started: Option<i64>) -> bool {
+    !crate::scan::alive(pid)
+        || matches!(
+            (started, crate::scan::started_of(pid)),
+            (Some(was), Some(now)) if was != now.timestamp()
+        )
+}
+
+struct Ticket {
+    pid: u32,
+    at: i64,
+}
+
+/// The tickets as the queue reads them, oldest first: the file's `<unix>.<pid>` name gives
+/// the queue time (its mtime says when the name cannot).
+fn tickets(root: &Path) -> Vec<Ticket> {
+    let mut out: Vec<Ticket> = entries(&waiting_dir(root))
+        .into_iter()
+        .filter_map(|p| {
+            let (pid, _) = seat(&p)?;
+            let at = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.split('.').next()?.parse::<i64>().ok())
+                .or_else(|| mtime_secs(&p))?;
+            Some(Ticket { pid, at })
+        })
+        .collect();
+    out.sort_by_key(|t| (t.at, t.pid));
+    out
+}
+
+struct Running {
+    pid: u32,
+    admitted: i64,
+    scope: Option<String>,
+    cwd: Option<String>,
+}
+
+/// The running marks — post-prune, every one a live job — with the admission stamp the oldest
+/// is picked by (its mtime stands in when it cannot say).
+fn running(root: &Path) -> Vec<Running> {
+    entries(&dir(root).join("running"))
+        .into_iter()
+        .filter_map(|p| {
+            let (pid, _) = seat(&p)?;
+            Some(Running {
+                pid,
+                admitted: line(&p, 4)
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| mtime_secs(&p))
+                    .unwrap_or(0),
+                scope: line(&p, 1),
+                cwd: line(&p, 2),
+            })
+        })
+        .collect()
+}
+
+/// `me`'s ticket in the standard waiter format: pid, scope, cwd on the first three lines —
+/// the host's `resource.waiting` read — and the process start on the fourth for the prune.
+fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> Result<PathBuf> {
+    let w = waiting_dir(root);
+    std::fs::create_dir_all(&w)?;
+    let t = w.join(format!("{}.{pid}", at.timestamp()));
+    write(
+        &t,
+        &format!(
+            "{pid}\n{}\n{}\n{}\n",
+            one_line(scope),
+            one_line(cwd),
+            started(pid)
+        ),
+    )?;
+    Ok(t)
+}
+
+/// A running mark: the ticket's three lines plus the job's start, when it was admitted and
+/// the token its processes carry in `AGENT_FLEET_HEAVY`.
+fn mark(pid: u32, scope: &str, cwd: &str, admitted: DateTime<Utc>, token: &str) -> String {
+    format!(
+        "{pid}\n{}\n{}\n{}\n{}\n{}\n",
+        one_line(scope),
+        one_line(cwd),
+        started(pid),
+        admitted.timestamp(),
+        one_line(token)
+    )
+}
+
+fn started(pid: u32) -> String {
+    crate::scan::started_of(pid)
+        .map(|s| s.timestamp().to_string())
+        .unwrap_or_default()
+}
+
+fn one_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
+}
+
+fn unticket(root: &Path, pid: u32) {
+    for p in entries(&waiting_dir(root)) {
+        if seat(&p).is_some_and(|(q, _)| q == pid) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+fn last_admission(root: &Path) -> Option<i64> {
+    line(&dir(root).join("last"), 0)?.parse().ok()
+}
+
+fn entries(d: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(d)
+        .map(|r| r.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+fn line(p: &Path, n: usize) -> Option<String> {
+    let s = std::fs::read_to_string(p).ok()?;
+    let l = s.lines().nth(n)?.trim();
+    (!l.is_empty()).then(|| l.to_string())
+}
+
+fn mtime_secs(p: &Path) -> Option<i64> {
+    Some(
+        std::fs::metadata(p)
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64,
+    )
+}
+
+fn write(p: &Path, s: &str) -> Result<()> {
+    std::fs::write(p, s).with_context(|| format!("write {}", p.display()))
+}
+
+fn write_if_changed(p: &Path, s: &str) -> Result<()> {
+    if std::fs::read_to_string(p).ok().as_deref() == Some(s) {
+        return Ok(());
+    }
+    write(p, s)
+}
+
+/// Write `v` to `p`, or take `p` away: a stale `scope`/`cwd` must not outlive its holder.
+fn put(p: &Path, v: Option<&str>) -> Result<()> {
+    match v {
+        Some(v) => write_if_changed(p, &format!("{v}\n")),
+        None => match std::fs::remove_file(p) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("remove {}", p.display())),
+        },
+    }
+}
+
+/// The queue's mutex: one flock every waiter takes before it reads or writes the directory.
+fn lock(path: &Path) -> Result<crate::client::Held> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive)
+        .with_context(|| format!("flock {}", path.display()))?;
+    Ok(crate::client::Held(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// A live pid a test can give a ticket or a running mark, and kill to free the seat.
+    struct Sleeper(std::process::Child);
+
+    impl Sleeper {
+        fn new() -> Self {
+            Self(Command::new("sleep").arg("30").spawn().unwrap())
+        }
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+        fn stop(&mut self) {
+            self.0.kill().unwrap();
+            self.0.wait().unwrap();
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn at(s: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(s, 0).unwrap()
+    }
+
+    fn rule() -> Rule {
+        Rule {
+            max_load_per_core: 2.0,
+            min_memory_free: 0,
+        }
+    }
+
+    fn busy() -> Measure {
+        Measure {
+            load_per_core: 99.0,
+            memory_free: Some(u64::MAX),
+        }
+    }
+
+    fn calm() -> Measure {
+        Measure {
+            load_per_core: 0.1,
+            memory_free: Some(u64::MAX),
+        }
+    }
+
+    fn not_now() -> impl FnMut() -> Result<u32> {
+        || bail!("no admission expected")
+    }
+
+    fn waiter(pid: u32, scope: &'static str, cwd: &'static str) -> Waiter<'static> {
+        Waiter {
+            pid,
+            scope,
+            cwd,
+            token: "t",
+        }
+    }
+
+    #[test]
+    fn waiters_run_one_after_another_while_the_machine_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w1, w2, w3) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        enqueue(root, w1.pid(), "a", "/w", at(100)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", at(200)).unwrap();
+        enqueue(root, w3.pid(), "c", "/w", at(300)).unwrap();
+        // A younger waiter is never admitted over an older one.
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w3.pid(), "c", "/w"),
+                &busy,
+                &mut not_now(),
+                &|| at(400)
+            )
+            .unwrap(),
+            None
+        );
+        // The oldest is admitted at once onto an idle machine, however busy it reads.
+        let mut j1 = Sleeper::new();
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w1.pid(), "a", "/w"),
+                &busy,
+                &mut || Ok(j1.pid()),
+                &|| at(400)
+            )
+            .unwrap(),
+            Some(j1.pid())
+        );
+        // While that job runs and the load is over the ceiling, nobody else goes.
+        for (w, s) in [(w2.pid(), "b"), (w3.pid(), "c")] {
+            assert_eq!(
+                take(
+                    root,
+                    &rule(),
+                    &waiter(w, s, "/w"),
+                    &busy,
+                    &mut not_now(),
+                    &|| at(500)
+                )
+                .unwrap(),
+                None
+            );
+        }
+        // Its end frees the next place, oldest first.
+        j1.stop();
+        let mut j2 = Sleeper::new();
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w2.pid(), "b", "/w"),
+                &busy,
+                &mut || Ok(j2.pid()),
+                &|| at(600)
+            )
+            .unwrap(),
+            Some(j2.pid())
+        );
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w3.pid(), "c", "/w"),
+                &busy,
+                &mut not_now(),
+                &|| at(700)
+            )
+            .unwrap(),
+            None
+        );
+        j2.stop();
+        let mut j3 = Sleeper::new();
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w3.pid(), "c", "/w"),
+                &busy,
+                &mut || Ok(j3.pid()),
+                &|| at(800)
+            )
+            .unwrap(),
+            Some(j3.pid())
+        );
+        j3.stop();
+    }
+
+    #[test]
+    fn the_oldest_ticket_goes_first_not_the_first_to_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w1, w2) = (Sleeper::new(), Sleeper::new());
+        enqueue(root, w1.pid(), "a", "/w", at(300)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", at(100)).unwrap();
+        // w1 checks first, but w2's ticket is older.
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w1.pid(), "a", "/w"),
+                &calm,
+                &mut not_now(),
+                &|| at(400)
+            )
+            .unwrap(),
+            None
+        );
+        let j = Sleeper::new();
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w2.pid(), "b", "/w"),
+                &calm,
+                &mut || Ok(j.pid()),
+                &|| at(400)
+            )
+            .unwrap(),
+            Some(j.pid())
+        );
+    }
+
+    #[test]
+    fn a_dead_or_reused_ticket_is_pruned_and_the_dir_goes_with_the_last_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w, other, reused) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        let wdir = waiting_dir(root);
+        std::fs::create_dir_all(&wdir).unwrap();
+        // A pid nothing runs, and an older ticket for another live pid claiming another
+        // process start: unpruned, it would head the queue.
+        let dead = wdir.join("100.222222222");
+        std::fs::write(&dead, "222222222\nx\n/w\n\n").unwrap();
+        let stale = wdir.join(format!("200.{}", other.pid()));
+        std::fs::write(&stale, format!("{}\nx\n/w\n1\n", other.pid())).unwrap();
+        // A running mark for a live pid that started after its admission: unpruned, it would
+        // be a job running, and this rule admits nothing beyond the first.
+        let rdir = dir(root).join("running");
+        std::fs::create_dir_all(&rdir).unwrap();
+        let ghost = rdir.join(reused.pid().to_string());
+        std::fs::write(&ghost, format!("{}\nx\n/w\n1\n150\n", reused.pid())).unwrap();
+        enqueue(root, w.pid(), "a", "/w", at(400)).unwrap();
+        let mut j = Sleeper::new();
+        let one_at_a_time = Rule {
+            max_load_per_core: 0.0,
+            min_memory_free: 0,
+        };
+        assert_eq!(
+            take(
+                root,
+                &one_at_a_time,
+                &waiter(w.pid(), "a", "/w"),
+                &calm,
+                &mut || Ok(j.pid()),
+                &|| at(500),
+            )
+            .unwrap(),
+            Some(j.pid()),
+            "neither the reused ticket nor the reused mark holds the queue"
+        );
+        assert!(!dead.exists(), "a gone pid's ticket is pruned");
+        assert!(!stale.exists(), "a reused pid's ticket is pruned");
+        assert!(!ghost.exists(), "a reused pid's running mark is pruned");
+        assert_eq!(tickets(root).len(), 0, "the admitted waiter's ticket went");
+        // The dir lives while the job does; when it dies the next pass takes it down.
+        assert!(dir(root).is_dir());
+        j.stop();
+        prune(root);
+        assert!(!dir(root).exists(), "no live job: the lock dir goes");
+    }
+
+    #[test]
+    fn the_next_admission_waits_sixty_seconds_so_the_load_shows_the_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w1, w2) = (Sleeper::new(), Sleeper::new());
+        let j1 = Sleeper::new();
+        enqueue(root, w1.pid(), "a", "/w", at(100)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", at(200)).unwrap();
+        // w1 goes first on the empty queue; the calm machine's load is far under the ceiling.
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w1.pid(), "a", "/w"),
+                &calm,
+                &mut || Ok(j1.pid()),
+                &|| at(1000)
+            )
+            .unwrap(),
+            Some(j1.pid())
+        );
+        // 10 s later w2 cannot go yet — the load has not had a minute to show j1.
+        let j2 = Sleeper::new();
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w2.pid(), "b", "/w"),
+                &calm,
+                &mut || Ok(j2.pid()),
+                &|| at(1010)
+            )
+            .unwrap(),
+            None
+        );
+        // At 60 s it may: the first job still runs, and the machine still has room.
+        assert_eq!(
+            take(
+                root,
+                &rule(),
+                &waiter(w2.pid(), "b", "/w"),
+                &calm,
+                &mut || Ok(j2.pid()),
+                &|| at(1060)
+            )
+            .unwrap(),
+            Some(j2.pid())
+        );
+    }
+
+    #[test]
+    fn critical_memory_admits_nothing_beyond_the_first_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rule = Rule {
+            max_load_per_core: 2.0,
+            min_memory_free: 1_000_000_000,
+        };
+        let (w1, w2) = (Sleeper::new(), Sleeper::new());
+        let j1 = Sleeper::new();
+        enqueue(root, w1.pid(), "a", "/w", at(100)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", at(200)).unwrap();
+        let tight = || Measure {
+            load_per_core: 0.1,
+            memory_free: Some(1),
+        };
+        // The first job is always admitted; memory rules nothing while nothing runs.
+        assert_eq!(
+            take(
+                root,
+                &rule,
+                &waiter(w1.pid(), "a", "/w"),
+                &tight,
+                &mut || Ok(j1.pid()),
+                &|| at(1000)
+            )
+            .unwrap(),
+            Some(j1.pid())
+        );
+        // A calm machine with critical memory takes no second job.
+        assert_eq!(
+            take(
+                root,
+                &rule,
+                &waiter(w2.pid(), "b", "/w"),
+                &tight,
+                &mut not_now(),
+                &|| at(2000)
+            )
+            .unwrap(),
+            None
+        );
+        // A machine that cannot say is not condemned: the load and spacing still decide.
+        let mut j2 = Sleeper::new();
+        let unknown = || Measure {
+            load_per_core: 0.1,
+            memory_free: None,
+        };
+        assert_eq!(
+            take(
+                root,
+                &rule,
+                &waiter(w2.pid(), "b", "/w"),
+                &unknown,
+                &mut || Ok(j2.pid()),
+                &|| at(2000)
+            )
+            .unwrap(),
+            Some(j2.pid())
+        );
+        j2.stop();
+    }
+
+    #[test]
+    fn the_host_reports_the_dir_as_a_resource() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w, j) = (Sleeper::new(), Sleeper::new());
+        take(
+            root,
+            &rule(),
+            &waiter(w.pid(), "cargo test", "/w/a"),
+            &calm,
+            &mut || Ok(j.pid()),
+            &|| at(100),
+        )
+        .unwrap();
+        let w2 = Sleeper::new();
+        enqueue(root, w2.pid(), "ui-shots", "/w/b", at(200)).unwrap();
+        let lock = crate::scan::read_lock(&dir(root));
+        let holder = lock.holder.as_ref().unwrap();
+        assert_eq!(holder.pid(), j.pid());
+        assert_eq!(holder.scope(), Some("cargo test"));
+        assert_eq!(lock.waiting.len(), 1);
+        assert_eq!(lock.waiting[0].pid(), w2.pid());
+        assert_eq!(lock.waiting[0].scope(), Some("ui-shots"));
+        // Diffed into the wire shape: a take and a wait.
+        let changes = crate::scan::lock_changes(None, &lock);
+        assert!(matches!(changes[0], crate::scan::LockChange::ReleasedAll));
+        assert!(matches!(changes[1], crate::scan::LockChange::Taken(_)));
+        assert!(matches!(changes[2], crate::scan::LockChange::Waiting(_)));
+    }
+
+    /// A pass re-seats `owner` before it decides, so a pass that admits nobody still moves
+    /// the holder off a job that died.
+    #[test]
+    fn a_pass_that_admits_nobody_still_reseats_the_owner_off_a_dead_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w1, w2, w3) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        let (mut a, b) = (Sleeper::new(), Sleeper::new());
+        let take1 = take(
+            root,
+            &rule(),
+            &waiter(w1.pid(), "a", "/w"),
+            &calm,
+            &mut || Ok(a.pid()),
+            &|| at(100),
+        );
+        assert_eq!(take1.unwrap(), Some(a.pid()));
+        let take2 = take(
+            root,
+            &rule(),
+            &waiter(w2.pid(), "b", "/w"),
+            &calm,
+            &mut || Ok(b.pid()),
+            &|| at(200),
+        );
+        assert_eq!(take2.unwrap(), Some(b.pid()));
+        let owner = || std::fs::read_to_string(dir(root).join("owner")).unwrap();
+        assert_eq!(owner().trim(), a.pid().to_string());
+        a.stop();
+        let take3 = take(
+            root,
+            &rule(),
+            &waiter(w3.pid(), "c", "/w"),
+            &busy,
+            &mut not_now(),
+            &|| at(300),
+        );
+        assert_eq!(take3.unwrap(), None);
+        assert_eq!(owner().trim(), b.pid().to_string(), "the live job holds");
+    }
+
+    /// `run --heavy --detach`: the spawn runs inside the admission, the mark names the
+    /// detached session leader, and `release` — a failed `proc.detached` record — drops it.
+    #[test]
+    fn a_detached_job_is_seated_under_its_own_pid_and_release_drops_it() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let w = Sleeper::new();
+        let mut c = Command::new("sleep");
+        c.arg("30");
+        // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = None;
+        let mut spawn_it = || {
+            let ch = c.spawn()?;
+            let pid = ch.id();
+            child = Some(ch);
+            Ok(pid)
+        };
+        let r = take(
+            root,
+            &rule(),
+            &waiter(w.pid(), "d", "/w"),
+            &calm,
+            &mut spawn_it,
+            &|| at(100),
+        );
+        let mut child = child.expect("spawned inside the admission");
+        let pid = child.id();
+        assert_eq!(r.unwrap(), Some(pid));
+        assert_eq!(
+            unsafe { libc::getsid(pid as i32) },
+            pid as i32,
+            "its own session"
+        );
+        assert!(dir(root).join("running").join(pid.to_string()).is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir(root).join("owner"))
+                .unwrap()
+                .trim(),
+            pid.to_string()
+        );
+        assert_eq!(tickets(root).len(), 0, "the waiter's ticket went");
+        release(root, pid).unwrap();
+        assert!(
+            !dir(root).exists(),
+            "its seat was the last: the lock dir goes"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn release_drops_a_running_mark_and_reseats_the_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w, j1) = (Sleeper::new(), Sleeper::new());
+        take(
+            root,
+            &rule(),
+            &waiter(w.pid(), "a", "/w"),
+            &calm,
+            &mut || Ok(j1.pid()),
+            &|| at(100),
+        )
+        .unwrap();
+        let j2 = Sleeper::new();
+        let w2 = Sleeper::new();
+        take(
+            root,
+            &rule(),
+            &waiter(w2.pid(), "b", "/w"),
+            &calm,
+            &mut || Ok(j2.pid()),
+            &|| at(200),
+        )
+        .unwrap();
+        assert_eq!(
+            line(&dir(root).join("owner"), 0)
+                .unwrap()
+                .parse::<u32>()
+                .ok(),
+            Some(j1.pid()),
+            "the oldest running job holds the lock"
+        );
+        release(root, j1.pid()).unwrap();
+        assert_eq!(
+            line(&dir(root).join("owner"), 0)
+                .unwrap()
+                .parse::<u32>()
+                .ok(),
+            Some(j2.pid()),
+            "the seat moves to the next-oldest"
+        );
+        release(root, j2.pid()).unwrap();
+        assert!(!dir(root).exists(), "no job running: the lock dir goes");
+    }
+
+    /// A flock that did nothing would let a second pass read the queue while the first is
+    /// inside `register`: its older ticket heads the queue and `running/` is still empty, so
+    /// both would go. The first pass waits in `register` for the second to finish; under the
+    /// lock the second cannot, so the first gives up waiting and the second finds a job running.
+    #[test]
+    fn a_pass_admitting_a_job_holds_off_every_other_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // No load is under this ceiling: a job beyond the first is never admitted.
+        let rule = &Rule {
+            max_load_per_core: 0.0,
+            min_memory_free: 0,
+        };
+        let (a, b) = (Sleeper::new(), Sleeper::new());
+        let (pa, pb) = (a.pid(), b.pid());
+        let (in_register, entered) = std::sync::mpsc::channel();
+        let (b_done, b_finished) = std::sync::mpsc::channel();
+        let (ra, rb) = std::thread::scope(|s| {
+            let ha = s.spawn(move || {
+                let mut register = || {
+                    in_register.send(()).unwrap();
+                    let _ = b_finished.recv_timeout(std::time::Duration::from_millis(500));
+                    Ok(pa)
+                };
+                take(
+                    root,
+                    rule,
+                    &waiter(pa, "a", "/w"),
+                    &calm,
+                    &mut register,
+                    &|| at(200),
+                )
+            });
+            entered.recv().unwrap();
+            let hb = s.spawn(move || {
+                // An older ticket than a's: heads the queue the moment it is written.
+                let r = take(
+                    root,
+                    rule,
+                    &waiter(pb, "b", "/w"),
+                    &calm,
+                    &mut || Ok(pb),
+                    &|| at(100),
+                );
+                let _ = b_done.send(());
+                r
+            });
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        assert_eq!(ra.unwrap(), Some(pa));
+        assert_eq!(
+            rb.unwrap(),
+            None,
+            "b ran after a's pass and found a job running"
+        );
+        assert_eq!(running(root).len(), 1, "one job seated");
+    }
+
+    /// A seat that cannot be written stops the job it was for: no mark, no ticket, no
+    /// stray process left running unrecorded.
+    #[test]
+    fn a_seat_write_that_fails_stops_the_job_and_leaves_no_mark_or_ticket() {
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let w = Sleeper::new();
+        let mut job = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = job.id();
+        let rdir = dir(root).join("running");
+        let mut register = || {
+            // The job runs; then its mark's dir turns into a file, so the mark write fails.
+            std::fs::remove_dir_all(&rdir).unwrap();
+            std::fs::write(&rdir, "").unwrap();
+            Ok(pid)
+        };
+        let r = take(
+            root,
+            &rule(),
+            &waiter(w.pid(), "a", "/w"),
+            &calm,
+            &mut register,
+            &|| at(100),
+        );
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(
+            job.wait().unwrap().signal(),
+            Some(libc::SIGKILL),
+            "job stopped"
+        );
+        assert!(!rdir.join(pid.to_string()).exists(), "no mark");
+        assert_eq!(tickets(root).len(), 0, "the ticket went");
+    }
+
+    /// A clock stepped back puts `last` ahead of now: that reads as spaced, not as a wall the
+    /// queue sits behind until real time catches up.
+    #[test]
+    fn a_last_admission_ahead_of_the_clock_reads_as_spaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (w1, w2) = (Sleeper::new(), Sleeper::new());
+        let (j1, j2) = (Sleeper::new(), Sleeper::new());
+        enqueue(root, w1.pid(), "a", "/w", at(400)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", at(450)).unwrap();
+        let w1_ = waiter(w1.pid(), "a", "/w");
+        let take1 = take(root, &rule(), &w1_, &calm, &mut || Ok(j1.pid()), &|| {
+            at(500)
+        });
+        assert_eq!(take1.unwrap(), Some(j1.pid()));
+        // Now the clock reads 100: `last` (500) is in the future, and j1 still runs.
+        let w2_ = waiter(w2.pid(), "b", "/w");
+        let take2 = take(root, &rule(), &w2_, &calm, &mut || Ok(j2.pid()), &|| {
+            at(100)
+        });
+        assert_eq!(take2.unwrap(), Some(j2.pid()));
+    }
+
+    /// A `run --heavy` inside an admitted job runs at once: its token names a live mark.
+    /// Queued, it would wait for the job it is part of, which waits for it.
+    #[test]
+    fn a_token_inside_a_live_job_is_inside_and_no_other_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let w = Sleeper::new();
+        let mut j = Sleeper::new();
+        let me = Waiter {
+            pid: w.pid(),
+            scope: "gate",
+            cwd: "/w",
+            token: "01JOB",
+        };
+        let r = take(root, &rule(), &me, &calm, &mut || Ok(j.pid()), &|| at(100));
+        assert_eq!(r.unwrap(), Some(j.pid()));
+        assert!(inside(root, "01JOB").unwrap(), "the job's own token");
+        assert!(!inside(root, "01OTHER").unwrap(), "another token");
+        assert!(!inside(root, "").unwrap(), "no token");
+        j.stop();
+        assert!(
+            !inside(root, "01JOB").unwrap(),
+            "a dead job's token holds nothing"
+        );
+    }
+
+    #[test]
+    fn data_root_answers_the_machine_root_for_every_layout() {
+        assert_eq!(data_root(Path::new("/d"), "default"), PathBuf::from("/d"));
+        assert_eq!(
+            data_root(Path::new("/d/instances/inst"), "inst"),
+            PathBuf::from("/d")
+        );
+        assert_eq!(
+            data_root(Path::new("/custom"), "inst"),
+            PathBuf::from("/custom")
+        );
+    }
+
+    #[test]
+    fn scope_is_one_line_and_cut_to_200_chars() {
+        let cmd = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(scope(&cmd), "a b");
+        let long = vec!["x".repeat(300)];
+        assert_eq!(scope(&long).chars().count(), 200);
+        assert_eq!(scope(&["a\nb".into()]), "a b");
+    }
+}

@@ -84,8 +84,22 @@ impl Seat {
 pub fn read_lock(dir: &Path) -> Lock {
     let file = |name: &str| dir.join(name);
     let pid_in = |name: &str| line(&file(name), 0).and_then(|l| l.parse::<u32>().ok());
+    // A pid alone proves little once it can be reused: the holder counts only while the
+    // same process holds it — a `running/<pid>` mark (the heavy queue's layout) records the
+    // process start and pins it; a lock with no mark falls back to aliveness.
+    let holds = |pid: u32| {
+        alive(pid)
+            && !matches!(
+                (
+                    line(&dir.join("running").join(pid.to_string()), 3)
+                        .and_then(|s| s.parse::<i64>().ok()),
+                    started_of(pid)
+                ),
+                (Some(was), Some(now)) if was != now.timestamp()
+            )
+    };
     let (owner, pid) = (pid_in("owner"), pid_in("pid"));
-    let holder = if owner.is_some_and(alive) {
+    let holder = if owner.is_some_and(holds) {
         let pid = owner.unwrap_or(0);
         Some(Seat::Holding {
             pid,
@@ -94,7 +108,7 @@ pub fn read_lock(dir: &Path) -> Lock {
             scope: line(&file("scope"), 0),
             since: mtime(&file("owner")).unwrap_or_else(Utc::now),
         })
-    } else if pid.is_some_and(alive) {
+    } else if pid.is_some_and(holds) {
         let pid = pid.unwrap_or(0);
         Some(Seat::Holding {
             pid,
@@ -340,6 +354,40 @@ mod tests {
             me,
             "the seat names the live pid, not the dead owner"
         );
+    }
+
+    #[test]
+    fn a_running_mark_that_names_another_process_start_disowns_a_reused_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("heavy");
+        let running = dir.join("running");
+        std::fs::create_dir_all(&running).unwrap();
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = sleeper.id();
+        std::fs::write(dir.join("owner"), format!("{pid}\n")).unwrap();
+        // The mark pins a different start: the pid was reused since the admission.
+        std::fs::write(
+            running.join(pid.to_string()),
+            format!("{pid}\nx\n/w\n1\n99\n"),
+        )
+        .unwrap();
+        assert_eq!(read_lock(&dir).holder, None, "a reused pid is no holder");
+        let started = started_of(pid).unwrap().timestamp();
+        std::fs::write(
+            running.join(pid.to_string()),
+            format!("{pid}\nx\n/w\n{started}\n99\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            read_lock(&dir).holder.map(|h| h.pid()),
+            Some(pid),
+            "its own start holds"
+        );
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
     }
 
     #[test]
