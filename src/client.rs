@@ -919,21 +919,25 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let app = axum::Router::new().route(
             "/events",
             axum::routing::post({
                 let received = received.clone();
                 let started = started.clone();
                 let release = release.clone();
+                let paused = paused.clone();
                 move |axum::Json(raw): axum::Json<Value>| {
                     let received = received.clone();
                     let started = started.clone();
                     let release = release.clone();
                     let first_id = first_id.clone();
+                    let paused = paused.clone();
                     async move {
                         let id = raw["id"].as_str().unwrap().to_string();
                         received.lock().unwrap().push(id.clone());
-                        if id == first_id {
+                        if id == first_id && !paused.swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
                             started.notify_one();
                             release.notified().await;
                         }
@@ -944,6 +948,38 @@ mod tests {
         );
         let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, received, started, release, hub)
+    }
+
+    /// Accepts the first event, then answers every later post with `status`.
+    async fn first_ok_then(status: StatusCode) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post({
+                let posts = posts.clone();
+                move |axum::Json(_raw): axum::Json<Value>| {
+                    let posts = posts.clone();
+                    async move {
+                        let n = posts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n == 0 {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({ "duplicate": false })),
+                            )
+                        } else {
+                            (
+                                status,
+                                axum::Json(serde_json::json!({ "error": "not now" })),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, hub)
     }
 
     #[tokio::test]
@@ -1259,6 +1295,54 @@ mod tests {
         assert_eq!((second.sent, second.rejected, second.left), (1, 0, 0));
         assert!(!second.capped);
         assert!(client.spool_lines().unwrap().is_empty());
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_replaying_writer_spools_its_own_event_on_a_transient_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let (base, hub) = first_ok_then(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let client = Client::new(&base, "tok".into(), spool);
+        let (first, own) = (block(1), block(2));
+        client.queue(&first).unwrap();
+
+        let sent = client.write(&own).await.unwrap();
+
+        assert!(matches!(sent, Sent::Spooled(why) if why.contains("500")));
+        let lines = client.spool_lines().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[0]).unwrap()["id"],
+            own.id
+        );
+        assert!(client.verdicts().unwrap().is_empty());
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_replaying_writer_gets_the_verdict_on_its_own_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let (base, hub) = first_ok_then(StatusCode::CONFLICT).await;
+        let client = Client::new(&base, "tok".into(), spool.clone());
+        let (first, own) = (block(1), block(2));
+        client.queue(&first).unwrap();
+
+        let err = client.write(&own).await.unwrap_err();
+
+        let refused = err.downcast::<Refused>().unwrap();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(client.spool_lines().unwrap().is_empty());
+        let verdicts: Vec<_> = client
+            .verdicts()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(verdicts, vec![own.id.clone()]);
+        let rejected = std::fs::read_to_string(spool.with_extension("rejected.jsonl")).unwrap();
+        assert!(rejected.contains(&own.id), "{rejected}");
         hub.abort();
     }
 
