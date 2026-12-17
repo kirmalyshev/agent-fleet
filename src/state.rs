@@ -4836,17 +4836,26 @@ impl State {
     /// The open lifecycle of `<repo>#<pr>`, absent before its first lifecycle event and after
     /// `merge.done` ends it.
     /// The sha an open PR's reviewer still owes a REVIEW at, when `task` is that reviewer's
-    /// task: its attempt is requested or running, and no `review.posted` moved it on (#460).
+    /// task: its attempt is requested or running, and no `review.posted` moved it on (#460). A
+    /// post kept pending until the spawn result lands counts as posted.
     pub fn review_task_unposted(&self, task: &str) -> Option<&str> {
-        use crate::pr_lifecycle::{PrLifecycle, ReviewState};
+        use crate::pr_lifecycle::{PrLifecycle, ReviewState, same_sha};
         self.prs.values().find_map(|p| match p {
             PrLifecycle::Open(open) => match &open.review {
-                ReviewState::Requested { sha, task: t, .. }
-                | ReviewState::Running { sha, task: t, .. }
-                    if t == task =>
+                ReviewState::Requested {
+                    sha,
+                    task: t,
+                    reviewer,
+                    ..
+                } if t == task
+                    && !open
+                        .review_posts
+                        .iter()
+                        .any(|p| &p.by == reviewer && same_sha(&p.sha, sha)) =>
                 {
                     Some(sha.as_str())
                 }
+                ReviewState::Running { sha, task: t, .. } if t == task => Some(sha.as_str()),
                 _ => None,
             },
             _ => None,
@@ -22108,6 +22117,32 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             ReviewState::Requested { .. }
         ));
+        assert!(
+            s.refuses_task_event(&state_change(TaskState::Completed))
+                .is_some()
+        );
+        // The reviewer's own post, kept pending until its spawn result lands, counts.
+        let mut pending = s.clone();
+        pending.apply(
+            &from(
+                &reviewer,
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(matches!(
+            pending.open_pr("o/r", 7).unwrap().review,
+            ReviewState::Requested { .. }
+        ));
+        assert_eq!(
+            pending.refuses_task_event(&state_change(TaskState::Completed)),
+            None
+        );
         s.apply(
             &from(
                 "host:h",
