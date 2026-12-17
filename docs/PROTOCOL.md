@@ -533,7 +533,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox, `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed, and the body is gzip-encoded when the client accepts it |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox, `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
 | `POST` | `/board/answer` | `{ask, answer, approve?}`: the operator answers an Inbox ask; shared token only |
 | `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open Inbox ask; `200 {"name"}`, `400` (not a picture, not a canonical ask id, no such ask), `403` (a token that may not post as the asker, or an ask outside the Inbox), `409` (closed, already 8, or all pictures at 512 MiB), `413` (a body over 5 MiB) |
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |

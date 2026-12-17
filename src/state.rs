@@ -220,6 +220,20 @@ pub struct State {
     pub unknown: u64,
 }
 
+fn cloned_entries<K, V>(
+    map: &BTreeMap<K, V>,
+    mut keep: impl FnMut(&K, &V) -> bool,
+) -> BTreeMap<K, V>
+where
+    K: Clone + Ord,
+    V: Clone,
+{
+    map.iter()
+        .filter(|(k, v)| keep(k, v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
 /// an `--in-place` spawn made that checkout the agent's own home.
 #[derive(Debug, Clone, PartialEq)]
@@ -3104,20 +3118,20 @@ impl State {
     /// The state's board view: everything the browser renders, none of the log's proof and
     /// lifecycle history it never reads. `all_tasks` is the tasks tab's Show-all fold.
     pub fn board_projection(&self, now: DateTime<Utc>, all_tasks: bool) -> State {
-        let mut p = self.clone();
-        if !all_tasks {
-            let window = chrono::Duration::days(7);
-            p.tasks
-                .retain(|_, t| !t.state().is_terminal() || now - t.since < window);
-        }
-        p.agents.retain_up();
-        p.asks.retain(|_, a| matches!(a, AskState::Open(_)));
-        p.mail.retain(|_, m| m.queued());
-        p.queued.retain(|_, q| q.phase.open());
+        let mut agents = self.agents.clone();
+        agents.retain_up();
+        let up: BTreeSet<String> = agents.keys().cloned().collect();
 
-        let up: BTreeSet<String> = p.agents.keys().cloned().collect();
+        let window = chrono::Duration::days(7);
+        let tasks = if all_tasks {
+            self.tasks.clone()
+        } else {
+            cloned_entries(&self.tasks, |_, t| {
+                !t.state().is_terminal() || now - t.since < window
+            })
+        };
         let mut visible_roles = up.clone();
-        for t in p.tasks.values() {
+        for t in tasks.values() {
             if let Some(owner) = t.owner_or_last_owner() {
                 visible_roles.insert(owner.into());
             }
@@ -3125,49 +3139,28 @@ impl State {
                 visible_roles.insert(lead.clone());
             }
         }
-        p.roles.retain(|id, _| visible_roles.contains(id));
-        p.episodes.retain(|id, _| up.contains(id));
-        p.stuck.retain(|id, _| up.contains(id));
-        p.signals.retain(|id, _| up.contains(id));
 
-        p.first_cwd.clear();
-        p.waiting.clear();
-        p.reports.clear();
-        p.told.clear();
-        p.delivered.clear();
-        p.idle.clear();
-        p.escalated.clear();
-        p.recent_tells.clear();
-        p.retiring.clear();
-        p.gone_trees.clear();
-        p.refused_kills.clear();
-        p.refused_panes.clear();
-        p.spawns.clear();
-        p.early_spawn_results.clear();
-        p.spawn_started.clear();
-        p.early_queue_events.clear();
-        p.spawned.clear();
-        p.retires.clear();
-        p.merges.clear();
-        p.prs.clear();
-        p.sweeps.clear();
-        p.updates.clear();
-        p.disk_sweeps.clear();
-        p.unmanaged.clear();
-        p.proofs.clear();
-        p.detached.clear();
-        p.job_sessions.clear();
-        p.hogs.clear();
-        p.hung.clear();
-        p.stalls.clear();
-        p.never_started.clear();
-        p.turns.clear();
-        p.compactions.clear();
-        p.rotations.clear();
-        p.context.clear();
-        p.pr_states.clear();
-        p.renamed.clear();
-        p
+        State {
+            last: self.last.clone(),
+            hosts: self.hosts.clone(),
+            agents,
+            roles: cloned_entries(&self.roles, |id, _| visible_roles.contains(id)),
+            quotas: self.quotas.clone(),
+            tasks,
+            blockers: self.blockers.clone(),
+            asks: cloned_entries(&self.asks, |_, a| matches!(a, AskState::Open(_))),
+            mail: cloned_entries(&self.mail, |_, m| m.queued()),
+            worktrees: self.worktrees.clone(),
+            worktree_procs: self.worktree_procs.clone(),
+            resources: self.resources.clone(),
+            limits: self.limits.clone(),
+            queued: cloned_entries(&self.queued, |_, q| q.phase.open()),
+            episodes: cloned_entries(&self.episodes, |id, _| up.contains(id)),
+            stuck: cloned_entries(&self.stuck, |id, _| up.contains(id)),
+            signals: cloned_entries(&self.signals, |id, _| up.contains(id)),
+            unknown: self.unknown,
+            ..State::default()
+        }
     }
 
     /// The one writer of a tell's state: `false` when there is no such tell or the table

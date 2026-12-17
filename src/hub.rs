@@ -51,6 +51,12 @@ pub struct Hub {
     db: Option<PathBuf>,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
+    /// Events applied since the log opened, counted here instead of scanning SQLite per poll.
+    events: u64,
+    /// This hub process's unique start, part of `/board`'s ETag across restarts.
+    board_start: String,
+    /// Uncompressed `/board` bodies by their ETag; the tag names state, mode, time bucket and images.
+    board_cache: BTreeMap<String, Arc<Vec<u8>>>,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
     /// Whole-log folds this hub has run: the dedup tests count them.
@@ -116,26 +122,6 @@ fn list_images(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names.into_iter().map(|(_, name)| name).collect()
-}
-
-/// Every ask's picture names under the root, scanned outside the hub lock.
-fn scan_images(root: &Path) -> BTreeMap<String, Vec<String>> {
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
-        Err(e) => {
-            eprintln!("agent-fleet hub: read {}: {e}", root.display());
-            return BTreeMap::new();
-        }
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let names = list_images(&entry.path());
-            (canonical(&name) && !names.is_empty()).then_some((name, names))
-        })
-        .collect()
 }
 
 fn read_image(dir: &Path, ask: &str, name: &str) -> Result<(Vec<u8>, &'static str), Reject> {
@@ -280,6 +266,7 @@ pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
 impl Hub {
     pub fn new(store: Store) -> Result<Self> {
         let state = fold_log(&store)?;
+        let events = store.len()?;
         let db = store.path().map(Path::to_path_buf);
         Ok(Self {
             store,
@@ -290,6 +277,9 @@ impl Hub {
             outcomes: BTreeMap::new(),
             images: None,
             images_version: 0,
+            events,
+            board_start: ulid::Ulid::new().to_string(),
+            board_cache: BTreeMap::new(),
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
@@ -307,6 +297,17 @@ impl Hub {
     fn ask_dir(&self, ask: &str) -> Option<PathBuf> {
         (canonical(ask) && self.state.asks.contains_key(ask))
             .then(|| self.images.as_ref().map(|d| d.join(ask)))?
+    }
+
+    /// Picture directories of the open Inbox asks: `/board` scans these, not every answered or
+    /// withdrawn ask that still has files on disk.
+    fn open_inbox_image_dirs(&self) -> Vec<(String, PathBuf)> {
+        self.state
+            .inbox()
+            .into_iter()
+            .filter(|i| i.answer.is_none())
+            .filter_map(|i| self.ask_dir(&i.id).map(|dir| (i.id, dir)))
+            .collect()
     }
 
     /// The names of the ask's pictures, in the order they were attached.
@@ -517,7 +518,9 @@ impl Hub {
 
     fn append(&mut self, e: event::Event) -> Result<Accepted, Reject> {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
-        self.store.append(&e).map_err(internal)?;
+        if self.store.append(&e).map_err(internal)? {
+            self.events += 1;
+        }
         self.state.apply(&e);
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
         let _ = self.tx.send((e.id.clone(), json));
@@ -1283,10 +1286,18 @@ async fn get_board(
     headers: HeaderMap,
 ) -> Response {
     let all = q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true");
-    let root = hub.lock().unwrap().images.clone();
-    let scanned = root.as_deref().map(scan_images).unwrap_or_default();
-    let (mut body, etag) = {
-        let hub = hub.lock().unwrap();
+    let scan_dirs = hub.lock().unwrap().open_inbox_image_dirs();
+    let scanned: BTreeMap<String, Vec<String>> = scan_dirs
+        .into_iter()
+        .filter_map(|(id, dir)| {
+            let names = list_images(&dir);
+            (!names.is_empty()).then_some((id, names))
+        })
+        .collect();
+    let now = chrono::Utc::now();
+    let minute = now.timestamp() as u64 / 60;
+    let (body, etag) = {
+        let mut hub = hub.lock().unwrap();
         let open: BTreeSet<String> = hub
             .state
             .inbox()
@@ -1298,36 +1309,51 @@ async fn get_board(
             .into_iter()
             .filter(|(id, _)| open.contains(id))
             .collect();
-        let events = match hub.store.len() {
-            Ok(events) => events,
-            Err(e) => return reject(Reject::Internal(e.to_string())),
-        };
-        let etag = board_etag(events, all, hub.images_version, &images);
+        let etag = board_etag(
+            hub.events,
+            all,
+            &hub.board_start,
+            minute,
+            hub.images_version,
+            &images,
+        );
         if if_none_match(&headers, &etag) {
             return not_modified(&etag);
         }
-        let mut body = match board_json(&hub, all) {
-            Ok(body) => body,
-            Err(r) => return reject(r),
+        let body = if let Some(body) = hub.board_cache.get(&etag) {
+            body.clone()
+        } else {
+            let mut body = match board_json(&hub, all, now) {
+                Ok(body) => body,
+                Err(r) => return reject(r),
+            };
+            let mut spliced = match serde_json::to_vec(&images) {
+                Ok(spliced) => spliced,
+                Err(e) => return reject(Reject::Internal(e.to_string())),
+            };
+            spliced.extend_from_slice(b"}");
+            body.pop(); // the closing brace makes room for `"images":…`
+            body.extend_from_slice(b",\"images\":");
+            body.extend_from_slice(&spliced);
+            if hub.board_cache.len() >= 8 {
+                hub.board_cache.clear();
+            }
+            let body = Arc::new(body);
+            hub.board_cache.insert(etag.clone(), body.clone());
+            body
         };
-        let mut spliced = match serde_json::to_vec(&images) {
-            Ok(spliced) => spliced,
-            Err(e) => return reject(Reject::Internal(e.to_string())),
-        };
-        spliced.extend_from_slice(b"}");
-        body.pop(); // the closing brace makes room for `"images":…`
-        body.extend_from_slice(b",\"images\":");
-        body.extend_from_slice(&spliced);
         (body, etag)
     };
 
     let gzip = accepts_gzip(&headers);
-    if gzip {
-        body = match gzip_body(&body) {
+    let body = if gzip {
+        match gzip_body(&body) {
             Ok(body) => body,
             Err(r) => return reject(r),
-        };
-    }
+        }
+    } else {
+        body.as_ref().clone()
+    };
     let mut response = (StatusCode::OK, body).into_response();
     let h = response.headers_mut();
     h.insert(
@@ -1354,6 +1380,8 @@ struct BoardQuery {
 fn board_etag(
     events: u64,
     all: bool,
+    start: &str,
+    minute: u64,
     images_version: u64,
     images: &BTreeMap<String, Vec<String>>,
 ) -> String {
@@ -1370,8 +1398,10 @@ fn board_etag(
             mix(name.as_bytes());
         }
     }
+    let build = option_env!("AGENT_FLEET_COMMIT").unwrap_or("dev");
+    let build = build.get(..12).unwrap_or(build);
     format!(
-        "\"{events:x}-{}-{images_version:x}-{hash:x}\"",
+        "\"{events:x}-{}-{build}-{start}-{minute:x}-{images_version:x}-{hash:x}\"",
         if all { "all" } else { "window" }
     )
 }
@@ -1400,6 +1430,7 @@ fn not_modified(etag: &str) -> Response {
         HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     response
 }
 
@@ -1436,8 +1467,12 @@ fn gzip_body(body: &[u8]) -> Result<Vec<u8>, Reject> {
 
 /// `/board` without its pictures. `findings`, `worktree_of` and the Inbox are computed from
 /// the full state; `state` itself is only what the browser's views read.
-fn board_json(hub: &Hub, all_tasks: bool) -> Result<Vec<u8>, Reject> {
-    let (s, now) = (&hub.state, chrono::Utc::now());
+fn board_json(
+    hub: &Hub,
+    all_tasks: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<u8>, Reject> {
+    let s = &hub.state;
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
         .iter()
@@ -3590,6 +3625,7 @@ mod tests {
         let unchanged = get(Some(&etag)).await;
         assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(unchanged.headers()[header::ETAG].to_str().unwrap(), etag);
+        assert_eq!(unchanged.headers()[header::VARY], "accept-encoding");
         assert!(unchanged.bytes().await.unwrap().is_empty());
 
         let client = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
@@ -3672,6 +3708,279 @@ mod tests {
         ] {
             assert!(BOARD.contains(needle), "missing {needle}");
         }
+    }
+
+    /// #842: window data must not answer a conditional Show-all poll, nor the reverse.
+    #[test]
+    fn the_board_sends_an_etag_only_for_the_path_its_data_came_from() {
+        for needle in [
+            "dataPath",
+            "data && etags[path] && dataPath === path",
+            "dataPath = path",
+            "path !== boardPath()",
+        ] {
+            assert!(BOARD.contains(needle), "missing {needle}");
+        }
+    }
+
+    /// #842: the projection is a data test, not a source grep: every state field `board.html`
+    /// reads keeps the row the views render, while only the documented filters apply.
+    #[test]
+    fn the_board_projection_keeps_every_field_the_page_reads() {
+        let now = chrono::Utc::now();
+        let mut h = hub();
+        h.state.agents.insert(
+            "agent:h/s/up".into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: Some("claude".into()),
+                pane: Some("1".into()),
+                state: AgentState::Working,
+                since: now,
+                worked: Some(now),
+                finished: None,
+                usage: None,
+                session: "up".into(),
+                life: "up".into(),
+            },
+        );
+        h.state.agents.insert_away("agent:h/s/down".into(), now);
+        h.state.hosts.insert(
+            "h".into(),
+            crate::state::Host {
+                disk_free: 1,
+                disk_total: 2,
+                agents: 1,
+                machine: None,
+                disk: None,
+                repos: vec!["o/r".into()],
+                claude_untrusted: None,
+                commit: Some("abc".into()),
+                behind_since: None,
+                renames: true,
+                ts: now,
+                started: Some(now),
+            },
+        );
+        let role = |level| crate::state::Role {
+            level,
+            lead: None,
+            domain: None,
+            by: "agent:h/s/up".into(),
+            since: now,
+        };
+        h.state
+            .roles
+            .insert("agent:h/s/up".into(), role(Level::Implementer));
+        h.state
+            .roles
+            .insert("agent:h/s/a".into(), role(Level::Implementer));
+        h.state
+            .roles
+            .insert("agent:h/s/invisible".into(), role(Level::Implementer));
+        h.state.quotas.insert(
+            "h:claude".into(),
+            crate::state::Quota {
+                windows: vec![QuotaWindow {
+                    name: "5h".into(),
+                    used_pct: 25.0,
+                    resets_at: Some(now),
+                }],
+                plan: Some("plan".into()),
+                exhausted: false,
+                read_at: now,
+                ts: now,
+                exhausted_since: None,
+            },
+        );
+        write_task(&mut h, "task:p/open", None);
+        write_task(&mut h, "task:p/recent", Some(chrono::Duration::days(2)));
+        write_task(&mut h, "task:p/old", Some(chrono::Duration::days(8)));
+        let assigned = Envelope::new(
+            agent("agent:h/s/a"),
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                agent: "agent:h/s/a".into(),
+                lead: None,
+                expect: None,
+            }),
+        )
+        .task("task:p/open");
+        h.submit(&serde_json::to_value(assigned).unwrap()).unwrap();
+        h.state.blockers.insert(
+            "blocker".into(),
+            crate::state::Blocker {
+                task: Some("task:p/open".into()),
+                what: "wait".into(),
+                owner: Some("agent:h/s/up".into()),
+                unblocks_when: None,
+                pid: None,
+                started: None,
+                by: "agent:h/s/up".into(),
+                since: now,
+            },
+        );
+        h.state.asks.insert(
+            "ask".into(),
+            crate::state::AskState::Open(crate::state::Ask {
+                project: "p".into(),
+                task: Some("task:p/open".into()),
+                by: "agent:h/s/up".into(),
+                question: "proceed?".into(),
+                options: vec!["yes".into()],
+                recommendation: None,
+                context: None,
+                cause: None,
+                since: now,
+            }),
+        );
+        mail(&mut h, "sent", false);
+        mail(&mut h, "read", true);
+        let tree = WorktreeState {
+            host: "h".into(),
+            path: "/wt".into(),
+            repo: "o/r".into(),
+            branch: Some("b".into()),
+            head: "abc".into(),
+            unpushed: 1,
+            dirty: 2,
+            dirty_submodules: 0,
+            files: vec!["f".into()],
+            last_commit: now,
+            in_main: false,
+            herdr: true,
+        };
+        h.state.worktrees.insert(
+            "h:/wt".into(),
+            crate::state::Worktree {
+                state: tree.clone(),
+                since: now,
+                orphaned: None,
+            },
+        );
+        h.state.worktree_procs.insert(
+            "h:/wt".into(),
+            crate::state::Procs {
+                procs: WorktreeProcs {
+                    host: "h".into(),
+                    path: "/wt".into(),
+                    procs: 1,
+                    rss_kb: 2,
+                    cpu_pct: 3,
+                    names: vec!["server".into()],
+                    pids: vec![4],
+                    orphaned: false,
+                    read_at: Some(now),
+                },
+                ts: now,
+            },
+        );
+        h.state.resources.insert(
+            "h:sim".into(),
+            crate::state::Resource {
+                host: "h".into(),
+                resource: "sim".into(),
+                holder: Some(crate::state::Hold {
+                    pid: 4,
+                    started: Some(now),
+                    cwd: Some("/wt".into()),
+                    scope: Some("agent:h/s/up".into()),
+                    since: now,
+                }),
+                waiting: Vec::new(),
+            },
+        );
+        h.state.limits.insert(
+            "h:sims".into(),
+            ResourceLimit {
+                host: "h".into(),
+                name: "sims".into(),
+                resources: vec!["sim".into()],
+                max: 1,
+                until: None,
+            },
+        );
+        let request = SpawnQueued {
+            target: "o/r#1".into(),
+            args: vec!["o/r#1".into()],
+            host: "h".into(),
+            dir: "/repo".into(),
+            reason: "busy".into(),
+        };
+        h.state.queued.insert(
+            "queued-open".into(),
+            crate::queued::Queued {
+                request: request.clone(),
+                by: "agent:h/s/up".into(),
+                project: "p".into(),
+                since: now,
+                phase: crate::queued::Phase::Waiting { tries: 0 },
+                tell_sent: false,
+            },
+        );
+        h.state.queued.insert(
+            "queued-left".into(),
+            crate::queued::Queued {
+                request,
+                by: "agent:h/s/up".into(),
+                project: "p".into(),
+                since: now,
+                phase: crate::queued::Phase::Left {
+                    outcome: Unqueued::Started,
+                    spawn: Some("spawn".into()),
+                    detail: String::new(),
+                    told: true,
+                    at: now,
+                },
+                tell_sent: true,
+            },
+        );
+        h.state.episodes.insert(
+            "agent:h/s/up".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Waiting,
+                detail: "idle".into(),
+                program: None,
+                recorded: true,
+                since: now,
+                session: "up".into(),
+            },
+        );
+        h.state.episodes.insert(
+            "agent:h/s/down".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Waiting,
+                detail: "gone".into(),
+                program: None,
+                recorded: true,
+                since: now,
+                session: "down".into(),
+            },
+        );
+
+        let p = h.state.board_projection(now, false);
+        assert_eq!(p.hosts, h.state.hosts);
+        assert!(p.agents.contains_key("agent:h/s/up"));
+        assert!(!p.agents.contains_key("agent:h/s/down"));
+        assert!(p.roles.contains_key("agent:h/s/up"));
+        assert!(p.roles.contains_key("agent:h/s/a"));
+        assert!(!p.roles.contains_key("agent:h/s/invisible"));
+        assert_eq!(p.quotas, h.state.quotas);
+        assert!(p.tasks.contains_key("task:p/open"));
+        assert!(p.tasks.contains_key("task:p/recent"));
+        assert!(!p.tasks.contains_key("task:p/old"));
+        assert_eq!(p.blockers, h.state.blockers);
+        assert!(p.asks.contains_key("ask"));
+        assert!(p.mail.contains_key("sent"));
+        assert!(!p.mail.contains_key("read"));
+        assert_eq!(p.worktrees, h.state.worktrees);
+        assert_eq!(p.worktree_procs, h.state.worktree_procs);
+        assert_eq!(p.resources, h.state.resources);
+        assert_eq!(p.limits, h.state.limits);
+        assert!(p.queued.contains_key("queued-open"));
+        assert!(!p.queued.contains_key("queued-left"));
+        assert!(p.episodes.contains_key("agent:h/s/up"));
+        assert!(!p.episodes.contains_key("agent:h/s/down"));
     }
 
     fn agent(id: &str) -> Actor {
