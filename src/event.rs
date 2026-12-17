@@ -507,6 +507,20 @@ pub enum PrPhase {
     Closed,
 }
 
+impl PrPhase {
+    /// The phase table: open and draft move freely and end merged or closed; a closed PR may
+    /// reopen (or merge after a reopen no tick saw); merged is terminal.
+    pub fn may_become(self, next: PrPhase) -> bool {
+        use PrPhase::*;
+        match (self, next) {
+            (Open | Draft, _) => true,
+            (Closed, _) => true,
+            (Merged, Merged) => true,
+            (Merged, Open | Draft | Closed) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrChecks {

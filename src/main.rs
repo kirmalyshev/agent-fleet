@@ -2848,7 +2848,10 @@ async fn main() -> Result<()> {
                 return Ok(());
             };
             let cfg = setup::tick_config(&dir)?;
-            let state = ctx.state().await?;
+            let (state, replica) = ctx.snapshot_state().await?;
+            if let Some(note) = &replica {
+                eprintln!("agent-fleet: {note}");
+            }
             let path = tick::snapshot_path(&dir);
             let before = match tick::read_snapshot(&path) {
                 Ok(snap) => snap.unwrap_or_default(),
@@ -2878,8 +2881,7 @@ async fn main() -> Result<()> {
             };
             let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
             // #456: what each open PR looks like, for the log; only a changed one is written.
-            let mut observed = Vec::new();
-            let mut ended = Vec::new();
+            let mut observed = (Vec::new(), Vec::new());
             if cfg.prs {
                 let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
                 let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
@@ -2890,27 +2892,28 @@ async fn main() -> Result<()> {
                 .await;
                 // An agent whose branch is unknown might own any PR: then none is unowned.
                 let (live, unknown) = orphanpr::live_branches(&state);
-                for (slug, result) in results {
+                for (slug, result) in &results {
                     match result {
                         Ok(prs) => {
-                            for pr in &prs {
+                            for pr in prs {
                                 let owned = unknown || live.contains(&pr.branch);
-                                snap.add_pr_of(&slug, pr, Some(&before), owned);
+                                snap.add_pr_of(slug, pr, Some(&before), owned);
                             }
-                            let (changed, gone) = tick::pr_state_changes(&state, &slug, &prs);
-                            observed.extend(changed);
-                            ended.extend(gone.into_iter().map(|n| (slug.clone(), n)));
                         }
                         Err(e) => {
                             // A network or gh blip is not fleet state. Keep the previous entries
                             // for this repository and mark it unavailable once, so cron's missing
                             // gh or an expired login cannot freeze every PR silently forever.
                             eprintln!("agent-fleet: tick: PRs for {slug} unknown: {e:#}");
-                            snap.prs_unavailable(&slug, &before);
+                            snap.prs_unavailable(slug, &before);
                         }
                     }
                 }
+                observed = tick::pr_observations(&state, &results);
             }
+            // Only against the hub: the replica lacks this host's spool, so every tick of an
+            // outage would write the same observations again.
+            let (observed, ended) = tick::pr_writes(*dry_run, replica.is_some(), observed);
             let probes: Vec<(String, String)> = cfg
                 .probes
                 .iter()
@@ -2932,23 +2935,72 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            let changes = snap.diff(&before);
-            if *dry_run {
+            // The wake first: it never waits on the PR lookups and writes below.
+            let woke = async {
+                let changes = snap.diff(&before);
+                if *dry_run {
+                    if changes.is_empty() {
+                        println!("coordinator tick: no change");
+                    } else {
+                        println!("{}", tick::render_changes(&changes));
+                    }
+                    return Ok(());
+                }
+                if *baseline {
+                    tick::write_snapshot(&path, &snap)?;
+                    println!(
+                        "coordinator tick: baseline written ({} entries)",
+                        snap.entries.len()
+                    );
+                    return Ok(());
+                }
                 if changes.is_empty() {
                     println!("coordinator tick: no change");
-                } else {
-                    println!("{}", tick::render_changes(&changes));
+                    return Ok(());
                 }
-                return Ok(());
+                let pending = tick::has_pending_tick(&state);
+                let plan =
+                    tick::TickPlan::plan(changes.len(), state.coordinator().is_some(), pending);
+                if plan == tick::TickPlan::Wake {
+                    let body = Known::MsgSent(MsgSent {
+                        to: COORDINATOR.into(),
+                        kind: tick::TICK_KIND.into(),
+                        reference: tick::TICK_REF.into(),
+                        text: tick::wake_prompt(&changes, &snap),
+                        closes: Vec::new(),
+                        group: None,
+                    });
+                    let by = Actor {
+                        kind: ActorKind::Host,
+                        id: format!("host:{}", ctx.host_name()),
+                    };
+                    ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+                }
+                // The tell goes first: a snapshot write failure repeats a wake, while the opposite
+                // order could lose one. Without a sent wake the snapshot is deliberately not written:
+                // an unreported diff must stay a diff, not become the baseline.
+                if plan.writes_snapshot() {
+                    tick::write_snapshot(&path, &snap)?;
+                }
+                match plan {
+                    tick::TickPlan::Wake => println!(
+                        "coordinator tick: woke the coordinator ({} changes)",
+                        changes.len()
+                    ),
+                    tick::TickPlan::WithholdPending => {
+                        println!("coordinator tick: change withheld; a wake is already pending")
+                    }
+                    tick::TickPlan::WithholdNoCoordinator => {
+                        println!("coordinator tick: change withheld; no root coordinator is up")
+                    }
+                    tick::TickPlan::Quiet => unreachable!(),
+                }
+                Ok::<(), anyhow::Error>(())
             }
+            .await;
             let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-            for (slug, n) in ended {
-                match tick::ended_pr(&gh, &slug, n).await {
-                    Ok(Some(o)) => observed.push(o),
-                    Ok(None) => {}
-                    Err(e) => eprintln!("agent-fleet: tick: how {slug}#{n} ended unknown: {e:#}"),
-                }
-            }
+            let mut observed = observed;
+            observed.extend(tick::ended_observations(&gh, &ended).await);
             let host = Actor {
                 kind: ActorKind::Host,
                 id: format!("host:{}", ctx.host_name()),
@@ -2956,7 +3008,7 @@ async fn main() -> Result<()> {
             for o in observed {
                 let what = format!("{}#{}", o.repo, o.pr);
                 let body = Known::PrState(o);
-                // An unwritten observation is written by the next tick; the wake must not wait.
+                // An unwritten observation is written by the next tick.
                 if let Err(e) = ctx
                     .write(Envelope::new(host.clone(), &ctx.cli.project, body))
                     .await
@@ -2964,54 +3016,7 @@ async fn main() -> Result<()> {
                     eprintln!("agent-fleet: tick: pr.state of {what} not written: {e:#}");
                 }
             }
-            if *baseline {
-                tick::write_snapshot(&path, &snap)?;
-                println!(
-                    "coordinator tick: baseline written ({} entries)",
-                    snap.entries.len()
-                );
-                return Ok(());
-            }
-            if changes.is_empty() {
-                println!("coordinator tick: no change");
-                return Ok(());
-            }
-            let pending = tick::has_pending_tick(&state);
-            let plan = tick::TickPlan::plan(changes.len(), state.coordinator().is_some(), pending);
-            if plan == tick::TickPlan::Wake {
-                let body = Known::MsgSent(MsgSent {
-                    to: COORDINATOR.into(),
-                    kind: tick::TICK_KIND.into(),
-                    reference: tick::TICK_REF.into(),
-                    text: tick::wake_prompt(&changes, &snap),
-                    closes: Vec::new(),
-                    group: None,
-                });
-                let by = Actor {
-                    kind: ActorKind::Host,
-                    id: format!("host:{}", ctx.host_name()),
-                };
-                ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
-            }
-            // The tell goes first: a snapshot write failure repeats a wake, while the opposite
-            // order could lose one. Without a sent wake the snapshot is deliberately not written:
-            // an unreported diff must stay a diff, not become the baseline.
-            if plan.writes_snapshot() {
-                tick::write_snapshot(&path, &snap)?;
-            }
-            match plan {
-                tick::TickPlan::Wake => println!(
-                    "coordinator tick: woke the coordinator ({} changes)",
-                    changes.len()
-                ),
-                tick::TickPlan::WithholdPending => {
-                    println!("coordinator tick: change withheld; a wake is already pending")
-                }
-                tick::TickPlan::WithholdNoCoordinator => {
-                    println!("coordinator tick: change withheld; no root coordinator is up")
-                }
-                tick::TickPlan::Quiet => unreachable!(),
-            }
+            woke?;
         }
         Cmd::Hub { listen, db, check } => {
             if *check {

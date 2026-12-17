@@ -441,6 +441,57 @@ pub fn pr_state_changes(
     (changed, gone)
 }
 
+/// What one tick observed: the changed open PRs of every repo listed, and the PRs to ask how
+/// they ended. A repo whose `gh pr list` failed observes nothing, so none of its PRs reads gone.
+pub type Observed = (Vec<crate::event::PrState>, Vec<(String, u64)>);
+
+pub fn pr_observations(
+    s: &crate::state::State,
+    results: &[(String, Result<Vec<crate::prs::OpenPr>>)],
+) -> Observed {
+    let mut out: Observed = Default::default();
+    for (slug, prs) in results {
+        if let Ok(prs) = prs {
+            let (changed, gone) = pr_state_changes(s, slug, prs);
+            out.0.extend(changed);
+            out.1.extend(gone.into_iter().map(|n| (slug.clone(), n)));
+        }
+    }
+    out
+}
+
+/// What the tick writes of its observations: nothing on `--dry-run`, and nothing when the state
+/// is the local replica's (the hub unreachable): the replica lacks this host's spool, so each
+/// tick of the outage would spool the same observations again.
+pub fn pr_writes(dry_run: bool, from_replica: bool, observed: Observed) -> Observed {
+    if dry_run || from_replica {
+        Default::default()
+    } else {
+        observed
+    }
+}
+
+/// How each PR that left the open list ended, asked all at once; a PR GitHub still lists open,
+/// or one it cannot answer for, writes nothing.
+pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<crate::event::PrState> {
+    let answers = futures_util::future::join_all(
+        ended
+            .iter()
+            .map(|(slug, n)| async move { (slug, n, ended_pr(gh, slug, *n).await) }),
+    )
+    .await;
+    answers
+        .into_iter()
+        .filter_map(|(slug, n, r)| match r {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("agent-fleet: tick: how {slug}#{n} ended unknown: {e:#}");
+                None
+            }
+        })
+        .collect()
+}
+
 /// How a PR that left the open list ended: `None` while GitHub still lists it open.
 pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<crate::event::PrState>> {
     use crate::event::PrPhase;
@@ -686,10 +737,35 @@ mod tests {
             )
         );
         fold(&mut s, o.clone());
-        assert!(
-            pr_state_changes(&s, "o/r", &[first]).0.is_empty(),
-            "same PR, no event"
+        let (changed, gone) = pr_state_changes(&s, "o/r", std::slice::from_ref(&first));
+        assert!(changed.is_empty(), "same PR, no event");
+        assert!(gone.is_empty(), "a PR still listed is not gone");
+        // The step the tick runs: a failed list observes nothing, so nothing reads gone.
+        let results = [
+            ("o/r".to_string(), Err(anyhow::anyhow!("gh down"))),
+            (
+                "o/x".to_string(),
+                Ok(vec![pr("x1", "MERGEABLE", green, "")]),
+            ),
+        ];
+        let observed = pr_observations(&s, &results);
+        assert!(observed.1.is_empty(), "{:?}", observed.1);
+        assert_eq!(observed.0.len(), 1, "the other repo's PR is observed");
+        assert_eq!(observed.0[0].repo, "o/x");
+        let listed_none = [("o/r".to_string(), Ok(vec![]))];
+        assert_eq!(
+            pr_observations(&s, &listed_none).1,
+            [("o/r".to_string(), 2)]
         );
+        assert!(
+            pr_writes(true, false, observed.clone()).0.is_empty(),
+            "--dry-run writes nothing"
+        );
+        assert!(
+            pr_writes(false, true, observed.clone()).0.is_empty(),
+            "nor a tick on the replica"
+        );
+        assert_eq!(pr_writes(false, false, observed.clone()), observed);
         let recomputing = pr("a1", "UNKNOWN", green, "APPROVED");
         assert!(pr_state_changes(&s, "o/r", &[recomputing]).0.is_empty());
         let failing = pr("a1", "MERGEABLE", red, "APPROVED");
@@ -735,6 +811,13 @@ esac
         );
         assert!(rt.block_on(ended_pr(&gh, "o/r", 6)).unwrap().is_none());
         assert!(rt.block_on(ended_pr(&gh, "o/r", 7)).is_err());
+        let ended = [5, 6, 7].map(|n| ("o/r".to_string(), n));
+        let written = rt.block_on(ended_observations(&gh, &ended));
+        assert_eq!(
+            written.iter().map(|o| o.pr).collect::<Vec<_>>(),
+            [5],
+            "still open and unanswerable write nothing"
+        );
     }
 
     #[test]

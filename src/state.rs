@@ -8034,7 +8034,12 @@ impl State {
             // rotation state.
             Known::PrState(d) => {
                 let key = Self::verdict_key(&d.repo, d.pr);
-                if self.pr_states.get(&key).is_none_or(|o| o.at <= ts) {
+                // A late older observation, or a move GitHub never makes, is refused.
+                if self
+                    .pr_states
+                    .get(&key)
+                    .is_none_or(|o| o.at <= ts && o.state.state.may_become(d.state))
+                {
                     self.pr_states.insert(
                         key,
                         PrObserved {
@@ -23451,6 +23456,7 @@ mod tests {
     /// one, prunes a closed PR's a day later, and a snapshot from before the field still loads.
     #[test]
     fn pr_state_keeps_the_newest_observation_per_pr() {
+        // #456: also the phase table, merged terminal and closed reopening.
         use crate::event::{PrChecks, PrPhase, PrState};
         let obs = |mins: i64, state: PrPhase, checks| {
             let mut e = ev(
@@ -23480,6 +23486,32 @@ mod tests {
         );
         s.apply(&obs(20, PrPhase::Merged, PrChecks::Pass));
         assert_eq!(s.pr_states[&key].state.state, PrPhase::Merged);
+        for (m, late) in [
+            (21, PrPhase::Open),
+            (22, PrPhase::Draft),
+            (23, PrPhase::Closed),
+        ] {
+            s.apply(&obs(m, late, PrChecks::Pass));
+            assert_eq!(
+                s.pr_states[&key].state.state,
+                PrPhase::Merged,
+                "merged is terminal: {late:?} refused"
+            );
+        }
+        let mut r = State::default();
+        r.apply(&obs(10, PrPhase::Closed, PrChecks::Pass));
+        r.apply(&obs(11, PrPhase::Open, PrChecks::Pass));
+        assert_eq!(
+            r.pr_states[&key].state.state,
+            PrPhase::Open,
+            "a closed PR reopens"
+        );
+        r.apply(&obs(9, PrPhase::Closed, PrChecks::Pass));
+        assert_eq!(
+            r.pr_states[&key].state.state,
+            PrPhase::Open,
+            "a late older one is refused"
+        );
         let mut later = obs(20 + 25 * 60, PrPhase::Merged, PrChecks::Pass);
         later.body = Body::Known(Known::PrState(PrState {
             repo: "o/r".into(),
