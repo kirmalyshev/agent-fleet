@@ -2877,6 +2877,9 @@ async fn main() -> Result<()> {
                 Err(e) => return Err(e).context("read fleet.toml"),
             };
             let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
+            // #456: what each open PR looks like, for the log; only a changed one is written.
+            let mut observed = Vec::new();
+            let mut ended = Vec::new();
             if cfg.prs {
                 let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
                 let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
@@ -2894,6 +2897,9 @@ async fn main() -> Result<()> {
                                 let owned = unknown || live.contains(&pr.branch);
                                 snap.add_pr_of(&slug, pr, Some(&before), owned);
                             }
+                            let (changed, gone) = tick::pr_state_changes(&state, &slug, &prs);
+                            observed.extend(changed);
+                            ended.extend(gone.into_iter().map(|n| (slug.clone(), n)));
                         }
                         Err(e) => {
                             // A network or gh blip is not fleet state. Keep the previous entries
@@ -2934,6 +2940,29 @@ async fn main() -> Result<()> {
                     println!("{}", tick::render_changes(&changes));
                 }
                 return Ok(());
+            }
+            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            for (slug, n) in ended {
+                match tick::ended_pr(&gh, &slug, n).await {
+                    Ok(Some(o)) => observed.push(o),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("agent-fleet: tick: how {slug}#{n} ended unknown: {e:#}"),
+                }
+            }
+            let host = Actor {
+                kind: ActorKind::Host,
+                id: format!("host:{}", ctx.host_name()),
+            };
+            for o in observed {
+                let what = format!("{}#{}", o.repo, o.pr);
+                let body = Known::PrState(o);
+                // An unwritten observation is written by the next tick; the wake must not wait.
+                if let Err(e) = ctx
+                    .write(Envelope::new(host.clone(), &ctx.cli.project, body))
+                    .await
+                {
+                    eprintln!("agent-fleet: tick: pr.state of {what} not written: {e:#}");
+                }
             }
             if *baseline {
                 tick::write_snapshot(&path, &snap)?;

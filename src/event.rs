@@ -477,8 +477,8 @@ impl TellKind {
 }
 
 /// #456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can
-/// wake on a state transition instead of a text diff. Reader half: the hub and every host fold
-/// it; no writer sends it yet (the tick switches in a later PR).
+/// wake on a state transition instead of a text diff. The coordinator tick writes one when an
+/// open PR's observation changes, and the merged or closed one when it leaves the open list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PrState {
