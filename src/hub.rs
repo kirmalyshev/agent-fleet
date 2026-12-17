@@ -3870,6 +3870,34 @@ console.log("ok");
         }
     }
 
+    /// #849: the click commits to the mode the label offers. While a slow or failing fetch
+    /// leaves `dataPath` unchanged, a second click chooses that same target again rather than
+    /// flipping back.
+    #[test]
+    fn the_show_all_click_targets_the_mode_its_label_offers() {
+        assert!(
+            super::BOARD.contains(
+                "openState[\"all:\" + b.dataset.all] = boardAllTasksClickTarget(dataPath);"
+            ),
+            "missing the click target call site"
+        );
+        let harness = r#"
+const assert = (ok, name) => { if (!ok) throw new Error(name); };
+assert(boardAllTasksClickTarget("/board") === true, "the show-all label opens all tasks");
+assert(boardAllTasksClickTarget("/board?all=1") === false, "the last-7-days label closes show-all");
+console.log("ok");
+"#;
+        let script = format!(
+            "{}
+{}",
+            board_js_const("boardAllTasksClickTarget"),
+            harness
+        );
+        if let Some(stdout) = run_board_js(&script) {
+            assert_eq!(stdout.trim(), "ok");
+        }
+    }
+
     /// #842: the projection is a data test, not a source grep: every state field `board.html`
     /// reads keeps the row the views render, while only the documented filters apply.
     #[test]

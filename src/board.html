@@ -307,6 +307,7 @@ const boardPath = () => openState["all:tasks"] ? "/board?all=1" : "/board";
 // polls can still answer out of order, but they can never pair one answer's body with another's ETag.
 const boardIfNoneMatch = (data, dataPath, path, etag) => data && etag && dataPath === path ? etag : null;
 const boardReplyState = (current, path, reply) => ({ data: reply.body, dataPath: path, etags: reply.etag ? { ...current.etags, [path]: reply.etag } : Object.fromEntries(Object.entries(current.etags).filter(([k]) => k !== path)) });
+const boardAllTasksClickTarget = dataPath => dataPath !== "/board?all=1";
 
 async function getBoard(path) {
   const headers = { Authorization: "Bearer " + token };
@@ -947,7 +948,7 @@ function bind(focused, caret) {
     const filled = [...d.children].some(c => c.tagName !== "SUMMARY" && (c.childElementCount || c.textContent.trim()));
     if (d.dataset.lazy != null && filled !== d.open) render();
   });
-  app.querySelectorAll("[data-all]").forEach(b => b.onclick = () => { openState["all:" + b.dataset.all] = !openState["all:" + b.dataset.all]; refresh(); });
+  app.querySelectorAll("[data-all]").forEach(b => b.onclick = () => { openState["all:" + b.dataset.all] = boardAllTasksClickTarget(dataPath); refresh(); });
   const q = document.getElementById("q");
   bindInbox(app);
   q.oninput = () => { filter = q.value.trim().toLowerCase(); render(); };
