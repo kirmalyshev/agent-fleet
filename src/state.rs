@@ -1359,21 +1359,23 @@ pub enum AskMove<'a> {
 }
 
 impl AskState {
-    /// The transition table; `None`: refused — an answered or withdrawn ask moves no more,
-    /// except the one `msg.delivered` that flips the answer's ack.
+    /// The transition table; `None`: refused — a withdrawn ask moves no more. An answered one
+    /// takes a new answer (it replaces the old and waits for its own tell's ack) or the one
+    /// `msg.delivered` of its own tell that flips the ack.
     pub fn next(&self, e: &AskMove) -> Option<AskState> {
         match (self, e) {
-            (AskState::Open(ask), AskMove::Answered { d, at }) => {
-                Some(AskState::Answered(Answered {
-                    ask: ask.clone(),
-                    answer: d.answer.clone(),
-                    approve: d.approve,
-                    approves: d.approves.clone(),
-                    msg: d.msg.clone(),
-                    at: *at,
-                    acked: None,
-                }))
-            }
+            (
+                AskState::Open(ask) | AskState::Answered(Answered { ask, .. }),
+                AskMove::Answered { d, at },
+            ) => Some(AskState::Answered(Answered {
+                ask: ask.clone(),
+                answer: d.answer.clone(),
+                approve: d.approve,
+                approves: d.approves.clone(),
+                msg: d.msg.clone(),
+                at: *at,
+                acked: None,
+            })),
             (AskState::Open(ask), AskMove::Withdrawn { reason, by, at }) => {
                 Some(AskState::Withdrawn(Withdrawn {
                     ask: ask.clone(),
@@ -20015,28 +20017,49 @@ mod tests {
     }
 
     #[test]
-    fn the_ask_table_refuses_a_second_answer_a_late_withdrawal_and_a_second_ack() {
+    fn the_ask_table_replaces_an_answer_and_refuses_late_moves() {
         let mut s = State::default();
         let ask = ask_by("agent:h/s/dl", "ship it?");
         let aid = ask.id.clone();
         s.apply(&ask);
-        let answered = || {
+        let answered = |re: &str, answer: &str, msg: &str| {
             ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
-                    answer: "b".into(),
+                    answer: answer.into(),
                     approve: false,
                     approves: None,
-                    msg: "m1".into(),
+                    msg: msg.into(),
                 }),
             )
-            .re(&aid)
+            .re(re)
             .into_event()
         };
-        s.apply(&answered());
+        let delivered = |re: &str| {
+            ev(
+                ActorKind::Host,
+                Known::MsgDelivered(MsgDelivered {
+                    to: "agent:h/s/dl".into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: None,
+                    ack: false,
+                    session: None,
+                }),
+            )
+            .re(re)
+            .into_event()
+        };
+        s.apply(&answered(&aid, "b", "m1"));
+        s.apply(&delivered("m1"));
+        assert!(s.asks[&aid].answered().unwrap().acked.is_some());
+        // A second answer replaces the first: its text and tell, back to un-acked.
+        s.apply(&answered(&aid, "c", "m2"));
         let an = s.asks[&aid].answered().unwrap().clone();
-        // A second answer, a late withdrawal and a delivered of another tell move nothing.
-        s.apply(&answered());
+        assert_eq!((an.answer.as_str(), an.msg.as_str()), ("c", "m2"));
+        assert_eq!(an.acked, None, "the new answer waits for its tell's ack");
+        // A delivered of the replaced tell, a late withdrawal and one of another tell move nothing.
+        s.apply(&delivered("m1"));
         s.apply(
             &ev(
                 ActorKind::Agent,
@@ -20045,41 +20068,12 @@ mod tests {
             .re(&aid)
             .into_event(),
         );
-        s.apply(
-            &ev(
-                ActorKind::Host,
-                Known::MsgDelivered(MsgDelivered {
-                    to: "agent:h/s/dl".into(),
-                    observed: AgentState::Working,
-                    rung: None,
-                    attempts: None,
-                    ack: false,
-                    session: None,
-                }),
-            )
-            .re("m-other")
-            .into_event(),
-        );
+        s.apply(&delivered("m-other"));
         assert_eq!(s.asks[&aid].answered(), Some(&an));
-        // The answer's own tell acks it once; a second delivered does not move the time.
-        let ack = |mid: &str| {
-            ev(
-                ActorKind::Host,
-                Known::MsgDelivered(MsgDelivered {
-                    to: "agent:h/s/dl".into(),
-                    observed: AgentState::Working,
-                    rung: None,
-                    attempts: None,
-                    ack: false,
-                    session: None,
-                }),
-            )
-            .re(mid)
-            .into_event()
-        };
-        s.apply(&ack("m1"));
+        // The new tell acks it once; a second delivered does not move the time.
+        s.apply(&delivered("m2"));
         let first = s.asks[&aid].answered().unwrap().acked.unwrap();
-        let mut later = ack("m1");
+        let mut later = delivered("m2");
         later.ts = first + chrono::Duration::seconds(1);
         s.apply(&later);
         assert_eq!(s.asks[&aid].answered().unwrap().acked, Some(first));
@@ -20094,19 +20088,7 @@ mod tests {
             .re(&ask2.id)
             .into_event(),
         );
-        s.apply(
-            &ev(
-                ActorKind::Human,
-                Known::AskAnswered(AskAnswered {
-                    answer: "b".into(),
-                    approve: false,
-                    approves: None,
-                    msg: "m2".into(),
-                }),
-            )
-            .re(&ask2.id)
-            .into_event(),
-        );
+        s.apply(&answered(&ask2.id, "b", "m3"));
         assert!(s.asks[&ask2.id].withdrawal().is_some());
     }
 
