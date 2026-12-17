@@ -562,6 +562,8 @@ enum Cmd {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
         agent: String,
+        /// An agent's tell kind (`READY`, `DONE`, `ASK`, `BLOCKED`, `FYI`, `STOP`, `HOLD`, ...);
+        /// any case. Another, or one only the fleet sends, is refused with the list.
         #[arg(value_name = "TYPE")]
         kind: String,
         #[arg(value_name = "REF")]
@@ -5164,6 +5166,9 @@ async fn main() -> Result<()> {
             reference,
             text,
         } => {
+            let kind = &TellKind::named(kind)
+                .map_err(anyhow::Error::msg)?
+                .to_string();
             let audience = match (all, repo, holders, host, leads) {
                 (true, None, None, None, false) => broadcast::Audience::All,
                 (false, Some(r), None, None, false) => broadcast::Audience::Repo(r.clone()),
@@ -5260,6 +5265,10 @@ async fn main() -> Result<()> {
             text,
             force,
         } => {
+            // #456 point 8: only a listed kind goes out, in its wire spelling the fold compares.
+            let kind = &TellKind::named(kind)
+                .map_err(anyhow::Error::msg)?
+                .to_string();
             let (state, replica) = ctx.snapshot_state().await?;
             if let Some(note) = &replica {
                 eprintln!("agent-fleet: {note}");
