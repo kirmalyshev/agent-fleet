@@ -4272,18 +4272,16 @@ async fn write_reject(
         crate::host::PublishOutcome::Refused(why) => RejectMove::Refused { event, why },
     };
     if ring {
-        let mut to: Vec<String> = [r.lead.clone(), Some(sp.by.clone())]
-            .into_iter()
-            .flatten()
-            .map(|a| s.outcome_recipient(&a))
-            .collect();
-        to.dedup();
-        for to in to {
+        for (to, rerouted) in s.reject_recipients(r.lead.as_deref(), &sp.by, &r.agent, Utc::now()) {
             host.publish(host.presence(Known::MsgSent(MsgSent {
                 to,
                 kind: "SPAWN-FAILED".into(),
                 reference: r.name.clone(),
-                text: error.to_string(),
+                text: if rerouted {
+                    format!("{error} {}", crate::state::REROUTED)
+                } else {
+                    error.to_string()
+                },
                 closes: Vec::new(),
                 group: None,
             })))
@@ -5149,7 +5147,11 @@ async fn handoffs(host: &Arc<Host>, state: &State, events: &[Event], warned: &mu
         // The requester may be watching nothing (`--no-wait`): a spawn that never worked is its
         // failure, whether or not the agent has a lead. It gets SPAWN-FAILED instead of the lead's kind.
         // A requester outside the fleet tree is never rung: the coordinator hears instead.
-        let requester = (cause != StuckCause::Quota).then(|| state.outcome_recipient(&sp.by));
+        let requester = (cause != StuckCause::Quota)
+            .then(|| state.outcome_recipient_for_work(&sp.by, id, Utc::now()));
+        let requester_rerouted = requester
+            .as_ref()
+            .is_some_and(|to| *to != state.outcome_recipient(&sp.by));
         if let Some(r) = &requester {
             tells.push((r.clone(), "SPAWN-FAILED"));
         }
@@ -5173,7 +5175,11 @@ async fn handoffs(host: &Arc<Host>, state: &State, events: &[Event], warned: &mu
                 to,
                 kind: kind.into(),
                 reference: id.clone(),
-                text: text.clone(),
+                text: if kind == "SPAWN-FAILED" && requester_rerouted {
+                    format!("{text} {}", crate::state::REROUTED)
+                } else {
+                    text.clone()
+                },
                 closes: Vec::new(),
                 group: None,
             }));

@@ -1196,6 +1196,15 @@ fn ends_repo(s: &State, host: &str, repo: &str, now: DateTime<Utc>) -> bool {
         .is_some_and(|n| n == host)
 }
 
+fn fyi_recipients(s: &State, owner: Option<&str>, lead: Option<&str>) -> BTreeSet<String> {
+    owner
+        .into_iter()
+        .chain(lead)
+        .filter(|id| s.agents.contains_key(id) && !s.is_root(id))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The pass that makes GitHub the record: for every open task of a repository this host
 /// serves, ask what the issue or pull request ended as and write `task.state` for it — a
 /// completed issue or merged pull request completes the task, any other close cancels it.
@@ -1225,6 +1234,9 @@ async fn close_ended(
                 .push((id, t, rec));
         }
     }
+    // (task id, project, end state, owner, lead) of every task this pass ended.
+    type Ended = (String, String, TaskState, Option<String>, Option<String>);
+    let mut ended: Vec<Ended> = Vec::new();
     for (repo, want) in by_repo {
         let recs: Vec<u64> = want.iter().map(|(_, _, r)| r.n).collect();
         let got = match record_states(gh, &repo, &recs).await {
@@ -1270,31 +1282,67 @@ async fn close_ended(
                     .re(blocker.clone());
                     host.publish(resolve).await;
                 }
-                // The owner and its lead hear the end once: the task is terminal now, so
-                // the next pass never sees it again.
-                let mut to = BTreeSet::new();
-                to.extend(t.owner_or_last_owner().map(str::to_string));
-                to.extend(t.lead.clone().or_else(|| {
+                let owner = t.owner_or_last_owner().map(str::to_string);
+                let lead = t.lead.clone().or_else(|| {
                     t.owner_or_last_owner()
                         .and_then(|o| s.roles.get(o).and_then(|r| r.lead.clone()))
-                }));
-                for who in to {
-                    let tell = Envelope::new(
-                        host.actor(),
-                        t.project.clone(),
-                        Known::MsgSent(MsgSent {
-                            to: who,
-                            kind: "FYI".into(),
-                            reference: id.clone(),
-                            text: format!("{id} ended by its record ({state:?})"),
-                            closes: Vec::new(),
-                            group: None,
-                        }),
-                    );
-                    host.publish(tell).await;
-                }
+                });
+                ended.push((id.clone(), t.project.clone(), state, owner, lead));
             }
         }
+    }
+
+    // The pass's recipients hear one summary each, never one tell per task. The root is not a
+    // recipient: lead-owned work stays with its live owner or lead.
+    let mut summaries: BTreeMap<String, (String, Vec<(String, TaskState)>)> = BTreeMap::new();
+    for (id, project, state, owner, lead) in ended {
+        for who in fyi_recipients(s, owner.as_deref(), lead.as_deref()) {
+            let entry = summaries
+                .entry(who)
+                .or_insert_with(|| (project.clone(), Vec::new()));
+            // One summary per recipient: one that spans projects is stamped with none of them.
+            if entry.0 != project {
+                entry.0 = "default".into();
+            }
+            if !entry.1.iter().any(|(seen, _)| seen == &id) {
+                entry.1.push((id.clone(), state));
+            }
+        }
+    }
+    for (who, (project, tasks)) in summaries {
+        let n = tasks.len();
+        let shown: Vec<String> = tasks
+            .iter()
+            .take(20)
+            .map(|(id, state)| format!("{id} ({state:?})"))
+            .collect();
+        let mut list = shown.join(", ");
+        if n > shown.len() {
+            list.push_str(&format!(", +{} more", n - shown.len()));
+        }
+        let text = if n == 1 {
+            format!("{list} ended by its record")
+        } else {
+            format!("{n} tasks ended by their record: {list}")
+        };
+        let reference = if n == 1 {
+            tasks[0].0.clone()
+        } else {
+            "record-check".into()
+        };
+        let tell = Envelope::new(
+            host.actor(),
+            project,
+            Known::MsgSent(MsgSent {
+                to: who,
+                kind: "FYI".into(),
+                reference,
+                text,
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        host.publish(tell).await;
     }
 }
 
@@ -2165,10 +2213,9 @@ mod tests {
         assert!(!ends_repo(&s, "d", "o/r", now), "does not serve it");
     }
 
-    /// The check end to end: a closed record ends the task, its open blocker resolves, and
-    /// the owner and its lead are told once (#785).
+    /// The check end to end: three closed records give each recipient one summary.
     #[tokio::test]
-    async fn the_serving_host_ends_what_the_record_closed_and_tells_the_owners() {
+    async fn phase_two_fyi_three_ended_tasks_send_one_summary_per_recipient() {
         use crate::event::{AgentUp, BlockerRaised, HostHealth, TaskAssigned};
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2221,20 +2268,22 @@ mod tests {
             .await
             .unwrap();
         }
-        seed.write_exclusive(
-            &Envelope::new(
-                actor(agent, crate::event::ActorKind::Agent),
-                "p",
-                Known::TaskAssigned(TaskAssigned {
-                    expect: None,
-                    agent: agent.into(),
-                    lead: Some(lead.into()),
-                }),
+        for n in 1..=3 {
+            seed.write_exclusive(
+                &Envelope::new(
+                    actor(agent, crate::event::ActorKind::Agent),
+                    "p",
+                    Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: agent.into(),
+                        lead: Some(lead.into()),
+                    }),
+                )
+                .task(format!("task:p/{n}")),
             )
-            .task("task:p/1"),
-        )
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+        }
         seed.write(
             &Envelope::new(
                 actor(agent, crate::event::ActorKind::Agent),
@@ -2256,7 +2305,9 @@ mod tests {
             &gh,
             concat!(
                 "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
-                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}'\n"
+                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r1\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r2\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}'\n"
             ),
         );
         let cfg = crate::host::Config {
@@ -2282,7 +2333,12 @@ mod tests {
         let checkouts = BTreeMap::from([("o/p".to_string(), dir.path().to_path_buf())]);
         close_ended(&host, &s, &checkouts, gh.to_str().unwrap(), Utc::now()).await;
         let s = seed.state().await.unwrap();
-        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+        for n in 1..=3 {
+            assert_eq!(
+                s.tasks[&format!("task:p/{n}")].state(),
+                TaskState::Completed
+            );
+        }
         assert!(s.blockers.is_empty(), "its open blocker resolved");
         let told: BTreeSet<&str> = s.msgs().values().map(|m| m.to.as_str()).collect();
         assert_eq!(
@@ -2290,6 +2346,52 @@ mod tests {
             BTreeSet::from([agent, lead]),
             "the owner and its lead heard the end once"
         );
+        assert_eq!(s.msgs().len(), 2, "one summary per recipient");
+        for m in s.msgs().values() {
+            for n in 1..=3 {
+                assert!(m.text.contains(&format!("task:p/{n}")), "{}", m.text);
+            }
+        }
         server.abort();
+    }
+
+    #[test]
+    fn phase_two_fyi_only_live_nonroot_recipients() {
+        let now = t(0);
+        let mut s = State::default();
+        for id in ["agent:h/s/owner", "agent:h/s/lead", "agent:h/s/root"] {
+            s.agents.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "host": "h", "state": "idle", "since": now
+                }))
+                .unwrap(),
+            );
+        }
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "host:h".into(),
+                since: now,
+            },
+        );
+        let lead = "agent:h/s/lead";
+        let root = "agent:h/s/root";
+        let owner = "agent:h/s/owner";
+        assert_eq!(
+            fyi_recipients(&s, Some("agent:h/s/gone"), Some(lead)),
+            BTreeSet::from([lead.into()])
+        );
+        assert_eq!(
+            fyi_recipients(&s, Some(owner), Some(root)),
+            BTreeSet::from([owner.into()])
+        );
+        assert_eq!(
+            fyi_recipients(&s, Some(root), Some(lead)),
+            BTreeSet::from([lead.into()])
+        );
     }
 }

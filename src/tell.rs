@@ -64,6 +64,10 @@ pub enum MailEvent<'a> {
         letter: &'a str,
         at: DateTime<Utc>,
     },
+    /// Closed without a ring or a read, at the recipient host's word.
+    Drop {
+        at: DateTime<Utc>,
+    },
 }
 
 /// The transition table of the fold: a pair it does not list is refused.
@@ -126,6 +130,7 @@ pub fn next(state: &MailState, event: &MailEvent) -> Option<MailState> {
                 at,
             }
         }
+        (S::Sent | S::Delivered { .. }, E::Drop { at }) => S::Dropped { at },
         _ => return None,
     })
 }
