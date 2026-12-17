@@ -857,3 +857,100 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         );
     }
 }
+
+/// #456 point 8: `tell` and `broadcast` with a kind that is not an agent's exit non-zero, print
+/// the agent kinds and write no `msg.sent`; a listed kind is sent in its wire spelling.
+#[test]
+fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
+    use std::time::{Duration, Instant};
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let now = chrono::Utc::now().to_rfc3339();
+    let up = format!(
+        r#"{{"id":"01J0000000000000000000000A","v":1,"type":"agent.up","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{{"agent":"agent:h/s/t-1","host":"h","state":"idle"}}}}"#
+    );
+    let db = h.join("hub.db");
+    log(&db, &[("01J0000000000000000000000A", "agent.up", &up)]);
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let token = h.join("token");
+    let bin = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["--token-file", token.to_str().unwrap()])
+            .args(args)
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV");
+        c
+    };
+    let _hub = Kill(
+        bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::net::TcpStream::connect(&addr).is_err() || !token.exists() {
+        assert!(Instant::now() < until, "the hub did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let hub = format!("http://{addr}");
+    let cli = |args: &[&str]| {
+        let mut all = vec!["--hub", &hub, "--host-name", "h", "--as", "agent:h/s/me"];
+        all.extend(args);
+        bin(&all).output().unwrap()
+    };
+    for args in [
+        &["tell", "t-1", "ping", "r", "hi"][..],
+        &["tell", "t-1", "TELL-DIGEST", "r", "hi"],
+        &["broadcast", "--all", "PING", "r", "hi"],
+    ] {
+        let out = cli(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(
+            err.contains("use one of:") && err.contains(" GO "),
+            "{args:?}: {err}"
+        );
+    }
+    let state = http(
+        &addr,
+        "GET",
+        std::fs::read_to_string(&token).unwrap().trim(),
+        "",
+    )
+    .1;
+    assert!(
+        !state.contains("\"ping\"") && !state.contains("PING"),
+        "{state}"
+    );
+    assert!(!state.contains("TELL-DIGEST"), "{state}");
+    let out = cli(&["tell", "t-1", "note", "r", "hi"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = http(
+        &addr,
+        "GET",
+        std::fs::read_to_string(&token).unwrap().trim(),
+        "",
+    )
+    .1;
+    assert!(state.contains(r#""kind":"NOTE""#), "sent as NOTE: {state}");
+}

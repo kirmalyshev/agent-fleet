@@ -371,13 +371,152 @@ pub async fn open_prs(gh: &str, slug: &str) -> Result<Vec<crate::prs::OpenPr>> {
         "--limit",
         "200",
         "--json",
-        "number,title,headRefName,isDraft,url,mergeable,statusCheckRollup",
+        "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup,reviewDecision",
     ]);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// #456: what GitHub says of an open PR, as a `pr.state`. GitHub answers mergeability UNKNOWN
+/// while it recomputes; that read keeps the last observation's value at the same head, so one
+/// recomputation writes nothing.
+pub fn observe(
+    slug: &str,
+    pr: &crate::prs::OpenPr,
+    last: Option<&crate::event::PrState>,
+) -> crate::event::PrState {
+    use crate::event::PrPhase;
+    let head = (!pr.head.is_empty()).then(|| pr.head.clone());
+    let mergeable = match pr.mergeable.as_str() {
+        "MERGEABLE" => Some(true),
+        "CONFLICTING" => Some(false),
+        _ => last.filter(|l| l.head == head).and_then(|l| l.mergeable),
+    };
+    crate::event::PrState {
+        repo: slug.to_string(),
+        pr: pr.number,
+        state: if pr.draft {
+            PrPhase::Draft
+        } else {
+            PrPhase::Open
+        },
+        head,
+        checks: crate::prs::checks(pr),
+        review: (!pr.review.is_empty()).then(|| pr.review.to_ascii_lowercase()),
+        mergeable,
+    }
+}
+
+/// The `pr.state` events one tick writes for `slug`: each open PR whose observation differs
+/// from the folded one, and the numbers of PRs the fold holds open that left the open list
+/// (their end is asked of GitHub one by one).
+pub fn pr_state_changes(
+    s: &crate::state::State,
+    slug: &str,
+    prs: &[crate::prs::OpenPr],
+) -> (Vec<crate::event::PrState>, Vec<u64>) {
+    use crate::event::PrPhase;
+    let last = |n| {
+        s.pr_states
+            .get(&crate::state::State::verdict_key(slug, n))
+            .map(|o| &o.state)
+    };
+    let changed = prs
+        .iter()
+        .map(|pr| observe(slug, pr, last(pr.number)))
+        .filter(|o| last(o.pr) != Some(o))
+        .collect();
+    let gone = s
+        .pr_states
+        .values()
+        .map(|o| &o.state)
+        .filter(|o| o.repo.eq_ignore_ascii_case(slug))
+        .filter(|o| matches!(o.state, PrPhase::Open | PrPhase::Draft))
+        .filter(|o| !prs.iter().any(|p| p.number == o.pr))
+        .map(|o| o.pr)
+        .collect();
+    (changed, gone)
+}
+
+/// What one tick observed: the changed open PRs of every repo listed, and the PRs to ask how
+/// they ended. A repo whose `gh pr list` failed observes nothing, so none of its PRs reads gone.
+pub type Observed = (Vec<crate::event::PrState>, Vec<(String, u64)>);
+
+pub fn pr_observations(
+    s: &crate::state::State,
+    results: &[(String, Result<Vec<crate::prs::OpenPr>>)],
+) -> Observed {
+    let mut out: Observed = Default::default();
+    for (slug, prs) in results {
+        if let Ok(prs) = prs {
+            let (changed, gone) = pr_state_changes(s, slug, prs);
+            out.0.extend(changed);
+            out.1.extend(gone.into_iter().map(|n| (slug.clone(), n)));
+        }
+    }
+    out
+}
+
+/// What the tick writes of its observations: nothing on `--dry-run`, and nothing when the state
+/// is the local replica's (the hub unreachable): the replica lacks this host's spool, so each
+/// tick of the outage would spool the same observations again.
+pub fn pr_writes(dry_run: bool, from_replica: bool, observed: Observed) -> Observed {
+    if dry_run || from_replica {
+        Default::default()
+    } else {
+        observed
+    }
+}
+
+/// How each PR that left the open list ended, asked all at once; a PR GitHub still lists open,
+/// or one it cannot answer for, writes nothing.
+pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<crate::event::PrState> {
+    let answers = futures_util::future::join_all(
+        ended
+            .iter()
+            .map(|(slug, n)| async move { (slug, n, ended_pr(gh, slug, *n).await) }),
+    )
+    .await;
+    answers
+        .into_iter()
+        .filter_map(|(slug, n, r)| match r {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("agent-fleet: tick: how {slug}#{n} ended unknown: {e:#}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// How a PR that left the open list ended: `None` while GitHub still lists it open.
+pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<crate::event::PrState>> {
+    use crate::event::PrPhase;
+    let mut cmd = tokio::process::Command::new(gh);
+    let n = pr.to_string();
+    cmd.args(["pr", "view", &n, "-R", slug, "--json", "state,headRefOid"]);
+    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let state = match v["state"].as_str() {
+        Some("MERGED") => PrPhase::Merged,
+        Some("CLOSED") => PrPhase::Closed,
+        _ => return Ok(None),
+    };
+    Ok(Some(crate::event::PrState {
+        repo: slug.to_string(),
+        pr,
+        state,
+        head: v["headRefOid"].as_str().map(str::to_string),
+        checks: None,
+        review: None,
+        mergeable: None,
+    }))
 }
 
 /// Run one configured shell probe to completion, with the same process-group timeout discipline
@@ -548,6 +687,137 @@ mod tests {
         assert!(snap_of(&ok).entries.is_empty());
         let text = render_changes(&snap_of(&red).diff(&snap_of(&ok)));
         assert!(text.contains("health=failing"), "{text}");
+    }
+
+    /// #456: the tick writes a `pr.state` only for a changed observation, a mergeability still
+    /// being computed keeps the last value at the same head, and a PR the fold holds open that
+    /// left the open list is asked how it ended.
+    #[test]
+    fn the_tick_writes_a_pr_state_only_when_the_pr_changed() {
+        use crate::event::{PrChecks, PrPhase};
+        let pr = |head: &str, mergeable: &str, checks: &str, review: &str| -> crate::prs::OpenPr {
+            serde_json::from_str(&format!(
+                r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"{head}","isDraft":false,"url":"u","mergeable":"{mergeable}","statusCheckRollup":{checks},"reviewDecision":"{review}"}}"#
+            ))
+            .unwrap()
+        };
+        let green = r#"[{"status":"COMPLETED","conclusion":"SUCCESS"}]"#;
+        let red = r#"[{"status":"COMPLETED","conclusion":"FAILURE"}]"#;
+        let mut s = crate::state::State::default();
+        let fold = |s: &mut crate::state::State, o: crate::event::PrState| {
+            s.pr_states.insert(
+                crate::state::State::verdict_key(&o.repo, o.pr),
+                crate::state::PrObserved {
+                    state: o,
+                    by: "host:h".into(),
+                    at: Utc::now(),
+                },
+            );
+        };
+        let first = pr("a1", "MERGEABLE", green, "APPROVED");
+        let (changed, gone) = pr_state_changes(&s, "o/r", std::slice::from_ref(&first));
+        assert!(gone.is_empty());
+        let [o] = changed.as_slice() else {
+            panic!("{changed:?}")
+        };
+        assert_eq!(
+            (
+                o.state,
+                o.head.as_deref(),
+                o.checks,
+                o.review.as_deref(),
+                o.mergeable
+            ),
+            (
+                PrPhase::Open,
+                Some("a1"),
+                Some(PrChecks::Pass),
+                Some("approved"),
+                Some(true)
+            )
+        );
+        fold(&mut s, o.clone());
+        let (changed, gone) = pr_state_changes(&s, "o/r", std::slice::from_ref(&first));
+        assert!(changed.is_empty(), "same PR, no event");
+        assert!(gone.is_empty(), "a PR still listed is not gone");
+        // The step the tick runs: a failed list observes nothing, so nothing reads gone.
+        let results = [
+            ("o/r".to_string(), Err(anyhow::anyhow!("gh down"))),
+            (
+                "o/x".to_string(),
+                Ok(vec![pr("x1", "MERGEABLE", green, "")]),
+            ),
+        ];
+        let observed = pr_observations(&s, &results);
+        assert!(observed.1.is_empty(), "{:?}", observed.1);
+        assert_eq!(observed.0.len(), 1, "the other repo's PR is observed");
+        assert_eq!(observed.0[0].repo, "o/x");
+        let listed_none = [("o/r".to_string(), Ok(vec![]))];
+        assert_eq!(
+            pr_observations(&s, &listed_none).1,
+            [("o/r".to_string(), 2)]
+        );
+        assert!(
+            pr_writes(true, false, observed.clone()).0.is_empty(),
+            "--dry-run writes nothing"
+        );
+        assert!(
+            pr_writes(false, true, observed.clone()).0.is_empty(),
+            "nor a tick on the replica"
+        );
+        assert_eq!(pr_writes(false, false, observed.clone()), observed);
+        let recomputing = pr("a1", "UNKNOWN", green, "APPROVED");
+        assert!(pr_state_changes(&s, "o/r", &[recomputing]).0.is_empty());
+        let failing = pr("a1", "MERGEABLE", red, "APPROVED");
+        let (changed, _) = pr_state_changes(&s, "o/r", &[failing]);
+        assert_eq!(changed[0].checks, Some(PrChecks::Fail));
+        let pushed = pr("b2", "UNKNOWN", "null", "");
+        let (changed, _) = pr_state_changes(&s, "o/r", &[pushed]);
+        assert_eq!(
+            (
+                changed[0].mergeable,
+                changed[0].checks,
+                changed[0].review.as_deref()
+            ),
+            (None, None, None),
+            "a new head knows no mergeability yet"
+        );
+        let (changed, gone) = pr_state_changes(&s, "o/r", &[]);
+        assert!(changed.is_empty());
+        assert_eq!(gone, [2]);
+        assert!(pr_state_changes(&s, "o/other", &[]).1.is_empty());
+    }
+
+    #[test]
+    fn a_pr_that_left_the_open_list_reads_as_merged_or_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        crate::write_script(
+            &gh,
+            "#!/bin/sh
+case \"$3\" in
+  5) printf '%s' '{\"state\":\"MERGED\",\"headRefOid\":\"abc\"}' ;;
+  6) printf '%s' '{\"state\":\"OPEN\",\"headRefOid\":\"abc\"}' ;;
+  *) echo nope >&2; exit 1 ;;
+esac
+",
+        );
+        let gh = gh.display().to_string();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let merged = rt.block_on(ended_pr(&gh, "o/r", 5)).unwrap().unwrap();
+        assert_eq!(
+            (merged.state, merged.head.as_deref()),
+            (crate::event::PrPhase::Merged, Some("abc"))
+        );
+        assert!(rt.block_on(ended_pr(&gh, "o/r", 6)).unwrap().is_none());
+        assert!(rt.block_on(ended_pr(&gh, "o/r", 7)).is_err());
+        let ended = [5, 6, 7].map(|n| ("o/r".to_string(), n));
+        let written = rt.block_on(ended_observations(&gh, &ended));
+        assert_eq!(
+            written.iter().map(|o| o.pr).collect::<Vec<_>>(),
+            [5],
+            "still open and unanswerable write nothing"
+        );
     }
 
     #[test]
