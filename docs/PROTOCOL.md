@@ -988,7 +988,11 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   rewritten by write-then-rename, and replay is idempotent, so a crash mid-replay is harmless.
   A writer that finds replay busy appends while holding the spool lock, so a later direct write
   cannot overtake it. The replayer keeps draining lines appended during replay until the spool
-  is empty or the hub gives a transient failure.
+  is empty, the hub gives a transient failure, or the caller's per-pass limit is reached. A writer
+  that takes the replay lock first also appends its own event under the spool lock before sending
+  any older line, so interrupting its drain leaves that event on disk. The host drains at most
+  100 lines per sync pass and schedules another pass when more remain, while ordinary writes may
+  drain the whole spool.
   Only a verdict (400, 403, 409, 413, 415, 422 with the hub's error body) or an unreadable line
   moves an event to `spool.rejected.jsonl`. While events wait, every later write says why.
   A refusal also goes to `spool.verdicts.jsonl` (id, status, reason), for the host's replica.

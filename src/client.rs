@@ -234,6 +234,7 @@ pub struct Client {
     token: String,
     http: reqwest::Client,
     spool: PathBuf,
+    /// Lets the ordering test pause both the current locked append and the former separate append.
     #[cfg(test)]
     before_spool_append: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
@@ -252,6 +253,8 @@ pub struct Flushed {
     pub sent: usize,
     pub rejected: usize,
     pub left: usize,
+    /// Replay stopped after the caller's per-pass limit, with lines still waiting.
+    pub capped: bool,
     /// Why replay stopped with events left, so callers can say it instead of guessing.
     pub stuck: Option<String>,
 }
@@ -266,7 +269,7 @@ pub struct Verdict {
 
 /// A non-success answer from the hub. On POST it is a verdict on the event (400, 403, 409, 413,
 /// 415, 422 with an error body) and is not retried; on GET it is any non-2xx status.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Refused {
     pub status: StatusCode,
     pub message: String,
@@ -280,6 +283,7 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+#[derive(Clone)]
 enum Post {
     Ok {
         duplicate: bool,
@@ -364,7 +368,14 @@ impl Client {
             ),
             _ => {}
         }
-        let f = self.flush_spool_or_append(Some(&raw)).await?;
+        let (f, own_post) = self.flush_spool_or_append(Some(&raw), None).await?;
+        if let Some(post) = own_post {
+            return match post {
+                Post::Ok { duplicate } => Ok(Sent::Accepted { duplicate }),
+                Post::Refused(r) => Err(r.into()),
+                Post::Transient(why) => Ok(Sent::Spooled(why)),
+            };
+        }
         if f.left > 0 {
             let why = f
                 .stuck
@@ -512,6 +523,8 @@ impl Client {
 
     fn spool_append(&self, raw: &Value) -> Result<()> {
         let line = serde_json::to_string(raw)?;
+        // Keep the hook on the legacy separate-append path too:
+        // the ordering test proves that shape red.
         #[cfg(test)]
         if let Some(hook) = &self.before_spool_append {
             hook();
@@ -562,14 +575,27 @@ impl Client {
     /// Replays the spool in order. Stops at the first transient failure and keeps the rest.
     /// Replay is safe to repeat: the hub ignores ids it already has.
     pub async fn flush_spool(&self) -> Result<Flushed> {
-        self.flush_spool_or_append(None).await
+        Ok(self.flush_spool_or_append(None, None).await?.0)
+    }
+
+    /// Replays at most `limit` lines, leaving the rest for the next host sync pass.
+    pub(crate) async fn flush_spool_limited(&self, limit: usize) -> Result<Flushed> {
+        if limit == 0 {
+            bail!("spool replay limit must be positive");
+        }
+        Ok(self.flush_spool_or_append(None, Some(limit)).await?.0)
     }
 
     /// An ordinary writer supplies its event so a busy flusher's spool decision and the append
     /// happen under the same lock. Without that, replay can finish between the decision and the
     /// append, allowing a later direct write to overtake it.
-    async fn flush_spool_or_append(&self, raw: Option<&Value>) -> Result<Flushed> {
+    async fn flush_spool_or_append(
+        &self,
+        raw: Option<&Value>,
+        limit: Option<usize>,
+    ) -> Result<(Flushed, Option<Post>)> {
         let line = raw.map(serde_json::to_string).transpose()?;
+        let own_id = raw.and_then(|r| r["id"].as_str());
         let (pending, mut flusher) = self.locked(|| {
             let pending = self.spool_lines()?.len();
             if pending == 0 {
@@ -580,7 +606,12 @@ impl Client {
                 .append(true)
                 .open(self.spool.with_extension("flush"))?;
             match flock(&flusher, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => Ok((pending, Some(Held(flusher)))),
+                Ok(()) => {
+                    if let Some(line) = &line {
+                        append_line(&self.spool, line)?;
+                    }
+                    Ok((pending, Some(Held(flusher))))
+                }
                 Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
                     if let Some(line) = &line {
                         #[cfg(test)]
@@ -595,15 +626,19 @@ impl Client {
             }
         })?;
         if pending == 0 {
-            return Ok(Flushed::default());
+            return Ok((Flushed::default(), None));
         }
         if flusher.is_none() {
-            return Ok(Flushed {
-                left: pending,
-                ..Flushed::default()
-            });
+            return Ok((
+                Flushed {
+                    left: pending,
+                    ..Flushed::default()
+                },
+                None,
+            ));
         }
         let mut out = Flushed::default();
+        let mut own_post = None;
         loop {
             // Release the replay lock while still holding the spool lock when empty. A writer
             // then either queued before this check, or sees an empty spool and can post directly.
@@ -615,36 +650,45 @@ impl Client {
                 Ok(lines)
             })?;
             if lines.is_empty() {
-                return Ok(out);
+                return Ok((out, own_post));
             }
 
             let mut done = 0;
             // Recorded only as the lines leave the spool: a replay cut short judges them again.
             let mut refused = Vec::new();
             for entry in &lines {
+                if limit.is_some_and(|max| out.sent + out.rejected >= max) {
+                    break;
+                }
                 match serde_json::from_str::<Value>(entry) {
                     Err(e) => {
                         self.reject(entry, &format!("unreadable line: {e}"))?;
                         out.rejected += 1;
                     }
-                    Ok(raw) => match self.post(&raw).await {
-                        Post::Ok { .. } => out.sent += 1,
-                        Post::Refused(r) => {
-                            if let Some(id) = raw["id"].as_str() {
-                                refused.push(serde_json::to_string(&Verdict {
-                                    id: id.into(),
-                                    status: r.status.as_u16(),
-                                    why: r.message.clone(),
-                                })?);
+                    Ok(raw) => {
+                        let post = self.post(&raw).await;
+                        if own_id.is_some_and(|id| raw["id"] == id) {
+                            own_post = Some(post.clone());
+                        }
+                        match post {
+                            Post::Ok { .. } => out.sent += 1,
+                            Post::Refused(r) => {
+                                if let Some(id) = raw["id"].as_str() {
+                                    refused.push(serde_json::to_string(&Verdict {
+                                        id: id.into(),
+                                        status: r.status.as_u16(),
+                                        why: r.message.clone(),
+                                    })?);
+                                }
+                                self.reject(entry, &format!("{} {r}", raw["id"]))?;
+                                out.rejected += 1;
                             }
-                            self.reject(entry, &format!("{} {r}", raw["id"]))?;
-                            out.rejected += 1;
+                            Post::Transient(why) => {
+                                out.stuck = Some(why);
+                                break;
+                            }
                         }
-                        Post::Transient(why) => {
-                            out.stuck = Some(why);
-                            break;
-                        }
-                    },
+                    }
                 }
                 done += 1;
             }
@@ -663,18 +707,16 @@ impl Client {
                     writeln!(f, "{entry}")?;
                 }
                 let left = now.len() - done;
-                // A successful replay lets write() post this event directly afterward.
-                if out.stuck.is_some()
-                    && let Some(line) = &line
-                {
-                    writeln!(f, "{line}")?;
-                }
                 f.sync_all()?;
                 std::fs::rename(&tmp, &self.spool)?;
                 Ok(left)
             })?;
             if out.stuck.is_some() {
-                return Ok(out);
+                return Ok((out, own_post));
+            }
+            if limit.is_some_and(|max| out.sent + out.rejected >= max) && out.left > 0 {
+                out.capped = true;
+                return Ok((out, own_post));
             }
         }
     }
@@ -877,21 +919,25 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let app = axum::Router::new().route(
             "/events",
             axum::routing::post({
                 let received = received.clone();
                 let started = started.clone();
                 let release = release.clone();
+                let paused = paused.clone();
                 move |axum::Json(raw): axum::Json<Value>| {
                     let received = received.clone();
                     let started = started.clone();
                     let release = release.clone();
                     let first_id = first_id.clone();
+                    let paused = paused.clone();
                     async move {
                         let id = raw["id"].as_str().unwrap().to_string();
                         received.lock().unwrap().push(id.clone());
-                        if id == first_id {
+                        if id == first_id && !paused.swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
                             started.notify_one();
                             release.notified().await;
                         }
@@ -902,6 +948,38 @@ mod tests {
         );
         let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, received, started, release, hub)
+    }
+
+    /// Accepts the first event, then answers every later post with `status`.
+    async fn first_ok_then(status: StatusCode) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post({
+                let posts = posts.clone();
+                move |axum::Json(_raw): axum::Json<Value>| {
+                    let posts = posts.clone();
+                    async move {
+                        let n = posts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n == 0 {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({ "duplicate": false })),
+                            )
+                        } else {
+                            (
+                                status,
+                                axum::Json(serde_json::json!({ "error": "not now" })),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, hub)
     }
 
     #[tokio::test]
@@ -1126,42 +1204,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_during_replay_is_sent_before_replay_returns() {
-        use std::sync::{Arc, Mutex};
-
         let dir = tempfile::tempdir().unwrap();
         let spool = dir.path().join("spool.jsonl");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let first = block(1);
         let second = block(2);
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let app = axum::Router::new().route(
-            "/events",
-            axum::routing::post({
-                let received = received.clone();
-                let started = started.clone();
-                let release = release.clone();
-                let first_id = first.id.clone();
-                move |axum::Json(raw): axum::Json<Value>| {
-                    let received = received.clone();
-                    let started = started.clone();
-                    let release = release.clone();
-                    let first_id = first_id.clone();
-                    async move {
-                        let id = raw["id"].as_str().unwrap().to_string();
-                        received.lock().unwrap().push(id.clone());
-                        if id == first_id {
-                            started.notify_one();
-                            release.notified().await;
-                        }
-                        axum::Json(serde_json::json!({ "duplicate": false }))
-                    }
-                }
-            }),
-        );
-        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (base, received, started, release, hub) = paused_post(first.id.clone()).await;
         let writer = Client::new(&base, "tok".into(), spool.clone());
         writer.queue(&first).unwrap();
 
@@ -1180,6 +1227,122 @@ mod tests {
         assert_eq!((result.sent, result.rejected, result.left), (2, 0, 0));
         assert!(writer.spool_lines().unwrap().is_empty());
         assert_eq!(*received.lock().unwrap(), vec![first.id, second.id]);
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_replaying_writer_puts_its_own_event_on_disk_before_posting() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let (first, own) = (block(1), block(2));
+        let (base, received, started, release, hub) = paused_post(first.id.clone()).await;
+        let client = Client::new(&base, "tok".into(), spool);
+        client.queue(&first).unwrap();
+        let writing = {
+            let client = client.clone();
+            let own = own.clone();
+            tokio::spawn(async move { client.write(&own).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+
+        let lines = client.spool_lines().unwrap();
+        assert_eq!(
+            lines.len(),
+            2,
+            "the writer's event is durable before replay waits"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[1]).unwrap()["id"],
+            own.id
+        );
+
+        writing.abort();
+        assert!(writing.await.unwrap_err().is_cancelled());
+        release.notify_one();
+        assert_eq!(client.flush_spool().await.unwrap().left, 0);
+        assert!(received.lock().unwrap().contains(&own.id));
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_limited_replay_leaves_the_tail_for_the_next_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let client = Client::new(&base, "tok".into(), spool);
+        let events = [block(1), block(2), block(3)];
+        for event in &events {
+            client.queue(event).unwrap();
+        }
+
+        let first = client.flush_spool_limited(2).await.unwrap();
+        assert_eq!((first.sent, first.rejected, first.left), (2, 0, 1));
+        assert!(first.capped);
+        let received: Vec<_> = client
+            .events_after(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(received, vec![events[0].id.clone(), events[1].id.clone()]);
+
+        let second = client.flush_spool_limited(2).await.unwrap();
+        assert_eq!((second.sent, second.rejected, second.left), (1, 0, 0));
+        assert!(!second.capped);
+        assert!(client.spool_lines().unwrap().is_empty());
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_replaying_writer_spools_its_own_event_on_a_transient_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let (base, hub) = first_ok_then(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let client = Client::new(&base, "tok".into(), spool);
+        let (first, own) = (block(1), block(2));
+        client.queue(&first).unwrap();
+
+        let sent = client.write(&own).await.unwrap();
+
+        assert!(matches!(sent, Sent::Spooled(why) if why.contains("500")));
+        let lines = client.spool_lines().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines[0]).unwrap()["id"],
+            own.id
+        );
+        assert!(client.verdicts().unwrap().is_empty());
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_replaying_writer_gets_the_verdict_on_its_own_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let (base, hub) = first_ok_then(StatusCode::CONFLICT).await;
+        let client = Client::new(&base, "tok".into(), spool.clone());
+        let (first, own) = (block(1), block(2));
+        client.queue(&first).unwrap();
+
+        let err = client.write(&own).await.unwrap_err();
+
+        let refused = err.downcast::<Refused>().unwrap();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(client.spool_lines().unwrap().is_empty());
+        let verdicts: Vec<_> = client
+            .verdicts()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(verdicts, vec![own.id.clone()]);
+        let rejected = std::fs::read_to_string(spool.with_extension("rejected.jsonl")).unwrap();
+        assert!(rejected.contains(&own.id), "{rejected}");
         hub.abort();
     }
 
@@ -1225,20 +1388,32 @@ mod tests {
             .await
             .unwrap();
 
-        release.notify_one();
-        let replay_finished_early =
-            match tokio::time::timeout(Duration::from_secs(2), &mut replay).await {
-                Ok(result) => {
-                    assert_eq!(result.unwrap().left, 0);
+        // Check the lock while the first POST is still paused: on the old path GO has not
+        // locked it yet, while the fixed path holds it through the append. No timing guess.
+        let probe = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(spool.with_extension("lock"))
+            .unwrap();
+        let replay_can_finish_before_go =
+            match flock(&probe, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {
+                    flock(&probe, FlockOperation::Unlock).unwrap();
                     true
                 }
-                Err(_) => false,
+                Err(rustix::io::Errno::WOULDBLOCK) => false,
+                Err(err) => panic!("spool lock probe failed: {err}"),
             };
+        drop(probe);
+        release.notify_one();
+        if replay_can_finish_before_go {
+            assert_eq!((&mut replay).await.unwrap().left, 0);
+        }
         let hold_writer = Client::new(&base, "tok".into(), spool.clone());
         let mut writing_hold = Some(tokio::spawn(async move {
             hold_writer.write(&hold).await.unwrap()
         }));
-        if replay_finished_early {
+        if replay_can_finish_before_go {
             assert_eq!(
                 writing_hold.take().unwrap().await.unwrap(),
                 Sent::Accepted { duplicate: false }
@@ -1246,7 +1421,7 @@ mod tests {
         }
         resume.send(()).unwrap();
         assert!(matches!(writing_go.await.unwrap(), Sent::Spooled(_)));
-        if !replay_finished_early {
+        if !replay_can_finish_before_go {
             assert_eq!(replay.await.unwrap().left, 0);
         }
         if let Some(hold) = writing_hold {
@@ -1263,44 +1438,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_writer_replaying_new_lines_posts_its_own_event_once() {
-        use std::sync::{Arc, Mutex};
-
         let dir = tempfile::tempdir().unwrap();
         let spool = dir.path().join("spool.jsonl");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let first = block(1);
         let queued_during_replay = block(2);
         let writer_event = block(3);
         let writer_id = writer_event.id.clone();
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let app = axum::Router::new().route(
-            "/events",
-            axum::routing::post({
-                let received = received.clone();
-                let started = started.clone();
-                let release = release.clone();
-                let first_id = first.id.clone();
-                move |axum::Json(raw): axum::Json<Value>| {
-                    let received = received.clone();
-                    let started = started.clone();
-                    let release = release.clone();
-                    let first_id = first_id.clone();
-                    async move {
-                        let id = raw["id"].as_str().unwrap().to_string();
-                        received.lock().unwrap().push(id.clone());
-                        if id == first_id {
-                            started.notify_one();
-                            release.notified().await;
-                        }
-                        axum::Json(serde_json::json!({ "duplicate": false }))
-                    }
-                }
-            }),
-        );
-        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (base, received, started, release, hub) = paused_post(first.id.clone()).await;
         let writer = Client::new(&base, "tok".into(), spool.clone());
         writer.queue(&first).unwrap();
 
@@ -1318,7 +1462,7 @@ mod tests {
         assert!(writer.spool_lines().unwrap().is_empty());
         assert_eq!(
             *received.lock().unwrap(),
-            vec![first.id, queued_during_replay.id, writer_id]
+            vec![first.id, writer_id, queued_during_replay.id]
         );
         hub.abort();
     }
